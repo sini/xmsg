@@ -4,6 +4,8 @@ package xmsg.messaging.v1;
 
 service Messaging {
   rpc Submit(SubmitRequest) returns (CommitReceipt);
+  rpc ProbeAwaited(SubmitAwaitedRequest) returns (AwaitedCapability);
+  rpc SubmitAwaited(SubmitAwaitedRequest) returns (CommitReceipt);
   rpc Lookup(LookupRequest) returns (CommitReceipt);
 }
 
@@ -72,6 +74,8 @@ message CommitReceipt {
   OidcActor actor = 6;
   ExactTarget exact_target = 7;
   optional string workload = 8;
+  string watched_recipient = 9;
+  string watch_registration = 10;
 }
 
 enum Acceptance {
@@ -80,6 +84,7 @@ enum Acceptance {
   ACCEPTANCE_GAP = 2;
   ACCEPTANCE_UNKNOWN = 3;
   ACCEPTANCE_REFUSED = 4;
+  ACCEPTANCE_UNSUPPORTED = 5;
 }
 
 enum Delivery {
@@ -90,4 +95,46 @@ enum Delivery {
   DELIVERY_FAILED = 4;
   DELIVERY_GAP = 5;
   DELIVERY_PENDING = 6;
+}
+
+// Required-watch operations are never downgraded to Submit.
+message SubmitAwaitedRequest { SubmitRequest intent = 1; }
+message AwaitedCapability { bool supported = 1; }
+
+service AwaitedReplies {
+  rpc ReconcileAwaited(AwaitedCursor) returns (AwaitedPage);
+  rpc ReleaseAwaited(AwaitedRelease) returns (AwaitedAck);
+}
+
+message AwaitedCursor {
+  string principal = 1;
+  string epoch = 2;
+  uint64 seq = 3;
+  string continuation = 4;
+}
+
+message AwaitedRelease {
+  string principal = 1;
+  string message_id = 2;
+}
+
+message AwaitedAck { string terminal = 1; }
+
+message AwaitedEvent {
+  uint64 seq = 1;
+  string message_id = 2;
+  string recipient = 3;
+  string registration = 4;
+  string kind = 5;
+  uint64 generation = 6;
+  int64 idle_ms = 7;
+  string reply_id = 8;
+}
+
+message AwaitedPage {
+  string epoch = 1;
+  bool reset = 2;
+  uint64 snapshot_seq = 3;
+  repeated AwaitedEvent events = 4;
+  string continuation = 5;
 }

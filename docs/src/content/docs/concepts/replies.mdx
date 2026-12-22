@@ -197,3 +197,36 @@ Support for unmanaged Claude Code roots (<Status id="xmsg.awaited-reply" />) use
 empty/completed `background_tasks`, empty `session_crons`, and no open
 correlations) and `StopFailure` hooks (optionally corroborated by
 `isApiErrorMessage` transcript records), cleared on `UserPromptSubmit`.
+
+### Await a reply from a direct peer
+
+<Status id="xmsg.direct-awaited-reply" />
+
+Use a text-only [MCP send](/reference/cli-and-mcp/#sendto-text-attachments-awaits_reply-as_agent)
+from a session that can receive replies. Choose a watch-capable session on
+a [direct peer](/concepts/federation/#direct-awaited-replies). For example:
+
+```json
+{
+  "to": "reviewer@worker.prod",
+  "text": "Review the parser changes and reply when the review is complete.",
+  "awaits_reply": true
+}
+```
+
+Save the returned `message_id`. The watch stays with the resolved recipient
+registration even if another session later takes the label `reviewer`.
+A progress reply leaves it open. The intended recipient closes it by
+replying with `completes: true`. The original sender can stop waiting with
+`release_awaited` and the original message ID.
+
+The recipient's node checks for verified idle after delivery. The sender's
+node pulls updates in order and puts a stall notice in the original sender's
+inbox. A disconnection can delay that notice. Completion and delivery of the
+answer travel independently. Use `replies` to read the actual reply. A missing
+record after reconnection cannot establish that the work finished.
+
+If the peer cannot watch the assignment, the send returns `Unsupported`
+before delivery. xmsg will not silently send an untracked copy. If the
+request may already have committed, keep the original ID and reconcile
+that request instead of sending the work again.

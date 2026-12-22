@@ -4341,6 +4341,8 @@ pub use custody::{recover_pending_mail, run_mail_recovery};
 #[cfg(feature = "test-hooks")]
 pub static MAIL_CUSTODY_CHECKPOINT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 #[cfg(feature = "mail-grpc")]
+pub mod awaited;
+#[cfg(feature = "mail-grpc")]
 pub mod link;
 #[cfg(feature = "mail-grpc")]
 pub mod messaging;
@@ -4553,6 +4555,7 @@ async fn fed_send_message_handler(
         None,
         None,
         None,
+        false,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4573,11 +4576,13 @@ async fn fed_owner_message_handler(
         mark,
         None,
         None,
+        false,
     )
     .await
     .map(IntoResponse::into_response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fed_send_message(
     fed_state: Arc<FedState>,
     peer: Arc<AuthenticatedPeer>,
@@ -4586,6 +4591,7 @@ async fn fed_send_message(
     mark: Option<Result<crate::owner_attested_send::Mark, serde_json::Error>>,
     recovery: Option<custody::Recovery>,
     fence: Option<mail::KeyFence<'_>>,
+    watched: bool,
 ) -> Result<mail::Submission, AppError> {
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
     if envelope.v != WIRE_VERSION && !service_only {
@@ -4691,7 +4697,7 @@ async fn fed_send_message(
         .unwrap_or(&peer.name)
         .to_string();
 
-    if (recovery.is_some() || fence.is_some()) && dest_host.is_some() {
+    if (recovery.is_some() || fence.is_some() || watched) && dest_host.is_some() {
         return Err(AppError::OpDenied(
             "direct peer origin or destination mismatch".into(),
         ));
@@ -4908,6 +4914,12 @@ async fn fed_send_message(
         .is_none()
         .then(|| mail::Intent::new(&origin, &sender_node, &envelope, target_ref, owner_mark))
         .transpose()?;
+    if watched {
+        intent
+            .as_mut()
+            .ok_or_else(|| AppError::OpDenied("watched mail must be direct".into()))?
+            .require_watch();
+    }
     if let (Some(intent), Some(m)) = (&mut intent, verified_mark) {
         intent.bind_actor(&origin, m)?;
     }
@@ -4985,6 +4997,9 @@ async fn fed_send_message(
                         "target not allowed for peer".to_string(),
                     ));
                 }
+            }
+            if watched {
+                return Err(err);
             }
             // Target is allowed but not found / gone / ambiguous:
             // Check rate limiter and record failure outcome
@@ -5126,8 +5141,17 @@ async fn fed_send_message(
         return_host: Some(peer.name.clone()),
         thread_id: envelope.thread_id.clone(),
     };
+    let watch_registration = |db: &rusqlite::Connection| {
+        crate::awaited_reply::target_registration(&fed_state.local(), db, &target)
+    };
     let (marked, commit) = if let Some(job) = recovery {
-        if job.binding != custody::Binding::of(&target) {
+        let registration = if watched {
+            let db = fed_state.db.lock().map_err(mail::internal)?;
+            watch_registration(&db)
+        } else {
+            None
+        };
+        if job.binding != custody::Binding::of(&target, registration) {
             return Err(AppError::OpDenied("original mail target changed".into()));
         }
         if job.owner_mark && !marked_at_admission {
@@ -5173,6 +5197,50 @@ async fn fed_send_message(
         }
         let tx = crate::observe_effects::transaction(&fed_state.db, &db)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        let watch = if watched {
+            if !first_admission {
+                return Err(AppError::AcceptanceGap);
+            }
+            let current = fed_state.current_peers();
+            if !Arc::ptr_eq(&peers, &current) {
+                return Err(AppError::OpDenied(
+                    "watch policy changed during resolution".into(),
+                ));
+            }
+            let cfg = current.get_authenticated_peer_config(&peer)?;
+            if cfg.leaf || cfg.is_outbound() || fed_state.is_leaf || fence.is_some() {
+                return Err(AppError::Unsupported(
+                    "awaited mail requires direct peers".into(),
+                ));
+            }
+            let principal = match (&origin.id, &origin.service) {
+                (Some(id), None) => format!("i:{id}"),
+                (None, Some(service)) => format!("s:{service}"),
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "awaited mail requires a reply-capable sender".into(),
+                    ))
+                }
+            };
+            let registration = watch_registration(&tx).ok_or_else(|| {
+                AppError::Unsupported("recipient cannot watch awaited replies".into())
+            })?;
+            crate::awaited_stream::authorize(&tx, &peer.name, &principal, &current)
+                .map_err(mail::internal)?;
+            crate::awaited_reply::open(&tx, &envelope.id).map_err(mail::internal)?;
+            crate::awaited_stream::bind(
+                &tx,
+                &envelope.id,
+                &peer.name,
+                &principal,
+                &target_session_id,
+                &registration,
+            )
+            .map_err(mail::internal)?;
+            Some(registration)
+        } else {
+            None
+        };
         if let Some(fence) = &fence {
             fence.check(&tx)?;
         }
@@ -5216,7 +5284,7 @@ async fn fed_send_message(
                 id,
                 &peer,
                 &envelope,
-                &target,
+                custody::Binding::of(&target, watch),
                 (owner_mark, verified),
                 live_only,
             )?;
@@ -5461,21 +5529,32 @@ async fn deliver_federated_reply_presented(
                 Some("accepted" | "pushed")
             )
         } else {
-            crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                crate::storage::insert_reply(
-                    observed_connection,
+            let tx =
+                crate::observe_effects::transaction(&fed_state.db, &db).map_err(mail::internal)?;
+            crate::storage::insert_reply(
+                &tx,
+                in_reply_to,
+                ret_session_id,
+                text,
+                Some("accepted"),
+                Some(reply_id),
+            )
+            .map_err(mail::internal)?;
+            #[cfg(feature = "mail-grpc")]
+            if let Some(id) = replier_origin.id.as_deref() {
+                crate::awaited_sender::record_reply(
+                    &tx,
                     in_reply_to,
-                    ret_session_id,
-                    text,
-                    Some("accepted"),
-                    Some(reply_id),
+                    &replier_origin.node,
+                    &format!("i:{id}"),
+                    reply_id,
                 )
-            })
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+                .map_err(mail::internal)?;
+            }
+            tx.commit().map_err(mail::internal)?;
             false
         }
     };
-
     if already_pushed {
         return Ok("pushed");
     }
@@ -6081,6 +6160,17 @@ async fn fed_reply_handler(
             Some(&reply.id),
         )
         .map_err(|e| AppError::Internal(e.to_string()))?;
+        #[cfg(feature = "mail-grpc")]
+        if let Some(id) = replier.id.as_deref() {
+            crate::awaited_sender::record_reply(
+                &tx,
+                &reply.in_reply_to,
+                &replier.node,
+                &format!("i:{id}"),
+                &reply.id,
+            )
+            .map_err(mail::internal)?;
+        }
         tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
     }
     let _ = fed_state.notify_tx.send(reply.in_reply_to.clone());
@@ -10434,6 +10524,15 @@ impl CredentialReloader {
             );
             return false;
         }
+        let watch_db = if let Some(fs) = &self.fed_state {
+            let Ok(db) = fs.db.lock() else { return false };
+            if crate::awaited_stream::refresh(&db, merged).is_err() {
+                return false;
+            }
+            Some(db)
+        } else {
+            None
+        };
         *self.peers.lock().unwrap_or_else(|e| e.into_inner()) = dyn_tls.peers.clone();
         let token = dyn_tls.peers.generation_token.clone();
         let rev = dyn_tls.peers.authority_revision;
@@ -10460,6 +10559,7 @@ impl CredentialReloader {
                 *current = Some(dyn_tls);
             }
         }
+        drop(watch_db);
         if let Some(ref fs) = self.fed_state {
             fs.clear_initial_peers();
             let revocations = crate::pairing::store::revocations_for_db(&fs.db);

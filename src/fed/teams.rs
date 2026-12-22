@@ -44,7 +44,7 @@ async fn client(state: &FedState, node: &str) -> Result<(Client, super::CurrentL
     ))
 }
 
-async fn channel(
+pub(super) async fn channel(
     state: &FedState,
     node: &str,
 ) -> Result<(tonic::transport::Channel, super::CurrentLeaf), Status> {

@@ -217,7 +217,7 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | Field | Type | Description |
 |---|---|---|
 | `address` | `string` | The peer's `host:port` endpoint. Required, except on a `leaf: true` entry (the hub never dials it), when another entry sets `default_route`, or on an exact-identity entry (a `pin`, or a `ca` entry with one identity) that an enabled [discovery](/concepts/discovery/#the-discovery-key-and-source-availability) source can find. |
-| `grpc_address` | `string` (optional) | Direct gRPC `host:port` for [Teams](#direct-teams-endpoints). Omit to leave this path unavailable. |
+| `grpc_address` | `string` (optional) | Direct gRPC `host:port` for [Teams](#direct-teams-endpoints) and [awaited replies](#direct-awaited-replies). Omit to leave these paths unavailable. |
 | `pin` | `string` (optional) | Expected SHA-256 certificate fingerprint (`sha256:...`). Mutually exclusive with `ca`. |
 | `ca` | `string` (optional) | Path to PEM trust anchor bundle. Mutually exclusive with `pin`; requires `identities`. |
 | `identities` | `list[string]` (optional) | Single concrete SPIFFE URI SAN (`["spiffe://..."]`). Required with `ca`. |
@@ -231,6 +231,23 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | `default_route` | `bool` (optional) | Use this peer for an explicit `ref@node` destination that is not a direct peer. At most one entry may set it to `true`; direct routes take precedence. See [hub forwarding](/concepts/hubs-and-leaves/#forwarding-through-a-hub). |
 | `route` | `object` (optional) | This peer is the node's designated hub for [transparent routing](#transparent-routing-through-a-hub): `members` (canonical node names reached through it), `allow` (`"send"`, `"reply"`, `"list"`; absent or `[]` denies every routed message and listing), and optional `principals` and `targets`, read as on an entry. At most one entry; not on a `leaf: true` entry. |
 | `routed` | `bool` (optional) | On a hub: relay this peer's sends to every other `routed` peer, and theirs to it. Needs no `forward`. |
+
+### Direct awaited replies
+
+<Status id="xmsg.direct-awaited-reply" />
+
+For a [watched send](/concepts/replies/#await-a-reply-from-a-direct-peer),
+the sender uses the destination's `grpc_address` under the existing federation
+mTLS identity and peer policy. For example, add `"grpc_address": "10.0.0.12:9430"`
+to the existing direct peer entry for a node listening at that address.
+The Nix option is `grpcAddress`. The sender needs the `mail-grpc` client.
+The destination needs a build with `mc-contracts` and
+[`--messaging-grpc-listen`](/reference/cli-and-mcp/#xmsg-serve).
+
+The sender initiates the watch and pulls updates from that same destination.
+The ordinary reply still needs its own authorized return path. A relay,
+an outbound-only route or a missing gRPC endpoint cannot carry the watch.
+Configuring the endpoint does not grant any additional permission.
 
 ### Direct Teams endpoints
 

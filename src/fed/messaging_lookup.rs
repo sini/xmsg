@@ -66,6 +66,25 @@ pub(super) fn lookup(
             .is_ok()
     };
     // Refuse an unauthorized selection before looking for the intent.
+    // Bind a restricted watched lookup to its recorded target before testing the grant.
+    let watch_target: Option<String> = if req.exact_target.is_none() && cfg.targets.is_some() {
+        let principal = if let Some(id) = &origin.id {
+            format!("i:{id}")
+        } else if let Some(name) = &origin.service {
+            format!("s:{name}")
+        } else {
+            return Ok(receipt);
+        };
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| Status::unavailable("watch storage"))?;
+        db.query_row("SELECT target_key FROM awaited_bindings b JOIN mail_acceptance a ON a.intent_id=b.message_id
+          WHERE b.message_id=? AND b.node=? AND b.principal=? AND a.origin=?",
+          params![receipt.intent_id,peer.name,principal,node],|r|r.get(0)).optional().map_err(|_| Status::unavailable("watch storage"))?
+    } else {
+        None
+    };
     let requested = match &req.exact_target {
         Some(t) => match t.endpoint.rsplit_once('@') {
             Some((key, node)) if node == state.node_name && node == t.node && !key.is_empty() => {
@@ -73,7 +92,17 @@ pub(super) fn lookup(
             }
             _ => return Ok(receipt),
         },
-        None if cfg.targets.is_some() => return Ok(receipt),
+        None if cfg.targets.is_some() => match watch_target.as_deref() {
+            Some(target)
+                if cfg
+                    .targets
+                    .as_ref()
+                    .is_some_and(|ts| ts.iter().any(|t| t == target)) =>
+            {
+                Some(target)
+            }
+            _ => return Ok(receipt),
+        },
         None => None,
     };
     if !grant(requested, 0) {
