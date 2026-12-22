@@ -10954,8 +10954,22 @@ async fn awaited_reply_notifies_after_plan_and_errored_turn() {
             send(format!("{recipient}@peer.invalid"))
         )
         .await,
-        Err(xmsg::error::AppError::BadRequest(_))
+        Err(xmsg::error::AppError::Unsupported(_))
     ));
+    {
+        let db = env.state.db.lock().unwrap();
+        let committed: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages) OR EXISTS(SELECT 1 FROM awaited_replies)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !committed,
+            "unsupported watched send committed a local message or watch"
+        );
+    }
     let send_result = handle_agent_frame(
         &env.state,
         &sender_peer,
