@@ -4399,13 +4399,21 @@ pub fn active_no_listener_alerts(
         "DELETE FROM no_listener_alerts WHERE expires_at <= ?1",
         params![now],
     )?;
+    read_active_no_listener_alerts(conn, now)
+}
+
+pub fn read_active_no_listener_alerts(
+    conn: &Connection,
+    now: i64,
+) -> Result<Vec<NoListenerAlertRecord>> {
     let mut stmt = conn.prepare(
         "SELECT label, message_id, sender, created_at
          FROM no_listener_alerts
+         WHERE expires_at > ?1
          ORDER BY created_at ASC, label ASC, message_id ASC
-         LIMIT ?1",
+         LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![NO_LISTENER_ALERT_MAX_ROWS as i64], |r| {
+    let rows = stmt.query_map(params![now, NO_LISTENER_ALERT_MAX_ROWS as i64], |r| {
         Ok(NoListenerAlertRecord {
             label: r.get(0)?,
             message_id: r.get(1)?,
