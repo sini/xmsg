@@ -50,7 +50,7 @@ CASES = {
         """        if result.is_err() {
             self.park_root_for_resume(root_id);
         }
-        result
+        Ok(result?)
     }
 
     fn admitted_root(""",
@@ -59,7 +59,7 @@ CASES = {
         } else if result.is_err() {
             self.park_root_for_resume(root_id);
         }
-        result
+        Ok(result?)
     }
 
     fn admitted_root(""",
