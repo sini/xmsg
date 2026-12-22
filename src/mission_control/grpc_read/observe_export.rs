@@ -745,6 +745,7 @@ mod tests {
         Arc<crate::observe_collector_store::Store>,
         crate::mission_control::authority::Issued,
         crate::mission_control::authority::Issued,
+        crate::mission_control::authority::Issued,
     ) {
         let oidc =
             crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
@@ -757,8 +758,12 @@ mod tests {
                 &["fixture.node", "masked.node", "unauth.node"],
             )
             .await;
-        let (_owner, native, delegated) =
+        let (owner, native, delegated) =
             crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let second_native = issuer
+            .authority
+            .issue_native(&owner.record.record_id)
+            .unwrap();
         issuer.authority.allow_synthetic_for_test(&delegated.handle);
         issuer
             .authority
@@ -781,12 +786,12 @@ mod tests {
             )
             .unwrap(),
         );
-        (dir, issuer, hub, store, native, delegated)
+        (dir, issuer, hub, store, native, delegated, second_native)
     }
 
     #[tokio::test]
     async fn observe_export_default_off_omits_capabilities_and_returns_unimplemented() {
-        let (_dir, issuer, hub, store, native, _delegated) = setup_fixture().await;
+        let (_dir, issuer, hub, store, native, _delegated, _) = setup_fixture().await;
         let live = test_live(&issuer, &native.record).await;
         let reads = Reads {
             issuer,
@@ -830,7 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn observe_export_sparse_authorized_partial_progress_and_metered_bounds() {
-        let (_dir, issuer, hub, store, native, _delegated) = setup_fixture().await;
+        let (_dir, issuer, hub, store, native, _delegated, _) = setup_fixture().await;
         let live = test_live(&issuer, &native.record).await;
         // 150 newer masked events ahead of 2 visible events, scan_cap = 50 -> 3 partial batches + visible.
         let src = Arc::new(MeteredExportSource::with_sparse_history(150, 50));
@@ -911,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn observe_export_open_stream_revocation_and_scope_change() {
-        let (_dir, issuer, hub, store, native, _delegated) = setup_fixture().await;
+        let (_dir, issuer, hub, store, native, _delegated, _) = setup_fixture().await;
         let live = test_live(&issuer, &native.record).await;
         let mut src = MeteredExportSource::with_sparse_history(0, 50);
         src.revoke_after_first = Some((issuer.clone(), native.record.record_id.clone()));
@@ -946,10 +951,150 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
+    #[tokio::test]
+    async fn observe_export_token_binding_projection_and_restart_guarantees() {
+        let (_dir, issuer, hub, store, native, _delegated, second_native) = setup_fixture().await;
+        let live_alice = test_live(&issuer, &native.record).await;
+        let live_bob = test_live(&issuer, &second_native.record).await;
+        let src = Arc::new(MeteredExportSource::with_sparse_history(5, 50));
+
+        let reads_alice = Reads {
+            issuer: issuer.clone(),
+            hub: hub.clone(),
+            store: store.clone(),
+            session: Some((native.record, live_alice)),
+            bodies: None,
+            transcripts: None,
+            observe_export: Some(src.clone()),
+        };
+        let reads_bob = Reads {
+            issuer,
+            hub,
+            store,
+            session: Some((second_native.record, live_bob)),
+            bodies: None,
+            transcripts: None,
+            observe_export: Some(src.clone()),
+        };
+
+        let proj_narrow = ExportProjection {
+            labels: false,
+            include_transcript_page: false,
+            include_session_metadata: false,
+        };
+        let proj_wide = ExportProjection {
+            labels: true,
+            include_transcript_page: true,
+            include_session_metadata: true,
+        };
+
+        // 1. Alice takes a narrow snapshot -> opaque watermark token.
+        let snap = ObserveExport::export_snapshot(
+            &reads_alice,
+            Request::new(ExportSnapshotRequest {
+                source: Some(ExportSource {
+                    source_id: "fixture.node".into(),
+                    scope_id: "node".into(),
+                }),
+                projection: Some(proj_narrow),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        // 2. Cross-actor replay: Bob cannot use Alice's watermark token.
+        let bob_page = ObserveExport::export_page(
+            &reads_bob,
+            Request::new(ExportPageRequest {
+                source: Some(ExportSource {
+                    source_id: "fixture.node".into(),
+                    scope_id: "node".into(),
+                }),
+                cursor: Vec::new(),
+                limit: 5,
+                order: ExportOrder::NewestFirst.into(),
+                live_before: snap.watermark_token.clone(),
+                projection: Some(proj_narrow),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(bob_page.status, i32::from(ExportStatus::ResetRequired));
+
+        // 3. Projection widening between snapshot and WatchExport stream is rejected (RESET_REQUIRED).
+        let mut wide_watch = ObserveExport::watch_export(
+            &reads_alice,
+            Request::new(WatchExportRequest {
+                source: Some(ExportSource {
+                    source_id: "fixture.node".into(),
+                    scope_id: "node".into(),
+                }),
+                after: snap.watermark_token.clone(),
+                projection: Some(proj_wide),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let wide_frame = wide_watch.next().await.unwrap().unwrap();
+        assert!(matches!(
+            wide_frame.result,
+            Some(export_frame::Result::Gap(g)) if g == i32::from(ExportGapReason::ExportGapResetRequired)
+        ));
+
+        // 4. Tampered token rejected.
+        let mut tampered = snap.watermark_token.clone();
+        tampered[20] ^= 0xff;
+        let tampered_page = ObserveExport::export_page(
+            &reads_alice,
+            Request::new(ExportPageRequest {
+                source: Some(ExportSource {
+                    source_id: "fixture.node".into(),
+                    scope_id: "node".into(),
+                }),
+                cursor: Vec::new(),
+                limit: 5,
+                order: ExportOrder::NewestFirst.into(),
+                live_before: tampered,
+                projection: Some(proj_narrow),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(tampered_page.status, i32::from(ExportStatus::ResetRequired));
+
+        // 5. Independent source restart (new epoch) invalidates old watermark -> RESET_REQUIRED.
+        *src.epoch.lock().unwrap() = "epoch-beta".into();
+        let restarted_page = ObserveExport::export_page(
+            &reads_alice,
+            Request::new(ExportPageRequest {
+                source: Some(ExportSource {
+                    source_id: "fixture.node".into(),
+                    scope_id: "node".into(),
+                }),
+                cursor: Vec::new(),
+                limit: 5,
+                order: ExportOrder::NewestFirst.into(),
+                live_before: snap.watermark_token,
+                projection: Some(proj_narrow),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            restarted_page.status,
+            i32::from(ExportStatus::ResetRequired)
+        );
+    }
+
     #[cfg(feature = "mc-contracts")]
     #[tokio::test]
     async fn observe_export_independent_python_client_contract() {
-        let (_dir, issuer, hub, store, native, delegated) = setup_fixture().await;
+        let (_dir, issuer, hub, store, native, delegated, _) = setup_fixture().await;
 
         async fn run_py(
             mode: &str,
