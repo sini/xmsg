@@ -51,6 +51,11 @@ name. xmsg shows it apart from the attested identifier. These rules apply to a l
 - Each non-ASCII character becomes `_`.
 - The maximum length is 64 characters.
 
+For [Codex sessions](/harnesses/codex/#labels-with-a-shared-daemon), a valid
+`XMSG_CODEX_LABEL` visible to the hook takes precedence over the working
+directory name <Status id="harness.codex-launch-labels" />. Use
+`XMSG_CODEX_LABEL=reviewer codex --no-daemon` to set it for one process.
+
 xmsg always shows the attested `id@node` part whole.
 
 ## Session tags
