@@ -270,6 +270,7 @@
       {"tests": 2, "desc": "xmsg-773x browser owner attribution across http.sock and local leaf sends"},
       {"tests": 1, "desc": "xmsg-5nkp Native live transcript lane permission parity and parent revocation"},
       {"tests": 1, "desc": "xmsg-v2k7 Codex MCP caller waits for candidate rollout persistence"},
+      {"tests": 1, "desc": "xmsg-mzsv.2 early Claude hook ack under post-accept delay"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
