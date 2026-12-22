@@ -11,6 +11,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS awaited_streams(
  node TEXT NOT NULL,principal TEXT NOT NULL,policy TEXT NOT NULL,origin TEXT NOT NULL DEFAULT '',
  epoch TEXT NOT NULL,seq INTEGER NOT NULL DEFAULT 0, floor INTEGER NOT NULL DEFAULT 0,
+ rotated INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(node,principal));
  CREATE TABLE IF NOT EXISTS awaited_events(
  node TEXT NOT NULL,principal TEXT NOT NULL,seq INTEGER NOT NULL,
@@ -36,7 +37,7 @@ pub(crate) fn authorize(
     principal: &str,
     peers: &PeersMap,
 ) -> Result<()> {
-    let policy = policy_key(peers, node);
+    let policy = policy_key(peers, node, principal);
     rotate(db, node, principal, &policy)?;
     let origin = peers.canonical_name(node).unwrap_or(node);
     db.execute(
@@ -46,16 +47,29 @@ pub(crate) fn authorize(
     Ok(())
 }
 
-fn policy_key(peers: &PeersMap, node: &str) -> String {
-    let config = peers.get(node);
-    format!(
-        "{:?}:{:?}:{:?}",
-        config.and_then(|p| p.pin.as_ref()),
-        config.and_then(|p| p.identities.as_ref()),
-        config
-            .map(crate::pairing::auth::LegacyPredicates::from_peer)
-            .map(|p| p.digest())
-    )
+fn policy_key(peers: &PeersMap, node: &str, principal: &str) -> String {
+    use crate::pairing::auth::{LegacyPredicates, Operation, Resource};
+    let Some(peer) = peers.get(node) else {
+        return String::new();
+    };
+    let predicate = LegacyPredicates::from_peer(peer);
+    let granted = predicate.allows(
+        Operation::Send,
+        &Resource {
+            principal: principal.split_once(':').map(|(_, key)| key),
+            ..Resource::default()
+        },
+    );
+    serde_json::to_string(&(
+        &peer.pin,
+        &peer.identities,
+        &peer.from,
+        &peer.targets,
+        peer.leaf,
+        peer.is_outbound(),
+        granted,
+    ))
+    .expect("watch policy consists of strings and flags")
 }
 
 // Persist rotations even if a revoke and regrant both happen between pulls.
@@ -73,11 +87,22 @@ pub(crate) fn refresh(db: &Connection, peers: &PeersMap) -> Result<()> {
 }
 
 fn rotate(db: &Connection, node: &str, principal: &str, policy: &str) -> Result<()> {
-    if db.execute("INSERT INTO awaited_streams(node,principal,policy,epoch) VALUES(?1,?2,?3,lower(hex(randomblob(16))))
- ON CONFLICT(node,principal) DO UPDATE SET policy=excluded.policy,epoch=excluded.epoch,seq=0,floor=0 WHERE policy<>excluded.policy",params![node,principal,policy])?!=0 {
- db.execute("DELETE FROM awaited_events WHERE node=? AND principal=?",params![node,principal])?;
- db.execute("DELETE FROM awaited_snapshots WHERE node=? AND principal=?",params![node,principal])?;
- }
+    let changed = db.execute(
+        "INSERT INTO awaited_streams(node,principal,policy,epoch) VALUES(?1,?2,?3,lower(hex(randomblob(16))))
+         ON CONFLICT(node,principal) DO UPDATE SET policy=excluded.policy,epoch=excluded.epoch,
+            seq=0,floor=0,rotated=1 WHERE policy<>excluded.policy",
+        params![node,principal,policy],
+    )?;
+    if changed != 0 {
+        db.execute(
+            "DELETE FROM awaited_events WHERE node=? AND principal=?",
+            params![node, principal],
+        )?;
+        db.execute(
+            "DELETE FROM awaited_snapshots WHERE node=? AND principal=?",
+            params![node, principal],
+        )?;
+    }
     Ok(())
 }
 
@@ -166,10 +191,10 @@ fn read_page(
     force_snapshot: bool,
 ) -> Result<crate::fed::messaging::wire::AwaitedPage> {
     use crate::fed::messaging::wire::{AwaitedEvent, AwaitedPage};
-    let (epoch, seq, floor, origin): (String, i64, i64, String) = db.query_row(
-        "SELECT epoch,seq,floor,origin FROM awaited_streams WHERE node=? AND principal=?",
+    let (epoch, seq, floor, origin, rotated): (String, i64, i64, String, bool) = db.query_row(
+        "SELECT epoch,seq,floor,origin,rotated FROM awaited_streams WHERE node=? AND principal=?",
         params![node, cursor.principal],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let seq = seq as u64;
     let floor = floor as u64;
@@ -212,7 +237,7 @@ fn read_page(
     }
     let reset = force_snapshot
         || !cursor.continuation.is_empty()
-        || (cursor.epoch.is_empty() && cursor.seq != 0)
+        || (cursor.epoch.is_empty() && (rotated || cursor.seq != 0))
         || (!cursor.epoch.is_empty() && cursor.epoch != epoch)
         || cursor.seq < floor
         || cursor.seq > seq;
@@ -375,6 +400,50 @@ mod tests {
             .events
             .iter()
             .any(|e| e.kind == "completed" && e.reply_id == "first"));
+        // The peer can lose its first receipt and miss the entire first epoch.
+        rotate(&db, "a", "i:p", "next").unwrap();
+        let first = AwaitedCursor {
+            principal: "i:p".into(),
+            ..Default::default()
+        };
+        let recovered = page(&db, "a", &first, |_, _| true).unwrap();
+        assert!(
+            recovered.reset,
+            "first pull after rotation missed terminal proof"
+        );
+        assert!(recovered.events.iter().any(|e| e.reply_id == "first"));
+    }
+
+    #[test]
+    fn narrowing_one_principal_preserves_the_other_stream() {
+        let db = start();
+        let (_, _, pin) = crate::fed::generate_self_signed_ed25519("a").unwrap();
+        let policy =
+            |included: Vec<&str>| {
+                PeersMap::load_from_json(&serde_json::json!({
+            "a":{"address":"127.0.0.1:1","pin":pin,"allow":["send"],"principals":included}
+        }).to_string()).unwrap()
+            };
+        let both = policy(vec!["p", "q"]);
+        for principal in ["i:p", "i:q"] {
+            authorize(&db, "a", principal, &both).unwrap();
+            bind(&db, principal, "a", principal, "worker", "reg").unwrap();
+            assert!(stall(&db, principal, 1, 100).unwrap());
+        }
+        refresh(&db, &policy(vec!["q"])).unwrap();
+        refresh(&db, &both).unwrap();
+        let retained: String = db
+            .query_row(
+                "SELECT group_concat(principal) FROM awaited_events",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(
+            retained, "i:q",
+            "unrelated principal lost an unapplied stall"
+        );
     }
     #[test]
     fn bounded_reset_preserves_retained_stalls_and_replays_concurrent_suffix() {
