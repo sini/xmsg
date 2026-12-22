@@ -9,6 +9,32 @@ Headless daemons and service bridges, such as `matrix-xmsg`, `genie-guard` and
 `xmsg-mcp-gateway`, connect to `xmsg` as attested [services](/glossary/#service)
 (`<name>@<node>`). They use `register.sock` and `agent.sock`.
 
+## Planned multi-service leaves
+
+One trusted process can register several admitted services on a multi-service
+leaf. Open a separate `RegisteredService` for each name. Each registration
+owns its own polling, acknowledgements and replies. Replacing a registration
+invalidates its earlier connections. One name still has one live owner.
+
+A registration advertising `leaf_bind_v1` requires the first frame on each
+new `agent.sock` connection to bind its service. For example, after registering
+`review`, send:
+
+```json
+{"action":"bind_service","name":"review"}
+```
+
+Check that the `ok` reply contains the exact `address` from registration before
+sending a command. The Rust client does this automatically. A failed bind
+never falls back to an unbound call. Do not send a second bind or identify a
+different sender in a later frame. A single-principal leaf omits the capability
+and keeps the original first frame.
+
+The UID is the local trust boundary. A same-UID process can select any admitted
+service at registration. The gateway must map its authenticated caller to the
+right registration. Use separate UIDs and deployments for independent trust
+boundaries.
+
 ## Service wire protocol (`register.sock`)
 
 A random process must not take a service name. Thus `xmsg serve` needs

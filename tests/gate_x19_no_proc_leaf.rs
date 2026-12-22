@@ -287,7 +287,7 @@ async fn start_leaf_with_unavailable_proc(
         notify_tx: notify_tx.clone(),
         max_body: 65536,
         is_leaf: true,
-        leaf_principal: Some(leaf_principal.to_string()),
+        leaf_principal: Some(leaf_principal.into()),
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(7 * 24 * 3600),

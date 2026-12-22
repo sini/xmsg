@@ -47,10 +47,19 @@ impl AppState {
         self.fed_state.as_ref().map(|f| f.is_leaf).unwrap_or(false)
     }
 
+    pub fn multi_principal_leaf(&self) -> bool {
+        self.is_leaf()
+            && self.fed_state.as_ref().is_some_and(|f| {
+                f.leaf_principal
+                    .as_ref()
+                    .is_some_and(|p| p.single().is_none())
+            })
+    }
+
     pub fn leaf_principal(&self) -> Option<&str> {
         self.fed_state
             .as_ref()
-            .and_then(|f| f.leaf_principal.as_deref())
+            .and_then(|f| f.leaf_principal.as_ref()?.single())
     }
 }
 
@@ -112,11 +121,14 @@ pub struct ReplyRequest {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let health = Router::new().route("/healthz", get(healthz_handler));
+    if state.multi_principal_leaf() {
+        return health.with_state(state);
+    }
     // axum caps a body at 2 MiB on its own; a larger `--max-body` lifts it, so `parse_json` is
     // the limit that answers.
     let body_limit = state.max_body.max(2 << 20);
-    Router::new()
-        .route("/healthz", get(healthz_handler))
+    health
         .route("/v1/recipients", get(list_recipients_handler))
         .route("/v1/sessions", get(retired_sessions_handler))
         .route("/v1/messages", post(send_handler))

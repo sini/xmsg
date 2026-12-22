@@ -2515,7 +2515,49 @@ fn attachment_digest(refs: &[AttachmentRef]) -> Result<Option<String>, AppError>
     ))))
 }
 
+fn is_message_sender(state: &AppState, msg: &MessageRecord, caller: &Session) -> bool {
+    if msg.return_session_id.as_deref() != Some(&caller.session_id) {
+        return false;
+    }
+    if state.multi_principal_leaf() {
+        // Remote service names can coincide with a different local registration.
+        return caller.harness == "svc"
+            && msg.return_harness.as_deref() == Some("svc")
+            && msg
+                .return_host
+                .as_deref()
+                .is_none_or(|host| host == state.node_name);
+    }
+    msg.return_harness.as_deref() == Some(&caller.harness)
+        || msg.return_harness.as_deref() == Some("fed")
+}
+
+fn participant_message(
+    state: &AppState,
+    db: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<MessageRecord>, AppError> {
+    let mut record = storage::get_message(db, id).map_err(db_err)?;
+    // Older remote replies copied the sender's svc harness into the destination.
+    if state.multi_principal_leaf() {
+        if let Some(message) = record.as_mut().filter(|m| m.recipient_harness == "svc") {
+            if storage::get_outbound(db, id).map_err(db_err)?.is_some() {
+                message.recipient_harness = "fed".into();
+            }
+        }
+    }
+    Ok(record)
+}
+
+const ATTACHMENT_PARTICIPANT: &str = "((m.session_id=?1 AND m.recipient_harness=?2
+    AND (?3 IS NULL OR NOT EXISTS(SELECT 1 FROM outbound o WHERE o.id=m.id)))
+    OR (m.return_session_id=?1 AND (
+        (?3 IS NULL AND (m.return_harness=?2 OR m.return_harness='fed'))
+        OR (?3 IS NOT NULL AND ?2='svc' AND m.return_harness='svc' AND m.return_host IN ('',?3))
+    )))";
+
 fn authorize_attachments(
+    state: &AppState,
     db: &rusqlite::Connection,
     sender: &Sender,
     refs: &[AttachmentRef],
@@ -2526,11 +2568,18 @@ fn authorize_attachments(
     }
     let readable = match sender {
         Sender::Session(caller) => {
-            let mut stmt = db.prepare("SELECT a.item_id FROM attachments a JOIN messages m ON a.item_id=m.id WHERE (m.session_id=?1 AND m.recipient_harness=?2) OR (m.return_session_id=?1 AND (m.return_harness=?2 OR m.return_harness='fed'))").map_err(db_err)?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT a.item_id FROM attachments a JOIN messages m ON a.item_id=m.id WHERE {ATTACHMENT_PARTICIPANT}"
+            )).map_err(db_err)?;
             let ids = stmt
-                .query_map(rusqlite::params![caller.session_id, caller.harness], |r| {
-                    r.get::<_, String>(0)
-                })
+                .query_map(
+                    rusqlite::params![
+                        caller.session_id,
+                        caller.harness,
+                        state.multi_principal_leaf().then_some(&state.node_name)
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
                 .map_err(db_err)?;
             ids.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?
         }
@@ -2554,14 +2603,20 @@ async fn prepare_attachment_refs(
             if staged {
                 None
             } else {
-                let mut stmt = db.prepare("SELECT a.item_id,a.idx FROM attachments a JOIN messages m ON m.id=a.item_id WHERE a.sha256=?1 AND a.size=?2 AND a.expires_at>?3 AND ((m.session_id=?4 AND m.recipient_harness=?5) OR (m.return_session_id=?4 AND (m.return_harness=?5 OR m.return_harness='fed'))) ORDER BY (a.upstream='' OR EXISTS(SELECT 1 FROM attachment_verified v WHERE v.item_id=a.item_id AND v.idx=a.idx AND v.sha256=a.sha256 AND v.upstream=a.upstream)) DESC LIMIT 1").map_err(db_err)?;
+                let mut stmt = db.prepare(&format!(
+                    "SELECT a.item_id,a.idx FROM attachments a JOIN messages m ON m.id=a.item_id
+                     WHERE {ATTACHMENT_PARTICIPANT} AND a.sha256=?4 AND a.size=?5 AND a.expires_at>?6
+                     ORDER BY (a.upstream='' OR EXISTS(SELECT 1 FROM attachment_verified v
+                       WHERE v.item_id=a.item_id AND v.idx=a.idx AND v.sha256=a.sha256 AND v.upstream=a.upstream)) DESC LIMIT 1"
+                )).map_err(db_err)?;
                 let mut rows = stmt
                     .query(rusqlite::params![
+                        caller.session_id,
+                        caller.harness,
+                        state.multi_principal_leaf().then_some(&state.node_name),
                         attachment.sha256,
                         attachment.size as i64,
-                        storage::now_epoch_secs(),
-                        caller.session_id,
-                        caller.harness
+                        storage::now_epoch_secs()
                     ])
                     .map_err(db_err)?;
                 rows.next()
@@ -2780,15 +2835,13 @@ fn readable_attachment(
 ) -> Result<attachments::AttachmentRow, AppError> {
     let db = state.db.lock().map_err(db_err)?;
     let reply = storage::get_reply_by_pushed_id(&db, item_id).map_err(db_err)?;
-    if reply.is_none() {
-        let msg = storage::get_message(&db, item_id)
-            .map_err(db_err)?
+    if reply.is_none() || state.multi_principal_leaf() {
+        let parent = reply.as_ref().map_or(item_id, |r| r.message_id.as_str());
+        let msg = participant_message(state, &db, parent)?
             .ok_or_else(|| AppError::NotFound(item_id.to_string()))?;
         let allowed = caller.is_some_and(|c| {
             (c.harness == msg.recipient_harness && c.session_id == msg.session_id)
-                || (msg.return_session_id.as_deref() == Some(&c.session_id)
-                    && (msg.return_harness.as_deref() == Some(&c.harness)
-                        || msg.return_harness.as_deref() == Some("fed")))
+                || is_message_sender(state, &msg, c)
         });
         if !allowed {
             return Err(AppError::Denied(
@@ -3399,7 +3452,7 @@ async fn deliver_send(
     {
         let db = state.db.lock().map_err(db_err)?;
         let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
-        authorize_attachments(&tx, sender, refs, storage::now_epoch_secs())?;
+        authorize_attachments(state, &tx, sender, refs, storage::now_epoch_secs())?;
         storage::upsert_message(
             &tx,
             &MessageRecord {
@@ -3899,8 +3952,7 @@ pub(crate) async fn reply_with_completion(
     }
     let (msg, is_forwarded) = {
         let db = state.db.lock().map_err(db_err)?;
-        let msg = storage::get_message(&db, message_id)
-            .map_err(db_err)?
+        let msg = participant_message(state, &db, message_id)?
             .filter(|m| {
                 !matches!(
                     m.outcome.as_str(),
@@ -3918,9 +3970,7 @@ pub(crate) async fn reply_with_completion(
     // caller is either the recipient answering the sender, or the sender answering the recipient.
     let caller_is_recipient =
         caller.harness == msg.recipient_harness && caller.session_id == msg.session_id;
-    let caller_is_sender = msg.return_session_id.as_deref() == Some(&caller.session_id)
-        && (msg.return_harness.as_deref() == Some(&caller.harness)
-            || msg.return_harness.as_deref() == Some("fed"));
+    let caller_is_sender = is_message_sender(state, &msg, caller);
 
     if !caller_is_recipient && !caller_is_sender {
         return Err(AppError::NotRecipient(format!(
@@ -4380,7 +4430,7 @@ async fn deliver_reply(
 ) -> Result<ReplyRecord, AppError> {
     let ReplyDelivery {
         caller,
-        msg,
+        mut msg,
         is_forwarded,
         caller_is_sender,
         message_id,
@@ -4434,6 +4484,7 @@ async fn deliver_reply(
         let db = state.db.lock().map_err(db_err)?;
         let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
         authorize_attachments(
+            state,
             &tx,
             &Sender::Session(caller.clone()),
             &refs,
@@ -4519,6 +4570,7 @@ async fn deliver_reply(
                 let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
                 let deferred_reply = if to_leaf && !refs.is_empty() {
                     authorize_attachments(
+                        state,
                         &tx,
                         &Sender::Session(caller.clone()),
                         &refs,
@@ -4566,6 +4618,9 @@ async fn deliver_reply(
                         };
                         insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
                     } else {
+                        if state.multi_principal_leaf() {
+                            msg.return_harness = Some("fed".into());
+                        }
                         record_pushed_reply(
                             &tx,
                             &msg,
@@ -4807,19 +4862,49 @@ async fn deliver_reply(
 // replies
 // -----------------------------------------------------------------------------
 
-/// The stored replies to `message_id` after `after`, waiting up to `wait` seconds (capped
-/// at `MAX_WAIT_SECS`) for the first (A10, A-12). Anyone holding the message ID may read
-/// them (A15).
+/// Ordinary and single-principal callers retain the message-ID read contract (A15).
 pub async fn replies(
     state: &AppState,
     message_id: &str,
     after: i64,
     wait: u64,
 ) -> Result<Vec<ReplyRecord>, AppError> {
+    read_replies(state, None, message_id, after, wait).await
+}
+
+pub(crate) async fn replies_for_caller(
+    state: &AppState,
+    caller: &Session,
+    message_id: &str,
+    after: i64,
+    wait: u64,
+) -> Result<Vec<ReplyRecord>, AppError> {
+    read_replies(state, Some(caller), message_id, after, wait).await
+}
+
+async fn read_replies(
+    state: &AppState,
+    caller: Option<&Session>,
+    message_id: &str,
+    after: i64,
+    wait: u64,
+) -> Result<Vec<ReplyRecord>, AppError> {
+    let require_owner = |msg: Option<&MessageRecord>| {
+        if state.multi_principal_leaf()
+            && !msg
+                .zip(caller)
+                .is_some_and(|(msg, caller)| is_message_sender(state, msg, caller))
+        {
+            return Err(AppError::NotFound(format!("message '{message_id}'")));
+        }
+        Ok(())
+    };
     let wait_secs = wait.min(MAX_WAIT_SECS);
     let outbound = {
         let db = state.db.lock().map_err(db_err)?;
         let msg = storage::get_message(&db, message_id).map_err(db_err)?;
+        // Outbound-only records identify a route, not the originating service.
+        require_owner(msg.as_ref())?;
         let out = storage::get_outbound(&db, message_id)
             .map_err(db_err)?
             .filter(|o| storage::outcome_reached(&o.outcome));
@@ -4845,6 +4930,13 @@ pub async fn replies(
 
     let stored = |state: &AppState| -> Result<Vec<ReplyRecord>, AppError> {
         let db = state.db.lock().map_err(db_err)?;
+        if state.multi_principal_leaf() {
+            require_owner(
+                storage::get_message(&db, message_id)
+                    .map_err(db_err)?
+                    .as_ref(),
+            )?;
+        }
         storage::get_replies_after(&db, message_id, after)
             .map_err(db_err)?
             .into_iter()
@@ -4873,6 +4965,13 @@ pub async fn replies(
             )
             .await?;
             let db = state.db.lock().map_err(db_err)?;
+            if state.multi_principal_leaf() {
+                require_owner(
+                    storage::get_message(&db, message_id)
+                        .map_err(db_err)?
+                        .as_ref(),
+                )?;
+            }
             let known = storage::get_replies_after(&db, message_id, 0).map_err(db_err)?;
             for r in &remote {
                 if !known
@@ -5335,3 +5434,6 @@ mod zcan_parity_tests {
         assert_eq!(expires_at, None);
     }
 }
+
+#[cfg(test)]
+mod leaf_custody_tests;

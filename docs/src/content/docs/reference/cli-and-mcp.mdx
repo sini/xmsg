@@ -377,6 +377,15 @@ for the Matrix destination, defaults, retention, and receipt behavior.
 
 Starts the local IPC and optional mTLS federation daemon.
 
+**Planned multi-service leaves.** A single `--leaf-principal svc:bridge`
+keeps the existing behavior. On a standalone leaf with a peers file, repeat
+the option to admit several distinct services. For example, add
+`--leaf-principal svc:bridge --leaf-principal svc:review` to the leaf's
+existing arguments. Each entry must use `svc:` and a valid service name.
+With multiple entries, TCP serves only `/healthz`. Use the
+[service client](/reference/service-client/#planned-multi-service-leaves)
+for messages. Adding a service grants no federation rights.
+
 <Status id="teams.cross-host-handback" /> For [direct Teams](/concepts/federation/#direct-teams-endpoints),
 build both daemons with `--features mc-contracts` and `protoc` available.
 The `mail-grpc` feature compiles the Teams transport. The CLI listener
