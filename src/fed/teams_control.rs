@@ -179,7 +179,9 @@ impl DirectControls {
         .map_err(|_| Status::unavailable("executor receipt unavailable"))?
         .map_err(|_| Status::unavailable("executor receipt unavailable"))?;
         if !permitted(&self.0.current_peers()) {
-            return not_found();
+            return Err(Status::unavailable(
+                "authority changed after executor submission",
+            ));
         }
         let reply = match serde_json::from_value::<sc::SessionControlReply>(reply) {
             Ok(sc::SessionControlReply::Ok { result }) => command_result_from_client(result),
