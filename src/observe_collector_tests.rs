@@ -190,6 +190,7 @@ impl Fixture {
                 status: crate::activity::ActivityStatus::Disabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         };
         let mut initial_success = BTreeMap::new();
         if validated {
@@ -921,6 +922,7 @@ async fn backoff_case(snapshot_limited: bool) {
             status: crate::activity::ActivityStatus::Disabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     })
     .unwrap();
     let mut empty = page;
@@ -1004,6 +1006,7 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
             status: crate::activity::ActivityStatus::Disabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     })
     .unwrap();
     let state = scheduler_state(&fixture, &node, store.clone());
@@ -1132,6 +1135,7 @@ async fn runtime_preserves_original_future_kind() {
                 status: crate::activity::ActivityStatus::Disabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         })
         .unwrap(),
     );
@@ -1382,6 +1386,7 @@ async fn relay_failure_overlay_survives_busy_store_slot_and_clears_on_fresh_inge
                         status: crate::activity::ActivityStatus::Disabled,
                         complete: true,
                     },
+                    no_listener_alerts: vec![],
                 },
             )
             .unwrap();
@@ -1573,6 +1578,7 @@ async fn relay_failure_overlay_keeps_unvalidated_history_pending() {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         )
         .expect("fresh relay snapshot validation positive refused");
@@ -1641,6 +1647,7 @@ async fn a1_stale_after_fresh_without_failure() {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         )
         .unwrap();
@@ -1716,6 +1723,7 @@ async fn a2_healthy_no_change_advances_last_success() {
             status: crate::activity::ActivityStatus::Disabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     };
     store.ingest_snapshot("fixture.node", snap.clone()).unwrap();
     accepted_scope(&state, "fixture.node", "a".repeat(64));
@@ -1784,6 +1792,7 @@ async fn a3_connection_without_ingest_is_not_success() {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         )
         .unwrap();
@@ -1820,6 +1829,7 @@ async fn a4_permission_loss_and_scope_change_mask_last_success() {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         )
         .unwrap();
@@ -1882,6 +1892,7 @@ async fn a5_restart_with_history_shows_hidden_and_none_since_start() {
                         status: crate::activity::ActivityStatus::Disabled,
                         complete: true,
                     },
+                    no_listener_alerts: vec![],
                 },
             )
             .unwrap();
@@ -1990,6 +2001,7 @@ async fn a6_monotonic_health_ignores_epoch_clock_shifts() {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         )
         .unwrap();
@@ -2117,6 +2129,7 @@ async fn r2a_direct_404_recovers_on_valid_response_and_403_stays_denied() {
                 status: crate::activity::ActivityStatus::Disabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         })
         .unwrap(),
     );
@@ -4236,6 +4249,7 @@ fn projection_snapshot(node: &str, scope: &str) -> Vec<u8> {
                 status: crate::activity::ActivityStatus::Disabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         })
         .unwrap(),
     )

@@ -102,7 +102,9 @@ node:
    xmsg accepts and queues a message for a [parked](/glossary/#parked) Claude, Codex or
    Antigravity conversation (`outcome: "queued"`). A Pi ID, a released or closed plugin session
    (`opencode`, `hermes`), or an exited `X~n` fork is `410 gone`. xmsg never queues for it.
-5. **Otherwise `404 not_found`.**
+5. **A pinned label with zero live holders returns `404 no_listener`** (and raises a bounded
+   owner attention item in Mission Control until a live holder returns or retention expires).
+6. **Otherwise `404 not_found`.**
 
 ## Node selectors
 

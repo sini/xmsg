@@ -550,6 +550,7 @@ pub(crate) struct InventoryPage {
     pub records: Vec<SnapshotRecord>,
     pub partial: bool,
     pub activity: crate::activity::SnapshotActivity,
+    pub no_listener_alerts: Vec<crate::observe_export::NoListenerAlert>,
     pub observed_at: i64,
     pub revision: u64,
 }
@@ -570,13 +571,17 @@ impl InventoryPage {
                 record.activity = None;
             }
         }
-        crate::observe_export::project_snapshot_with_activity(
+        let mut snapshot = crate::observe_export::project_snapshot_with_activity(
             scope,
             records,
             self.observed_at,
             partial,
             activity,
-        )
+        )?;
+        if scope.effective_labels() {
+            snapshot.no_listener_alerts = self.no_listener_alerts.clone();
+        }
+        Ok(snapshot)
     }
 }
 
@@ -607,7 +612,7 @@ impl Inventory {
                 dirty.borrow_and_update();
                 next_scan = tokio::time::Instant::now() + min_spacing;
                 let Some(fed) = fed.upgrade() else { break };
-                let Ok((mut records, partial, activity, observed_at)) =
+                let Ok((mut records, partial, activity, no_listener_alerts, observed_at)) =
                     tokio::task::spawn_blocking(move || {
                         #[cfg(any(test, feature = "test-hooks"))]
                         {
@@ -620,7 +625,31 @@ impl Inventory {
                         let observed_at = crate::storage::now_epoch_secs();
                         let (records, partial) = scan_at(&fed, std::time::Instant::now());
                         let activity = crate::activity::runtime_snapshot_activity(&fed.db);
-                        (records, partial, activity, observed_at)
+                        let no_listener_alerts = fed
+                            .db
+                            .lock()
+                            .ok()
+                            .map(|conn| {
+                                for rec in &records {
+                                    if let Some(lbl) = &rec.label {
+                                        let _ = crate::storage::clear_no_listener_alerts_for_label(
+                                            &conn, lbl,
+                                        );
+                                    }
+                                }
+                                crate::storage::active_no_listener_alerts(&conn, observed_at)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|r| crate::observe_export::NoListenerAlert {
+                                        label: r.label,
+                                        message_id: r.message_id,
+                                        sender: r.sender,
+                                        created_at: r.created_at,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (records, partial, activity, no_listener_alerts, observed_at)
                     })
                     .await
                 else {
@@ -631,13 +660,15 @@ impl Inventory {
                     old.revision.saturating_add(u64::from(
                         old.records != records
                             || old.partial != partial
-                            || old.activity != activity,
+                            || old.activity != activity
+                            || old.no_listener_alerts != no_listener_alerts,
                     ))
                 });
                 let page = std::sync::Arc::new(InventoryPage {
                     records,
                     partial,
                     activity,
+                    no_listener_alerts,
                     revision,
                     observed_at,
                 });
