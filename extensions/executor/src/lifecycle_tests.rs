@@ -6105,7 +6105,9 @@ fn set_approvers_with_approval(f: &Fixture, principals: &[&str], include_approva
     .unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn enroll_caller(f: &Fixture, principal: &str) {
+    let (pid, start) = crate::auth::TrustedPrincipal::fixture_dispatcher_scope();
     f.service
         .journal
         .lock()
@@ -6114,7 +6116,7 @@ fn enroll_caller(f: &Fixture, principal: &str) {
         .as_ref()
         .unwrap()
         .callers
-        .fixture_add_principal(principal)
+        .fixture_add_principal_with_scope(principal, pid, &start)
         .unwrap();
 }
 

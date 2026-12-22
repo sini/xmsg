@@ -1,5 +1,6 @@
 { pkgs, lib }:
 let
+  lintPython = pkgs.python3.withPackages (ps: [ ps.pyyaml ]);
   entry = pkgs.writeShellScriptBin "ci" ''
     set -eu
     cd "$(git rev-parse --show-toplevel)"
@@ -9,6 +10,10 @@ in
 {
   devshells.default = {
     env = [
+      {
+        name = "XMSG_CI_LINT_PYTHON";
+        value = "${lintPython}/bin/python3";
+      }
       {
         name = "PROTOC";
         value = "${pkgs.protobuf}/bin/protoc";
@@ -29,7 +34,7 @@ in
         gzip
         jq
         nix
-        (python3.withPackages (ps: [ ps.pyyaml ]))
+        python3
         shellcheck
         rustc
         cargo
