@@ -163,6 +163,10 @@ fn load_launch(
     .optional()
 }
 
+pub(crate) fn has_receipt(db: &Connection, actor: &str, operation: &str) -> rusqlite::Result<bool> {
+    Ok(load_launch(db, actor, operation)?.is_some())
+}
+
 fn stored_to_result(operation_id: &str, stored: StoredLaunch) -> LaunchResult {
     let state = LaunchState::try_from(stored.state).unwrap_or(LaunchState::Unknown);
     let execution = if state == LaunchState::Admitted {
