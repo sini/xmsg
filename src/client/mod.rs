@@ -343,19 +343,39 @@ pub async fn materialize_executor_brief_detailed(
     options: &ClientOptions,
     request: &ExecutorBriefRequest,
 ) -> Result<ExecutorBriefOutcome, ClientError> {
+    materialize_brief(
+        options,
+        serde_json::json!({
+            "action":"executor_initial_brief", "request":request,
+        }),
+    )
+    .await
+}
+
+pub async fn materialize_executor_service_brief(
+    options: &ClientOptions,
+    request: &ExecutorBriefRequest,
+    service: &str,
+) -> Result<ExecutorBriefOutcome, ClientError> {
+    materialize_brief(
+        options,
+        serde_json::json!({
+            "action":"executor_service_brief", "request":request, "service":service,
+        }),
+    )
+    .await
+}
+
+async fn materialize_brief(
+    options: &ClientOptions,
+    frame: Value,
+) -> Result<ExecutorBriefOutcome, ClientError> {
     timeout(options.operation_timeout, async {
         let mut connection =
             Connection::connect(&options.register_socket, options, options.daemon_uid).await?;
         let mut detail = None;
         let response = match connection
-            .exchange_with_eof_into(
-                &serde_json::json!({
-                    "action":"executor_initial_brief",
-                    "request":request,
-                }),
-                true,
-                Some(&mut detail),
-            )
+            .exchange_with_eof_into(&frame, true, Some(&mut detail))
             .await
         {
             Ok(value) => value,
@@ -925,9 +945,43 @@ impl AgentClient {
         key: Option<&str>,
         attachments: &[AttachmentRef],
     ) -> Result<ReplyRecord, ClientError> {
+        let reply = self
+            .reply_value(message_id, text, key, attachments, false)
+            .await?;
+        serde_json::from_value(reply).map_err(|_| ClientError::Protocol)
+    }
+
+    pub async fn complete_brief(
+        &self,
+        message_id: &str,
+        text: &str,
+        key: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        if !message_id
+            .strip_prefix("team-brief-")
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(ClientError::Configuration);
+        }
+        let reply = self.reply_value(message_id, text, key, &[], true).await?;
+        if reply["pushOutcome"] != "stored" || reply["reply_id"].as_str().is_none_or(str::is_empty)
+        {
+            return Err(ClientError::Protocol);
+        }
+        Ok(reply)
+    }
+
+    async fn reply_value(
+        &self,
+        message_id: &str,
+        text: &str,
+        key: Option<&str>,
+        attachments: &[AttachmentRef],
+        completes: bool,
+    ) -> Result<Value, ClientError> {
         let response = self
             .agent(AgentFrame::Reply {
-                completes: false,
+                completes,
                 schema_version: Some(SCHEMA_VERSION),
                 message_id: message_id.to_owned(),
                 text: text.to_owned(),
@@ -939,13 +993,7 @@ impl AgentClient {
                 codex_turn: None,
             })
             .await?;
-        serde_json::from_value(
-            response
-                .get("reply")
-                .cloned()
-                .ok_or(ClientError::Protocol)?,
-        )
-        .map_err(|_| ClientError::Protocol)
+        response.get("reply").cloned().ok_or(ClientError::Protocol)
     }
 
     pub async fn list(&self, query: ListQuery) -> Result<ListResult, ClientError> {

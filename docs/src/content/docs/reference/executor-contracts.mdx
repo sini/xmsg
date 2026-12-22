@@ -1187,11 +1187,34 @@ session also has bounded storage within the retention window.
 MCP `spawn` prepares the replyable brief at the daemon before requesting
 admission. A caller whose live identity cannot be resolved receives
 `caller_unresolved`. If brief preparation fails, the tool returns
-`executor_brief_not_prepared`. A template without the local tmux and bus
-support required for handback returns `replyable_brief_unsupported` before
-worker admission. The MCP executor must also recognize the replyable-brief
-request field. Direct executor dispatch remains available for templates
-that do not use a replyable brief. A local tmux worker gets the original brief and its
+`executor_brief_not_prepared`. A template without a supported backend or
+configured bus returns `replyable_brief_unsupported` before worker admission.
+The MCP executor must also recognize the replyable-brief request field.
+Direct executor dispatch remains available for templates that do not use a
+replyable brief.
+
+#### Headless ACP
+
+<Status id="teams.acp-initial-brief" />
+
+Use a qualified local headless template with `bus` configured. The supervisor
+must register its [teammate service](#status-readiness) before submitting
+the assignment. The daemon verifies the registration against the executor
+and binds the original message to the lead and exact session generation.
+The executor includes the original brief, `initial_message_id` and lead
+address in the first budgeted ACP `session/prompt`. This does not use
+automatic inbox input or consume an extra turn.
+
+Check `status_report.brief_delivery` for that generation. While it is
+`pending`, `brief_delivery_failed` or `brief_delivery_unknown`, the worker
+remains unready. A `submitted` brief still needs a marked answer to complete
+the assignment. After an uncertain submission, reconcile the original
+request. The executor cannot issue another first prompt or retry without
+the binding. The worker answers with the [managed content tools](#managed-content-tools).
+
+#### Local tmux
+
+A local tmux worker gets the original brief and its
 `initial_message_id` through the native bootstrap. The daemon checks the
 configured executor executable and the current registered launch witness
 before it binds the message to the admitted execution and generation.
@@ -1212,7 +1235,7 @@ An explicit refusal or a window that ends before a claim starts reports
 `brief_delivery_failed` and sets optional `brief_delivery_failure` (`no_trusted_team_executor`,
 `binding_mismatch`, `denied`, `deadline`, `transport`, or `protocol`; omitted when unset). Both outcomes leave the worker unready.
 
-A handback-bound worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offers
+A handback-bound tmux worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offers
 `reply` and `replies`. The parent's tools and the tools for legacy launches
 follow their existing configuration. The worker can store one text completion through `reply` with
 `completes: true`. Retrying the same answer returns the same reply ID. Only the
@@ -1240,8 +1263,9 @@ launch tag with the new registration without submitting a prompt.
 
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the
 supervisor registers the teammate as an ordinary service named
-`team_<id>`, then journals the address the daemon assigned. `ready` is `true`
-while the execution is running and its registration is active. When the
+`team_<id>`, then journals the address the daemon assigned. Readiness requires
+a running execution and an active registration. For a [replyable initial brief](#planned-initial-brief-reply),
+it also requires confirmed submission. When the
 registration connection drops, the supervisor clears `address` and reports
 `ready: false`. It retries registration and records the address returned by the
 daemon before reporting ready again. A supervisor that is running before its
@@ -1268,7 +1292,8 @@ unreadable stored report is left out of status rather than failing it.
 |---|---|---|---|
 | Admitted, launching | `starting` | `false` | `null` |
 | Running, not yet registered on the bus | `working` | `false` | `null` |
-| Running and registered | `working` (or the turn's state) | `true` | `team_…` address |
+| Running and registered, initial brief pending, failed or unknown | `working` (or the turn's state) | `false` | `team_…` address |
+| Running and registered, initial brief submitted or not required | `working` (or the turn's state) | `true` | `team_…` address |
 | Registered, after an interrupt whose turn is unknown | `unknown` | `false` (`ready_for_work: false`) | `team_…` address |
 | The same, after serve re-adopts the live supervisor | `working` | `true` (`ready_for_work: false`) | `team_…` address |
 | Running while the bus reconnects | `working` (or the turn's state) | `false` | `null` |
@@ -1746,6 +1771,15 @@ in the supervisor process; a child MCP process cannot inherit that service
 identity. The separate `content-mcp` sidecar advertises only text `list`, `send`
 and `reply`. It has no `inbox`, `replies`, attachments, local-path reads,
 `as_agent`, caller identity nonce, lifecycle, owner or approval operation.
+
+<Status id="teams.acp-initial-brief" /> To complete a headless worker's
+[initial brief](#headless-acp), call the content server's `reply` with
+`message_id`, `text`, `request_id` and `completes: true`. Use the original
+brief ID. The text limit is 64 KiB and the nonempty request ID is at most
+128 bytes. Reuse the same request ID and text if the response is lost.
+An identical completion returns the same stored reply ID. The original lead
+reads it with `replies` on the original message ID. This adds no lifecycle
+or approval permission.
 
 Owner-enabled automatic input commits bounded content before bus ACK, then
 creates an execution/generation/epoch-bound delivery intent. It does not fabricate

@@ -7,10 +7,10 @@ import Status from '../../../components/Status.astro';
 
 <Status id="teams.local-parity" />
 
-Teams is an optional, default-off executor extension where the parent may be any
-harness or model qualified as a caller (with its executor adapter). The first
-pilot qualifies a Claude parent with independent Codex and Antigravity teammates
-on one host. Synthetic tests also exercise Codex and Antigravity parent
+Teams is an optional executor extension, off by default. A lead of any harness
+can dispatch work when xmsg verifies the caller and the executor authorizes
+the selected template. The proposed first pilot pairs a Claude lead with
+independent Codex and Antigravity teammates on one host. Synthetic tests also exercise Codex and Antigravity parent
 registrations through the local owner-trust MCP tools. Those tests cover
 caller resolution and the lifecycle contract with a fixture teammate. Native
 Codex and Antigravity parent pilots are planned separately. Ordinary xmsg
@@ -132,6 +132,27 @@ another full commit ID, which must exist in the configured repository
 ([reference](/reference/executor-contracts/#per-dispatch-base-revision)).
 Omitting `executor` selects the local node. An explicit remote placement uses
 [direct peer dispatch](#cross-host-handback) or fails without switching hosts.
+
+### Initial brief for a local headless ACP worker
+
+<Status id="teams.acp-initial-brief" />
+
+The lead saves `initial_message_id` and the exact execution from `spawn`.
+Before the first prompt, the executor registers the worker's `team_<id>`
+service. The daemon binds the original brief to that live registration,
+the admitted generation and the verified lead. The first ACP prompt carries
+the brief, its message ID and the lead address. It counts against the
+existing turn budget.
+
+The worker uses the [content MCP](/reference/executor-contracts/#managed-content-tools)
+to mark its answer complete. The lead reads the answer with `replies`.
+The executor's `result` still reports runtime and artifact evidence.
+See the [worked example](/use-cases/#collect-a-headless-acp-workers-answer).
+
+Registration alone does not make the worker ready. If delivery is uncertain,
+check the [original execution](/reference/executor-contracts/#planned-initial-brief-reply).
+The executor cannot send another copy or fall back to a plain prompt.
+The same grants and approval rules apply.
 
 ### Planned initial brief handback for local tmux teams
 

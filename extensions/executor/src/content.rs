@@ -104,7 +104,24 @@ struct Notice {
     outcome: mpsc::SyncSender<crate::approval::NoticeOutcome>,
 }
 
+pub(crate) struct BriefClaim {
+    pub(crate) deadline: std::time::Instant,
+    pub(crate) result:
+        tokio::sync::oneshot::Receiver<Result<xmsg::client::ExecutorBriefOutcome, ClientError>>,
+    registration: watch::Receiver<Option<Registration>>,
+    client: AgentClient,
+}
+
+impl BriefClaim {
+    pub(crate) fn current(&self) -> bool {
+        std::time::Instant::now() < self.deadline
+            && matches!(self.registration.has_changed(), Ok(false))
+            && self.client.health().is_ok()
+    }
+}
+
 struct Registration {
+    transport: Option<(AgentClient, tokio::runtime::Handle, ClientOptions)>,
     address: String,
     notices: mpsc::SyncSender<Notice>,
 }
@@ -123,6 +140,37 @@ impl ContentServiceHandle {
             let _ = self.config.send(new_config);
         }
     }
+    pub(crate) fn claim_brief(
+        &self,
+        request: xmsg::client::ExecutorBriefRequest,
+        service: String,
+        deadline: std::time::Instant,
+    ) -> Option<BriefClaim> {
+        let mut registration = self.registration.clone();
+        let (client, runtime, mut options) = registration
+            .borrow_and_update()
+            .as_ref()?
+            .transport
+            .clone()?;
+        client.health().ok()?;
+        options.operation_timeout = options
+            .operation_timeout
+            .min(deadline.checked_duration_since(std::time::Instant::now())?);
+        let (send, result) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            let outcome =
+                xmsg::client::materialize_executor_service_brief(&options, &request, &service)
+                    .await;
+            let _ = send.send(outcome);
+        });
+        Some(BriefClaim {
+            deadline,
+            result,
+            registration,
+            client,
+        })
+    }
+
     pub(crate) fn registered_address(&self) -> Option<String> {
         if self.registration.has_changed().is_err() {
             return None;
@@ -295,7 +343,7 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
         let socket =
             RegistrationSocket::observe(&options.register_socket, options.daemon_uid).await;
         let uid = options.daemon_uid;
-        let attempt = ContentProxy::register(options, binding.clone()).await;
+        let attempt = ContentProxy::register(options.clone(), binding.clone()).await;
         let watch_socket = match &attempt {
             Ok(_) => true,
             Err(crate::membership::MembershipError::Transport(error)) => {
@@ -308,6 +356,10 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
             Ok(proxy) => {
                 let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
                 registration.send_replace(Some(Registration {
+                    transport: proxy
+                        .agent_client()
+                        .ok()
+                        .map(|client| (client, tokio::runtime::Handle::current(), options)),
                     address: proxy.address().to_owned(),
                     notices,
                 }));
@@ -565,6 +617,8 @@ struct SendArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplyArgs {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    completes: bool,
     message_id: String,
     text: String,
     request_id: String,
@@ -601,7 +655,8 @@ impl ContentCall {
                 }
             }
             Self::Reply(args) => {
-                if !token(&args.message_id)
+                if args.completes != args.message_id.starts_with("team-brief-")
+                    || !token(&args.message_id)
                     || !key(&args.request_id)
                     || args.text.len() > MAX_TEXT_BYTES
                 {
@@ -649,6 +704,9 @@ impl TextBus for AgentClient {
             .map_err(|_| ClientError::Protocol)
     }
     async fn reply(&self, a: &ReplyArgs, key: &str) -> Result<Value, ClientError> {
+        if a.completes {
+            return AgentClient::complete_brief(self, &a.message_id, &a.text, Some(key)).await;
+        }
         serde_json::to_value(AgentClient::reply(self, &a.message_id, &a.text, Some(key)).await?)
             .map_err(|_| ClientError::Protocol)
     }
@@ -825,7 +883,7 @@ fn tool_definitions() -> Value {
     json!([
         {"name":"list","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"description":"List bus recipients; narrow filters or raise limit.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"node":{"type":"string"},"kind":{"enum":["service","instance","subagent"]},"status":{"enum":["live","inactive"]},"within":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500,"default":50}},"additionalProperties":false}},
         {"name":"send","description":"Send text as this execution's ordinary bus service.","inputSchema":{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string","maxLength":65536},"request_id":{"type":"string","maxLength":128}},"required":["to","text","request_id"],"additionalProperties":false}},
-        {"name":"reply","description":"Reply with text as this execution's ordinary bus service.","inputSchema":{"type":"object","properties":{"message_id":{"type":"string"},"text":{"type":"string","maxLength":65536},"request_id":{"type":"string","maxLength":128}},"required":["message_id","text","request_id"],"additionalProperties":false}}
+        {"name":"reply","description":"Reply as this execution. Set completes=true only for your original Teams brief.","inputSchema":{"type":"object","properties":{"completes":{"type":"boolean"},"message_id":{"type":"string"},"text":{"type":"string","maxLength":65536},"request_id":{"type":"string","maxLength":128}},"required":["message_id","text","request_id"],"additionalProperties":false}}
     ])
 }
 fn local_action(bytes: &[u8]) -> LocalAction {

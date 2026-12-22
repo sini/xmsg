@@ -39,6 +39,9 @@ impl ProxyBinding {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
+    pub(crate) fn service_nonce(&self) -> String {
+        hex::encode(self.service_id)
+    }
     pub(crate) fn service_name(&self) -> String {
         const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
         let mut name = String::from("team_");
