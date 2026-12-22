@@ -3460,7 +3460,22 @@ async fn deliver_send(
                         target_ref,
                     )?
                 } else {
-                    crate::http::resolve_target_session(state, target_ref).await?
+                    match crate::http::resolve_target_session(state, target_ref).await {
+                        Ok(target) => target,
+                        Err(AppError::NoListener(label)) => {
+                            if let Ok(db) = state.db.lock() {
+                                let _ = storage::record_no_listener_alert(
+                                    &db,
+                                    &label,
+                                    &message_id,
+                                    &from_name,
+                                    now,
+                                );
+                            }
+                            return Err(AppError::NoListener(label));
+                        }
+                        Err(err) => return Err(err),
+                    }
                 };
                 let local_from_name = match &mode {
                     SendMode::OwnerAttested(author) => {
