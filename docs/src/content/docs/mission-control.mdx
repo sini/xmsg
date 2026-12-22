@@ -763,6 +763,15 @@ projection, epoch, and order, oversized endpoints degrade to `oversized = true` 
 items / `256 KiB` page cap, `64 KiB` watch frame cap), and permission-scope changes invalidate
 view state without emitting synthetic tombstones.
 
+**Staged `ObserveExport` read (default off).** The canonical `xmsg.observe.v1.ObserveExport`
+service (`Describe`, `ExportSnapshot`, `ExportPage`, `WatchExport`) stages observation export onto
+the published Protobuf contract. All externally supplied tokens (page cursors, snapshot
+watermarks, `live_before` fences, and `WatchExport` resume tokens) are opaque and bound to
+source, actor, authorization view, projection, and epoch with no raw journal coordinates on the
+wire. Reaching a scan cap on filtered history returns `EXPORT_STATUS_PARTIAL_PROGRESS` with an
+opaque continuation cursor strictly beyond examined rows, reserving `RESET_REQUIRED` for
+invalidated fences, watermark expiry, or scope/epoch changes. Disabled or pre-contract peers
+report explicit `UNIMPLEMENTED` / `EXPORT_STATUS_UNSUPPORTED`.
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
