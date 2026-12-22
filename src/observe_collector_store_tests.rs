@@ -228,6 +228,7 @@ fn snapshot() -> ExportSnapshot {
             status: crate::activity::ActivityStatus::Disabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     }
 }
 #[test]

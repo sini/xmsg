@@ -87,6 +87,8 @@ pub(super) struct Node {
     pub endpoints_truncated: bool,
     pub exchanges: Vec<Exchange>,
     pub source_gaps: Vec<ExportGap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_listener_alerts: Vec<crate::observe_export::NoListenerAlert>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -98,6 +100,7 @@ pub(super) enum AttentionKind {
     NodeUnreachable,
     NodeDenied,
     CoverageGap,
+    NoListener,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -120,6 +123,12 @@ pub(super) struct AttentionDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown_loss: Option<bool>,
     pub delivery: Delivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -573,6 +582,9 @@ impl Projection<'_> {
                 reason: None,
                 unknown_loss: None,
                 delivery: item.detail.delivery,
+                label: item.detail.label.clone(),
+                message_id: item.detail.message_id.clone(),
+                sender: item.detail.sender.clone(),
             },
         })
     }
@@ -609,6 +621,7 @@ impl Projection<'_> {
                 endpoints_truncated: false,
                 exchanges: Vec::new(),
                 source_gaps: Vec::new(),
+                no_listener_alerts: Vec::new(),
             });
         }
         let mut projected = node.clone();
@@ -617,6 +630,7 @@ impl Projection<'_> {
             projected.endpoints.clear();
             projected.exchanges.clear();
             projected.source_gaps.clear();
+            projected.no_listener_alerts.clear();
             projected.endpoints_truncated = false;
             projected.activity_authority = None;
             return Some(projected);
@@ -717,6 +731,7 @@ mod tests {
                 event: event.clone(),
             }],
             source_gaps: vec![],
+            no_listener_alerts: vec![],
         };
         let owner = record(Class::Browser, Grants::Owner);
         let operator = scoped(vec![a.clone()]);
@@ -879,6 +894,7 @@ mod tests {
             endpoints_truncated: false,
             exchanges: vec![],
             source_gaps: vec![],
+            no_listener_alerts: vec![],
         };
         let delta = Delta::EndpointUpserted {
             node: node.node.clone(),

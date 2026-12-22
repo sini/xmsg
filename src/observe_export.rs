@@ -816,6 +816,15 @@ pub struct EndpointDescriptor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<crate::activity::ActivityDescriptor>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoListenerAlert {
+    pub label: String,
+    pub message_id: String,
+    pub sender: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportSnapshot {
@@ -827,6 +836,8 @@ pub struct ExportSnapshot {
     pub truncated: bool,
     pub available: SnapshotAvailability,
     pub activity: crate::activity::SnapshotActivity,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_listener_alerts: Vec<NoListenerAlert>,
 }
 fn valid_node(value: &str) -> bool {
     !value.is_empty()
@@ -1571,6 +1582,7 @@ pub fn project_snapshot_with_activity(
             SnapshotAvailability::Available
         },
         activity: snapshot_activity,
+        no_listener_alerts: Vec::new(),
     };
     for descriptor in endpoints.into_values() {
         if output.endpoints.len() >= MAX_EVENTS {

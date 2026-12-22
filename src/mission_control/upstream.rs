@@ -959,6 +959,7 @@ impl ReadHub {
                 endpoints_truncated: false,
                 exchanges: Vec::new(),
                 source_gaps: Vec::new(),
+                no_listener_alerts: vec![],
             };
             state
                 .hub
@@ -1146,6 +1147,7 @@ impl PollSource {
             endpoints_truncated: false,
             exchanges: Vec::new(),
             source_gaps: Vec::new(),
+            no_listener_alerts: Vec::new(),
         };
         if node.history_hidden || matches!(status, Status::Denied | Status::RemovedRetained) {
             self.reconciler.revoke_node(&node.node);
@@ -1201,6 +1203,7 @@ impl PollSource {
                 self.snapshot_at = Some(cached.received_at);
             }
             node.endpoints_truncated = snapshot.truncated;
+            node.no_listener_alerts = snapshot.no_listener_alerts;
             if complete {
                 self.inventory.clear();
             } else {
@@ -1547,6 +1550,7 @@ mod tests {
                         endpoints_truncated: false,
                         exchanges: vec![],
                         source_gaps: vec![],
+                        no_listener_alerts: vec![],
                     })
                     .collect(),
             );
@@ -1730,6 +1734,7 @@ mod tests {
                 endpoints_truncated: false,
                 exchanges: vec![],
                 source_gaps: vec![],
+                no_listener_alerts: vec![],
             }]);
             hub.set_harness_transcript_client(client);
             let barriers = Arc::new((Barrier::new(2), Barrier::new(2)));

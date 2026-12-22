@@ -644,6 +644,9 @@ Each surface uses the same error codes. HTTP uses `{"error": <code>, "detail": â
 
 - **Addressing:**
   - `not_found` (`404`): No such recipient, message, or node.
+  - `no_listener` (`404`): A pinned label has zero live holders right now (distinct from
+    `not_found` for an unknown name and `gone` for an exited instance); raises an owner
+    attention item in Mission Control until a holder appears or retention expires.
   - `ambiguous` (`409`): Multiple recipients match; `detail` lists every candidate address.
   - `denied` (`403`): Peer rights (`allow`, `principals`, `targets`, `from`) refused the request,
     a caller that is not a party called `reply`, or a hub forward was not authorized.
