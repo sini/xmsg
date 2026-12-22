@@ -97,11 +97,11 @@ cd docs && pnpm install --frozen-lockfile && pnpm run build
 # Nix package, OCI image, and CI checks
 nix build .#default --no-link
 nix build .#image --no-link
-nix flake check ./ci
+nix develop ./ci --command ci
+nix develop ./ci --command ci fast
 ```
 
-PR CI is opt-in via the repository variable `PR_CI` while landings use local checks.
-Set `PR_CI` to `on` to run eligible GitHub Actions jobs on pull requests.
-Main pushes and configured schedules and manual dispatches keep their existing checks.
+Run checks locally before review. The [CI guide](ci/README.md) lists the
+checks and explains how to record results for an exact commit and tree.
 
 See [Contributing](CONTRIBUTING.md) for Linux CI runner selection and fallback.

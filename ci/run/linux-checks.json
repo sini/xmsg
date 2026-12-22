@@ -1,0 +1,56 @@
+{
+  "clippy": [
+    "clippy"
+  ],
+  "deps": [
+    "agents-md-citations",
+    "chart-collector",
+    "chart-leaf",
+    "ci-plane-coverage",
+    "ci-self-input",
+    "default",
+    "fleet",
+    "hermes-endpoints",
+    "mdformat-plugins",
+    "mission-control-types",
+    "opencode-endpoints",
+    "pi-extension",
+    "pi-paths",
+    "pinned-plugins",
+    "root-surface",
+    "ordinary-counts",
+    "treefmt-tree-root"
+  ],
+  "executor-contracts": [
+    "executor-contracts"
+  ],
+  "package": [
+    "agy-hook",
+    "codex-hook",
+    "hermes-plugin",
+    "opencode-plugin",
+    "opencode2-plugin",
+    "package",
+    "xmsg-executor",
+    "peers-render",
+    "pre-xl1-compat",
+    "mqsh-rollback",
+    "p1pz-compat",
+    "shared-client-release-compat"
+  ],
+  "tests": [
+    "tests",
+    "collector-browser",
+    "mission-control-browser",
+    "mc-contract-browser",
+    "ca-health",
+    "e2e-hooks-absent"
+  ],
+  "shared-client": [
+    "shared-client"
+  ],
+  "shared-client-compat": [
+    "shared-client-compat-0",
+    "shared-client-compat-1"
+  ]
+}

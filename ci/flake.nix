@@ -63,8 +63,14 @@
         # Surface package build in CI checks (doCheck = true runs cargo test)
         {
           perSystem =
-            { pkgs, system, ... }:
             {
+              pkgs,
+              system,
+              lib,
+              ...
+            }:
+            {
+              inherit (import ./run/shell.nix { inherit pkgs lib; }) devshells;
               treefmt.programs.rustfmt = {
                 enable = true;
                 edition = "2021";

@@ -1,0 +1,57 @@
+{ pkgs, lib }:
+let
+  entry = pkgs.writeShellScriptBin "ci" ''
+    set -eu
+    cd "$(git rev-parse --show-toplevel)"
+    exec python3 ci/run/ci.py "$@"
+  '';
+in
+{
+  devshells.default = {
+    packages =
+      with pkgs;
+      [
+        bash
+        coreutils
+        diffutils
+        findutils
+        gawk
+        git
+        gnugrep
+        gnused
+        gnutar
+        gzip
+        jq
+        nix
+        (python3.withPackages (ps: [ ps.pyyaml ]))
+        shellcheck
+        rustc
+        cargo
+        rustfmt
+        clippy
+        stdenv.cc
+        pkg-config
+        protobuf
+        tmux
+        openssl
+        actionlint
+      ]
+      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (
+        with pkgs;
+        [
+          cargo-deny
+          util-linux
+          iproute2
+          nodejs_22
+          (writeShellScriptBin "pnpm" ''exec ${nodejs_22}/bin/corepack pnpm "$@"'')
+          docker-client
+        ]
+      );
+    # Keep the harness's suite runner available behind the repository command.
+    devshell.startup.xmsg-ci.text = ''
+      ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "export CI_RUSTUP=${pkgs.rustup}/bin/rustup"}
+      export XMSG_HARNESS_CI="$(command -v ci)"
+      export PATH="${entry}/bin:$PATH"
+    '';
+  };
+}

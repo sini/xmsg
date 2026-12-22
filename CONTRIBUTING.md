@@ -1,15 +1,16 @@
 # Contributing
 
-## Linux CI runners
+## Running checks
 
-The Nix checks, MSRV build, Linux result aggregation, and docs build use a
-self-hosted runner labeled `self-hosted`, `Linux`, `X64`, and `nix` for
-pushes to main, eligible same-repository pull requests, manual runs, and
-scheduled runs. Pull request CI is opt-in via the repository Actions
-variable `PR_CI=on`. When opted in, eligible fork pull requests use
-`ubuntu-latest`. Unrecognized events or runner settings also fall back to
-`ubuntu-latest`. The hosted jobs for Rustup-based tests, Pages deployment,
-macOS, and OCI use their existing runners.
+Run `nix develop ./ci --command ci` for formatting and local controls.
+Use `ci fast` in that shell for the Linux change checks. See the
+[CI guide](ci/README.md) for individual checks and native receipts.
+
+Pull requests do not schedule workflows. Main pushes and manual dispatches
+use the same repository commands. A new main push cancels superseded work.
+The Linux Nix jobs use the self-hosted pool. The pairing and Mission Control
+mutation jobs use hosted Linux. Native Darwin checks run together on one Mac.
+The separate staging proof runs on hosted Apple Silicon with Homebrew.
 
 Require approval for workflows from all external contributors before
 enabling the runner, and review workflow changes before approving a fork

@@ -1,753 +1,145 @@
-name: CI
+name: Acceptance
 on:
   push:
     branches: [main]
-    paths-ignore: ['docs/**']
-  pull_request:
-    branches: [main]
-    paths-ignore: ['docs/**']
   workflow_dispatch:
     inputs:
-      state_mutants_only:
-        description: Run only Mission Control state mutant shards and their completion check
+      deploy_pages:
+        description: Deploy the verified main Pages artifact
         type: boolean
         default: false
-      client_build_probe:
-        description: Measure native per-arm client build costs without Nix or cache publication
-        type: boolean
-        default: false
+      fleet_pin_rev:
+        description: Optional fleet pin for a strict docs build
+        type: string
   schedule:
     - cron: '0 6 * * 1'
-  workflow_call:
-    inputs:
-      train_sha:
-        description: "Immutable 40-hex commit SHA frozen by the train"
-        required: true
-        type: string
-      lane:
-        description: "Train lane (shadow-train, pre-land-trust, promote-train)"
-        required: false
-        type: string
-        default: "shadow-train"
-      publish_artifacts:
-        description: "Whether to publish Attic cache (false in shadow & pre-land)"
-        required: false
-        type: boolean
-        default: false
-      runner_lane:
-        description: "Runner lane: ci-pool (routine/train) or deploy-reserved (urgent/deploy)"
-        required: false
-        type: string
-        default: "ci-pool"
-    outputs:
-      verified_sha:
-        description: "Verified checked-out commit SHA"
-        value: ${{ jobs.fmt.outputs.verified_sha }}
 
-# Cancel superseded PR runs; non-PR runs use run_id so main pushes and train calls never cancel or queue.
-# Use a hard-coded ci-train prefix when called via workflow_call because github.workflow names the caller.
 permissions:
   contents: read
 
 concurrency:
-  # Pushes share one group per branch so a newer push replaces an older queued run;
-  # a running main run is never cancelled. Manual dispatches and train calls keep their own group.
-  group: ${{ inputs.train_sha != '' && format('ci-train-{0}', github.run_id) || format('{0}-{1}', github.workflow, github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref) }}
-  cancel-in-progress: ${{ inputs.train_sha == '' && github.event_name == 'pull_request' }}
+  group: acceptance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-env:
-  FAST_CHECKS: >-
-    agents-md-citations
-    chart-collector
-    chart-leaf
-    ci-plane-coverage
-    ci-self-input
-    default
-    executor-contracts
-    fleet
-    hermes-endpoints
-    mdformat-plugins
-    mission-control-types
-    opencode-endpoints
-    pi-extension
-    pi-paths
-    pinned-plugins
-    root-surface
-    ordinary-counts
-    treefmt-tree-root
-  PACKAGE_CHECKS: >-
-    clippy
-    agy-hook
-    codex-hook
-    hermes-plugin
-    opencode-plugin
-    opencode2-plugin
-    package
-    xmsg-executor
-    peers-render
-    pre-xl1-compat
-    mqsh-rollback
-    p1pz-compat
-    shared-client-release-compat
-  SHARED_CLIENT_CHECKS: shared-client
-  TEST_CHECKS: tests collector-browser mission-control-browser mc-contract-browser ca-health e2e-hooks-absent
-  COMPAT_CHECKS: >-
-    shared-client-compat-0
-    shared-client-compat-1
-
-# One upstream-Nix column, not gen-harness's three-evaluator matrix: this is not a gen library, so
-# evaluator divergence is not what its CI tests.
 jobs:
-  pairing-acceptance:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      CARGO_BUILD_JOBS: 4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Install Rust toolchain and fetch locked dependencies
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-          cargo fetch --locked
-      - name: Build xmsg binary and run pairing ceremony tests
-        run: |
-          cargo build --locked --bin xmsg
-          cargo test --locked --features test-hooks --test pairing_ceremony
-      - name: Run real two-daemon netns acceptance gate
-        run: python3 scripts/pairing-two-daemon-acceptance.py target/debug/xmsg
-
-  pairing-mutants:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+  linux:
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
-    env:
-      CARGO_BUILD_JOBS: 4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Install Rust toolchain, fetch locked dependencies, and pre-build test binaries
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-          cargo fetch --locked
-          cargo test --locked --lib --no-run
-          cargo test --locked --features test-hooks --test pairing_ceremony --no-run
-      - name: Run PR 4 pairing mutant shard ${{ matrix.shard }}/6
-        run: |
-          python3 scripts/pairing-pr4-mutants.py \
-            --shard "${{ matrix.shard }}/6" \
-            --manifest-out pairing-mutants-completion.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pairing-mutants-${{ matrix.shard }}
-          path: pairing-mutants-completion.json
-          if-no-files-found: error
-
-  pairing-mutants-completion:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
-    needs: [pairing-mutants]
-    runs-on: &linux-runner >-
-      ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
-          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-           (github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name != '' &&
-            github.event.pull_request.head.repo.full_name == github.repository) ||
-           github.event_name == 'workflow_dispatch' || inputs.train_sha != '' || github.event_name == 'schedule') &&
-          ((inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
-           (vars.CI_POOL_LABELLED == 'on' && !(inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
-           fromJSON('["self-hosted","Linux","X64","nix"]')) || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-      - name: Require successful pairing mutant shards
-        env:
-          SHARDS_RESULT: ${{ needs.pairing-mutants.result }}
-        run: test "$SHARDS_RESULT" = success
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: pairing-mutants-*
-          path: pairing-mutants-results
-      - name: Require complete 62-mutant pairing gate
-        run: |
-          python3 scripts/pairing-mutants-completion.py --self-test
-          python3 scripts/pairing-mutants-completion.py \
-            --shards 6 \
-            pairing-mutants-results/pairing-mutants-*/pairing-mutants-completion.json
-
-  mission-control-command-mutants:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    env:
-      CARGO_BUILD_JOBS: 8
+        checks:
+          - fmt lint clippy msrv deps
+          - package shared-client shared-client-compat
+          - tests
+          - executor-contracts executor executor-mutants
+          - mc-command-mutants mc-state-mutants
+          - pairing-acceptance pairing-mutants tailnet-mutants e2e-mutants
+    runs-on: >-
+      ${{ (startsWith(matrix.checks, 'pairing-') || startsWith(matrix.checks, 'mc-command-')) && 'ubuntu-latest' ||
+          vars.LINUX_RUNNER != '' && 'ubuntu-latest' ||
+          vars.CI_POOL_LABELLED == 'on' && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]') ||
+          fromJSON('["self-hosted","Linux","X64","nix"]') }}
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Install pinned Cargo and fetch dependencies
-        run: |
-          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
-          rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
-          cargo fetch --locked
-      - name: Run command decoder source mutants
-        run: python3 scripts/mission-control-wire-mutants.py
-      - name: Run command recovery source mutants
-        run: python3 scripts/mission-control-recovery-mutants.py
-
-  mission-control-state-mutants:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4]
-    env:
-      CARGO_BUILD_JOBS: 8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Install pinned Cargo and fetch dependencies
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup default 1.95.0
-          cargo fetch --locked
-      - name: Run command state source mutants
-        run: |
-          python3 scripts/mission-control-state-mutants.py --shard "${{ matrix.shard }}/5" \
-            --manifest-out mc-state-mutants-completion.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mc-state-mutants-${{ matrix.shard }}
-          path: mc-state-mutants-completion.json
-          if-no-files-found: error
-          overwrite: true
-
-  mission-control-state-mutants-completion:
-    if: ${{ always() && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && !inputs.client_build_probe && github.event_name != 'schedule' }}
-    needs: [mission-control-state-mutants]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - name: Require successful Mission Control state mutant shards
-        env:
-          SHARDS_RESULT: ${{ needs.mission-control-state-mutants.result }}
-        run: test "$SHARDS_RESULT" = success
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: mc-state-mutants-*
-          path: mc-state-mutants-results
-      - name: Verify exact Mission Control state mutant coverage
-        run: |
-          python3 scripts/mission-control-state-mutants.py --self-test-completion
-          python3 scripts/mission-control-state-mutants.py --verify-shards \
-            mc-state-mutants-results/mc-state-mutants-*/mc-state-mutants-completion.json
-
-  tailnet-discovery-mutants:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    env:
-      CARGO_BUILD_JOBS: 8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Install Rust toolchain and fetch dependencies
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup default 1.95.0
-          cargo fetch --locked
-      - name: Run tailnet discovery source mutants
-        run: |
-          python3 scripts/tailnet-discovery-mutants.py --shard "${{ matrix.shard }}" \
-            --manifest-out tailnet-mutants-completion.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tailnet-mutants-${{ matrix.shard }}
-          path: tailnet-mutants-completion.json
-          if-no-files-found: error
-          overwrite: true
-
-  tailnet-discovery-mutants-completion:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
-    needs: [tailnet-discovery-mutants]
-    runs-on: *linux-runner
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-      - name: Require successful tailnet mutant shards
-        env:
-          SHARDS_RESULT: ${{ needs.tailnet-discovery-mutants.result }}
-        run: test "$SHARDS_RESULT" = success
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: tailnet-mutants-*
-          path: tailnet-mutants-results
-      - name: Require complete tailnet mutant coverage
-        run: |
-          python3 scripts/tailnet-discovery-mutants.py --verify-shards \
-            tailnet-mutants-results/tailnet-mutants-*/tailnet-mutants-completion.json
-
-  msrv:
-    if: ${{ !inputs.state_mutants_only && (github.event_name != 'pull_request' || vars.PR_CI == 'on') }}
-    runs-on: *linux-runner
-    timeout-minutes: 15
-    env:
-      CARGO_BUILD_JOBS: 4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-      - name: Guard Mission Control command fixtures and private native review
-        run: python3 scripts/mission-control-command-guard.py
-      - name: Check the executor's client-only dependency
-        run: python3 scripts/executor-client-guard.py
-      - name: Regenerate history bindings and exercise independent resume
-        run: nix build -L --no-link -f proto/default.nix check
-      - name: Build the locked default features on the declared minimum Rust
-        run: |
-          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
-          nix-shell ci/msrv-shell.nix --argstr rustVersion "$msrv" --run '
-            cargo build --locked &&
-            cargo check --locked --features test-hooks --bin xmsg
-          '
-
-  deps:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    runs-on: *linux-runner
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
           package-cache: "true"
           attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
-      - name: Compatibility completion controls
-        run: python3 scripts/client-compat-completion-tests.py
-      - name: Assert CI check coverage
-        run: |
-          python3 ci/checks/check-coverage-tests.py
-          python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml
-      - name: ci devShell
-        run: nix eval --raw "./ci#devShells.x86_64-linux.default.drvPath"
-      - name: Fast checks
-        run: |
-          mapfile -t fast < <(python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml --print-group FAST_CHECKS)
-          refs=()
-          for c in "${fast[@]}"; do
-            refs+=("./ci#checks.x86_64-linux.$c")
-          done
-          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Source revision provenance and warm-store red drive
-        run: python3 scripts/client-pin.py
-      - name: Warm release and dev dependency seeds
-        run: |
-          nix build -L --no-link --print-out-paths \
-            .#packages.x86_64-linux.cargoArtifacts \
-            ./ci#checks.x86_64-linux.tests.cargoArtifacts \
-            ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Cargo deny (advisories, bans, licenses, sources)
-        run: nix shell --inputs-from . nixpkgs#cargo-deny nixpkgs#cargo -c cargo deny check advisories bans licenses sources
-      - name: Push to Attic cache
-        id: attic_publish
-        timeout-minutes: 10
-        continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: |
-          echo "attempts=0" >> "$GITHUB_OUTPUT"
-          if [ -z "${ATTIC_TOKEN:-}" ]; then
-            echo "ATTIC_TOKEN is not set; skipping Attic cache push"
-            exit 0
-          fi
-          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
-            echo "No paths to push; skipping Attic cache push"
-            exit 0
-          fi
-          export XDG_CONFIG_HOME
-          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
-          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
-          nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
-      - name: Warn on Attic cache publication failure
-        if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
-        run: |
-          echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
-
-  package:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    needs: [deps]
-    runs-on: *linux-runner
-    timeout-minutes: 180
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: nix develop ./ci --command ci identity ${{ matrix.checks }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && startsWith(matrix.checks, 'executor-contracts')
         with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-        with:
-          package-cache: "true"
-          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
-      - name: Package and harness checks
-        run: |
-          nix build -L --no-link --print-out-paths .#packages.x86_64-linux.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-          mapfile -t pkg < <(python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml --print-group PACKAGE_CHECKS)
-          refs=()
-          for c in "${pkg[@]}"; do
-            refs+=("./ci#checks.x86_64-linux.$c")
-          done
-          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Push to Attic cache
-        id: attic_publish
-        timeout-minutes: 10
-        continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: |
-          echo "attempts=0" >> "$GITHUB_OUTPUT"
-          if [ -z "${ATTIC_TOKEN:-}" ]; then
-            echo "ATTIC_TOKEN is not set; skipping Attic cache push"
-            exit 0
-          fi
-          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
-            echo "No paths to push; skipping Attic cache push"
-            exit 0
-          fi
-          export XDG_CONFIG_HOME
-          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
-          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
-          nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
-      - name: Warn on Attic cache publication failure
-        if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
-        run: |
-          echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
-
-  shared-client:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    needs: [deps]
-    runs-on: *linux-runner
-    timeout-minutes: 180
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-        with:
-          package-cache: "true"
-          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
-      - name: Warm shared-client dev dependency seed
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Shared-client baseline and mutants
-        run: |
-          mapfile -t shared_client < <(python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml --print-group SHARED_CLIENT_CHECKS)
-          refs=()
-          for c in "${shared_client[@]}"; do
-            refs+=("./ci#checks.x86_64-linux.$c")
-          done
-          nix build -L --keep-going --no-link --print-out-paths "${refs[@]}" | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Push to Attic cache
-        id: attic_publish
-        timeout-minutes: 10
-        continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: |
-          echo "attempts=0" >> "$GITHUB_OUTPUT"
-          if [ -z "${ATTIC_TOKEN:-}" ]; then
-            echo "ATTIC_TOKEN is not set; skipping Attic cache push"
-            exit 0
-          fi
-          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
-            echo "No paths to push; skipping Attic cache push"
-            exit 0
-          fi
-          export XDG_CONFIG_HOME
-          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
-          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
-          nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
-      - name: Warn on Attic cache publication failure
-        if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
-        run: |
-          echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
-
-  tests:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    needs: [deps]
-    runs-on: *linux-runner
-    # Cold trust builds measured 67 min before the browser gate, then up to 31 min plus cache publication.
-    timeout-minutes: 120
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-        with:
-          package-cache: "true"
-          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
-      - name: Warm dev-profile test artifacts
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.tests.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Ordinary tests and exact completion counts
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.tests | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Native CA health source faults
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.ca-health | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Collector DOM and resource-request gate
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.collector-browser | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Mission Control web roster browser gate and bundle freshness
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.mission-control-browser | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Mission Control Next contract browser gate
-        run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.mc-contract-browser | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-      - name: Push to Attic cache
-        id: attic_publish
-        timeout-minutes: 10
-        continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: |
-          echo "attempts=0" >> "$GITHUB_OUTPUT"
-          if [ -z "${ATTIC_TOKEN:-}" ]; then
-            echo "ATTIC_TOKEN is not set; skipping Attic cache push"
-            exit 0
-          fi
-          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
-            echo "No paths to push; skipping Attic cache push"
-            exit 0
-          fi
-          export XDG_CONFIG_HOME
-          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
-          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
-          nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
-      - name: Warn on Attic cache publication failure
-        if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
-        run: |
-          echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
-
-  shared-client-compat:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
-    needs: [deps]
-    runs-on: *linux-runner
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-        with:
-          package-cache: "true"
-          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
-      - name: Compatibility shard baseline and mutants
-        run: |
-          output=$(nix build -L --no-link --print-out-paths "./ci#checks.x86_64-linux.shared-client-compat-${{ matrix.shard }}")
-          printf '%s\n' "$output" > "$RUNNER_TEMP/xmsg-attic-paths"
-          cp "$output/completion.json" completion.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: shared-client-compat-${{ matrix.shard }}
-          path: completion.json
+          name: executor-linux-${{ github.sha }}
+          path: |
+            .artifacts/executor
+            .artifacts/executor-runtime
           if-no-files-found: error
 
-      - name: Push to Attic cache
-        id: attic_publish
-        timeout-minutes: 10
-        continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: |
-          echo "attempts=0" >> "$GITHUB_OUTPUT"
-          if [ -z "${ATTIC_TOKEN:-}" ]; then
-            echo "ATTIC_TOKEN is not set; skipping Attic cache push"
-            exit 0
-          fi
-          if [ ! -s "$RUNNER_TEMP/xmsg-attic-paths" ]; then
-            echo "No paths to push; skipping Attic cache push"
-            exit 0
-          fi
-          export XDG_CONFIG_HOME
-          XDG_CONFIG_HOME=$(mktemp -d "$RUNNER_TEMP/xmsg-attic.XXXXXX")
-          trap 'rm -rf -- "$XDG_CONFIG_HOME"' EXIT
-          nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a "$RUNNER_TEMP/xmsg-attic-paths" attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
-      - name: Warn on Attic cache publication failure
-        if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
-        run: |
-          echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
+  darwin:
+    if: github.event_name != 'schedule'
+    uses: ./.github/workflows/macos.yml
 
-  shared-client-compat-completion:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe) }}
-    needs: [shared-client-compat]
-    runs-on: *linux-runner
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - uses: ./.github/actions/linux-nix
-      - name: Require successful shard jobs
-        env:
-          SHARDS_RESULT: ${{ needs.shared-client-compat.result }}
-        run: test "$SHARDS_RESULT" = success
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: shared-client-compat-*
-          path: compat-results
-      - name: Require exactly the complete 15-case union
-        run: |
-          python3 scripts/client-compat-completion.py \
-            compat-results/shared-client-compat-0/completion.json \
-            compat-results/shared-client-compat-1/completion.json
-
-  fmt:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+  artifacts:
+    if: github.event_name != 'schedule'
+    runs-on: >-
+      ${{ vars.LINUX_RUNNER != '' && 'ubuntu-latest' ||
+          vars.CI_POOL_LABELLED == 'on' && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]') ||
+          fromJSON('["self-hosted","Linux","X64","nix"]') }}
+    timeout-minutes: 180
     outputs:
-      verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
-    runs-on: *linux-runner
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-          persist-credentials: false
-      - name: Verify immutable SHA
-        id: verify_sha
-        env:
-          TRAIN_SHA: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-        run: |
-          actual=$(git rev-parse HEAD)
-          if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
-            echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
-            exit 1
-          fi
-          echo "verified_sha=$actual" >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/linux-nix
-      - run: nix fmt -- --ci
-        working-directory: ci
-      - name: Check source mutant anchors
-        run: nix shell --inputs-from ./ci nixpkgs#python3 -c python3 scripts/check-mutant-anchors.py
-
-  client-build-probe:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.client_build_probe) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      CARGO_PROFILE: release
-      CARGO_BUILD_JOBS: 4
+      sha: ${{ steps.build.outputs.sha }}
+      tree: ${{ steps.build.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Install toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-      - name: Prepare both dependency graphs in the normal Cargo target
-        run: |
-          cargo test --locked --release -j 4 --no-default-features --features client --lib --test shared_client --no-run
-          cargo test --locked --release -j 4 --lib --no-run
-      - name: Measure the client arm and daemon-enabling arm
-        run: |
-          python3 - <<'PY'
-          import importlib.util
-          from pathlib import Path
-          import shutil
-          import tempfile
-          spec = importlib.util.spec_from_file_location("mutants", "scripts/client-mutants.py")
-          module = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(module)
-          for name, filename, old, new, test in module.CASES:
-              if name not in {"bounded-read", "self-dev-default-leak"}:
-                  continue
-              with tempfile.TemporaryDirectory(prefix="client-build-probe-") as temp:
-                  dest = Path(temp)
-                  for file in ("Cargo.toml", "Cargo.lock"):
-                      shutil.copyfile(module.ROOT / file, dest / file)
-                  for folder in ("src", "tests", "scripts", "ci"):
-                      shutil.copytree(module.ROOT / folder, dest / folder, copy_function=shutil.copyfile)
-                  green = module.run(dest, test, changed_source=filename, label=f"{name}:baseline")
-                  module.require(green.returncode == 0 and "1 passed; 0 failed; 0 ignored" in green.stdout, (name, "baseline", green.stdout, green.stderr))
-                  source = dest / filename
-                  text = source.read_text()
-                  module.require(text.count(old) == 1, "mutant anchor mismatch")
-                  source.write_text(text.replace(old, new, 1))
-                  red = module.run(dest, test, changed_source=filename, label=f"{name}:mutant")
-                  selected = "client::feature_tests::no_daemon" if test == "@feature" else test
-                  module.require(red.returncode == 101 and f"test {selected} ... FAILED" in red.stdout, (name, "wrong red", red.stdout, red.stderr))
-          print("client-build-probe:2/2 GREEN baseline / RED intended")
-          PY
-
-  e2e-mutants:
-    if: ${{ !inputs.state_mutants_only && (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
-    needs: [deps]
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    env:
-      CARGO_BUILD_JOBS: 4
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+      - id: build
+        env:
+          DOCS_STATUS_STRICT: "true"
+          FLEET_PIN_REV: ${{ inputs.fleet_pin_rev }}
+        run: nix develop ./ci --command ci identity docs oci
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name == 'push' || inputs.deploy_pages
         with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
-      - name: Fetch locked crates and pre-build test binary
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-          cargo fetch --locked
-          cargo test --locked --lib --no-run
-      - name: Run E2E mutants
-        run: python3 tests/enroll_mutants.py --cases tests/e2e_mutants.json
+          path: docs/dist
+          include-hidden-files: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'push'
+        with:
+          name: oci-${{ github.sha }}
+          path: .artifacts/oci
+          if-no-files-found: error
+          retention-days: 1
+
+  pages:
+    needs: [linux, darwin, artifacts]
+    if: (github.event_name == 'push' || inputs.deploy_pages) && github.ref == 'refs/heads/main' && github.repository == 'sini/xmsg' && needs.artifacts.outputs.sha == github.sha
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+
+  publish-oci:
+    needs: [linux, darwin, artifacts]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sini/xmsg' && needs.artifacts.outputs.sha == github.sha
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: oci-${{ github.sha }}
+          path: .artifacts/oci
+      - run: nix develop ./ci --command ci identity publish-oci
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  weekly-audit:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+      - run: nix develop ./ci --command ci identity deps client-build-probe

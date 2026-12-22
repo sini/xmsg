@@ -1,4 +1,60 @@
-# CI Checks
+# Running CI
+
+From the repository root, run `nix develop ./ci --command ci` for formatting,
+workflow lint and the scheduler controls. Pass check names to narrow or extend
+the run. Every check prints its exit status. A failed check fails the command.
+
+```sh
+nix develop ./ci --command ci fast
+nix develop ./ci --command ci package tests
+nix develop ./ci --command ci mc-state-mutants
+nix develop ./ci --command ci harness module
+```
+
+The Linux `fast` set runs formatting, lint, Clippy, the minimum Rust version,
+dependency checks and a documentation build. `tests` includes the ordinary
+census, browser checks and CA health. See [the inventory](run/linux-checks.json)
+for the exact Nix targets. `ci harness` passes its remaining arguments to the
+original Nix suite runner.
+
+## Exact evidence
+
+Check out the reviewed commit in a clean tree and run the following on each
+required platform. The command clones the local checkout into a temporary
+directory, checks the commit and tree, runs the platform checks, and verifies
+the checkout again. It never publishes an artifact.
+
+```sh
+nix develop ./ci --command ci receipt "$(git rev-parse HEAD)"
+```
+
+Read `.artifacts/ci/<commit>-<tree>-<platform>-full.json`. Require the same
+commit and tree on Linux and Darwin, `complete: true`, a `PASS` verdict and a
+zero result for every check. Review the receipts with the change. A receipt
+is a local test record and carries no publication authority. A trailing
+`fast` or a list of individual checks writes a separate partial record.
+Keep the previous full receipt when collecting a partial result.
+
+Linux needs user and network namespace support for the two-daemon pairing
+test. Darwin uses the native Apple SDK and the flake toolchain. Run
+`ci darwin executor` on a Mac to exercise the native suite and standalone
+executor contracts. `ci darwin-lock-probe` and `ci client-build-probe` are
+diagnostics. The latter runs weekly alongside the Linux dependency and advisory checks.
+
+## Acceptance and publication
+
+One acceptance workflow runs the checked-out tip on main or on manual dispatch.
+Each job verifies the checkout against the event SHA. A newer push supersedes
+an older push. Linux runs related checks together to share compiled inputs.
+One native Darwin job runs the Nix, host and executor checks. The scheduler
+test checks that the workflow covers the local commands and that both release
+jobs depend on the checks. It does not run application tests.
+
+Only after acceptance can the publishing jobs consume the image and Pages
+artifacts from that same run. The image is keyed by commit and checked against
+its digest. A manual run can opt into Pages deployment on main. It cannot
+publish an image. The separate hosted Homebrew staging workflow retains its
+own artifact provenance path, Apple tools and independent download check.
 
 ## Updating `ordinary-counts.json`
 
@@ -6,19 +62,14 @@ When a PR adds, removes, or moves ordinary tests (`cargo test --locked`), insert
 
 ## Source mutant shards
 
-Mission Control state mutants run on five GitHub-hosted Ubuntu shards. The
-runner assigns the highest-cost cases to the currently lightest shard using
-`ci/mission-control-state-mutant-costs.json`. A case without a measurement
-uses the largest known cost. Each invocation writes named UTC start and finish
-lines. A Cargo subprocess that exceeds ten minutes fails with the case name.
+Each family runs its shards in one job. The driver reuses a Cargo target
+and checks local manifests for exact completion before returning. Pairing,
+Mission Control state, tailnet discovery and executor runtime faults retain
+six, five, four and six shards respectively. The executor controller builds
+one fixture daemon and still compiles each changed source and restored
+witness independently. The state cost model continues to determine assignment.
 
-To measure these jobs alone, dispatch CI with `state_mutants_only=true`.
-This runs the five state shards and the exact completion check. The completion
-job checks the full ordered assignment, unique shard coverage, and successful
-baseline, mutant, and restored outcomes. Its self-test drops one assigned case
-and verifies that the completion check rejects it by name.
-
-### Shard timing evidence
+### Historical shard timing evidence
 
 The 15 latest completed main or train runs sampled through run 49978518442
 included eight that ran these jobs. The table uses elapsed job time in
@@ -51,7 +102,7 @@ a completed duration or identify a slow case.
 
 ## Executor contract logs
 
-The standalone GitHub job and Nix check source the same Bash capture helper.
+The standalone executor command and Nix check source the same Bash capture helper.
 Both stream test output through two pipes. The census reads only stdout.
 Cargo diagnostics remain in the separate stderr log. The first group
 truncates the logs and subsequent groups append. The upload step uses

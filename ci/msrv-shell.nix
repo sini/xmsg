@@ -15,7 +15,10 @@ in
 pkgs.mkShell {
   packages = [
     (pkgs.rust-bin.stable.${version}.minimal.override {
-      extensions = pkgs.lib.optional withClippy "clippy";
+      extensions = pkgs.lib.optionals withClippy [
+        "clippy"
+        "rustfmt"
+      ];
     })
     pkgs.pkg-config
   ];

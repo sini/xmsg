@@ -6,8 +6,8 @@ from __future__ import annotations
 import shutil
 import sys
 
-# Enumerated from .github/workflows/executor-contracts.yml (contracts) and
-# .github/workflows/macos.yml (native-tests, lock-probe) plus their helper scripts
+# Enumerated from ci/run/executor.sh (contracts) and
+# ci/run/darwin.sh (native-tests, lock-probe) plus their helper scripts
 # (capture.sh, test_capture.py, control_faults.py, census.py).
 REQUIRED_DEVSHELL_TOOLS = (
     "bash",
