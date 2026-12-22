@@ -723,6 +723,7 @@ export class RosterRenderer {
     head.append(statusDot(agent.status), el("h3", undefined, agent.name));
     box.appendChild(head);
     if (!agent.label) box.appendChild(el("p", "mc-muted", "Label unavailable from this node."));
+    else if (agent.label !== agent.name) box.appendChild(el("p", "mc-muted", `Label: ${agent.label}`));
     box.appendChild(el("p", "mc-muted", `${agent.harness} on ${agent.host}`));
     const status = el("p", "mc-status-line", describeStatus(agent.status, serverNow));
     status.dataset.sessionStatus = agent.status.status;

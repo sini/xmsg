@@ -53,7 +53,7 @@ async fn start(caller_name: &str) -> Node {
     let session = serde_json::json!({
         "pid": pid,
         "sessionId": "e2397278-8044-5bdd-a840-de1665aa1599",
-        "name": caller_name,
+        "nameSource": "user", "name": caller_name,
         "cwd": "/w",
         "status": "idle",
         "kind": "interactive",

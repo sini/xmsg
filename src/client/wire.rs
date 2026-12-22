@@ -143,6 +143,8 @@ pub enum AgentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_session: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_launch_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,

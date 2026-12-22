@@ -115,7 +115,7 @@ fn write_claude_session(sessions_dir: &Path, pid: u32, session_id: &str, name: &
     let entry = json!({
         "pid": pid,
         "sessionId": session_id,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

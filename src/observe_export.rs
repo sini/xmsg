@@ -18,6 +18,7 @@ pub enum Error {
 }
 
 pub(crate) const REPLY_ID_HEADER: &str = "x-xmsg-observe-reply-id";
+pub(crate) const CUSTOM_TITLE_HEADER: &str = "x-xmsg-observe-custom-title";
 pub(crate) const SESSION_METADATA_HEADER: &str = "x-xmsg-observe-session-metadata";
 
 #[derive(Clone, Debug)]
@@ -26,6 +27,7 @@ pub struct Scope {
     pub(crate) reply_transport_ids_requested: bool,
     pub(crate) transcript_page: Option<crate::harness_transcript::PageProviders>,
     pub(crate) observe_transcript: bool,
+    custom_title: bool,
     pub(crate) session_metadata: bool,
     pub(crate) recipient_receipts: bool,
     node: String,
@@ -75,6 +77,7 @@ impl Scope {
             reply_transport_ids_requested: false,
             transcript_page: None,
             observe_transcript: false,
+            custom_title: false,
             session_metadata: false,
             node: node.into(),
             targets,
@@ -117,6 +120,11 @@ impl Scope {
     #[allow(dead_code)]
     pub(crate) fn with_session_metadata(mut self, enabled: bool) -> Self {
         self.session_metadata = enabled;
+        self
+    }
+
+    pub(crate) fn with_custom_title(mut self, enabled: bool) -> Self {
+        self.custom_title = enabled;
         self
     }
 
@@ -756,6 +764,7 @@ pub struct SnapshotRecord {
     pub state: RegistrationState,
     pub source_at: Option<i64>,
     pub label: Option<String>,
+    pub custom_title: Option<String>,
     pub summary_title: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -788,6 +797,8 @@ pub struct EndpointDescriptor {
     pub source_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1414,6 +1425,11 @@ pub fn project_snapshot_with_activity(
         } else {
             None
         };
+        let custom_title = if scope.custom_title && scope.effective_labels {
+            candidate.custom_title.as_deref().map(bounded_label)
+        } else {
+            None
+        };
         let summary_title =
             if scope.session_metadata && scope.observe_transcript && scope.effective_labels {
                 candidate.summary_title.as_deref().map(bounded_label)
@@ -1465,6 +1481,7 @@ pub fn project_snapshot_with_activity(
             }),
             source_at,
             label,
+            custom_title,
             summary_title,
             model,
             effort,
@@ -1496,6 +1513,7 @@ pub fn project_snapshot_with_activity(
                 previous.state = RegistrationState::Registered;
                 previous.transcript_page = descriptor.transcript_page;
                 previous.label = descriptor.label.clone().or(previous.label.take());
+                previous.custom_title = descriptor.custom_title.clone();
                 previous.summary_title = descriptor
                     .summary_title
                     .clone()
@@ -1513,6 +1531,7 @@ pub fn project_snapshot_with_activity(
                     .transcript_page
                     .map(|_| TranscriptPageCapability::Unavailable);
                 previous.label = None;
+                previous.custom_title = None;
                 previous.summary_title = None;
                 previous.model = None;
                 previous.effort = None;
@@ -1520,8 +1539,13 @@ pub fn project_snapshot_with_activity(
                 previous.started_at = None;
                 previous.last_active_at = None;
                 partial = true;
-            } else if previous.label.is_none() {
-                previous.label = descriptor.label.clone();
+            } else {
+                if previous.label.is_none() {
+                    previous.label = descriptor.label.clone();
+                }
+                if !superseded && previous.custom_title.is_none() {
+                    previous.custom_title = descriptor.custom_title.clone();
+                }
             }
             if identity_conflict || previous.context != descriptor.context {
                 previous.context = None;
@@ -1631,6 +1655,7 @@ mod tests {
             state: RegistrationState::Registered,
             source_at: Some(NOW),
             label: Some("private label".into()),
+            custom_title: None,
             summary_title: None,
             model: None,
             effort: None,
@@ -2396,9 +2421,16 @@ mod tests {
     fn snapshot_labels_require_effective_opt_in_and_utf8_bound() {
         let mut c = candidate(ID);
         c.label = Some("界".repeat(100));
+        c.custom_title = c.label.clone();
         for labels in [false, true] {
             let w = serde_json::to_value(
-                project_snapshot(&scope(None, labels), vec![c.clone()], NOW, false).unwrap(),
+                project_snapshot(
+                    &scope(None, labels).with_custom_title(true),
+                    vec![c.clone()],
+                    NOW,
+                    false,
+                )
+                .unwrap(),
             )
             .unwrap();
             let label = w["endpoints"][0].get("label");
@@ -2409,6 +2441,7 @@ mod tests {
             } else {
                 assert!(label.is_none(), "label leaked without opt-in");
             }
+            assert_eq!(w["endpoints"][0].get("custom_title"), label);
         }
         assert_eq!(
             project_snapshot(&scope(Some(&[]), true), vec![c], NOW, false)
@@ -2421,14 +2454,21 @@ mod tests {
     #[test]
     fn snapshot_conflicts_are_independently_conservative() {
         for field in ["kind", "harness", "state"] {
-            let a = candidate(ID);
+            let mut a = candidate(ID);
+            a.custom_title = Some("private".into());
             let mut b = a.clone();
             match field {
                 "kind" => b.kind = EndpointKind::Service,
                 "harness" => b.harness = Harness::Codex,
                 _ => b.state = RegistrationState::Unknown,
             }
-            let out = project_snapshot(&scope(None, true), vec![a, b], NOW, false).unwrap();
+            let out = project_snapshot(
+                &scope(None, true).with_custom_title(true),
+                vec![a, b],
+                NOW,
+                false,
+            )
+            .unwrap();
             let w = serde_json::to_value(out).unwrap();
             assert_eq!(
                 w["endpoints"][0]["kind"], "unknown",
@@ -2436,6 +2476,7 @@ mod tests {
             );
             assert_eq!(w["endpoints"][0]["harness"], "unknown");
             assert_eq!(w["endpoints"][0]["state"], "unknown");
+            assert!(w["endpoints"][0].get("custom_title").is_none());
             assert!(
                 w["endpoints"][0].get("label").is_none(),
                 "conflict label leaked"
@@ -2450,14 +2491,17 @@ mod tests {
         };
         let b = SnapshotRecord {
             label: Some("different".into()),
+            custom_title: Some("title".into()),
             ..candidate(ID)
         };
         for rows in [vec![a.clone(), b.clone()], vec![b, a]] {
             let w = serde_json::to_value(
-                project_snapshot(&scope(None, true), rows, NOW, false).unwrap(),
+                project_snapshot(&scope(None, true).with_custom_title(true), rows, NOW, false)
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(w["endpoints"][0]["label"], "different", "label dropped");
+            assert_eq!(w["endpoints"][0]["custom_title"], "title");
         }
     }
     #[test]
@@ -2559,6 +2603,7 @@ mod tests {
             "state": "registered"
         });
         let legacy: EndpointDescriptor = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.custom_title.is_none());
         assert!(legacy.summary_title.is_none());
         assert!(legacy.model.is_none());
         assert!(legacy.terminal.is_none());
@@ -2570,6 +2615,7 @@ mod tests {
             state: RegistrationState::Registered,
             source_at: Some(NOW - 5),
             label: Some("User Title".into()),
+            custom_title: Some("Claude Title".into()),
             summary_title: Some("Generated Summary".into()),
             model: Some("claude-sonnet-4-6".into()),
             effort: Some("high".into()),
@@ -2584,6 +2630,7 @@ mod tests {
         let older_val = serde_json::to_value(&older_snap.endpoints[0]).unwrap();
         assert!(older_val.get("model").is_none());
         assert!(older_val.get("summary_title").is_none());
+        assert!(older_val.get("custom_title").is_none());
 
         let no_transcript_scope = Scope::new("node", "peer", None, true)
             .unwrap()
@@ -2592,6 +2639,14 @@ mod tests {
             project_snapshot(&no_transcript_scope, vec![rec.clone()], NOW, false).unwrap();
         assert_eq!(no_tr_snap.endpoints[0].label.as_deref(), Some("User Title"));
         assert!(no_tr_snap.endpoints[0].summary_title.is_none());
+        assert!(no_tr_snap.endpoints[0].custom_title.is_none());
+        let custom = older_scope.with_custom_title(true);
+        let titles = project_snapshot(&custom, vec![rec.clone()], NOW, false).unwrap();
+        assert_eq!(
+            titles.endpoints[0].custom_title.as_deref(),
+            Some("Claude Title")
+        );
+        assert!(titles.endpoints[0].summary_title.is_none());
         assert_eq!(
             no_tr_snap.endpoints[0].model.as_deref(),
             Some("claude-sonnet-4-6")
