@@ -114,7 +114,7 @@ def main(args):
     out.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="xmsg-ci-") as tmp:
         os.umask(0o022)
-        git("clone", "--quiet", "--local", "--no-checkout", ".", tmp)
+        git("clone", "--quiet", "--no-hardlinks", "--no-checkout", ".", tmp)
         os.chdir(tmp)
         git("checkout", "--quiet", "--detach", SHA)
         verify(SHA)
