@@ -1495,6 +1495,7 @@ mod tests {
         };
 
         if let Some(mode) = std::env::var_os(LOCK_PROBE_MODE) {
+            record_probe_phase("setup-start");
             use std::os::unix::fs::PermissionsExt;
             let directory = tempfile::tempdir().unwrap();
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
@@ -1570,6 +1571,7 @@ mod tests {
                     }
                 }
             }));
+            record_probe_phase("setup-done");
             std::thread::scope(|scope| {
                 let history = scope.spawn(|| {
                     for _ in 0..64 {
@@ -1615,6 +1617,7 @@ mod tests {
             assert!(live
                 .authorize_send(Some("here"), || panic!("masked release"))
                 .is_err());
+            record_probe_phase("completed");
             return;
         }
 
@@ -1627,29 +1630,47 @@ mod tests {
 
     const LOCK_PROBE_MARKER: &str = "XMSG_READ_LOCK_MARKER";
 
+    const LOCK_PROBE_PHASE: &str = "XMSG_READ_LOCK_PHASE";
+
+    fn record_probe_phase(phase: &str) {
+        if let Some(path) = std::env::var_os(LOCK_PROBE_PHASE) {
+            let _ = std::fs::write(path, phase.as_bytes());
+        }
+    }
+
     fn run_lock_probe(name: &str, mode: &str) {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("both-locked");
+        let phase_path = directory.path().join("phase");
+        std::fs::write(&phase_path, b"spawning").unwrap();
         let log_path = directory.path().join("probe.log");
         let log = std::fs::File::create(&log_path).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env(LOCK_PROBE_MODE, mode)
             .env(LOCK_PROBE_MARKER, &marker)
+            .env(LOCK_PROBE_PHASE, &phase_path)
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let setup_deadline = Instant::now() + Duration::from_secs(60);
+        let mut post_setup_deadline: Option<Instant> = None;
         let mut both_locked = None;
         loop {
+            let phase = std::fs::read_to_string(&phase_path).unwrap_or_default();
+            if post_setup_deadline.is_none()
+                && (matches!(phase.as_str(), "setup-done" | "completed") || marker.exists())
+            {
+                post_setup_deadline = Some(Instant::now() + Duration::from_secs(15));
+            }
             if marker.exists() && both_locked.is_none() {
                 both_locked = Some(Instant::now());
             }
             if let Some(status) = child.try_wait().unwrap() {
                 assert!(
                     status.success() && mode != "reverse" && both_locked.is_some(),
-                    "{mode} probe exited: {status}: {}",
+                    "{mode} probe exited (phase={phase}): {status}: {}",
                     std::fs::read_to_string(&log_path).unwrap_or_default()
                 );
                 break;
@@ -1661,10 +1682,23 @@ mod tests {
                 child.wait().unwrap();
                 break;
             }
-            if Instant::now() >= deadline {
+            if let Some(deadline) = post_setup_deadline {
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                    panic!(
+                        "{mode} lock-order probe timed out after setup (phase={phase}, both_locked={}): {log_text}",
+                        both_locked.is_some()
+                    );
+                }
+            } else if Instant::now() >= setup_deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("{mode} lock-order probe did not complete or reach the arranged lock order");
+                let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                panic!(
+                    "{mode} lock-order probe timed out during setup (phase={phase}): {log_text}"
+                );
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1689,6 +1723,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            record_probe_phase("setup-start");
             let source = Source::new().await;
             let config = source.load().unwrap();
             let node = config.sources[0].node.clone();
@@ -1751,6 +1786,7 @@ mod tests {
                 }
             }));
             let masks = issuer.authority.masked_nodes().unwrap();
+            record_probe_phase("setup-done");
             let history = std::thread::spawn({
                 let hub = hub.clone();
                 move || {
@@ -1780,6 +1816,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|row| row.action == "harness_live_open"));
+            record_probe_phase("completed");
         });
     }
 
