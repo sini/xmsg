@@ -198,6 +198,36 @@ Use those same execution fields with `result` and a new request ID to collect
 the normalized result. If you need to end the teammate early, use `stop` with
 the same execution reference.
 
+## Recover a review from another host
+
+<Status id="teams.cross-host-handback" />
+
+With [direct Teams endpoints](/concepts/federation/#direct-teams-endpoints)
+and grants in place, a lead can call `spawn` on the `codex-review` template:
+
+```json
+{
+  "executor": "worker.prod",
+  "team_id": "codex-review",
+  "request_id": "review-42",
+  "brief": "Review the parser tests and reply with your findings."
+}
+```
+
+If the launch response is lost, repeat those same arguments from the same
+lead. Once admitted, the worker replies to the original `initial_message_id`
+with `completes: true`. If that completion never arrives at the lead, call
+`result` with a new request ID and the three fields from the returned
+`execution`. For example, for session `reviewer-7` at generation 4:
+
+```json
+{"request_id":"read-42","executor":"worker.prod","session_id":"reviewer-7","generation":4}
+```
+
+Check `replies` for the marked completion. To stop that worker, use the
+same execution fields with `stop` and a separate request ID such as `stop-42`.
+See [outcomes and recovery](/reference/executor-contracts/#planned-direct-peer-launch).
+
 ## Let a hosted model talk to your local agents
 
 A hosted model, such as one running in ChatGPT, cannot reach the Unix sockets on your machine. The

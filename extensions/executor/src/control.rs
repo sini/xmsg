@@ -451,6 +451,9 @@ pub struct LifecycleCall {
     #[serde(default)]
     pub caller_context: Option<xmsg::client::caller_attribution::CallerContext>,
 }
+pub(crate) use xmsg::client::remote_caller::{
+    forwarded_namespace, ForwardedNamespace, AGENT_PRINCIPAL_PREFIX,
+};
 pub use xmsg::client::remote_caller::{RemoteCaller, REMOTE_PRINCIPAL_PREFIX};
 
 /// The lifecycle socket's frame: a call plus, from a node daemon only, the remote principal.
@@ -692,7 +695,9 @@ impl ControlService {
     ) -> Result<Vec<u8>, ErrorCode> {
         use sha2::{Digest, Sha256};
 
-        if !frame.remote.valid() {
+        if !frame.remote.valid()
+            || forwarded_namespace(&frame.remote.principal) != Some(ForwardedNamespace::Human)
+        {
             return Err(ErrorCode::MalformedFrame);
         }
         crate::protocol::token(&frame.request_id, "request_id")
@@ -741,7 +746,9 @@ impl ControlService {
             .map_err(|_| ErrorCode::MalformedFrame)?;
         if let Some(address) = lead_address {
             if !self.owner_trust
-                || remote.is_some()
+                || remote.as_ref().is_some_and(|remote| {
+                    remote.principal.strip_prefix(AGENT_PRINCIPAL_PREFIX) != Some(address)
+                })
                 || call.caller_context.is_some()
                 || !(matches!(call.request.action, crate::protocol::Action::Dispatch(_))
                     || matches!(
@@ -768,6 +775,16 @@ impl ControlService {
                 return Err(ErrorCode::AttestationUnavailable);
             }
             use crate::protocol::{Action, ReplaceReason, Verb};
+            if forwarded_namespace(&remote.principal) == Some(ForwardedNamespace::Agent) {
+                match &call.request.action {
+                    Action::Dispatch(dispatch)
+                        if lead_address.is_some()
+                            && dispatch.requested.replyable_brief_required
+                            && dispatch.requested.initial_message.is_some() => {}
+                    Action::Lookup(args) if lead_address.is_none() && args.spawn.is_none() => {}
+                    _ => return Err(ErrorCode::NotSupported),
+                }
+            }
             // The only hop that restricts a remote `replace` reason: the node forwards any reason.
             let interrupted_replace = matches!(
                 &call.request.action,
@@ -939,6 +956,17 @@ impl ControlService {
         if let Some(remote) = &frame.remote {
             if frame.caller_context.is_some() || !remote.valid() {
                 return Err(ErrorCode::MalformedFrame);
+            }
+            if forwarded_namespace(&remote.principal) == Some(ForwardedNamespace::Agent) {
+                use xmsg::client::session_controls::CommandAction;
+                let command = match &frame.session_control {
+                    SessionControlOp::Prepare(command) => Some(command),
+                    SessionControlOp::Commit(approval) => Some(&approval.command),
+                    SessionControlOp::Lookup { .. } => None,
+                };
+                if command.is_some_and(|cmd| !matches!(cmd.action, CommandAction::Stop(_))) {
+                    return Err(ErrorCode::NotSupported);
+                }
             }
             if !self.owner_trust {
                 return Err(ErrorCode::AttestationUnavailable);
