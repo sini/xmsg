@@ -998,6 +998,9 @@ See the [socket contract](/reference/http-and-sockets/#session-context-tags) for
 - `xmsg activity hook <harness> [--correlated] [--sock <path>]`: Isolated,
   fail-open hook helper (1 MiB bounded stdin, depth-32 JSON parse, 100 ms
   application deadline, allowlisted 1 KiB frame, always exits `0`).
+  For Antigravity, pass `agy` and the native hook JSON on stdin. For example,
+  a registered top-level session reports idle on `Stop` with `fullyIdle: true`.
+  Codex model requests already travel through `register codex --hook`.
 
 ## Mission Control terminal view
 

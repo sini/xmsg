@@ -191,11 +191,17 @@ to authorized readers, subject to its [context controls](/reference/cli-and-mcp/
 
 <Status id="fleet-observer.activity-export" />
 
-When `xmsg serve --activity` is enabled, add `xmsg activity hook agy` for
-`PreInvocation`, `PostInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`
-(always prints `{}` and exits `0`). `Stop` maps `fullyIdle: false` to
-`working(background)` and `fullyIdle: true` to `idle`; input and permission
-remain unclassified (`never blocked`).
+With the Antigravity harness enabled, set `programs.xmsg.activity.enable = true;`
+in Home Manager to install activity hooks alongside registration. For a manual
+installation, enable `xmsg serve --activity` and add `xmsg activity hook agy`
+for `PreInvocation`, `PostInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`.
+The helper prints `{}` and exits successfully even when reporting fails.
+
+The daemon matches the native `conversationId` to the registered process in
+the hook's ancestry. A child conversation cannot report for its parent.
+Invocation and tool events report work. On `Stop`, `fullyIdle: true` reports
+idle, `false` reports background work, and an absent value leaves the state
+unknown. Tool names alone do not establish a permission or input block.
 
 ## Session capability tags
 

@@ -1538,8 +1538,6 @@ in
             "--agent-sock"
             pin.agent
           ];
-        in
-        builtins.toJSON {
           xmsg-register = {
             PreInvocation = [
               {
@@ -1572,7 +1570,39 @@ in
               }
             ];
           };
-        }
+          activity = [
+            {
+              type = "command";
+              command =
+                "${exe} activity hook agy"
+                + pinArgs [
+                  "--sock"
+                  pin.agent
+                ];
+              timeout = 1;
+            }
+          ];
+          toolActivity = [
+            {
+              matcher = "*";
+              hooks = activity;
+            }
+          ];
+        in
+        builtins.toJSON (
+          {
+            inherit xmsg-register;
+          }
+          // lib.optionalAttrs cfg.activity.enable {
+            xmsg-activity = {
+              PreInvocation = activity;
+              PostInvocation = activity;
+              PreToolUse = toolActivity;
+              PostToolUse = toolActivity;
+              Stop = activity;
+            };
+          }
+        )
       );
     })
 
