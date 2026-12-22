@@ -57,6 +57,14 @@ and unavailable activity must remain visible to the consumer.
   inventory. On LAGGED, reopen with the last applied token or take a new
   snapshot. Directory can give the latest state without reconstructing each
   transition.
+- Staged `Directory.Describe`, `Directory.Page`, and `Directory.WatchDeltas`
+  (default off): newest-first `(sort_key, id)` cursor-paged roster reads and
+  incremental `DirectoryDelta` (`upsert`, `remove`, `node`) streaming over
+  `Order` / `BoundCursor` (reusing `transcript_contract` binding, `64` items /
+  `256 KiB` page cap, `64 KiB` watch frame cap, `16 KiB` detail cap with
+  `oversized = true` summaries). When disabled, `Describe` omits
+  `OPERATION_PAGE` / `OPERATION_WATCH_DELTAS` and `Page` / `WatchDeltas` return
+  `UNIMPLEMENTED`.
 
 ## Attention page and watch
 
