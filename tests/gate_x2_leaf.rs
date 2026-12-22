@@ -300,7 +300,7 @@ async fn test_oracle_2_body_from_ignored_and_attributed_to_leaf_principal() {
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": "0199cecf-a11c-7000-8000-0000000a11ce",
-        "name": "agent-alice",
+        "nameSource": "user", "name": "agent-alice",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -615,7 +615,7 @@ async fn test_oracle_3_leaf_pull_replies_node_zero_outbound_connections() {
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": "0199cecf-b0b0-7000-8000-00000000b0b0",
-        "name": "agent-bob",
+        "nameSource": "user", "name": "agent-bob",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

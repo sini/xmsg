@@ -101,10 +101,13 @@ export function stripRepoId(repo: string | undefined): string | undefined {
 }
 
 export function endpointTitle(descriptor: EndpointDescriptor): string {
-  const explicit = descriptor.label?.trim();
-  if (explicit) return explicit;
+  const label = descriptor.label?.trim();
+  if (descriptor.harness !== "claude" && label) return label;
+  const custom = descriptor.custom_title?.trim();
+  if (custom) return custom;
   const summary = descriptor.summary_title?.trim();
   if (summary) return summary;
+  if (label) return label;
   const folder = descriptor.context?.worktree?.trim() || stripRepoId(descriptor.context?.repo?.trim());
   if (folder) return folder;
   return descriptor.kind === "service"
@@ -113,7 +116,7 @@ export function endpointTitle(descriptor: EndpointDescriptor): string {
 
 export function endpointHasFallbackShortId(descriptor: EndpointDescriptor): boolean {
   if (descriptor.kind === "service") return false;
-  if (descriptor.label?.trim()) return false;
+  if (descriptor.custom_title?.trim() || descriptor.label?.trim()) return false;
   if (descriptor.summary_title?.trim()) return false;
   if (descriptor.context?.worktree?.trim() || stripRepoId(descriptor.context?.repo?.trim())) return false;
   return true;
@@ -135,8 +138,11 @@ export function sessionCardLines(d: EndpointDescriptor, nowServerMs: number): Se
   const lastActive = d.last_active_at !== undefined
     ? `${formatAgeMs(Math.max(0, nowServerMs - d.last_active_at * 1000))} ago`
     : undefined;
-  const details = [d.harness, modelEffort, d.terminal, lastActive].filter(Boolean).join(" · ");
-  return { title: endpointTitle(d), repoBranch, pr, details };
+  const title = endpointTitle(d);
+  const label = d.label?.trim();
+  const route = label && label !== title ? `Label: ${label}` : undefined;
+  const details = [d.harness, modelEffort, d.terminal, lastActive, route].filter(Boolean).join(" · ");
+  return { title, repoBranch, pr, details };
 }
 
 /** Agents the viewer's grant shows, needs-a-human first. Hidden and masked nodes contribute nothing. */
@@ -148,9 +154,7 @@ export function listAgents(store: RosterStore): Agent[] {
     for (const entry of node.endpoints) {
       const d = entry.descriptor;
       if (d.kind === "service") continue;
-      const label = d.label?.trim() || d.summary_title?.trim()
-        ? (d.label?.trim() || d.summary_title?.trim()!)
-        : null;
+      const label = d.label?.trim() || null;
       agents.push({
         node: node.node, id: d.id, label, harness: d.harness, host: hostGroup(node.node).label, entry,
         name: endpointTitle(d),
@@ -587,7 +591,7 @@ export class ConversationsView {
     const matches = (a: Agent) => {
       if (!q) return true;
       const d = a.entry.descriptor;
-      return `${a.name} ${a.harness} ${a.host} ${d.context?.repo ?? ""} ${d.context?.branch ?? ""} ${d.model ?? ""} ${d.terminal ?? ""}`
+      return `${a.name} ${a.label ?? ""} ${a.harness} ${a.host} ${d.context?.repo ?? ""} ${d.context?.branch ?? ""} ${d.model ?? ""} ${d.terminal ?? ""}`
         .toLowerCase().includes(q);
     };
     const split = splitUnavailable(store, agents, selected);
