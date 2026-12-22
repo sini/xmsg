@@ -467,7 +467,7 @@ impl Projection<'_> {
         }
     }
 
-    fn project_endpoint(&self, node: &str, endpoint: &Endpoint) -> Endpoint {
+    pub(super) fn project_endpoint(&self, node: &str, endpoint: &Endpoint) -> Endpoint {
         if self.viewer {
             let source = &endpoint.descriptor;
             let activity = endpoint.activity.as_ref().filter(|value| {
