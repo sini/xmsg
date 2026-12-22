@@ -1100,9 +1100,17 @@ impl Journal {
             return Err(ErrorCode::StaleTurn);
         }
         profile(&configuration, &current.2)?;
-        if let Some(actor) = asserted_actor.filter(|actor| actor.starts_with("remote:")) {
-            let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
-            crate::approval::require_remote_approve(&tx, actor, target)?;
+        if let Some(actor) = asserted_actor {
+            match crate::control::forwarded_namespace(actor) {
+                Some(crate::control::ForwardedNamespace::Human) => {
+                    let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
+                    crate::approval::require_remote_approve(&tx, actor, target)?;
+                }
+                Some(crate::control::ForwardedNamespace::Agent) => {
+                    return Err(ErrorCode::GrantDenied);
+                }
+                None => {}
+            }
         }
         let (decision, native, at) = record_approval_decision(
             &tx,
@@ -1685,7 +1693,29 @@ pub(crate) fn has_current_grant(
     verb: crate::protocol::Verb,
     target: &Target,
 ) -> Result<bool, ErrorCode> {
-    if verb == crate::protocol::Verb::Approve && !principal.starts_with("remote:") {
+    if let Some(lead) = principal.strip_prefix(crate::control::AGENT_PRINCIPAL_PREFIX) {
+        match (&verb, target) {
+            (Verb::Dispatch, Target::Team { .. }) => {}
+            (
+                Verb::Stop | Verb::Status,
+                Target::Execution {
+                    session_id,
+                    generation,
+                },
+            ) => {
+                let bound: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM stall_lead_bindings WHERE session_id=?1 AND generation=?2 AND address=?3)",
+                    params![session_id, sql_u64(*generation)?, lead],
+                    |row| row.get(0),
+                ).map_err(metadata_error)?;
+                if !bound {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    if verb == Verb::Approve && crate::control::forwarded_namespace(principal).is_none() {
         return Ok(configuration.approval.as_ref().is_some_and(|p| {
             p.approvers.iter().any(|s| {
                 matches!(

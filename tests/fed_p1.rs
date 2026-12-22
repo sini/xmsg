@@ -2,6 +2,9 @@ mod agy_env;
 mod short_sock;
 #[path = "support/spawn.rs"]
 mod spawn;
+#[cfg(feature = "mail-grpc")]
+#[path = "support/teams_handback.rs"]
+mod teams_handback;
 mod write_exe;
 use agy_env::ScrubAgyEnv;
 use std::collections::HashMap;
@@ -103,6 +106,8 @@ async fn federation_peer_client_hello_omits_sni() {
 }
 
 pub struct TestNode {
+    #[cfg(feature = "mail-grpc")]
+    app: Arc<AppState>,
     pub name: String,
     pub fed_addr: SocketAddr,
     pub http_addr: SocketAddr,
@@ -330,6 +335,8 @@ async fn create_test_node_with_map(
     );
 
     TestNode {
+        #[cfg(feature = "mail-grpc")]
+        app: app_state,
         name: name.to_string(),
         fed_addr,
         http_addr,
