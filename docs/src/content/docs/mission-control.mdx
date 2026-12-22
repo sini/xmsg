@@ -106,6 +106,11 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   2. **Repo · branch** (plus a `PR #…` badge when set).
   3. **Harness · model · terminal · last-active age**.
   Below the agents, **Conversations** lists threads by their participants' names. The filter matches titles, harnesses, hosts, repos, branches, models, and terminals.
+- **Activity freshness.** Codex model requests with distinct request IDs refresh
+  a running session even when its state does not change. Antigravity reports
+  work on invocation and tool hooks and idle on a fully idle stop. A working
+  report ages out after 30 minutes without fresh evidence. A reachable session
+  alone cannot refresh that report.
 - **Live sessions first.** A current registration on a reachable host stays in the list when the
   session is idle, waiting on background work, or has no fresh activity reading. Sessions that
   need a person come first, then the rest by most recent activity. Ended sessions, past

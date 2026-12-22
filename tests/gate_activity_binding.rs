@@ -120,24 +120,27 @@ fn claude_frame_binds_against_a_claude_format_session_file() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
+struct HookServer {
+    sock: std::path::PathBuf,
+    rx: tokio::sync::mpsc::Receiver<ActivityFrame>,
+    agy: xmsg::agy::AgyStore,
+    srv: tokio::task::JoinHandle<()>,
+}
+
+async fn hook_server(tmp: &TempDir) -> HookServer {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    let tmp = TempDir::new().unwrap();
     let sessions = tmp.path().join("sessions");
     std::fs::create_dir(&sessions).unwrap();
-    // This test process stands in for Claude Code; the hook runs under a shell that stays.
-    let me = std::process::id();
-    write_claude_session(&sessions, me, &live_start(me));
     let sock_dir = tmp.path().join("sock");
     std::fs::create_dir_all(&sock_dir).unwrap();
     std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let sock = sock_dir.join("agent.sock");
 
-    let (_db_dir, conn) = setup_db();
+    let conn = Connection::open(tmp.path().join("db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
     let db = Arc::new(Mutex::new(conn));
     let agy_config = xmsg::agy::AgyConfig {
         presence_dir: tmp.path().join("agy-presence"),
@@ -165,17 +168,106 @@ async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
         long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
         fed_state: None,
     });
-    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
     let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
     xmsg::activity::register_runtime(&db, xmsg::activity::ActivityRuntime { engine, tx });
     let my_uid = unsafe { libc::getuid() };
     let listener = xmsg::agent::bind_agent_listener(&sock, my_uid)
         .await
         .unwrap();
+    let agy = state.agy_store.clone();
     let srv = tokio::spawn(async move {
         let _ = xmsg::agent::run_agent_server_with_listener(listener, state, my_uid).await;
     });
 
+    HookServer { sock, rx, agy, srv }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_activity_binds_native_turns_to_the_registered_ancestor() {
+    let tmp = TempDir::new().unwrap();
+    let HookServer {
+        sock,
+        mut rx,
+        agy,
+        srv,
+    } = hook_server(&tmp).await;
+    let me = std::process::id();
+    let other = Kill(Command::new("sleep").arg("120").spawn().unwrap());
+    let outer = unsafe { libc::getppid() } as u32;
+    for (id, pid) in [(SESSION, me), ("other", other.0.id()), ("outer", outer)] {
+        agy.write().unwrap().insert(
+            id.into(),
+            xmsg::agy::AgySessionInfo::new(id.into(), pid, live_start(pid), None),
+        );
+    }
+    let send = |event: &str, session: &str| {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(r#""$0" activity hook agy --sock "$1"; true"#)
+            .arg(env!("CARGO_BIN_EXE_xmsg"))
+            .arg(&sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let data =
+            serde_json::json!({"conversationId":session,"hookEventName":event,"fullyIdle":true});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(data.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "{}");
+    };
+    let (_dir, mut conn) = setup_db();
+    let resolver = DbOwnerResolver {
+        sessions_dirs: Vec::new(),
+    };
+    let now = Instant::now();
+    let (mut engine, _, _) =
+        ActivityEngine::load_or_init(&mut conn, true, ProofFlags::default(), &resolver, 1000, now)
+            .unwrap();
+    send("PreInvocation", "other");
+    send("PreInvocation", "outer");
+    agy.write().unwrap().insert(
+        "same-process".into(),
+        xmsg::agy::AgySessionInfo::new("same-process".into(), me, live_start(me), None),
+    );
+    send("Stop", SESSION);
+    agy.write().unwrap().remove("same-process");
+    for (event, expected) in [
+        ("PreInvocation", ActivityState::Working),
+        ("Stop", ActivityState::Idle),
+    ] {
+        send(event, SESSION);
+        let frame = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.session, SESSION);
+        assert_eq!(frame.owner.unwrap().pid, me);
+        engine
+            .ingest(&mut conn, &frame, &resolver, 1001, now)
+            .unwrap();
+        assert_eq!(engine.descriptor_for(SESSION).unwrap().state, expected);
+    }
+    let child = br#"{"hookEventName":"Stop","conversationId":"child","rootConversationId":"parent","fullyIdle":true}"#;
+    assert!(normalize_hook_payload(ActivityHarness::Agy, child, false, None).is_none());
+    srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
+    let tmp = TempDir::new().unwrap();
+    let HookServer {
+        sock, mut rx, srv, ..
+    } = hook_server(&tmp).await;
+    let sessions = tmp.path().join("sessions");
+    let me = std::process::id();
+    write_claude_session(&sessions, me, &live_start(me));
     let mut hook = Kill(
         Command::new("sh")
             .arg("-c")
@@ -251,6 +343,32 @@ fn codex_hook_frame_binds_to_the_trusted_owner() {
         ingest_state(&mut conn, &resolver, &frame, SESSION),
         Some(ActivityState::Working)
     );
+    let now = Instant::now();
+    let (mut engine, _, _) =
+        ActivityEngine::load_or_init(&mut conn, true, ProofFlags::default(), &resolver, 1002, now)
+            .unwrap();
+    let owner = (pid, live_start(pid));
+    for (at, event, id, expected, fresh) in [
+        (1003, "PreModelRequest", "a", ActivityState::Working, 1003),
+        (1004, "PreModelRequest", "a", ActivityState::Working, 1003),
+        (2700, "PreModelRequest", "b", ActivityState::Working, 2700),
+        (2900, "Stop", "b", ActivityState::Idle, 2900),
+    ] {
+        let payload = serde_json::json!({"session_id":SESSION,"request_id":id});
+        let frame =
+            xmsg::agent::codex_hook_activity(event, &payload, &owner, BackgroundPresence::None)
+                .unwrap();
+        let instant = now + Duration::from_secs((at - 1002) as u64);
+        assert!(engine
+            .tick_aging(&mut conn, &resolver, at, instant)
+            .unwrap()
+            .is_empty());
+        engine
+            .ingest(&mut conn, &frame, &resolver, at, instant)
+            .unwrap();
+        let desc = engine.descriptor_for(SESSION).unwrap();
+        assert_eq!((desc.state, desc.fresh_at), (expected, fresh));
+    }
     assert!(xmsg::agent::codex_activity_frame(
         "Unmapped",
         SESSION,
