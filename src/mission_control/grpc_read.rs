@@ -857,7 +857,7 @@ pub(crate) async fn serve(
     hub: Arc<ReadHub>,
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, None, None, None).await
+    serve_inner(listener, issuer, hub, store, None, None, None, None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -868,7 +868,18 @@ pub(crate) async fn serve_with_bodies(
     store: Arc<Store>,
     bodies: Arc<dyn bodies::BodySource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, Some(bodies), None, None, None).await
+    serve_inner(
+        listener,
+        issuer,
+        hub,
+        store,
+        Some(bodies),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -886,6 +897,7 @@ pub(self) async fn serve_with_transcripts(
         store,
         None,
         Some(transcripts),
+        None,
         None,
         None,
     )
@@ -909,6 +921,7 @@ pub(self) async fn serve_with_attention(
         None,
         Some(attention),
         None,
+        None,
     )
     .await
 }
@@ -930,6 +943,7 @@ pub(self) async fn serve_with_directory(
         None,
         None,
         Some(directory),
+        None,
     )
     .await
 }
@@ -946,6 +960,7 @@ pub(self) async fn serve_with_observe_export(
         issuer,
         hub,
         store,
+        None,
         None,
         None,
         None,
