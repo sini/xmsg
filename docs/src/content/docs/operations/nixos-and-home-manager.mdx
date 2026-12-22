@@ -75,7 +75,8 @@ The value is an absolute, owner-private directory. The module renders its three 
 | `xmsg serve` | `--http-sock`, `--agent-sock`, `--register-sock` |
 | Every MCP entry (Claude Code, Antigravity, Codex) | `xmsg mcp --agent-sock <dir>/agent.sock --http-sock <dir>/http.sock` |
 | Claude Code hooks | `register claude --hook --sock <dir>/agent.sock`; `activity hook claude --sock <dir>/agent.sock` |
-| Antigravity hooks (all three events) | `register agy --hook --sock <dir>/register.sock --agent-sock <dir>/agent.sock` |
+| Antigravity activity hooks (when enabled) | `activity hook agy --sock <dir>/agent.sock` |
+| Antigravity registration hooks (three events) | `register agy --hook --sock <dir>/register.sock --agent-sock <dir>/agent.sock` |
 | Codex hooks | `register codex --hook --sock <dir>/agent.sock` |
 | `execServices` | `XMSG_REGISTER_SOCK`, `XMSG_AGENT_SOCK`, `XMSG_HTTP_SOCK` in the unit or agent environment |
 | pi, opencode plugins | the installed file sets `XMSG_*_SOCK` unless the harness's environment already sets them |

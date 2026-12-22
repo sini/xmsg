@@ -1942,9 +1942,31 @@ in
             let
               inherit (fixture) claudeHooks;
               resolution = map (group: group // { matcher = "*"; }) claudeHooks.PermissionRequest;
+              agyActivity = [
+                {
+                  command = "@xmsg@/bin/xmsg activity hook agy";
+                  type = "command";
+                  timeout = 1;
+                }
+              ];
+              agyTools = [
+                {
+                  matcher = "*";
+                  hooks = agyActivity;
+                }
+              ];
             in
             fixture
             // {
+              agyHooks = fixture.agyHooks // {
+                xmsg-activity = {
+                  PreInvocation = agyActivity;
+                  PostInvocation = agyActivity;
+                  PreToolUse = agyTools;
+                  PostToolUse = agyTools;
+                  Stop = agyActivity;
+                };
+              };
               claudeHooks = claudeHooks // {
                 PreToolUse = claudeHooks.PreToolUse ++ resolution;
                 SubagentStop = claudeHooks.SubagentStop ++ claudeHooks.PermissionRequest;
