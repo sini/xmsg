@@ -58,6 +58,7 @@
       "mission_control::grpc_read::observe_export::tests::observe_export_default_off_omits_capabilities_and_returns_unimplemented",
       "mission_control::grpc_read::observe_export::tests::observe_export_open_stream_revocation_and_scope_change",
       "mission_control::grpc_read::observe_export::tests::observe_export_sparse_authorized_partial_progress_and_metered_bounds",
+      "mission_control::grpc_read::observe_export::tests::observe_export_token_binding_projection_and_restart_guarantees",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_default_off_returns_unimplemented_and_omits_capability",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_harness_source_fence_stitch_and_applied_cursor_reconnect",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_open_stream_revocation_stops_release_and_drops_buffered_rows",
