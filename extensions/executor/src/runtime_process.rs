@@ -1,3 +1,4 @@
+use crate::protocol::{BriefDelivery, BriefDeliveryFailureReason};
 use crate::{
     acp::{Adapter, Driver, Event},
     framing::{Frame, FrameReader, RequestId},
@@ -602,6 +603,11 @@ fn run_session(
     } else {
         None
     };
+    if let Some(bus) = content.as_mut() {
+        bus.initial = retry_metadata(&mut journal, ready_by, |journal| {
+            InitialBrief::load(journal, admission, &manifest.identity)
+        })?;
+    }
     let listener = crate::unix::bind_private_socket(&manifest.socket)?;
     listener.set_nonblocking(true)?;
     let mut session = Session {
@@ -763,6 +769,7 @@ fn run_session(
                 }
             }
         }
+        session.start_content(authority_deadline)?;
         if session
             .closing
             .as_ref()
@@ -771,7 +778,6 @@ fn run_session(
             session.schedule(authority_deadline)?;
             session.expire_permissions(authority_deadline)?;
         }
-        session.start_content(authority_deadline)?;
         session.refresh_harness_address(authority_deadline)?;
         session.record_dropped()?;
     }
@@ -1176,7 +1182,50 @@ struct GracefulClose {
     stage: CloseStage,
 }
 
+struct InitialBrief {
+    admission: i64,
+    message_id: String,
+    parent: String,
+    deadline: Instant,
+    claim: Option<crate::content::BriefClaim>,
+    terminal: bool,
+}
+
+impl InitialBrief {
+    fn load(
+        journal: &Journal,
+        admission: i64,
+        identity: &crate::execution::ExecutionIdentity,
+    ) -> Result<Option<Self>, ErrorCode> {
+        let (_, request, _) = crate::lifecycle::effect_request(&journal.db, admission)?;
+        let crate::protocol::Action::Dispatch(args) = request.action else {
+            return Ok(None);
+        };
+        let Some(message_id) = args.requested.initial_message else {
+            return Ok(None);
+        };
+        let (parent,delivery):(String,String)=journal.db.query_row(
+            "SELECT b.address,d.state FROM stall_lead_bindings b JOIN terminal_brief_delivery d USING(session_id,generation) WHERE b.session_id=?1 AND b.generation=?2",
+            rusqlite::params![identity.session_id, i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?], |r|Ok((r.get(0)?,r.get(1)?))
+        ).map_err(crate::journal::metadata_error)?;
+        let delivery: BriefDelivery =
+            serde_json::from_str(&delivery).map_err(|_| ErrorCode::Storage)?;
+        if delivery == BriefDelivery::Submitted {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            admission,
+            message_id,
+            parent,
+            deadline: Instant::now() + Duration::from_secs(15),
+            claim: None,
+            terminal: delivery != BriefDelivery::Pending,
+        }))
+    }
+}
+
 pub(crate) struct RuntimeContent {
+    initial: Option<InitialBrief>,
     config: crate::content::BusConfig,
     listener: Option<std::os::unix::net::UnixListener>,
     service: Option<crate::content::ContentServiceHandle>,
@@ -1439,6 +1488,7 @@ impl RuntimeContent {
         let command = executable.to_str().ok_or(ErrorCode::InvalidConfiguration)?;
         let socket_name = socket.to_str().ok_or(ErrorCode::InvalidConfiguration)?;
         Ok(Some(Self {
+            initial: None,
             config: config.clone(),
             listener: Some(listener),
             service: None,
@@ -2005,6 +2055,21 @@ impl Session {
         Ok(())
     }
     fn submit(&mut self, id: i64) -> Result<(), SupervisorError> {
+        if self
+            .content
+            .as_ref()
+            .is_some_and(|content| content.initial.is_some())
+        {
+            return Err(ErrorCode::PendingMismatch.into());
+        }
+        self.submit_checked(id, None).map(|_| ())
+    }
+
+    fn submit_checked(
+        &mut self,
+        id: i64,
+        permit: Option<(&xmsg::client::ExecutorBrief, &crate::content::BriefClaim)>,
+    ) -> Result<bool, SupervisorError> {
         let (_, _, target) = crate::lifecycle::effect_request(&self.journal.db, id)?;
         let matches = match target {
             crate::protocol::Target::Execution {
@@ -2024,7 +2089,10 @@ impl Session {
         if !matches {
             return Err(ErrorCode::StaleGeneration.into());
         }
-        let submit_deadline = self.expires.min(Instant::now() + Duration::from_secs(2));
+        let mut submit_deadline = self.expires.min(Instant::now() + Duration::from_secs(2));
+        if let Some((_, claim)) = permit {
+            submit_deadline = submit_deadline.min(claim.deadline);
+        }
         retry_metadata(&mut self.journal, submit_deadline, |j| {
             j.queue_native(id, &unix_now)
         })?;
@@ -2032,14 +2100,15 @@ impl Session {
             self.input.as_mut().ok_or(SupervisorError::Protocol)?,
             submit_deadline,
         )?;
-        self.journal.submit_native(
+        let submitted = self.journal.submit_native_with_brief(
             id,
             &mut self.driver,
             &self.binding.transport_epoch,
             &unix_now,
             &mut writer,
+            permit,
         )?;
-        Ok(())
+        Ok(submitted)
     }
     fn decide(&mut self, id: &str) -> Result<(), SupervisorError> {
         let raw: String = self
@@ -2079,6 +2148,186 @@ impl Session {
         stopped?;
         Err(ErrorCode::ResourceLimit.into())
     }
+    fn advance_initial_brief(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
+        use crate::protocol::Action;
+        use sha2::{Digest, Sha256};
+        use xmsg::client::{ClientError, ExecutorBriefOutcome, ExecutorBriefRequest};
+        let Some(content) = self.content.as_mut() else {
+            return Ok(());
+        };
+        let Some(initial) = content.initial.as_mut() else {
+            return Ok(());
+        };
+        if initial.terminal {
+            return Ok(());
+        }
+        let identity = &self.binding.identity;
+        let mut permit = None;
+        let (delivery, reason) = if Instant::now() >= initial.deadline {
+            if initial.claim.is_some() {
+                (BriefDelivery::BriefDeliveryUnknown, None)
+            } else {
+                (
+                    BriefDelivery::BriefDeliveryFailed,
+                    Some(BriefDeliveryFailureReason::Deadline),
+                )
+            }
+        } else if let Some(claim) = initial.claim.as_mut() {
+            let response = match claim.result.try_recv() {
+                Ok(response) => response,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Ok(()),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    Err(ClientError::Disconnected)
+                }
+            };
+            match response {
+                Ok(ExecutorBriefOutcome::Brief(Some(receipt)))
+                    if receipt.message_id == initial.message_id
+                        && receipt.parent == initial.parent =>
+                {
+                    if receipt.submit && claim.current() {
+                        permit = Some(receipt);
+                    }
+                    (BriefDelivery::BriefDeliveryUnknown, None)
+                }
+                Ok(ExecutorBriefOutcome::Brief(_)) => (
+                    BriefDelivery::BriefDeliveryFailed,
+                    Some(BriefDeliveryFailureReason::BindingMismatch),
+                ),
+                Ok(ExecutorBriefOutcome::Refused(refusal)) => (
+                    BriefDelivery::BriefDeliveryFailed,
+                    Some(BriefDeliveryFailureReason::from_refusal(
+                        &refusal.code,
+                        refusal.detail.as_deref(),
+                    )),
+                ),
+                Err(ClientError::Timeout | ClientError::Disconnected | ClientError::Io(_)) => {
+                    (BriefDelivery::BriefDeliveryUnknown, None)
+                }
+                Err(_) => (
+                    BriefDelivery::BriefDeliveryFailed,
+                    Some(BriefDeliveryFailureReason::Protocol),
+                ),
+            }
+        } else {
+            let Some(service) = &content.service else {
+                return Ok(());
+            };
+            if service.registered_address().is_none() {
+                return Ok(());
+            }
+            let checked = retry_metadata(&mut self.journal, deadline.min(initial.deadline), |j| {
+                j.queue_native_checked(initial.admission, &unix_now, false)?;
+                let (_, request, _) = crate::lifecycle::effect_request(&j.db, initial.admission)?;
+                let team: String =
+                    j.db.query_row(
+                        "SELECT team_id FROM sessions WHERE id=?1 AND generation=?2",
+                        rusqlite::params![
+                            identity.session_id,
+                            i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(crate::journal::metadata_error)?;
+                Ok((j.proxy_binding(identity)?, request, team))
+            });
+            let (binding, request, team_id) = match checked {
+                Ok(data) => data,
+                Err(error) => {
+                    initial.terminal = true;
+                    let reason = match error {
+                        SupervisorError::Journal(ErrorCode::DeadlineExpired) => {
+                            BriefDeliveryFailureReason::Deadline
+                        }
+                        _ => BriefDeliveryFailureReason::Denied,
+                    };
+                    retry_metadata(&mut self.journal, deadline, |j| {
+                        j.set_terminal_brief_delivery(
+                            identity,
+                            BriefDelivery::BriefDeliveryFailed,
+                            Some(reason),
+                        )
+                    })?;
+                    return Err(error);
+                }
+            };
+            let Action::Dispatch(args) = request.action else {
+                return Err(ErrorCode::PendingMismatch.into());
+            };
+            let claim = ExecutorBriefRequest {
+                request_id: request.request_id,
+                team: team_id,
+                brief_digest: hex::encode(Sha256::digest(&args.brief)),
+                parent: initial.parent.clone(),
+                session: identity.session_id.clone(),
+                generation: identity.generation,
+                nonce: binding.service_nonce(),
+                pane_pid: std::process::id(),
+                backend_executable: None,
+            };
+            initial.claim = service.claim_brief(claim, binding.service_name(), initial.deadline);
+            return Ok(());
+        };
+        // Persist uncertainty before consuming the single permit, even across a process crash.
+        initial.terminal = true;
+        retry_metadata(&mut self.journal, deadline, |j| {
+            j.set_terminal_brief_delivery(identity, delivery, reason)
+        })?;
+        let Some(receipt) = permit else {
+            return Ok(());
+        };
+        let id = initial.admission;
+        let claim = initial.claim.take().ok_or(ErrorCode::PendingMismatch)?;
+        if Instant::now() >= initial.deadline || !claim.current() {
+            return Ok(());
+        }
+        match self.submit_checked(id, Some((&receipt, &claim))) {
+            Ok(true) => {
+                retry_metadata(&mut self.journal, deadline, |j| {
+                    j.set_terminal_brief_delivery(
+                        &self.binding.identity,
+                        BriefDelivery::Submitted,
+                        None,
+                    )
+                })?;
+                if let Some(content) = self.content.as_mut() {
+                    content.initial = None;
+                }
+            }
+            result => {
+                let error = result.err().unwrap_or(SupervisorError::Unknown);
+                let code = if let SupervisorError::Journal(code) = error {
+                    code
+                } else {
+                    ErrorCode::Storage
+                };
+                retry_metadata(&mut self.journal, deadline, |j| {
+                    j.settle_refused_operation(id, code, &unix_now)?;
+                    let state: String =
+                        j.db.query_row(
+                            "SELECT state FROM native_operations WHERE admission_id=?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .map_err(crate::journal::metadata_error)?;
+                    if matches!(
+                        state.as_str(),
+                        "not_written" | "not_supported" | "refused" | "turn_budget_refused"
+                    ) {
+                        j.set_terminal_brief_delivery(
+                            &self.binding.identity,
+                            BriefDelivery::BriefDeliveryFailed,
+                            Some(BriefDeliveryFailureReason::Denied),
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn schedule(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
         #[cfg(test)]
         self.refresh_fixture_callers(deadline)?;
@@ -2088,6 +2337,16 @@ impl Session {
             journal.db.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state='running')",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],|r|r.get(0)).map_err(crate::journal::metadata_error)
         })?;
         if !running {
+            return Ok(());
+        }
+        if self
+            .content
+            .as_ref()
+            .is_some_and(|content| content.initial.is_some())
+        {
+            if self.closing.is_none() {
+                self.advance_initial_brief(deadline)?;
+            }
             return Ok(());
         }
         let decision: Option<String> = retry_metadata(&mut self.journal, deadline, |journal| {
@@ -2881,6 +3140,7 @@ mod tests {
                 binding: native,
                 expires: Instant::now() + Duration::from_secs(5),
                 content: Some(RuntimeContent {
+                    initial: None,
                     config: f.configuration.bus.clone().unwrap(),
                     listener: None,
                     service: None,

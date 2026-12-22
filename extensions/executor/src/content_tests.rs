@@ -326,6 +326,7 @@ fn all_content_calls() -> Vec<ContentCall> {
         }),
         send_call(),
         ContentCall::Reply(ReplyArgs {
+            completes: false,
             message_id: "message-a".into(),
             text: "fixture".into(),
             request_id: "reply-a".into(),
@@ -947,6 +948,7 @@ fn notify_waits_for_initial_registration_and_returns_bus_unavailable_on_refusal(
     let reg_thread = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
         let _ = reg_tx.send(Some(Registration {
+            transport: None,
             address: "test-svc@node".into(),
             notices: notices_tx,
         }));

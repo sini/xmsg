@@ -4,6 +4,7 @@ import os
 import resource
 import socket
 import stat
+import subprocess
 import sys
 import time
 
@@ -66,6 +67,31 @@ content_flood = len(sys.argv) > 3 and sys.argv[3] == "content-flood"
 prompt_id = None
 awaiting_cancel = False
 
+def handback(server, prompt):
+    message_id = prompt.split()[2]
+    calls = []
+    for index, (key, marked, text) in enumerate([
+        ("ordinary", False, "ordinary"),
+        ("answer", True, "synthetic result"),
+        ("answer", True, "synthetic result"),
+        ("changed", True, "different result"),
+    ]):
+        arguments = {"message_id": message_id, "text": text, "request_id": key}
+        if marked:
+            arguments["completes"] = True
+        calls.append(json.dumps({"jsonrpc": "2.0", "id": index, "method": "tools/call",
+                                 "params": {"name": "reply", "arguments": arguments}}))
+    # The libtest runtime advertises its own executable, so enter its production CLI through the fixture role.
+    output = subprocess.run(
+        [server["command"], "--exact", "supervisor::tests::fixture_process_entrypoint",
+         "--include-ignored", "--nocapture", "--quiet"],
+        env={"XMSG_EXECUTOR_FIXTURE_ROLE": "content-mcp",
+             "XMSG_FIXTURE_MCP_ARGS": json.dumps(server["args"])},
+        input="\n".join(calls) + "\n", capture_output=True, text=True, timeout=20, check=True,
+    )
+    return [json.loads(line) for line in output.stdout.splitlines() if line.startswith("{")]
+
+
 def configuration():
     return {"configOptions": [
         {"id": "model", "type": "select", "currentValue": model},
@@ -100,6 +126,7 @@ for raw in sys.stdin:
         if close_advertised:
             result["agentCapabilities"]["sessionCapabilities"] = {"close": {}}
     elif method == "session/new":
+        servers = frame["params"]["mcpServers"]
         result = {"sessionId": session}
     elif method == "session/set_mode":
         mode = frame["params"]["modeId"]
@@ -127,6 +154,11 @@ for raw in sys.stdin:
                 barrier.connect(sys.argv[2])
                 barrier.sendall(b"P")
                 instruction = barrier.recv(1)
+                if instruction == b"H":
+                    server = next(s for s in servers if s["name"] == "xmsg")
+                    replies = handback(server, frame["params"]["prompt"][0]["text"])
+                    barrier.sendall((json.dumps(replies) + "\n").encode())
+                    instruction = barrier.recv(1)
                 if instruction == b"I":
                     awaiting_cancel = True
                     continue
