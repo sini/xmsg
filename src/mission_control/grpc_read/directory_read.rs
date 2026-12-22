@@ -290,6 +290,7 @@ fn project_endpoint(
         activity: true,
         endpoint_pages: true,
         endpoint_session_metadata: false,
+        endpoint_custom_title: false,
         transcript_grant: false,
         reply_transport_ids: false,
     };
@@ -871,6 +872,7 @@ fn delta_to_frame(
                 activity: true,
                 endpoint_pages: true,
                 endpoint_session_metadata: false,
+                endpoint_custom_title: false,
                 transcript_grant: false,
                 reply_transport_ids: false,
             };
@@ -922,6 +924,7 @@ mod tests {
                 source_gaps: vec![],
                 activity_authority: Default::default(),
                 history_hidden: false,
+                no_listener_alerts: vec![],
             },
             1_700_000_000_000,
         );
@@ -961,6 +964,7 @@ mod tests {
                 activity: None,
                 source_at: Some(source_at),
                 label,
+                custom_title: None,
                 summary_title: None,
                 model: None,
                 effort: None,
