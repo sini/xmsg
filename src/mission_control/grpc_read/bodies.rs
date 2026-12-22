@@ -609,6 +609,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: None,
+            observe_export: None,
         };
         let caps = reads
             .describe(Request::new(super::super::history::Source {
@@ -677,6 +678,7 @@ mod tests {
                 transcripts: None,
                 attention: None,
                 directory: None,
+                observe_export: None,
             };
             let resp = reads
                 .bodies(Request::new(BodiesRequest {
@@ -785,6 +787,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: None,
+            observe_export: None,
         };
         let err = reads
             .bodies(Request::new(BodiesRequest {
