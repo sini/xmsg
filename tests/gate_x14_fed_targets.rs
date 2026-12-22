@@ -136,7 +136,7 @@ async fn create_fed_test_node_with_map(
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": sess_uuid,
-        "name": format!("agent-{name}"),
+        "nameSource": "user", "name": format!("agent-{name}"),
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -342,7 +342,7 @@ fn create_claude_session_fixture(
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": sess_uuid,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

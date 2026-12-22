@@ -149,7 +149,7 @@ async fn test_xf1_peerpidfd_rejects_reaped_recycled_root_pid_and_fallback() {
     let victim_json = json!({
         "pid": victim_pid,
         "sessionId": "0199cecf-0500-7000-8000-000000000500",
-        "name": "Victim",
+        "nameSource": "user", "name": "Victim",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -185,7 +185,7 @@ async fn test_xf1_peerpidfd_rejects_reaped_recycled_root_pid_and_fallback() {
     let target_json = json!({
         "pid": target_pid,
         "sessionId": "0199cecf-0600-7000-8000-000000000600",
-        "name": "Target",
+        "nameSource": "user", "name": "Target",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -479,7 +479,7 @@ async fn test_xf1_live_peer_cred_attests_caller() {
     let victim_json = json!({
         "pid": victim_pid,
         "sessionId": "0199cecf-0500-7000-8000-000000000500",
-        "name": "Victim",
+        "nameSource": "user", "name": "Victim",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -514,7 +514,7 @@ async fn test_xf1_live_peer_cred_attests_caller() {
     let target_json = json!({
         "pid": target_pid,
         "sessionId": "0199cecf-0600-7000-8000-000000000600",
-        "name": "Target",
+        "nameSource": "user", "name": "Target",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -911,7 +911,7 @@ fn create_claude_session_fixture(
     let session_json = json!({
         "pid": my_pid,
         "sessionId": sess_uuid,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

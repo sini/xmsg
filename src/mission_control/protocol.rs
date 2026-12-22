@@ -264,6 +264,7 @@ fn allows_endpoint(scope: &Scope, node: &str, id: &str) -> bool {
 pub(super) struct Projection<'a> {
     pub(super) reply_transport_ids: bool,
     pub(super) endpoint_pages: bool,
+    pub(super) endpoint_custom_title: bool,
     pub(super) endpoint_session_metadata: bool,
     pub(super) transcript_grant: bool,
     pub viewer: bool,
@@ -489,6 +490,7 @@ impl Projection<'_> {
                     state: source.state,
                     source_at: None,
                     label: None,
+                    custom_title: None,
                     summary_title: None,
                     model: None,
                     effort: None,
@@ -512,6 +514,14 @@ impl Projection<'_> {
             };
         }
         let mut endpoint = endpoint.clone();
+        self.redact_endpoint(&mut endpoint);
+        endpoint
+    }
+
+    fn redact_endpoint(&self, endpoint: &mut Endpoint) {
+        if !self.endpoint_custom_title {
+            endpoint.descriptor.custom_title = None;
+        }
         if !self.endpoint_pages {
             endpoint.descriptor.transcript_page = None;
         }
@@ -530,7 +540,6 @@ impl Projection<'_> {
             endpoint.activity_stale = None;
             endpoint.descriptor.activity = None;
         }
-        endpoint
     }
 
     fn attention_allowed(&self, node: &str, endpoint: Option<&str>) -> bool {
@@ -629,10 +638,8 @@ impl Projection<'_> {
         if !self.activity {
             projected.activity_authority = None;
         }
-        if !self.activity || !self.endpoint_pages {
-            for endpoint in &mut projected.endpoints {
-                *endpoint = self.project_endpoint(name, endpoint);
-            }
+        for endpoint in &mut projected.endpoints {
+            self.redact_endpoint(endpoint);
         }
         Some(projected)
     }
@@ -761,6 +768,7 @@ mod tests {
             let projection = Projection {
                 reply_transport_ids: false,
                 endpoint_pages: false,
+                endpoint_custom_title: false,
                 endpoint_session_metadata: false,
                 transcript_grant: false,
                 viewer: principal.class == Class::Viewer,
@@ -805,6 +813,7 @@ mod tests {
         let projection = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_custom_title: false,
             endpoint_session_metadata: false,
             transcript_grant: false,
             viewer: false,
@@ -845,6 +854,70 @@ mod tests {
     }
 
     #[test]
+    fn custom_title_requires_negotiation_on_snapshots_and_deltas() {
+        let endpoint = Endpoint {
+            descriptor: serde_json::from_value(serde_json::json!({
+                "id": "a@n1", "node": "n1", "kind": "instance", "harness": "claude",
+                "state": "registered", "label": "route", "custom_title": "display",
+                "summary_title": "transcript",
+            }))
+            .unwrap(),
+            activity: None,
+            activity_stale: None,
+        };
+        let node = Node {
+            node: "n1".into(),
+            status: Status::Healthy,
+            delivery: Delivery::Live,
+            last_success_at: None,
+            last_source_at: None,
+            via_hub: None,
+            history_hidden: false,
+            last_activity_at: None,
+            activity_authority: None,
+            endpoints: vec![endpoint.clone()],
+            endpoints_truncated: false,
+            exchanges: vec![],
+            source_gaps: vec![],
+        };
+        let delta = Delta::EndpointUpserted {
+            node: node.node.clone(),
+            endpoint,
+        };
+        for (viewer, negotiated, expected) in [
+            (false, false, None),
+            (false, true, Some("display")),
+            (true, true, None),
+        ] {
+            let projection = Projection {
+                scope: &Scope::Fleet,
+                grants: &[Scope::Fleet],
+                masked: &|_| false,
+                activity: true,
+                endpoint_pages: true,
+                endpoint_custom_title: negotiated,
+                endpoint_session_metadata: true,
+                transcript_grant: false,
+                reply_transport_ids: false,
+                viewer,
+            };
+            let snapshot = projection.project_node(&node).unwrap();
+            let Some(Delta::EndpointUpserted { endpoint, .. }) = projection.project_delta(&delta)
+            else {
+                panic!("missing endpoint");
+            };
+            for projected in [&snapshot.endpoints[0], &endpoint] {
+                assert_eq!(projected.descriptor.custom_title.as_deref(), expected);
+                assert_eq!(
+                    projected.descriptor.label.as_deref(),
+                    (!viewer).then_some("route")
+                );
+                assert!(projected.descriptor.summary_title.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn all_event_paths_mask_nested_counterpart() {
         let session = Scope::Session {
             node: "laptop".into(),
@@ -880,6 +953,7 @@ mod tests {
             let projection = Projection {
                 reply_transport_ids: false,
                 endpoint_pages: false,
+                endpoint_custom_title: false,
                 endpoint_session_metadata: false,
                 transcript_grant: false,
                 viewer: false,

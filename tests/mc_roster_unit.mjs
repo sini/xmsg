@@ -109,7 +109,12 @@ test("mixed-version EndpointDescriptor decodes with and without session metadata
   snap.sub = "fleet";
   const baseMsg = decodeServerMessage(JSON.stringify(snap));
   assert.equal(baseMsg.type, "snapshot");
+  const hello = JSON.parse(loadVec("V-H2"));
+  hello.capabilities.push("endpoint_custom_title");
+  assert.deepEqual(decodeServerMessage(JSON.stringify(hello)).capabilities, hello.capabilities);
   const withMeta = structuredClone(snap);
+  withMeta.nodes[0].endpoints[0].descriptor.custom_title = "Custom title";
+  withMeta.nodes[0].endpoints[0].descriptor.label = "reviewer";
   withMeta.nodes[0].endpoints[0].descriptor.summary_title = "Auto Summary";
   withMeta.nodes[0].endpoints[0].descriptor.model = "claude-sonnet-4-6";
   withMeta.nodes[0].endpoints[0].descriptor.effort = "high";
@@ -121,7 +126,34 @@ test("mixed-version EndpointDescriptor decodes with and without session metadata
   assert.equal(metaMsg.nodes[0].endpoints[0].descriptor.terminal, "herdr");
 
   const base = { id: "00000000-cccc-4111-8111-111111111111@node", node: "node", kind: "instance", harness: "claude", state: "registered" };
-  assert.equal(endpointTitle({ ...base, label: "Explicit", summary_title: "Summary" }), "Explicit");
+  const metadata = metaMsg.nodes[0].endpoints[0].descriptor;
+  assert.equal(metadata.custom_title, "Custom title");
+  assert.equal(metadata.label, "reviewer");
+  assert.equal(metadata.summary_title, "Auto Summary");
+  assert.throws(() => decodeDescriptor({ ...base, custom_title: 42 }), DecodeError);
+  assert.equal(endpointHasFallbackShortId({ ...base, custom_title: "Title" }), false);
+  assert.equal(endpointTitle({ ...base, custom_title: " ", label: "Explicit" }), "Explicit");
+  const store = new RosterStore();
+  store.nodes.set("node", { node: "node", status: "healthy", endpoints: [
+    { descriptor: { ...metadata, ...base } },
+    { descriptor: { ...base, id: "summary@node", summary_title: "Summary" } },
+    { descriptor: { ...base, id: "custom@node", custom_title: "Custom only" } },
+  ] });
+  for (const sessions of [listAgents(store), listConversations(store)]) {
+    const named = sessions.find((s) => s.id === base.id);
+    assert.equal(named.name, "Custom title");
+    assert.equal(named.label, "reviewer");
+    assert.equal(sessions.find((s) => s.id === "summary@node").label, null);
+    assert.equal(sessions.find((s) => s.id === "custom@node").label, null);
+  }
+  assert.equal(endpointTitle({ ...base, label: "Explicit", summary_title: "Summary" }), "Summary");
+  assert.equal(endpointTitle({ ...base, harness: "codex", label: "Explicit", summary_title: "Summary" }), "Explicit");
+  const fromSummary = sessionCardLines({ ...base, label: "reviewer", summary_title: "Summary" }, 1030_000);
+  assert.equal(fromSummary.title, "Summary");
+  assert.equal(fromSummary.details, "claude · Label: reviewer");
+  const fromCustom = sessionCardLines({ ...base, custom_title: "Title", label: "reviewer", summary_title: "Summary" }, 1030_000);
+  assert.equal(fromCustom.title, "Title");
+  assert.equal(fromCustom.details, "claude · Label: reviewer");
   assert.equal(endpointTitle({ ...base, summary_title: "Summary", context: { repo: "id:my-repo", updated_at: 1, generation: 1, stale: false } }), "Summary");
   assert.equal(endpointTitle({ ...base, context: { repo: "id:my-repo", worktree: "wt-1", updated_at: 1, generation: 1, stale: false } }), "wt-1");
   assert.equal(endpointTitle({ ...base, context: { repo: "id:my-repo", updated_at: 1, generation: 1, stale: false } }), "my-repo");

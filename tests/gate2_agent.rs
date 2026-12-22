@@ -112,7 +112,7 @@ async fn setup(max_body: usize) -> Env {
         serde_json::json!({
             "pid": target_pid(),
             "sessionId": "0199cecf-0001-7000-8000-000000000001",
-            "name": "target",
+            "nameSource": "user", "name": "target",
             "cwd": "/",
             "status": "idle",
             "kind": "interactive",
@@ -393,7 +393,7 @@ async fn gate2_identity() {
         serde_json::json!({
             "pid": me,
             "sessionId": "0199cecf-b055-7000-8000-00000000b055",
-            "name": "boss",
+            "nameSource": "user", "name": "boss",
             "cwd": "/",
             "status": "idle",
             "kind": "interactive",
