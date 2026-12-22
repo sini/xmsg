@@ -470,6 +470,107 @@ pub fn list_svc_sessions(
     sessions
 }
 
+/// A leaf admits names at registration. Only a singleton has an implicit caller.
+#[derive(Clone, Debug)]
+pub struct LeafAdmission(Vec<String>);
+
+impl LeafAdmission {
+    pub fn new(principals: Vec<String>) -> Result<Self, AppError> {
+        if principals.is_empty() {
+            return Err(AppError::BadRequest("empty leaf admission set".into()));
+        }
+        if principals.len() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            for principal in &principals {
+                let name = principal.strip_prefix("svc:").ok_or_else(|| {
+                    AppError::BadRequest(
+                        "multiple leaf principals must be explicit svc: names".into(),
+                    )
+                })?;
+                crate::claim::validate_service_name(name)?;
+                if !seen.insert(name) {
+                    return Err(AppError::BadRequest("duplicate leaf service".into()));
+                }
+            }
+        }
+        Ok(Self(principals))
+    }
+
+    pub fn single(&self) -> Option<&str> {
+        match self.0.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    fn target(
+        &self,
+        msg: &crate::fed::FedInboxMessage,
+        node: &str,
+        peer: &str,
+        db: &Mutex<rusqlite::Connection>,
+    ) -> Result<String, AppError> {
+        if let Some(single) = self.single() {
+            return Ok(msg
+                .to
+                .clone()
+                .unwrap_or_else(|| crate::surface::leaf_service_name(single).to_owned()));
+        }
+        let denied = || AppError::NotRecipient("no matching leaf service for this message".into());
+        let target = msg
+            .to
+            .as_deref()
+            .filter(|name| self.admits(name))
+            .ok_or_else(denied)?;
+        if let Some(parent_id) = &msg.in_reply_to {
+            let conn = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+            let parent = storage::get_message(&conn, parent_id)
+                .map_err(|e| AppError::Internal(e.to_string()))?
+                .ok_or_else(denied)?;
+            let matches = match storage::get_outbound(&conn, parent_id)
+                .map_err(|e| AppError::Internal(e.to_string()))?
+            {
+                Some(route) => {
+                    route.peer == peer
+                        && parent.return_harness.as_deref() == Some("svc")
+                        && parent
+                            .return_host
+                            .as_deref()
+                            .is_none_or(|host| host == node)
+                        && parent.return_session_id.as_deref() == Some(target)
+                }
+                None => {
+                    parent.return_host.as_deref() == Some(peer)
+                        && parent.recipient_harness == "svc"
+                        && parent.session_id == target
+                }
+            };
+            if !matches {
+                return Err(denied());
+            }
+        }
+        Ok(target.to_owned())
+    }
+
+    pub(crate) fn admits(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|p| crate::surface::leaf_service_name(p) == name)
+    }
+}
+
+impl From<String> for LeafAdmission {
+    fn from(value: String) -> Self {
+        Self(vec![value])
+    }
+}
+
+impl From<&str> for LeafAdmission {
+    fn from(value: &str) -> Self {
+        Self::from(value.to_owned())
+    }
+}
+
 /// The live service named exactly `name`. A name is unique per node (A2).
 pub fn resolve_svc_session(
     proc_root: &Path,
@@ -538,7 +639,7 @@ pub async fn handle_svc_connection_peer<
         peer,
         req,
         leaf_mode,
-        leaf_principal,
+        leaf_principal.map(LeafAdmission::from),
         None,
     )
     .await
@@ -557,7 +658,7 @@ async fn handle_svc_connection_captured<
     peer: crate::process::PeerCred,
     req: SvcRegisterRequest,
     leaf_mode: bool,
-    leaf_principal: Option<String>,
+    leaf_principal: Option<LeafAdmission>,
     captured: Option<Result<SvcPeerSnapshot, AppError>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let peer_uid = peer.uid;
@@ -575,10 +676,15 @@ async fn handle_svc_connection_captured<
         return Err(e.into());
     }
 
+    let multi = leaf_mode
+        && leaf_principal
+            .as_ref()
+            .is_some_and(|a| a.single().is_none());
     let starttime = if leaf_mode {
-        let expected_name =
-            crate::surface::leaf_service_name(leaf_principal.as_deref().unwrap_or(""));
-        if name != expected_name {
+        if !leaf_principal
+            .as_ref()
+            .is_some_and(|admission| admission.admits(&name))
+        {
             let e = AppError::NotRecipient(format!(
                 "service name '{raw_name}' does not match leaf principal"
             ));
@@ -640,18 +746,14 @@ async fn handle_svc_connection_captured<
     });
     let session_id = name.clone();
 
-    // Single live registration check (Gate r2 G5 / Oracle 5) and one-service-per-process
-    // invariant (XR4): a live process `(peer_pid, starttime)` may hold at most one `svc`
-    // identity. Re-registering the same `session_id` from the same `(peer_pid, starttime)`
-    // remains permitted; registering a different `session_id` from the same live process is
-    // refused with `process_already_registered`.
+    // Multi-service leaves bind each connection separately. Other processes retain XR4.
     let (name_conflict, other_svc_for_pid, my_token) = {
         let mut store_lock = store.write().unwrap();
         let name_conflict = store_lock.get(&session_id).is_some_and(|existing| {
             (existing.pid != peer_pid || existing.starttime != starttime)
                 && is_svc_session_alive(&proc_root, existing)
         });
-        let other_svc_for_pid = if name_conflict {
+        let other_svc_for_pid = if name_conflict || multi {
             None
         } else {
             store_lock
@@ -717,6 +819,13 @@ async fn handle_svc_connection_captured<
     let idempotency_ttl_secs = state.idempotency_ttl.as_secs();
     let svc_queue_cap = storage::svc_queue_cap_for_db(&state.db);
     let max_body_bytes = state.max_body;
+    let mut capabilities = vec![
+        crate::client::CAP_STRICT_SERVICE_SEND.to_owned(),
+        crate::client::CAP_STRICT_ATTACHMENTS.to_owned(),
+    ];
+    if multi {
+        capabilities.push(crate::client::CAP_LEAF_BINDING.to_owned());
+    }
     let ok_resp = serde_json::to_value(crate::client::wire::Registration {
         status: "ok".to_owned(),
         address: format!("{session_id}@{}", state.node_name),
@@ -726,16 +835,21 @@ async fn handle_svc_connection_captured<
         svc_queue_cap: Some(svc_queue_cap),
         max_body_bytes: Some(max_body_bytes),
         max_attachment_bytes: Some(state.max_attachment_bytes),
-        capabilities: vec![
-            crate::client::CAP_STRICT_SERVICE_SEND.to_owned(),
-            crate::client::CAP_STRICT_ATTACHMENTS.to_owned(),
-        ],
+        capabilities,
     })?;
     writer.write_all(format!("{ok_resp}\n").as_bytes()).await?;
 
     // Handle commands from daemon
     let mut byte_buf = Vec::new();
     let max_frame = 65536 * 6 + 4096;
+    let current = || {
+        !multi
+            || store.read().is_ok_and(|registry| {
+                registry
+                    .get(&session_id)
+                    .is_some_and(|s| s.token == my_token && is_svc_session_alive(&proc_root, s))
+            })
+    };
     let mut in_flight: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         byte_buf.clear();
@@ -778,6 +892,9 @@ async fn handle_svc_connection_captured<
             }
         };
 
+        if !current() {
+            return Err(AppError::NotRecipient("service registration replaced".into()).into());
+        }
         match cmd {
             SvcFrame::Poll { wait_secs } => {
                 let wait_secs = wait_secs.unwrap_or(30).min(60);
@@ -819,6 +936,11 @@ async fn handle_svc_connection_captured<
 
                     let _ = tokio::time::timeout(Duration::from_secs(wait_secs), wait_fut).await;
 
+                    if !current() {
+                        return Err(
+                            AppError::NotRecipient("service registration replaced".into()).into(),
+                        );
+                    }
                     let pending_after = {
                         let conn = db.lock().unwrap();
                         storage::get_next_pending_svc_message_excluding(
@@ -975,7 +1097,7 @@ pub async fn run_leaf_register_server(
     sock_path: PathBuf,
     state: Arc<crate::http::AppState>,
     my_uid: u32,
-    leaf_principal: String,
+    leaf_principal: impl Into<LeafAdmission>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_leaf_register_listener(&sock_path, my_uid)?;
     run_leaf_register_server_with_listener(listener, state, my_uid, leaf_principal).await
@@ -986,8 +1108,9 @@ pub async fn run_leaf_register_server_with_listener(
     listener: tokio::net::UnixListener,
     state: Arc<crate::http::AppState>,
     my_uid: u32,
-    leaf_principal: String,
+    leaf_principal: impl Into<LeafAdmission>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let leaf_principal = leaf_principal.into();
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(conn) => conn,
@@ -1105,6 +1228,23 @@ pub async fn run_leaf_inbox_task(
     db: Arc<Mutex<rusqlite::Connection>>,
     svc_notify_tx: broadcast::Sender<String>,
 ) {
+    run_leaf_inbox(
+        fed_state,
+        peer_name,
+        leaf_principal.into(),
+        db,
+        svc_notify_tx,
+    )
+    .await
+}
+
+pub(crate) async fn run_leaf_inbox(
+    fed_state: Arc<crate::fed::FedState>,
+    peer_name: String,
+    admission: LeafAdmission,
+    db: Arc<Mutex<rusqlite::Connection>>,
+    svc_notify_tx: broadcast::Sender<String>,
+) {
     let mut backoff =
         crate::backoff::Backoff::new(Duration::from_millis(100), Duration::from_millis(5000));
     let wait_secs = 30u64;
@@ -1172,47 +1312,54 @@ pub async fn run_leaf_inbox_task(
                 if std::env::var_os("XMSG_TEST_HOLD_DIR").is_some() {
                     tracing::info!(peer = %peer_name, message_id = %msg.id, "fed inbox response received");
                 }
-                if let Err(e) = crate::fed::validate_pulled_message(&msg).and_then(|()| {
-                    crate::fed::check_received_refs(&fed_state, &msg.id, &msg.attachments)
-                }) {
-                    if matches!(e, AppError::Internal(_)) {
+                let target_session_id = match crate::fed::validate_pulled_message(&msg).and_then(
+                    |()| {
+                        let target =
+                            admission.target(&msg, &fed_state.node_name, &peer_name, &db)?;
+                        crate::fed::check_received_refs(&fed_state, &msg.id, &msg.attachments)?;
+                        Ok(target)
+                    },
+                ) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        if matches!(e, AppError::Internal(_)) {
+                            tracing::warn!(
+                                peer = %peer_name,
+                                "could not check pulled attachment refs: {e}; backing off without acking hub"
+                            );
+                            tokio::time::sleep(backoff.delay()).await;
+                            continue;
+                        }
                         tracing::warn!(
                             peer = %peer_name,
-                            "could not check pulled attachment refs: {e}; backing off without acking hub"
+                            "rejecting malformed message pulled from hub on leaf: {e}"
                         );
-                        tokio::time::sleep(backoff.delay()).await;
+                        if !msg.id.is_empty()
+                            && msg.id.len() <= 128
+                            && !msg.id.contains('/')
+                            && !msg.id.contains(char::is_control)
+                            && !msg.id.contains(char::is_whitespace)
+                        {
+                            let _ =
+                                crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id)
+                                    .await;
+                        }
                         continue;
                     }
-                    tracing::warn!(
-                        peer = %peer_name,
-                        "rejecting malformed message pulled from hub on leaf: {e}"
-                    );
-                    if !msg.id.is_empty()
-                        && msg.id.len() <= 128
-                        && !msg.id.contains('/')
-                        && !msg.id.contains(char::is_control)
-                        && !msg.id.contains(char::is_whitespace)
-                    {
-                        let _ =
-                            crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id).await;
-                    }
-                    continue;
-                }
-
+                };
                 backoff.reset();
-
                 let service_only = msg.v == Some(crate::fed::SERVICE_ONLY_WIRE_VERSION);
-                let leaf_name = crate::surface::leaf_service_name(&leaf_principal);
-                let target_session_id = msg.to.clone().unwrap_or_else(|| leaf_name.to_string());
                 // Replies go back to the hub this message came from (A-2).
                 let ret_host = peer_name.clone();
 
                 // F1 (liveness): If target is not the leaf principal (or a strict service send
                 // targets a non-service leaf), do not enqueue it locally. Ack at the hub and
                 // reply not_found to the sender.
-                if (service_only && !leaf_principal.starts_with("svc:"))
-                    || target_session_id != leaf_name
-                {
+                if let Some(leaf_principal) = admission.single().filter(|p| {
+                    (service_only && !p.starts_with("svc:"))
+                        || !admission.admits(&target_session_id)
+                }) {
+                    let leaf_name = crate::surface::leaf_service_name(leaf_principal);
                     tracing::warn!(
                         "message {} target '{target_session_id}' does not match leaf principal '{leaf_principal}'; rejecting and acking at hub",
                         msg.id
@@ -1402,7 +1549,11 @@ pub async fn run_leaf_inbox_task(
                             let _ = storage::insert_reply(
                                 &tx,
                                 irt,
-                                &target_session_id,
+                                if admission.single().is_none() {
+                                    msg.origin.key().unwrap_or("anon")
+                                } else {
+                                    &target_session_id
+                                },
                                 &msg.body,
                                 Some("pushed"),
                                 Some(&msg.id),
@@ -1685,5 +1836,53 @@ mod leaf_ack_tests {
         })
         .await;
         assert_eq!(attempts, 3);
+    }
+}
+#[cfg(test)]
+#[test]
+fn multi_leaf_requires_a_named_destination_and_matching_reply_parent() {
+    assert!(LeafAdmission::new(vec![]).is_err());
+    for invalid in ["beta", "svc:alpha", "svc:", "svc:beta@other"] {
+        assert!(LeafAdmission::new(vec!["svc:alpha".into(), invalid.into()]).is_err());
+    }
+    let admission = LeafAdmission::new(vec!["svc:alpha".into(), "svc:beta".into()]).unwrap();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    storage::init_db(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO messages (id,created_at,session_id,from_name,bytes,outcome,recipient_harness,return_harness,return_session_id,return_host)
+         VALUES ('out',1,'beta','alpha',1,'delivered','fed','svc','alpha',''),
+                ('in',1,'alpha','beta',1,'delivered','svc','svc','beta','hub');",
+    ).unwrap();
+    storage::insert_outbound(&conn, "out", "hub", "beta", "delivered", 1).unwrap();
+    let db = Mutex::new(conn);
+    let mut msg = crate::fed::FedInboxMessage {
+        id: "reply".into(),
+        origin: storage::Origin::service("beta", "hub"),
+        body: "follow up".into(),
+        to: None,
+        in_reply_to: None,
+        attachments: vec![],
+        v: None,
+        expires_at: None,
+    };
+    assert!(admission.target(&msg, "leaf", "hub", &db).is_err());
+    assert_eq!(
+        LeafAdmission::from("svc:legacy")
+            .target(&msg, "leaf", "hub", &db)
+            .unwrap(),
+        "legacy"
+    );
+    msg.to = Some("other".into());
+    assert!(admission.target(&msg, "leaf", "hub", &db).is_err());
+    for parent in ["out", "in"] {
+        msg.in_reply_to = Some(parent.into());
+        msg.to = Some("alpha".into());
+        assert_eq!(admission.target(&msg, "leaf", "hub", &db).unwrap(), "alpha");
+        assert!(admission.target(&msg, "leaf", "elsewhere", &db).is_err());
+        msg.to = Some("beta".into());
+        assert!(
+            admission.target(&msg, "leaf", "hub", &db).is_err(),
+            "{parent}"
+        );
     }
 }

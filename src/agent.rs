@@ -14,6 +14,8 @@ use crate::process;
 use crate::registry::{self, Session};
 use crate::surface;
 
+mod leaf;
+
 pub use crate::client::wire::AgentFrame;
 
 /// Parses one `agent.sock` frame, refusing mismatched `schema_version` or retired v1 fields
@@ -323,6 +325,11 @@ pub fn trace_caller_or_codex_owner(
     state: &AppState,
     peer: &crate::process::PeerCred,
 ) -> Result<CallerTrace, AppError> {
+    if state.multi_principal_leaf() {
+        return Err(AppError::NotRecipient(
+            "leaf service connection is unbound".into(),
+        ));
+    }
     // In leaf mode the caller's identity is the leaf principal plus the existing uid check, matching http_sender.
     if let Some(p) = state.leaf_principal().filter(|_| state.is_leaf()) {
         return Ok(CallerTrace::Session(surface::service_session(
@@ -930,6 +937,7 @@ async fn run_agent_listener(
             let mut buf_reader = BufReader::new(reader);
             let mut byte_buf = Vec::new();
             let max_frame = state_clone.max_body * 6 + 4096;
+            let mut leaf_binding = None;
             let mut attested_agy_peer: Option<(String, u32, String)> = None;
             let mut last_pushed_escrow = crate::agy::AgyEscrowState::Empty;
             let mut escrow_rx = crate::agy::subscribe_agy_escrow();
@@ -1049,6 +1057,16 @@ async fn run_agent_listener(
 
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
+                    continue;
+                }
+
+                if state_clone.multi_principal_leaf() {
+                    let response = leaf::dispatch(&state_clone, &peer, &mut leaf_binding, trimmed)
+                        .await.unwrap_or_else(|error| error.frame());
+                    writer.write_all(format!("{response}\n").as_bytes()).await.ok();
+                    if leaf_binding.is_none() {
+                        break;
+                    }
                     continue;
                 }
 
@@ -1876,15 +1894,34 @@ pub async fn handle_agent_frame(
     peer: &crate::process::PeerCred,
     frame: AgentFrame,
 ) -> Result<serde_json::Value, AppError> {
+    if state.multi_principal_leaf() {
+        return Err(AppError::NotRecipient(
+            "leaf service connection is unbound".into(),
+        ));
+    }
+    handle_agent_frame_with_caller(state, peer, frame, None).await
+}
+
+async fn handle_agent_frame_with_caller(
+    state: &Arc<AppState>,
+    peer: &crate::process::PeerCred,
+    frame: AgentFrame,
+    bound: Option<Session>,
+) -> Result<serde_json::Value, AppError> {
     let request = matches!(&frame, AgentFrame::List { .. } | AgentFrame::Send { .. })
         .then(|| crate::claim::ClaimRequest::new(&state.db));
-    crate::claim::in_claim_request(request, handle_agent_frame_in_request(state, peer, frame)).await
+    crate::claim::in_claim_request(
+        request,
+        handle_agent_frame_in_request(state, peer, frame, bound),
+    )
+    .await
 }
 
 async fn handle_agent_frame_in_request(
     state: &Arc<AppState>,
     peer: &crate::process::PeerCred,
     frame: AgentFrame,
+    bound: Option<Session>,
 ) -> Result<serde_json::Value, AppError> {
     let _ = crate::claim::sync_claims(
         &state.db,
@@ -1893,7 +1930,10 @@ async fn handle_agent_frame_in_request(
         &state.node_name,
     )
     .await;
-    let caller_trace = trace_caller_or_codex_owner(state, peer);
+    let caller_trace = bound.map_or_else(
+        || trace_caller_or_codex_owner(state, peer),
+        |caller| Ok(CallerTrace::Session(caller)),
+    );
     match frame {
         AgentFrame::ExecutorMcpCaller {
             ref codex_session,
