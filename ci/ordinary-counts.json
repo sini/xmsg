@@ -271,6 +271,7 @@
       {"tests": 1, "desc": "xmsg-5nkp Native live transcript lane permission parity and parent revocation"},
       {"tests": 1, "desc": "xmsg-v2k7 Codex MCP caller waits for candidate rollout persistence"},
       {"tests": 6, "desc": "Claude routing label resume, fork, rename, address-only, attested hook and negotiated MC title controls"},
+      {"tests": 1, "desc": "Embedded Codex owners use distinct launch labels in one working directory"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
