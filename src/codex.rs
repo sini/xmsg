@@ -1750,16 +1750,18 @@ impl CodexStore {
         root_id: &str,
         cwd: Option<&str>,
         explicit: Option<&str>,
-        fallback: Option<&str>,
+        launch: Option<&str>,
+        prior: Option<&str>,
     ) -> String {
         let base = explicit
             .and_then(crate::inbox::clean_label)
+            .or_else(|| launch.and_then(crate::inbox::clean_label))
             .or_else(|| {
                 cwd.and_then(|p| Path::new(p).file_name())
                     .and_then(|p| p.to_str())
                     .and_then(crate::inbox::clean_label)
             })
-            .or_else(|| fallback.and_then(crate::inbox::clean_label))
+            .or_else(|| prior.and_then(crate::inbox::clean_label))
             .unwrap_or_else(|| "codex".into());
         let taken: HashSet<_> = self
             .roots
@@ -2069,6 +2071,7 @@ impl CodexStore {
                     final_cwd.as_deref(),
                     label.as_deref(),
                     fallback.as_deref(),
+                    None,
                 );
                 self.noted_unavailable_roots.remove(root_id);
                 let owner_boot_id =
@@ -2222,12 +2225,13 @@ impl CodexStore {
             .cwd
             .or_else(|| cwd_hint.map(String::from))
             .or_else(|| prior.as_ref().and_then(|p| p.cwd.clone()));
-        let fallback = config
-            .label_fallback
-            .as_deref()
-            .or_else(|| prior.as_ref().map(|record| record.label.as_str()));
-        let final_label =
-            self.registration_label(root_id, final_cwd.as_deref(), label_override, fallback);
+        let final_label = self.registration_label(
+            root_id,
+            final_cwd.as_deref(),
+            label_override,
+            config.label_fallback.as_deref(),
+            prior.as_ref().map(|record| record.label.as_str()),
+        );
 
         self.stale_roots.remove(root_id);
         self.candidates.remove(root_id);
@@ -4676,32 +4680,40 @@ mod readonly_attribution_tests {
     }
 
     #[test]
-    fn codex_registration_uses_session_label_before_daemon_fallback_and_suffixes_collisions() {
+    fn explicit_then_launch_then_cwd_then_prior_label_with_live_collisions() {
         let mut f = fixture();
+        let cwd = Some("/work/fixture");
+        let launch = Some("worker");
+        let prior = Some("prior");
         assert_eq!(
             f.store
-                .registration_label(A, Some("/work/first"), Some("explicit"), Some("daemon")),
+                .registration_label(A, cwd, Some("explicit"), launch, prior),
             "explicit"
         );
         assert_eq!(
-            f.store
-                .registration_label(A, Some("/work/first"), None, Some("daemon")),
-            "first"
+            f.store.registration_label(A, cwd, None, launch, prior),
+            "worker"
         );
         assert_eq!(
             f.store
-                .registration_label(A, Some("/"), None, Some("daemon")),
-            "daemon"
+                .registration_label(A, cwd, None, Some("bad@node"), prior),
+            "fixture"
+        );
+        assert_eq!(
+            f.store.registration_label(A, Some("/"), None, None, prior),
+            "prior"
         );
         root(&mut f, A, 1);
         assert_eq!(
-            f.store
-                .registration_label(B, Some("/work/fixture"), None, Some("daemon")),
+            f.store.registration_label(B, cwd, None, None, None),
             "fixture-2"
         );
         assert_eq!(
-            f.store
-                .registration_label(A, Some("/work/fixture"), None, Some("daemon")),
+            f.store.registration_label(B, cwd, None, launch, None),
+            "worker"
+        );
+        assert_eq!(
+            f.store.registration_label(A, cwd, None, None, None),
             "fixture"
         );
         assert_eq!(f.store.roots.get(A).unwrap().label, "fixture");
