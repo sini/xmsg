@@ -1043,6 +1043,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: None,
+            observe_export: None,
         };
         let caps = AttentionTrait::describe(
             &reads,
@@ -1122,6 +1123,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
 
         source.reset_meters();
@@ -1167,6 +1169,7 @@ mod tests {
             transcripts: None,
             attention: Some(src_small.clone()),
             directory: None,
+            observe_export: None,
         };
         let p1_small = AttentionTrait::page(
             &reads_small,
@@ -1219,6 +1222,7 @@ mod tests {
             transcripts: None,
             attention: Some(src_large.clone()),
             directory: None,
+            observe_export: None,
         };
         let p1_large = AttentionTrait::page(
             &reads_large,
@@ -1278,6 +1282,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
 
         let mut stream = AttentionTrait::watch(
@@ -1354,6 +1359,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
         let resp = AttentionTrait::page(
             &reads,
@@ -1401,6 +1407,7 @@ mod tests {
             transcripts: None,
             attention: Some(source),
             directory: None,
+            observe_export: None,
         };
         let resp_session = AttentionTrait::page(
             &reads_session,
@@ -1460,6 +1467,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
 
         let p1 = AttentionTrait::page(
@@ -1538,6 +1546,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
 
         let p1 = AttentionTrait::page(
@@ -1655,6 +1664,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
 
         let p1 = AttentionTrait::page(
@@ -1915,6 +1925,7 @@ mod tests {
             transcripts: None,
             attention: Some(source.clone()),
             directory: None,
+            observe_export: None,
         };
         let page1 = AttentionTrait::page(
             &reads,
