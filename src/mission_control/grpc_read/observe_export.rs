@@ -761,6 +761,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            directory: None,
             observe_export: None,
         };
         let caps = ObserveExport::describe(
@@ -808,6 +809,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            directory: None,
             observe_export: Some(src.clone()),
         };
 
@@ -890,6 +892,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            directory: None,
             observe_export: Some(Arc::new(src)),
         };
 
@@ -929,6 +932,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            directory: None,
             observe_export: Some(src.clone()),
         };
         let reads_bob = Reads {
@@ -939,6 +943,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            directory: None,
             observe_export: Some(src.clone()),
         };
 
