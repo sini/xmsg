@@ -3325,6 +3325,11 @@ async fn deliver_send(
                     peers.get_peer_config(n).is_some()
                 };
 
+                if awaits_reply && (!is_direct || peers.grpc_address(n).is_none()) {
+                    return Err(AppError::Unsupported(
+                        "watched mail requires a direct gRPC peer".into(),
+                    ));
+                }
                 if is_direct {
                     Dest::Peer {
                         node: peers.key_for(n).unwrap_or(n).to_string(),
@@ -3354,6 +3359,11 @@ async fn deliver_send(
                 } else {
                     return Err(unknown_node_in_view(state, node.unwrap_or(n)));
                 }
+            }
+            (Some(_), None) if awaits_reply => {
+                return Err(AppError::Unsupported(
+                    "watched mail requires federation".into(),
+                ));
             }
             (Some(n), _) => return Err(unknown_node_in_view(state, node.unwrap_or(n))),
             (None, Some(fs)) => crate::mesh::resolve(state, fs, target_ref).await?,
