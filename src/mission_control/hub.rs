@@ -183,7 +183,7 @@ impl Hub {
                 if !unchanged {
                     deltas.push(Delta::EndpointUpserted {
                         node: node.node.clone(),
-                        endpoint: ep.clone(),
+                        endpoint: Box::new(ep.clone()),
                     });
                 }
             }
