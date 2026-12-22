@@ -93,6 +93,11 @@ fn configured(db: &Arc<Db>) -> Option<Arc<Target>> {
     Weak::ptr_eq(installed, &Arc::downgrade(db)).then(|| config.clone())
 }
 
+#[cfg(feature = "mail-grpc")]
+pub(crate) fn session_control_socket(db: &Arc<Db>) -> Option<PathBuf> {
+    configured(db).map(|target| target.config.socket.clone())
+}
+
 /// The Mission Control identity a collector asks for.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -316,23 +321,32 @@ pub(crate) fn permitted(
     config: &crate::fed::PeerConfig,
     call: &Decoded,
 ) -> Result<(), &'static str> {
-    let has = |op: &str| config.allow.iter().any(|item| item == op);
     let right = right(call.verb).ok_or("verb_not_forwarded")?;
     if call.actor.class == "scoped_human"
         && (!matches!(call.verb, "approval_review" | "approve") || call.actor.grant != "approve")
     {
         return Err("no_right");
     }
-    if !has("observe")
-        || !has(right)
-        || (call.verb == "events" && call.actor.class != "owner")
+    if (call.verb == "events" && call.actor.class != "owner")
         || (call.verb == "pane" && (call.actor.class != "owner" || call.actor.grant != "pane"))
     {
         return Err("no_right");
     }
+    permitted_scope(config, right, call.session.as_deref())
+}
+
+pub(crate) fn permitted_scope(
+    config: &crate::fed::PeerConfig,
+    right: &str,
+    target: Option<&str>,
+) -> Result<(), &'static str> {
+    let has = |op: &str| config.allow.iter().any(|item| item == op);
+    if !has("observe") || !has(right) {
+        return Err("no_right");
+    }
     if let Some(targets) = &config.targets {
-        match &call.session {
-            Some(session) if targets.iter().any(|t| t == session) => {}
+        match target {
+            Some(target) if targets.iter().any(|allowed| allowed == target) => {}
             _ => return Err("outside_targets"),
         }
     }

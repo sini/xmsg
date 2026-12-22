@@ -1,5 +1,8 @@
 {
   "mail-grpc": {
+    "tests/fed_p1.rs": [
+      "teams_handback::direct_teams_handback_keeps_the_original_brief_and_generation"
+    ],
     "tests/enroll_hub.rs": [
       "endpoint_publications_follow_enrolled_node_authority"
     ],
