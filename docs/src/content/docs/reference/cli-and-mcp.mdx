@@ -375,7 +375,16 @@ for the Matrix destination, defaults, retention, and receipt behavior.
 
 ### `xmsg serve`
 
-Starts the local IPC and optional mTLS federation daemon:
+Starts the local IPC and optional mTLS federation daemon.
+
+<Status id="teams.cross-host-handback" /> For [direct Teams](/concepts/federation/#direct-teams-endpoints),
+build both daemons with `--features mc-contracts` and `protoc` available.
+The `mail-grpc` feature compiles the Teams transport. The CLI listener
+`--messaging-grpc-listen <IP:PORT>` requires `mc-contracts`, which includes
+`mail-grpc` and `read-grpc`. Enable the listener on each federated daemon.
+For example, the worker at `10.0.0.12` can bind `--messaging-grpc-listen 10.0.0.12:9430`.
+On the destination, point `--executor-forward-socket` at the executor's
+absolute lifecycle socket path. The socket stays local to that host.
 
 `--observe-per-minute` (`XMSG_OBSERVE_PER_MINUTE`, default `240`) sets the
 projection request budget per authenticated federation peer. With 2-second
@@ -567,7 +576,10 @@ observe stores and `xmsg backup` take no lease.
 
 `xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,
 `release_awaited`, `reply`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=true`, it gives only `reply` and
-`replies`. When configured with `--executor-lifecycle-socket <path>` (`XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET`), it also exposes the planned local teams tools (`spawn`, `status`, `stop`, and `result`); see [Planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools).
+`replies`. When configured with `--executor-lifecycle-socket <path>` (`XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET`), it also exposes the Teams tools (`spawn`, `status`, `stop`, and `result`). See
+[local setup](/reference/executor-contracts/#planned-local-teams-tools)
+and [direct peer launch](/reference/executor-contracts/#planned-direct-peer-launch)
+<Status id="teams.cross-host-handback" />.
 
 `read_attachment`, `list` and `replies` carry the MCP annotation `readOnlyHint: true`. `inbox` is marked
 non-destructive and closed-world but not read-only, because it marks the messages it returns `delivered`. `send`,

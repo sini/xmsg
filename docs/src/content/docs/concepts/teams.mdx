@@ -29,6 +29,25 @@ A parent's [local teams tools](/reference/executor-contracts/#planned-local-team
 automatically. `spawn` and `stop` still need approval unless the operator
 pre-approves the xmsg MCP server.
 
+## Cross-host handback
+
+<Status id="teams.cross-host-handback" />
+
+A lead can assign a brief to a declared template on a [direct peer](/concepts/federation/#direct-teams-endpoints).
+Before launch the lead checks that the destination supports a replyable
+brief, durable completion and exact Stop. It reserves the brief before
+dispatch and keeps the launch receipt with the worker's session ID and generation.
+
+The worker calls `reply` on the original brief with `completes: true`. The
+destination saves that completion and pushes it back to the lead. If the push
+is lost, the lead can recover the same reply ID with `result`. An ordinary
+reply leaves the assignment open. A completed brief does not prove worker exit.
+
+The destination checks permission to stop that exact generation separately.
+A successor session cannot take over the original lead's registration by
+reusing its name. See the [MCP contract](/reference/executor-contracts/#planned-direct-peer-launch)
+and [two-node example](/use-cases/#recover-a-review-from-another-host).
+
 ## Launch and stop from Mission Control
 
 <Status id="mission-control.executor-commands" />
@@ -111,8 +130,8 @@ workspace identity and immutable base, environment/profile and resource budget.
 The base defaults to the configured one. Under owner trust a dispatch may name
 another full commit ID, which must exist in the configured repository
 ([reference](/reference/executor-contracts/#per-dispatch-base-revision)).
-The shape allows a foreign executor later, but v1 resolves locally and must
-report unsupported placement rather than switch host or harness.
+Omitting `executor` selects the local node. An explicit remote placement uses
+[direct peer dispatch](#cross-host-handback) or fails without switching hosts.
 
 ### Planned initial brief handback for local tmux teams
 
@@ -307,10 +326,7 @@ keeps its kernel peer for each call. The executor's content MCP handles
 messaging. See [planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
 for setup and retry behavior.
 
-The planned direct peer path leaves template selection and launch authority
-at the destination. An admission receipt identifies the execution. The lead
-still needs a correlated worker reply to establish completion. For an
-executor-launched Codex worker, the registration hook suppresses the ordinary
+For an executor-launched Codex worker, the registration hook suppresses the ordinary
 resumed-thread unavailable notice. This does not establish delivery.
 
 For a native session operation, only an explicit

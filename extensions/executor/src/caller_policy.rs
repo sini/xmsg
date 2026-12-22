@@ -127,13 +127,8 @@ impl TrustedCallerContext {
         &self.principal
     }
 }
-/// The peer a `remote:<peer>/<iss>#<sub>` principal names.
 fn remote_peer(principal: &str) -> Option<&str> {
-    principal
-        .strip_prefix(crate::control::REMOTE_PRINCIPAL_PREFIX)?
-        .split_once('/')
-        .map(|(peer, _)| peer)
-        .filter(|peer| !peer.is_empty())
+    crate::control::RemoteCaller::principal_peer(principal)
 }
 
 fn checked_owner_binding(
@@ -468,7 +463,7 @@ impl CallerEligibility {
             && context["principal"] == crate::auth::OWNER_PRINCIPAL
             && context["scope"]["source"] == "owner"
             && receipt["record_id"] == OWNER_RECORD;
-        let remote = principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
+        let remote = remote_peer(principal).is_some()
             && context["principal"] == principal
             && context["scope"]["source"] == "remote"
             && context["scope"]["peer"].as_str().is_some()

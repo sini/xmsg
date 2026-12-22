@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 const OWNER_PROOF: &[u8] = b"remote-principal-fixture-owner-proof-0000";
 const APPROVAL_PROOF: &[u8] = b"remote-principal-fixture-approval-proof-00";
 const NOW: i64 = 1_700_000_000;
+const LEAD: &str = "018fc333-5c8b-7b11-98da-30b40f022999@collector.fixture";
 const PEER: &str = "collector.fixture";
 const REMOTE: &str = "remote:collector.fixture/https://issuer.fixture#subject-1";
 
@@ -183,6 +184,169 @@ fn remote_list_with_only_owner_grants_sees_no_session() {
     assert_eq!(listed(&as_remote(&service, list_request("remote-list"))), 0);
     let status = as_remote(&service, status_request("remote-status", "session-1"));
     assert_eq!(state(&status), "denied", "{status}");
+}
+
+#[test]
+fn teams_agent_dispatch_requires_its_own_grant_and_exact_brief_lead() {
+    let principal = format!("agent:{LEAD}");
+    let brief = "team-brief-0123456789abcdef0123456789abcdef";
+    let frame = |id: &str, address: &str| {
+        let mut request = dispatch_request(id);
+        request["args"]["requested"] = json!({
+            "initial_message": brief,
+            "replyable_brief_required": true,
+        });
+        json!({
+            "request": request,
+            "remote": {"principal":principal, "peer":PEER, "requested_at":NOW * 1000},
+            "lead_address": address,
+        })
+    };
+    let no_grant = base();
+    let denied = service(&configuration(&no_grant, true, vec![]));
+    let refused = call(&denied, frame("teams-denied", LEAD));
+    assert_eq!(state(&refused), "denied", "{refused}");
+    assert_eq!(
+        refused["result"]["receipt"]["authorization"]["code"],
+        "grant_denied"
+    );
+
+    let has_grant = base();
+    let config = configuration(
+        &has_grant,
+        true,
+        vec![grant(&principal, Verb::Dispatch, team())],
+    );
+    let exact = service(&config);
+    let caps = call(&exact, json!({"teams_capabilities":true}));
+    assert_eq!(caps["result"]["remote_session_controls"], true);
+    assert_eq!(caps["result"]["brief_status_projection"], true);
+    for (id, actor) in [
+        ("human", remote()),
+        (
+            "non-instance",
+            json!({"principal":"agent:worker@collector.fixture","peer":PEER,"requested_at":NOW*1000}),
+        ),
+        (
+            "other-peer",
+            json!({"principal":principal,"peer":"other.fixture","requested_at":NOW*1000}),
+        ),
+    ] {
+        let mut invalid = frame(id, LEAD);
+        invalid["remote"] = actor;
+        assert_eq!(call(&exact, invalid)["code"], "malformed_frame", "{id}");
+    }
+    let misbound = call(
+        &exact,
+        frame("teams-misbound", "different@collector.fixture"),
+    );
+    assert_eq!(misbound["code"], "malformed_frame", "{misbound}");
+    let unqualified_template = call(&exact, frame("teams-unsupported", LEAD));
+    assert_eq!(
+        state(&unqualified_template),
+        "denied",
+        "{unqualified_template}"
+    );
+    assert_eq!(
+        unqualified_template["result"]["receipt"]["authorization"]["code"],
+        "replyable_brief_unsupported"
+    );
+
+    let no_lead = call(
+        &exact,
+        json!({
+            "request":dispatch_request("teams-unbound"),
+            "remote":{"principal":principal,"peer":PEER,"requested_at":NOW*1000},
+        }),
+    );
+    assert_eq!(no_lead["code"], "not_supported", "{no_lead}");
+    let mut not_replyable = frame("teams-without-reply", LEAD);
+    not_replyable["request"]["args"]["requested"]["replyable_brief_required"] = json!(false);
+    assert_eq!(call(&exact, not_replyable)["code"], "not_supported");
+}
+
+#[test]
+fn teams_stop_forwarding_rechecks_generation_and_scopes_lookup() {
+    let f = base();
+    let principal = format!("agent:{LEAD}");
+    let c = configuration(
+        &f,
+        true,
+        [Verb::Status, Verb::Stop]
+            .into_iter()
+            .map(|verb| grant(&principal, verb, GrantTarget::NodeSessions {}))
+            .collect(),
+    );
+    let service = service(&c);
+    let launch = call(
+        &service,
+        json!({"request":dispatch_request("launch"),"lead_address":LEAD}),
+    );
+    assert_eq!(state(&launch), "allowed", "{launch}");
+    let remote = json!({"principal":principal,"peer":PEER,"requested_at":NOW*1000});
+    let run = |command: Value, actor: &Value| {
+        call(&service, json!({"session_control":command,"remote":actor}))
+    };
+    let stop = |operation, generation| {
+        json!({
+            "operation_id":operation,
+            "action":{"stop":{
+                "node":c.control.local_host,
+                "session_id":"session-1",
+                "generation":generation,
+                "turn_id":null,
+            }},
+        })
+    };
+    let interrupt = json!({"operation_id":"interrupt","action":{"interrupt":{
+        "node":c.control.local_host,"session_id":"session-1","generation":1,"turn_id":"turn-1"
+    }}});
+    assert_eq!(
+        run(json!({"prepare":interrupt}), &remote)["code"],
+        "not_supported"
+    );
+    let direct = call(
+        &service,
+        json!({"request":{
+        "version":1,"request_id":"direct","verb":"stop",
+        "target":{"kind":"execution","session_id":"session-1","generation":1},"args":{}
+    },"remote":remote}),
+    );
+    assert_eq!(direct["code"], "not_supported", "{direct}");
+    let prepare = run(json!({"prepare":stop("stop-original",1)}), &remote);
+    let token = prepare["result"]
+        .get("prepared")
+        .unwrap_or_else(|| panic!("{prepare}"));
+    let foreign = run(
+        json!({"lookup":{"operation_id":"stop-original"}}),
+        &json!({"principal":"remote:collector.fixture/https://other.issuer#lead","peer":PEER,"requested_at":NOW*1000}),
+    );
+    assert_eq!(foreign["result"]["failure"], "not_found", "{foreign}");
+    {
+        let journal = service.journal.lock().unwrap();
+        assert_eq!(
+            journal
+                .db
+                .execute(
+                    "UPDATE sessions SET generation=2 WHERE id='session-1' AND generation=1",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let commit = run(json!({"commit":token}), &remote);
+    assert_eq!(commit["result"]["failure"], "stale", "{commit}");
+    let journal = service.journal.lock().unwrap();
+    let stopped: i64 = journal
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM admissions WHERE request_id='stop-original'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, 0);
 }
 
 // FS-3 (dispatch): a remote dispatch grant admits and the launch recheck names `remote:`.
@@ -538,7 +702,10 @@ fn the_shared_remote_envelope_runs_as_its_remote_principal() {
     ))
     .unwrap();
     let principal = envelope["remote"]["principal"].as_str().unwrap().to_owned();
-    assert!(principal.starts_with("remote:"));
+    assert_eq!(
+        crate::control::forwarded_namespace(&principal),
+        Some(crate::control::ForwardedNamespace::Human)
+    );
     let f = base();
     let without = service(&configuration(&f, true, vec![]));
     assert_eq!(
