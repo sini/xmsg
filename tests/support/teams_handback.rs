@@ -143,11 +143,45 @@ async fn direct_teams_handback_keeps_the_original_brief_and_generation() {
     if let Some(home) = std::env::var_os(CHILD) {
         return codex_child(home.into()).await;
     }
-    roundtrip(true).await;
-    roundtrip(false).await;
+    roundtrip(Scenario::SwitchDuringPrepare).await;
+    roundtrip(Scenario::LostPush).await;
+    roundtrip(Scenario::WithdrawAfterCommit).await;
 }
 
-async fn roundtrip(drop_push: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    LostPush,
+    WithdrawAfterCommit,
+    SwitchDuringPrepare,
+}
+
+fn restrict_target(node: &TestNode, peer: &str) -> xmsg::fed::DynamicTls {
+    let mut policy = (*node.fed_state.current_peers()).clone();
+    policy.peers_by_name.get_mut(peer).unwrap().targets = Some(vec![OTHER.into()]);
+    let peers = Arc::new(policy);
+    xmsg::fed::DynamicTls {
+        cert_der: node.cert_der.clone(),
+        cert_chain_der: vec![],
+        key_der: node.key_der.clone(),
+        ca_anchors: HashMap::new(),
+        acceptor: xmsg::fed::make_tls_acceptor(
+            &node.fed_state.cert_chain(),
+            &node.key_der,
+            peers.clone(),
+        )
+        .unwrap(),
+        peers,
+    }
+}
+
+fn switch_lead(file: &Path) {
+    let mut entry: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    entry["sessionId"] = json!(OTHER);
+    fs::write(file, entry.to_string()).unwrap();
+}
+
+async fn roundtrip(scenario: Scenario) {
+    let drop_push = scenario == Scenario::LostPush;
     let grpc_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ca = generate_self_signed_ed25519("team-lead").unwrap();
@@ -227,6 +261,10 @@ async fn roundtrip(drop_push: bool) {
 
     let commits = stop_commits.clone();
     let actor = format!("agent:{LEAD}@{lead_node}");
+    let lead_file = a.sessions_dir.join(format!("{}.json", std::process::id()));
+    let file = lead_file.clone();
+    let destination_tls = b.fed_state.dynamic_tls.clone();
+    let revoked_stop = restrict_target(&b, &lead_node);
     let lifecycle_task = tokio::spawn(async move {
         let mut dispatch_tx = Some(dispatch_tx);
         let mut stopped: Option<Value> = None;
@@ -266,6 +304,9 @@ async fn roundtrip(drop_push: bool) {
             } else if let Some(command) = request["session_control"].get("prepare") {
                 assert_eq!(request["remote"]["principal"], actor);
                 assert!(stopped.is_none(), "replayed Prepare after lost Commit");
+                if scenario == Scenario::SwitchDuringPrepare {
+                    switch_lead(&file);
+                }
                 json!({"prepared":{"command":command,"intent":[1,2,3],"expires_unix_ms":u64::MAX}})
             } else if let Some(commit) = request["session_control"].get("commit") {
                 assert_eq!(request["remote"]["principal"], actor);
@@ -273,9 +314,18 @@ async fn roundtrip(drop_push: bool) {
                 assert_eq!(command["action"]["stop"]["generation"], 1);
                 assert_eq!(command["action"]["stop"]["session_id"], "worker-execution");
                 assert_eq!(commits.fetch_add(1, Ordering::SeqCst), 0);
+                assert!(
+                    scenario != Scenario::SwitchDuringPrepare,
+                    "stale lead reached executor Commit"
+                );
                 (&mut worker_rx).await.unwrap().stop().await;
-                stopped = Some(command);
-                continue;
+                stopped = Some(command.clone());
+                if scenario == Scenario::WithdrawAfterCommit {
+                    *destination_tls.write().unwrap() = Some(revoked_stop.clone());
+                    json!({"receipt":{"command":command,"effect":"confirmed"}})
+                } else {
+                    continue;
+                }
             } else {
                 assert_eq!(request["remote"]["principal"], actor);
                 let command = stopped.as_ref().unwrap();
@@ -380,22 +430,7 @@ async fn roundtrip(drop_push: bool) {
     let live = tool(&a, "status", exec(1)).await;
     assert_eq!(live["state"], "running", "{live}");
     assert_eq!(live["initial_message_id"], brief);
-    let mut denied = (*a.fed_state.current_peers()).clone();
-    denied.peers_by_name.get_mut(&worker_node).unwrap().targets = Some(vec![OTHER.into()]);
-    let denied = Arc::new(denied);
-    let restricted = xmsg::fed::DynamicTls {
-        cert_der: a.cert_der.clone(),
-        cert_chain_der: vec![],
-        key_der: a.key_der.clone(),
-        ca_anchors: HashMap::new(),
-        acceptor: xmsg::fed::make_tls_acceptor(
-            &a.fed_state.cert_chain(),
-            &a.key_der,
-            denied.clone(),
-        )
-        .unwrap(),
-        peers: denied,
-    };
+    let restricted = restrict_target(&a, &worker_node);
     *a.fed_state.dynamic_tls.write().unwrap() = Some(restricted);
     let withdrawn = tool(&a, "result", exec(1)).await;
     assert_eq!(
@@ -442,11 +477,37 @@ async fn roundtrip(drop_push: bool) {
             .unwrap(),
         Some(format!("{WORKER}@{worker_node}"))
     );
+    if scenario == Scenario::SwitchDuringPrepare {
+        let attempt = tool(&a, "stop", exec(1)).await;
+        assert_eq!(
+            stop_commits.load(Ordering::SeqCst),
+            0,
+            "changed lead committed Stop"
+        );
+        assert_eq!(attempt["status"], "refused", "{attempt}");
+        assert_eq!(
+            xmsg::client::lookup_executor_launch(&opts, NONCE, pid)
+                .await
+                .unwrap(),
+            Some(format!("{WORKER}@{worker_node}"))
+        );
+        worker.stop().await;
+        lifecycle_task.abort();
+        let _ = lifecycle_task.await;
+        registration.abort();
+        lead_server.abort();
+        worker_server.abort();
+        return;
+    }
     worker_tx
         .send(worker)
         .unwrap_or_else(|_| panic!("no stop receiver"));
     let attempt = tool(&a, "stop", exec(1)).await;
-    assert_eq!(attempt["status"], "effect_unknown", "{attempt}");
+    assert_eq!(
+        attempt["status"], "effect_unknown",
+        "an uncertain Stop was reported as refused: {attempt}"
+    );
+    *b.fed_state.dynamic_tls.write().unwrap() = None;
     let confirmed = tool(&a, "stop", exec(1)).await;
     assert_eq!(confirmed["effect"], "confirmed", "{confirmed}");
     assert_eq!(stop_commits.load(Ordering::SeqCst), 1);
@@ -460,10 +521,7 @@ async fn roundtrip(drop_push: bool) {
     assert_eq!(tool(&a, "result", exec(1)).await, result);
     let exited = tool(&a, "status", exec(1)).await;
     assert_eq!(exited["state"], "exited", "exact stop cleanup: {exited}");
-    let file = a.sessions_dir.join(format!("{}.json", std::process::id()));
-    let mut entry: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    entry["sessionId"] = json!(OTHER);
-    fs::write(file, entry.to_string()).unwrap();
+    switch_lead(&lead_file);
     let other = exchange(
         &mut BufReader::new(UnixStream::connect(&a.agent_sock_path).await.unwrap()),
         json!({"action":"executor_mcp_caller","schema_version":xmsg::surface::MCP_SCHEMA_VERSION}),
