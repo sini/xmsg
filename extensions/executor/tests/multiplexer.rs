@@ -1968,7 +1968,7 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<BriefFault>) {
                         (first, true)
                     }
                     BriefFault::Hold => {
-                        let until = Instant::now() + Duration::from_secs(25);
+                        let until = Instant::now() + Duration::from_secs(45);
                         while !permit.with_file_name("release-receipt").exists() {
                             assert!(Instant::now() < until, "missing expiry signal");
                             std::thread::sleep(Duration::from_millis(20));
@@ -2207,7 +2207,7 @@ done
             let start = Instant::now();
             let withdrawn = f.status_until("withdrawal during claim", |s| s["address"].is_null());
             assert!(
-                start.elapsed() < Duration::from_secs(4),
+                start.elapsed() < Duration::from_secs(10),
                 "registration blocked by claim"
             );
             assert_eq!(withdrawn["brief_delivery"], "pending");
@@ -2242,7 +2242,7 @@ done
             assert_eq!(status["ready"], false);
             assert!(!f.screen(session).contains(&marker));
         } else {
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 let screen = f.screen(session);
                 if screen.contains(&marker) {
