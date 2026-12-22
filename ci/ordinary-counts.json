@@ -277,6 +277,7 @@
       {"tests": 1, "desc": "Antigravity native activity hooks bind to the registered session ancestor"},
       {"tests": 3, "desc": "cross-host Teams contract bounds, gRPC addressing and durable handback"},
       {"tests": 4, "desc": "cross-host Teams contract bounds, gRPC addressing, durable handback and expired registration fencing"},
+      {"tests": 1, "desc": "xmsg-mzsv.2 early Claude hook ack under post-accept delay"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
