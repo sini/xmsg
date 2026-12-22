@@ -360,6 +360,13 @@ pub(crate) const SCHEMA_N: &str = r#"
         CREATE INDEX IF NOT EXISTS idx_instance_claims_id ON instance_claims(id);
         CREATE INDEX IF NOT EXISTS idx_instance_claims_proc ON instance_claims(pid, proc_start);
 
+        CREATE TABLE IF NOT EXISTS claude_labels (
+            id TEXT PRIMARY KEY NOT NULL,
+            label TEXT NOT NULL,
+            user_name TEXT,
+            launch_closed INTEGER NOT NULL DEFAULT 0
+        );
+
         CREATE TABLE IF NOT EXISTS instance_claim_uncertainty (
             id TEXT NOT NULL,
             pid INTEGER NOT NULL,

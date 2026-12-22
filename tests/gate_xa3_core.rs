@@ -308,7 +308,7 @@ fn claude_file(node: &Node, tag: &str, pid: u32, id: &str, name: &str, inbox: &P
     let session = serde_json::json!({
         "pid": pid,
         "sessionId": id,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/w",
         "status": "idle",
         "kind": "interactive",
@@ -617,8 +617,8 @@ async fn test_oracle_8_fork_sends_as_its_address() {
     let line = target_inbox.wait_line().await.expect("delivered");
     assert_eq!(
         from_name(&line),
-        format!("forked · {ID_X}~2@{}", node_name()),
-        "the fork's label carries its own address"
+        format!("{ID_X}~2@{}", node_name()),
+        "the fork sends from its own address without the parent label"
     );
 }
 

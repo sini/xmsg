@@ -236,7 +236,7 @@ fn create_claude_session_fixture(
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": session_uuid,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

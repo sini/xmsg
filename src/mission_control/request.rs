@@ -552,6 +552,7 @@ mod tests {
             Ok(Request::Hello { .. })
         ));
         let mut with_unknown = all.to_vec();
+        with_unknown.truncate(MAX_HELLO_CAPABILITIES - 1);
         with_unknown.push("future_optional");
         assert!(matches!(
             decode(&encode(&with_unknown), 16, 4096),
