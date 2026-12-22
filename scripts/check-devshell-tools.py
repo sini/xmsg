@@ -17,6 +17,7 @@ REQUIRED_DEVSHELL_TOOLS = (
     "git",
     "mkdir",
     "mktemp",
+    "protoc",
     "python3",
     "rm",
     "rustc",

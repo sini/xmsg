@@ -206,12 +206,14 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
+          PROTOC = "${pkgs.protobuf}/bin/protoc";
           packages = [
             pkgs.bash
             pkgs.cargo
             pkgs.clippy
             pkgs.coreutils
             pkgs.git
+            pkgs.protobuf
             pkgs.python3
             pkgs.rust-analyzer
             pkgs.rustc

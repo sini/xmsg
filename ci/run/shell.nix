@@ -8,6 +8,12 @@ let
 in
 {
   devshells.default = {
+    env = [
+      {
+        name = "PROTOC";
+        value = "${pkgs.protobuf}/bin/protoc";
+      }
+    ];
     packages =
       with pkgs;
       [

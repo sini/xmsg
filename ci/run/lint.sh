@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 actionlint
+"${PROTOC:?devShell must set PROTOC}" --version
 python3 scripts/check-devshell-tools.py --self-test
 python3 ci/checks/check-coverage-tests.py
 shellcheck -x ci/run/*.sh
