@@ -390,8 +390,8 @@ jobs:
       - name: Record flake Rust toolchain and Darwin attribution tuple
         run: |
           nix develop --command rustc --version
-          sw_vers
-          uname -a
+          /usr/bin/sw_vers
+          /usr/bin/uname -a
       - name: Prebuild native library tests
         run: nix develop --command cargo test --locked --lib --no-run
       - name: Darwin attribution source controls

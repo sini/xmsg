@@ -31,7 +31,9 @@
           runHook preCheck
           set -o pipefail
           export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$PWD/target}"
-          python3 scripts/ca-health-mutants.py --in-place --baseline-build-log baseline-build.json | tee ca-health-mutants.log
+          export CARGO_INCREMENTAL=1
+          export CARGO_BUILD_JOBS="''${CARGO_BUILD_JOBS:-4}"
+          python3 scripts/ca-health-mutants.py --in-place --baseline-build-log baseline-build.json --mutant-timeout 1200 | tee ca-health-mutants.log
           runHook postCheck
         '';
         installPhase = ''
