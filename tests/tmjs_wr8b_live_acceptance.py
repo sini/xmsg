@@ -143,12 +143,14 @@ class SourceNodeState:
         self.total = 28
 
 
-def start_source_node(pki: dict, state: SourceNodeState, *, node="live-j5", endpoint="agent-xss@live-j5", events=None) -> tuple[socketserver.ThreadingTCPServer, int]:
+def start_source_node(pki: dict, state: SourceNodeState, *, node="live-j5", endpoint="agent-xss@live-j5", events=None, transcript=None) -> tuple[socketserver.ThreadingTCPServer, int]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
 
         def do_POST(self):
+            if transcript and transcript.post(self):
+                return
             if (not state.multi and events is None) or self.path != "/fed/v2/observe/texts":
                 self.send_error(501)
                 return
@@ -189,6 +191,7 @@ def start_source_node(pki: dict, state: SourceNodeState, *, node="live-j5", endp
                             "node": node,
                             "kind": "instance",
                             "harness": "claude",
+                            **({"transcript_page": "page_v1"} if transcript else {}),
                             # A registered session, as a real collector exports it.
                             "state": "registered",
                             "source_at": now,
