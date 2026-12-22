@@ -79,6 +79,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/mission_control/pane_view.rs', anchor: 'async fn read_remote' }],
 		note: 'Off by default. The direct node, peer and executor must allow the read.',
 	},
+	'harness.codex-launch-labels': {
+		id: 'harness.codex-launch-labels',
+		title: 'Codex launch label precedence',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/codex.rs', anchor: 'launch.and_then(crate::inbox::clean_label)' },
+			{ path: 'src/agent.rs', anchor: '"XMSG_CODEX_LABEL"' },
+		],
+		plannedSince: '2026-12-22',
+	},
 	'harness.codex-transcript-reader': {
 		id: 'harness.codex-transcript-reader',
 		title: 'Codex transcript drilldown',
