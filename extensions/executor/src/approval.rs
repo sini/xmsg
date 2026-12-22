@@ -972,7 +972,6 @@ impl crate::journal::Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<(), ErrorCode> {
-        writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let policy = self.runtime_policy.clone();
         let (pending, call) = {
             let tx = self
@@ -1119,6 +1118,7 @@ impl crate::journal::Journal {
         let result = match result {
             Ok(()) => {
                 write_attempted = true;
+                writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
                 crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
                 let tx3 = self
                     .db
