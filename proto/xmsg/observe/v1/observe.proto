@@ -1,0 +1,157 @@
+syntax = "proto3";
+
+package xmsg.observe.v1;
+
+// Source-owned observation export READ contract (default off).
+// Every externally supplied token (cursor, watermark, live_before, after, resume)
+// is opaque and bound to (source, actor, authorization view, projection, epoch);
+// raw journal coordinates stay internal.
+service ObserveExport {
+  rpc Describe(ExportSource) returns (ExportCapabilities);
+  rpc ExportSnapshot(ExportSnapshotRequest) returns (ExportSnapshotResponse);
+  rpc ExportPage(ExportPageRequest) returns (ExportPageResponse);
+  rpc WatchExport(WatchExportRequest) returns (stream ExportFrame);
+}
+
+message ExportSource {
+  string source_id = 1;
+  string scope_id = 2;
+}
+
+enum ExportOperation {
+  EXPORT_OPERATION_UNSPECIFIED = 0;
+  EXPORT_OPERATION_SNAPSHOT = 1;
+  EXPORT_OPERATION_PAGE = 2;
+  EXPORT_OPERATION_WATCH = 3;
+}
+
+message ExportCapabilities {
+  repeated ExportOperation supported = 1;
+}
+
+enum ExportOrder {
+  EXPORT_ORDER_UNSPECIFIED = 0;
+  EXPORT_ORDER_NEWEST_FIRST = 1;
+  EXPORT_ORDER_OLDEST_FIRST = 2;
+}
+
+enum ExportGapReason {
+  EXPORT_GAP_UNSPECIFIED = 0;
+  EXPORT_GAP_RETENTION = 1;
+  EXPORT_GAP_EPOCH_CHANGED = 2;
+  EXPORT_GAP_RESET_REQUIRED = 3;
+  EXPORT_GAP_LAGGED = 4;
+  EXPORT_GAP_SCOPE_CHANGED = 5;
+}
+
+enum ExportStatus {
+  EXPORT_STATUS_UNSPECIFIED = 0;
+  EXPORT_STATUS_OK = 1;
+  // Scan cap reached with zero visible rows; caller continues from opaque next_cursor.
+  EXPORT_STATUS_PARTIAL_PROGRESS = 2;
+  EXPORT_STATUS_GAP = 3;
+  // Reserved for invalidated fence, watermark expiry, or scope/epoch change.
+  EXPORT_STATUS_RESET_REQUIRED = 4;
+  EXPORT_STATUS_UNAVAILABLE = 5;
+  EXPORT_STATUS_DENIED = 6;
+  EXPORT_STATUS_UNSUPPORTED = 7;
+  EXPORT_STATUS_RATE_LIMITED = 8;
+  EXPORT_STATUS_STALE_CURSOR = 9;
+}
+
+enum ExportAvailability {
+  EXPORT_AVAILABILITY_UNSPECIFIED = 0;
+  EXPORT_AVAILABILITY_AVAILABLE = 1;
+  EXPORT_AVAILABILITY_PARTIAL = 2;
+  EXPORT_AVAILABILITY_UNAVAILABLE = 3;
+}
+
+message ExportProjection {
+  // Flags only select fields existing source policy already allows;
+  // snapshot, page, and stream enforce the same projection.
+  bool labels = 1;
+  bool include_transcript_page = 2;
+  bool include_session_metadata = 3;
+}
+
+message ExportEndpoint {
+  string id = 1;
+  string node = 2;
+  string kind = 3;
+  string harness = 4;
+  string state = 5;
+  optional string label = 6;
+  optional string summary_title = 7;
+}
+
+message ExportEvent {
+  int64 observed_at = 1;
+  string kind = 2;
+  optional string from = 3;
+  optional string to = 4;
+  optional string message_id = 5;
+  optional string outcome = 6;
+  optional string reason = 7;
+  ExportAvailability available = 8;
+  bool truncated = 9;
+}
+
+message ExportSnapshotRequest {
+  ExportSource source = 1;
+  ExportProjection projection = 2;
+}
+
+message ExportSnapshotResponse {
+  string source_id = 1;
+  ExportStatus status = 2;
+  ExportAvailability available = 3;
+  bool truncated = 4;
+  repeated ExportEndpoint endpoints = 5;
+  // Opaque watermark token bound to source, actor, authorization view, projection, and epoch.
+  bytes watermark_token = 6;
+  optional ExportGapReason gap = 7;
+}
+
+message ExportPageRequest {
+  ExportSource source = 1;
+  // Opaque continuation token; empty opens at the newest tail (unless OLDEST_FIRST).
+  bytes cursor = 2;
+  uint32 limit = 3;
+  ExportOrder order = 4;
+  // Optional opaque fence token stitching initial history to live watch without overlap.
+  bytes live_before = 5;
+  ExportProjection projection = 6;
+}
+
+message ExportPageResponse {
+  string source_id = 1;
+  ExportStatus status = 2;
+  repeated ExportEvent events = 3;
+  // Opaque cursor strictly beyond examined rows (even when events is empty on partial progress).
+  bytes next_cursor = 4;
+  bool has_more = 5;
+  uint32 oversized_records = 6;
+  optional ExportGapReason gap = 7;
+}
+
+message WatchExportRequest {
+  ExportSource source = 1;
+  // Opaque applied-row resume token (never derived from Ready watermark alone).
+  bytes after = 2;
+  ExportProjection projection = 3;
+}
+
+message ExportRow {
+  // Opaque applied-row token bound to source, actor, authorization view, projection, and epoch.
+  bytes resume_token = 1;
+  ExportEvent event = 2;
+}
+
+message ExportFrame {
+  oneof result {
+    ExportRow row = 1;
+    // Catch-up watermark token; never advance an applied client cursor from Ready alone.
+    bytes ready_token = 2;
+    ExportGapReason gap = 3;
+  }
+}
