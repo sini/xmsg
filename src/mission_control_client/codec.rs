@@ -235,7 +235,7 @@ pub enum Delta {
     },
     EndpointUpserted {
         node: String,
-        descriptor: EndpointDescriptor,
+        descriptor: Box<EndpointDescriptor>,
         #[serde(skip_serializing_if = "Option::is_none")]
         activity: Option<ActivityDescriptor>,
         #[serde(skip_serializing_if = "Option::is_none")]
