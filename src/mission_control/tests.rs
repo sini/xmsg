@@ -1916,6 +1916,7 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             endpoints_truncated: false,
             exchanges: Vec::new(),
             source_gaps: Vec::new(),
+            no_listener_alerts: vec![],
         },
         protocol::Node {
             node: "fixture.node".to_owned(),
@@ -1953,6 +1954,7 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             endpoints_truncated: false,
             exchanges: Vec::new(),
             source_gaps: Vec::new(),
+            no_listener_alerts: vec![],
         },
     ]);
 
@@ -2434,6 +2436,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             endpoints_truncated: false,
             exchanges: vec![],
             source_gaps: vec![],
+            no_listener_alerts: vec![],
         },
         protocol::Node {
             node: "n2".into(),
@@ -2449,6 +2452,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             endpoints_truncated: false,
             exchanges: vec![],
             source_gaps: vec![],
+            no_listener_alerts: vec![],
         },
     ];
     hub.seed_nodes_for_test(nodes.clone());
@@ -3326,6 +3330,7 @@ async fn exercise_u6_collector(canary: &str) {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         }),
         cursor: None,
@@ -4157,6 +4162,7 @@ async fn xmsg_5nkp_native_live_transcript_parity_and_parent_revocation() {
                         status: crate::activity::ActivityStatus::Disabled,
                         complete: true,
                     },
+                    no_listener_alerts: vec![],
                 },
             }),
             cursor: None,
@@ -5077,6 +5083,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
                     status: crate::activity::ActivityStatus::Disabled,
                     complete: true,
                 },
+                no_listener_alerts: vec![],
             },
         }),
         cursor: None,

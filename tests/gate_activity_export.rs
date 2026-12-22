@@ -760,6 +760,7 @@ fn ae17_ae22_ae24_restart_two_connection_replay_and_disable_fence() {
             status: ActivityStatus::Disabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     };
     rec.apply_snapshot(&snap_disabled, 4000);
     let high_rev_ev = ExportEvent {
@@ -836,6 +837,7 @@ fn ae17_ae22_ae24_restart_two_connection_replay_and_disable_fence() {
             status: ActivityStatus::Enabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     };
     rec.apply_snapshot(&snap_reenable, 4010);
     assert_eq!(
@@ -1385,6 +1387,7 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
             status: ActivityStatus::Enabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     };
     rec.apply_snapshot(&snap_init, 100);
     assert!(!rec.nodes["node-a"].endpoints[ep_a].stale);
