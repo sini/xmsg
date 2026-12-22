@@ -738,6 +738,16 @@ bind to scope, actor/projection, epoch, and order, oversized items degrade to `o
 summaries (`64` items / `256 KiB` page cap, `64 KiB` watch frame cap), and revocation stops
 release without emitting buffered frames.
 
+**Staged `Directory.Describe`, `Directory.Page`, and `Directory.WatchDeltas` reads (default off).**
+The canonical `xmsg.directory.v1.Directory` RPCs add newest-first `(sort_key, id)` cursor-paged
+roster reads and incremental `DirectoryDelta` (`upsert`, `remove`, `node`) streaming alongside
+existing `Snapshot`/`Watch`. Default-off endpoints omit `OPERATION_PAGE` / `OPERATION_WATCH_DELTAS`
+from `Describe` and return `UNIMPLEMENTED` on `Page` / `WatchDeltas`, `Describe` returns uniform
+`PERMISSION_DENIED` for denied and absent sources, cursors bind to source, scope, actor,
+projection, epoch, and order, oversized endpoints degrade to `oversized = true` summaries (`64`
+items / `256 KiB` page cap, `64 KiB` watch frame cap), and permission-scope changes invalidate
+view state without emitting synthetic tombstones.
+
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
