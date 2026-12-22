@@ -138,7 +138,7 @@ impl NativeWorker {
             .success());
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "current_thread")]
 async fn direct_teams_handback_keeps_the_original_brief_and_generation() {
     if let Some(home) = std::env::var_os(CHILD) {
         return codex_child(home.into()).await;
@@ -248,7 +248,8 @@ async fn roundtrip(scenario: Scenario) {
     let (dispatch_tx, mut dispatch_rx) = tokio::sync::oneshot::channel();
     let (worker_tx, mut worker_rx) = tokio::sync::oneshot::channel::<NativeWorker>();
     let lifecycle_path = short_sock::sock_path(&b._tmp_dir.path().join("run"), "executor");
-    let lifecycle = UnixListener::bind(&lifecycle_path).unwrap();
+    let lifecycle = std::os::unix::net::UnixListener::bind(&lifecycle_path).unwrap();
+    lifecycle.set_nonblocking(true).unwrap();
     fs::set_permissions(&lifecycle_path, fs::Permissions::from_mode(0o600)).unwrap();
     xmsg::session_launches::init_for_db(
         &b.db,
@@ -265,7 +266,8 @@ async fn roundtrip(scenario: Scenario) {
     let file = lead_file.clone();
     let destination_tls = b.fed_state.dynamic_tls.clone();
     let revoked_stop = restrict_target(&b, &lead_node);
-    let lifecycle_task = tokio::spawn(async move {
+    let serve_executor = async move {
+        let lifecycle = UnixListener::from_std(lifecycle).unwrap();
         let mut dispatch_tx = Some(dispatch_tx);
         let mut stopped: Option<Value> = None;
         let mut admitted_dispatch = None;
@@ -341,6 +343,20 @@ async fn roundtrip(scenario: Scenario) {
                 .await
                 .unwrap();
         }
+    };
+    // A synchronous status read blocks the daemon's thread. The executor must drive its own socket.
+    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+    let lifecycle_task = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                tokio::select! {
+                    _ = stopped => {}
+                    _ = serve_executor => panic!("fixture executor stopped before shutdown"),
+                }
+            });
     });
     let worker_server = tokio::spawn(xmsg::fed::messaging::serve(grpc_b, b.fed_state.clone()));
     let spawn = json!({"executor":worker_node,"request_id":"pipeline","team_id":"codex","brief":"A bounded fixture brief"});
@@ -492,8 +508,8 @@ async fn roundtrip(scenario: Scenario) {
             Some(format!("{WORKER}@{worker_node}"))
         );
         worker.stop().await;
-        lifecycle_task.abort();
-        let _ = lifecycle_task.await;
+        shutdown.send(()).unwrap();
+        lifecycle_task.await.unwrap();
         registration.abort();
         lead_server.abort();
         worker_server.abort();
@@ -541,6 +557,6 @@ async fn roundtrip(scenario: Scenario) {
         task.abort();
     }
     registration.abort();
-    lifecycle_task.abort();
-    assert!(lifecycle_task.await.unwrap_err().is_cancelled());
+    shutdown.send(()).unwrap();
+    lifecycle_task.await.unwrap();
 }
