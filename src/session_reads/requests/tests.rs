@@ -344,6 +344,12 @@ async fn public_request_peer() {
         )
         .await
         .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            generated_classifier_keeps_codex_hook_submission_unknown(id, choice),
+        )
+        .await
+        .unwrap();
     }
     revoke_at_release().await;
     after_reservation(false, false).await;
@@ -684,6 +690,98 @@ async fn generated_classifier_keeps_claude_hook_submission_unknown(
     let _ = task.await;
 }
 
+async fn generated_classifier_keeps_codex_hook_submission_unknown(
+    id: &str,
+    choice: PermissionDecision,
+) {
+    use super::codex_hook::CodexHook;
+    use tokio::sync::oneshot;
+
+    let request = reference(false, id);
+    let witness = Witness {
+        binding: [9; 32],
+        relation: if id == "inside" {
+            WorkspaceRelation::Inside
+        } else {
+            WorkspaceRelation::Outside
+        },
+    };
+    for version in ["0.179.0", "0.178.0"] {
+        let (send, receive) = oneshot::channel();
+        let hook = CodexHook::new(version, request.clone(), witness.clone(), send);
+        assert_eq!(hook.current(&request).is_some(), version == "0.179.0");
+        drop(receive);
+        assert!(hook.current(&request).is_none());
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::AllowOnce),
+            Answer::Stale
+        ));
+    }
+    let (send, receive) = oneshot::channel();
+    let adapter = Arc::new(CodexHook::new("0.179.0", request.clone(), witness, send));
+    let source = Source::new(
+        Connection::open_in_memory().unwrap(),
+        "node".into(),
+        "one".into(),
+        target(false),
+        |peer| (peer.0 == b"classifier").then(access),
+        adapter,
+    )
+    .unwrap();
+    publish(&source, &Fixture(Mutex::default()), false, id).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = hex::encode(opaque().unwrap());
+    let expected = token.clone();
+    let auth = move |mut req: Request<()>| {
+        if req
+            .metadata()
+            .get("x-fixture")
+            .and_then(|value| value.to_str().ok())
+            != Some(expected.as_str())
+        {
+            return Err(Status::unauthenticated("test peer"));
+        }
+        req.extensions_mut().insert(Peer(b"classifier".to_vec()));
+        Ok(req)
+    };
+    let task = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(RequestsServer::with_interceptor(
+                source.clone(),
+                auth.clone(),
+            ))
+            .add_service(ControlsServer::with_interceptor(
+                source.clone(),
+                auth.clone(),
+            ))
+            .add_service(DecisionHistoryServer::with_interceptor(source, auth))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut command = tokio::process::Command::new(
+        std::env::var_os("XMSG_READ_PYTHON").expect("use the generated bindings environment"),
+    );
+    #[cfg(target_os = "macos")]
+    crate::spawn::cloexec_inherited_fds(&mut command);
+    let mut child = command
+        .args(["proto/client/request_peer.py", "claude-hook", id])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{address} {token}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(receive.await.unwrap(), choice);
+    task.abort();
+    let _ = task.await;
+}
+
 mod claude_hook_host {
     use super::super::claude_hook::{begin, sigterm, Host, Outcome};
     use super::*;
@@ -789,5 +887,117 @@ mod claude_hook_host {
         tokio::time::timeout(Duration::from_secs(5), signal.recv())
             .await
             .unwrap();
+    }
+}
+
+mod codex_hook_host {
+    use super::super::codex_hook::{begin, parse_codex_version, Host, Outcome};
+    use super::*;
+
+    const INPUT: &str = r#"{"session_id":"01a29eb5-2465-7780-9df4-5341fdc0186c","turn_id":"01a29eb5-248f-7f93-9664-cf75a30ccfcf","transcript_path":"/tmp/rollout.jsonl","cwd":"/work","hook_event_name":"PermissionRequest","model":"gpt-6.3-astra","permission_mode":"default","tool_name":"Bash","tool_input":{"command":"touch probe_ok.txt","description":"Allow touch probe_ok.txt to run outside the read-only sandbox?","sandbox_permissions":"require_escalated"}}"#;
+
+    fn host() -> Host {
+        Host {
+            source_id: "node".into(),
+            scope: "codex-hook".into(),
+            target: target(false),
+            db: Connection::open_in_memory().unwrap(),
+            authorize: Box::new(|peer| (peer.0 == b"classifier").then(access)),
+        }
+    }
+
+    #[test]
+    fn parse_codex_version_extracts_semver_from_cli_banner() {
+        assert_eq!(parse_codex_version("codex-cli 0.179.0\n"), Some("0.179.0"));
+        assert_eq!(parse_codex_version("0.179.0"), Some("0.179.0"));
+        assert_eq!(parse_codex_version("codex-cli"), None);
+        assert_eq!(parse_codex_version(""), None);
+    }
+
+    #[tokio::test]
+    async fn other_versions_and_malformed_input_fall_back_without_publishing() {
+        assert!(begin("0.178.0", INPUT, host()).await.unwrap().is_none());
+        assert!(begin("0.180.0", INPUT, host()).await.unwrap().is_none());
+        for bad in [
+            "",
+            "{",
+            r#"{"session_id":"s1","tool_name":"Bash"}"#,
+            r#"{"session_id":"s1","prompt_id":"p1","hook_event_name":"PermissionRequest","tool_name":"Bash"}"#,
+            r#"{"session_id":"s1","turn_id":"t1","hook_event_name":"PreToolUse","tool_name":"Bash"}"#,
+        ] {
+            assert!(begin("0.179.0", bad, host()).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_prints_the_native_reply_once_and_stays_unknown() {
+        let pending = begin("0.179.0", INPUT, host()).await.unwrap().unwrap();
+        let (source, request, witness) = (
+            pending.source.clone(),
+            pending.request.clone(),
+            pending.witness.clone(),
+        );
+        assert_eq!(pending.action, ReviewAction::Execute);
+        assert_eq!(pending.resource, request_scope::Resource::Process);
+        let hook = pending.hook();
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::Deny),
+            Answer::Unknown
+        ));
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::AllowOnce),
+            Answer::Stale
+        ));
+        let outcome = pending
+            .finish(std::future::pending::<()>(), Duration::from_secs(5))
+            .await;
+        assert!(matches!(
+            outcome,
+            Outcome::Decided(PermissionDecision::Deny)
+        ));
+        let out: serde_json::Value = serde_json::from_str(&outcome.stdout().unwrap()).unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["hookEventName"],
+            "PermissionRequest"
+        );
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert_eq!(
+            out["hookSpecificOutput"]["decision"]["message"],
+            "Denied via xmsg"
+        );
+        drop(source);
+    }
+
+    #[tokio::test]
+    async fn sigterm_withdraws_and_prints_nothing() {
+        let pending = begin("0.179.0", INPUT, host()).await.unwrap().unwrap();
+        let (request, witness, hook) = (
+            pending.request.clone(),
+            pending.witness.clone(),
+            pending.hook(),
+        );
+        let outcome = pending
+            .finish(std::future::ready(()), Duration::from_secs(5))
+            .await;
+        assert!(matches!(outcome, Outcome::Withdrawn));
+        assert!(outcome.stdout().is_none());
+        assert!(hook.current(&request).is_none());
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::AllowOnce),
+            Answer::Stale
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_withdraws_and_falls_back_to_the_terminal_prompt() {
+        let pending = begin("0.179.0", INPUT, host()).await.unwrap().unwrap();
+        let hook = pending.hook();
+        let request = pending.request.clone();
+        let outcome = pending
+            .finish(std::future::pending::<()>(), Duration::from_secs(30))
+            .await;
+        assert!(matches!(outcome, Outcome::TimedOut));
+        assert!(outcome.stdout().is_none());
+        assert!(hook.current(&request).is_none());
     }
 }

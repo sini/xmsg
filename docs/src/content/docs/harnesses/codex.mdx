@@ -218,6 +218,53 @@ Add optional
 `xmsg activity hook codex` for `PermissionRequest` and `Interrupt`. Input and
 background-task gaps remain unclassified (`unknown(unreported)`).
 
+## Deciding permission requests from Mission Control (prototype)
+
+**Planned, prototype only.** Off by default. When xmsg is built with the
+`mc-contracts` feature and `xmsg serve` is started with a loopback-only
+`--requests-grpc-listen <loopback-addr>` (non-loopback addresses are refused)
+and `--requests-grpc-token <token>` (`authorization: Bearer <token>`, bound to
+the node owner's identity at startup), a hand-started Codex CLI session's native
+`PermissionRequest` hook can publish the outstanding request over the UID-checked
+local daemon socket (`agent.sock`) into the daemon's generic `Requests` source so
+an authorized principal can approve or deny it once. `xmsg` never edits
+`~/.codex/hooks.json` automatically, never auto-approves, and never disables
+local `approval_policy`.
+
+Opt-in `~/.codex/hooks.json` snippet (prototype only):
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "xmsg hook codex-permission"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- **Version gate.** Decisions are supported only on `codex-cli 0.179.0`. Any
+  other version publishes nothing and Codex shows its normal terminal prompt.
+- **Fallback preserves local policy.** On `SIGTERM`, timeout (`--timeout-secs`,
+  default `55`), or any non-decision/empty output, the request is withdrawn and
+  nothing is printed to stdout, so Codex falls back to its local `approval_policy`
+  terminal prompt.
+- **One decision per invocation.** Each hook run correlates on `session_id` and
+  `turn_id` with a fresh incarnation nonce; a repeated decision returns the
+  same receipt and a stale one is refused.
+- **Outcome stays unknown.** `PermissionRequest` prints the native
+  `hookSpecificOutput` reply on stdout without a post-execution confirmation, so
+  a submitted decision is reported as `UNKNOWN`, never as applied.
+- **No keyboard injection.** The answer travels on the hook's stdout only.
+
 ## Session capability tags
 
 <Status id="xmsg.session-tags" />
