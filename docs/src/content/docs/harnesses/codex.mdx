@@ -215,6 +215,15 @@ binds to that root's recorded owner and start time. Add optional
 `xmsg activity hook codex` for `PermissionRequest` and `Interrupt`. Input and
 background-task gaps remain unclassified (`unknown(unreported)`).
 
+Because `xmsg` MCP calls from a Codex worker arrive over the bus, the executor
+also forwards its configured bus endpoints (`XMSG_AGENT_SOCK`,
+`XMSG_REGISTER_SOCK`, and `XMSG_HTTP_SOCK` when set) to Codex's `xmsg` MCP
+server per invocation (`-c mcp_servers.xmsg.env.<KEY>=...` on tmux launches and
+`mcp_servers[].env` on headless ACP) without modifying `~/.codex/config.toml`.
+On an isolated or non-default bus, the worker's `xmsg` MCP child therefore
+targets the executor's bus instead of falling back to the default runtime
+directory.
+
 ## Session capability tags
 
 <Status id="xmsg.session-tags" />
