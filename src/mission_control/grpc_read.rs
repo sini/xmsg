@@ -31,6 +31,7 @@ use tonic::{transport::Server, Request, Response, Status};
 mod attention;
 mod bodies;
 mod descriptor;
+mod directory_read;
 #[cfg(feature = "mc-contracts")]
 pub(super) mod edge;
 mod socket;
@@ -56,6 +57,7 @@ struct Reads {
     bodies: Option<Arc<dyn bodies::BodySource>>,
     transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
     attention: Option<Arc<dyn attention::AttentionSource>>,
+    directory: Option<Arc<dyn directory_read::DirectorySource>>,
 }
 
 struct Access {
@@ -668,27 +670,21 @@ impl Directory for Reads {
         &self,
         req: Request<directory::Selection>,
     ) -> Result<Response<directory::Capabilities>, Status> {
-        let s = req.get_ref();
-        let a = self
-            .access(&req, &s.source_id, &s.scope_id, false, Mode::Snapshot)
-            .await?;
-        a.release(Response::new(directory::Capabilities {
-            supported: vec![directory::Operation::Snapshot.into()],
-        }))
+        directory_read::handle_describe(self, req).await
     }
 
     async fn page(
         &self,
-        _req: Request<directory::PageRequest>,
+        req: Request<directory::PageRequest>,
     ) -> Result<Response<directory::PageResponse>, Status> {
-        Err(Status::unimplemented("Directory.Page is disabled"))
+        directory_read::handle_page(self, req).await
     }
 
     async fn watch_deltas(
         &self,
-        _req: Request<directory::WatchRequest>,
+        req: Request<directory::WatchRequest>,
     ) -> Result<Response<Self::WatchDeltasStream>, Status> {
-        Err(Status::unimplemented("Directory.WatchDeltas is disabled"))
+        directory_read::handle_watch_deltas(self, req).await
     }
 
     async fn snapshot(
@@ -821,7 +817,7 @@ pub(crate) async fn serve(
     hub: Arc<ReadHub>,
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, None, None).await
+    serve_inner(listener, issuer, hub, store, None, None, None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -832,7 +828,7 @@ pub(crate) async fn serve_with_bodies(
     store: Arc<Store>,
     bodies: Arc<dyn bodies::BodySource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, Some(bodies), None, None).await
+    serve_inner(listener, issuer, hub, store, Some(bodies), None, None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -843,7 +839,17 @@ pub(self) async fn serve_with_transcripts(
     store: Arc<Store>,
     transcripts: Arc<dyn transcripts::TranscriptSource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, Some(transcripts), None).await
+    serve_inner(
+        listener,
+        issuer,
+        hub,
+        store,
+        None,
+        Some(transcripts),
+        None,
+        None,
+    )
+    .await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -854,7 +860,38 @@ pub(self) async fn serve_with_attention(
     store: Arc<Store>,
     attention: Arc<dyn attention::AttentionSource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, None, Some(attention)).await
+    serve_inner(
+        listener,
+        issuer,
+        hub,
+        store,
+        None,
+        None,
+        Some(attention),
+        None,
+    )
+    .await
+}
+
+#[cfg(all(test, feature = "mc-contracts"))]
+pub(self) async fn serve_with_directory(
+    listener: tokio::net::TcpListener,
+    issuer: Arc<Issuer>,
+    hub: Arc<ReadHub>,
+    store: Arc<Store>,
+    directory: Arc<dyn directory_read::DirectorySource>,
+) -> Result<(), tonic::transport::Error> {
+    serve_inner(
+        listener,
+        issuer,
+        hub,
+        store,
+        None,
+        None,
+        None,
+        Some(directory),
+    )
+    .await
 }
 
 async fn serve_inner(
@@ -865,6 +902,7 @@ async fn serve_inner(
     bodies: Option<Arc<dyn bodies::BodySource>>,
     transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
     attention: Option<Arc<dyn attention::AttentionSource>>,
+    directory: Option<Arc<dyn directory_read::DirectorySource>>,
 ) -> Result<(), tonic::transport::Error> {
     let incoming = TcpListenerStream::new(listener).map(|s| s.and_then(socket::Socket::new));
     let service = Reads {
@@ -875,6 +913,7 @@ async fn serve_inner(
         bodies,
         transcripts,
         attention,
+        directory,
     };
     let router = Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))
