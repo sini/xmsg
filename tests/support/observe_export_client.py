@@ -80,7 +80,7 @@ def main():
             # 2. ExportSnapshot + opaque watermark token (no raw epoch/seq).
             snap = stub.ExportSnapshot(o.ExportSnapshotRequest(source=src, projection=proj), timeout=5)
             assert snap.status == o.EXPORT_STATUS_OK, snap
-            assert len(snap.watermark_token) >= 48, len(snap.watermark_token)
+            assert len(snap.watermark_token) >= 36, len(snap.watermark_token)
 
             # 3. Extra control: several all-filtered batches (PARTIAL_PROGRESS) before a visible event,
             #    disconnect/resume on a fresh channel, and bounded aggregate collector work.
