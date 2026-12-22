@@ -4,6 +4,7 @@ Run with Playwright, Chromium and OpenSSL using
 python tests/browser_run.py tests/mc_contract_browser.py target/debug/xmsg
 after building xmsg with --features mc-contracts. Optional trailing arguments
 select individual outcomes. Only the delivered case observes unmodified status.
+The delivered case also exercises live transcript recovery and a pending choice.
 Other recovery cases set a synthetic outcome after a real handoff to isolate
 the lookup and rendering contract. Refusal uses a different allowed target.
 """
@@ -25,7 +26,9 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import mc_choice_fixture
 import tmjs_wr8b_live_acceptance as t
+from mc_live_fixture import LiveTranscript
 from playwright.sync_api import sync_playwright
 
 UUID = "22222222-2222-4222-8222-222222222222"
@@ -45,6 +48,7 @@ def pin(path):
 
 
 def run(root, outcome):
+    transcript = None
     sockets = []
     children = []
     servers = []
@@ -77,8 +81,10 @@ def run(root, outcome):
 
         source = t.SourceNodeState()
         source.total = 4
+        if outcome == "delivered":
+            transcript = LiveTranscript(node, UUID)
         srcsrv, srcport = t.start_source_node(
-            p, source, node=node, endpoint=EID, events=events
+            p, source, node=node, endpoint=EID, events=events, transcript=transcript
         )
         servers.append(srcsrv)
         issuer = f"https://localhost:{ip}"
@@ -191,6 +197,11 @@ def run(root, outcome):
         secret = root / "secret"
         secret.write_text("synthetic-oidc-only\n")
         secret.chmod(0o600)
+        executor = {}
+        if transcript:
+            server, config, choice = mc_choice_fixture.start(root, node, EID)
+            servers.append(server)
+            executor["executor"] = config
         (root / "config.json").write_text(
             json.dumps(
                 {
@@ -205,6 +216,7 @@ def run(root, outcome):
                         }
                     ],
                     "mission_control": {
+                        **executor,
                         "preview_next": True,
                         "public_origin": origin,
                         "issuer": issuer,
@@ -291,6 +303,11 @@ def run(root, outcome):
                   super(...args);
                   this.addEventListener('message', e => {
                     const m = JSON.parse(e.data);
+                    if (m.type === 'harness_live' && m.frame.page.rows[0]?.offset === 20 && !window.droppedLive) {
+                      window.droppedLive = true;
+                      e.stopImmediatePropagation();
+                      this.close(4000, 'lost live rows');
+                    }
                     if (m.type === 'receipt' && m.message?.commit_id && !window.dropped) {
                       window.dropped = true;
                       e.stopImmediatePropagation();
@@ -489,6 +506,9 @@ def run(root, outcome):
                 print(
                     "PASS one actor, one durable commit, one handoff, lookup", expected
                 )
+                if transcript:
+                    transcript.exercise(page, MESSAGE)
+                    choice.exercise(page, origin)
                 assert not errors, errors
             except Exception:
                 print(
@@ -503,6 +523,8 @@ def run(root, outcome):
             finally:
                 browser.close()
     finally:
+        if transcript:
+            transcript.done.set()
         for c in children:
             if c.poll() is None:
                 c.terminate()
