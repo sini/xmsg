@@ -129,7 +129,7 @@ pub(super) enum Delta {
     EndpointUpserted {
         node: String,
         #[serde(flatten)]
-        endpoint: Endpoint,
+        endpoint: Box<Endpoint>,
     },
     EndpointRemoved {
         node: String,
@@ -441,7 +441,7 @@ impl Projection<'_> {
             {
                 Some(Delta::EndpointUpserted {
                     node: node.clone(),
-                    endpoint: self.project_endpoint(node, endpoint),
+                    endpoint: Box::new(self.project_endpoint(node, endpoint)),
                 })
             }
             Delta::EndpointRemoved { node, id } if self.endpoint_allowed(node, id) => {
@@ -882,7 +882,7 @@ mod tests {
         };
         let delta = Delta::EndpointUpserted {
             node: node.node.clone(),
-            endpoint,
+            endpoint: Box::new(endpoint),
         };
         for (viewer, negotiated, expected) in [
             (false, false, None),
