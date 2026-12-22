@@ -32,6 +32,7 @@ mod bodies;
 mod descriptor;
 #[cfg(feature = "mc-contracts")]
 pub(super) mod edge;
+mod observe_export;
 mod socket;
 mod transcripts;
 mod history {
@@ -40,8 +41,12 @@ mod history {
 mod directory {
     tonic::include_proto!("xmsg.directory.v1");
 }
+mod observe_proto {
+    tonic::include_proto!("xmsg.observe.v1");
+}
 use directory::{directory_server::Directory, update::Result as Update, Inventory};
 use history::{frame::Result as Item, history_server::History, Frame};
+use observe_proto::observe_export_server::{ObserveExport, ObserveExportServer};
 
 #[derive(Clone)]
 struct Reads {
@@ -51,6 +56,7 @@ struct Reads {
     session: Option<(Record, Arc<super::authority::Live>)>,
     bodies: Option<Arc<dyn bodies::BodySource>>,
     transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
+    observe_export: Option<Arc<dyn observe_export::ObserveExportSource>>,
 }
 
 struct Access {
@@ -755,13 +761,46 @@ impl crate::session_reads::rpc::decision_history_server::DecisionHistory for Rea
     }
 }
 
+#[tonic::async_trait]
+impl ObserveExport for Reads {
+    type WatchExportStream = observe_export::ExportStream;
+
+    async fn describe(
+        &self,
+        req: Request<observe_proto::ExportSource>,
+    ) -> Result<Response<observe_proto::ExportCapabilities>, Status> {
+        observe_export::handle_describe(self, req).await
+    }
+
+    async fn export_snapshot(
+        &self,
+        req: Request<observe_proto::ExportSnapshotRequest>,
+    ) -> Result<Response<observe_proto::ExportSnapshotResponse>, Status> {
+        observe_export::handle_snapshot(self, req).await
+    }
+
+    async fn export_page(
+        &self,
+        req: Request<observe_proto::ExportPageRequest>,
+    ) -> Result<Response<observe_proto::ExportPageResponse>, Status> {
+        observe_export::handle_page(self, req).await
+    }
+
+    async fn watch_export(
+        &self,
+        req: Request<observe_proto::WatchExportRequest>,
+    ) -> Result<Response<Self::WatchExportStream>, Status> {
+        observe_export::handle_watch(self, req).await
+    }
+}
+
 pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     issuer: Arc<Issuer>,
     hub: Arc<ReadHub>,
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, None).await
+    serve_inner(listener, issuer, hub, store, None, None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -772,7 +811,7 @@ pub(crate) async fn serve_with_bodies(
     store: Arc<Store>,
     bodies: Arc<dyn bodies::BodySource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, Some(bodies), None).await
+    serve_inner(listener, issuer, hub, store, Some(bodies), None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -783,7 +822,27 @@ pub(self) async fn serve_with_transcripts(
     store: Arc<Store>,
     transcripts: Arc<dyn transcripts::TranscriptSource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, Some(transcripts)).await
+    serve_inner(listener, issuer, hub, store, None, Some(transcripts), None).await
+}
+
+#[cfg(all(test, feature = "mc-contracts"))]
+pub(self) async fn serve_with_observe_export(
+    listener: tokio::net::TcpListener,
+    issuer: Arc<Issuer>,
+    hub: Arc<ReadHub>,
+    store: Arc<Store>,
+    observe_export: Arc<dyn observe_export::ObserveExportSource>,
+) -> Result<(), tonic::transport::Error> {
+    serve_inner(
+        listener,
+        issuer,
+        hub,
+        store,
+        None,
+        None,
+        Some(observe_export),
+    )
+    .await
 }
 
 async fn serve_inner(
@@ -793,6 +852,7 @@ async fn serve_inner(
     store: Arc<Store>,
     bodies: Option<Arc<dyn bodies::BodySource>>,
     transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
+    observe_export: Option<Arc<dyn observe_export::ObserveExportSource>>,
 ) -> Result<(), tonic::transport::Error> {
     let incoming = TcpListenerStream::new(listener).map(|s| s.and_then(socket::Socket::new));
     let service = Reads {
@@ -802,12 +862,14 @@ async fn serve_inner(
         session: None,
         bodies,
         transcripts,
+        observe_export,
     };
     let router = Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))
         .add_service(directory::directory_server::DirectoryServer::new(
             service.clone(),
-        ));
+        ))
+        .add_service(ObserveExportServer::new(service.clone()));
     #[cfg(feature = "mc-contracts")]
     let router = router.add_service(
         crate::session_reads::rpc::decision_history_server::DecisionHistoryServer::new(service)

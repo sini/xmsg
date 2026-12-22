@@ -33,6 +33,7 @@ impl Edge {
                 session: Some((record.clone(), writer.live.clone())),
                 bodies: None,
                 transcripts: None,
+                observe_export: None,
             },
             masks,
         ))
