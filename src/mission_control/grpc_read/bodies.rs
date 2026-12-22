@@ -608,6 +608,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            directory: None,
         };
         let caps = reads
             .describe(Request::new(super::super::history::Source {
@@ -675,6 +676,7 @@ mod tests {
                 bodies: Some(metered.clone()),
                 transcripts: None,
                 attention: None,
+                directory: None,
             };
             let resp = reads
                 .bodies(Request::new(BodiesRequest {
@@ -782,6 +784,7 @@ mod tests {
             })),
             transcripts: None,
             attention: None,
+            directory: None,
         };
         let err = reads
             .bodies(Request::new(BodiesRequest {

@@ -280,16 +280,23 @@ def run_scope_and_resume_mutation(address: str, payload: dict):
         assert r.status in (d.PAGE_STATUS_STALE_CURSOR, d.PAGE_STATUS_RESET_REQUIRED), r.status
 
         # 3. Wrong actor replaying bearer's cursor
-        r = stub_other.Page(
-            d.PageRequest(
-                selection=d.Selection(source_id=node, scope_id="directory"),
-                cursor=p1.next_cursor,
-                limit=1,
-                order=d.ORDER_NEWEST_FIRST,
-            ),
-            timeout=5,
-        )
-        assert r.status in (d.PAGE_STATUS_STALE_CURSOR, d.PAGE_STATUS_RESET_REQUIRED), r.status
+        try:
+            r = stub_other.Page(
+                d.PageRequest(
+                    selection=d.Selection(source_id=node, scope_id="directory"),
+                    cursor=p1.next_cursor,
+                    limit=1,
+                    order=d.ORDER_NEWEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert r.status in (d.PAGE_STATUS_STALE_CURSOR, d.PAGE_STATUS_RESET_REQUIRED), r.status
+        except grpc.RpcError as exc:
+            assert exc.code() in (
+                grpc.StatusCode.INVALID_ARGUMENT,
+                grpc.StatusCode.PERMISSION_DENIED,
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ), exc.code()
 
         # 4. Oversized source_id / cursor rejected with INVALID_ARGUMENT
         for bad_call in (
