@@ -22,6 +22,12 @@ pub struct AttentionDetail {
     pub unknown_loss: ::core::option::Option<bool>,
     #[prost(string, tag = "3")]
     pub delivery: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    pub label: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    pub message_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "6")]
+    pub sender: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AttentionItem {
@@ -192,6 +198,7 @@ pub enum AttentionKind {
     NodeUnreachable = 4,
     NodeDenied = 5,
     CoverageGap = 6,
+    NoListener = 7,
 }
 impl AttentionKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -207,6 +214,7 @@ impl AttentionKind {
             Self::NodeUnreachable => "ATTENTION_KIND_NODE_UNREACHABLE",
             Self::NodeDenied => "ATTENTION_KIND_NODE_DENIED",
             Self::CoverageGap => "ATTENTION_KIND_COVERAGE_GAP",
+            Self::NoListener => "ATTENTION_KIND_NO_LISTENER",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -219,6 +227,7 @@ impl AttentionKind {
             "ATTENTION_KIND_NODE_UNREACHABLE" => Some(Self::NodeUnreachable),
             "ATTENTION_KIND_NODE_DENIED" => Some(Self::NodeDenied),
             "ATTENTION_KIND_COVERAGE_GAP" => Some(Self::CoverageGap),
+            "ATTENTION_KIND_NO_LISTENER" => Some(Self::NoListener),
             _ => None,
         }
     }
