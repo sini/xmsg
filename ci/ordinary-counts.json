@@ -274,6 +274,7 @@
       {"tests": 6, "desc": "Claude routing label resume, fork, rename, address-only, attested hook and negotiated MC title controls"},
       {"tests": 1, "desc": "Embedded Codex owners use distinct launch labels in one working directory"},
       {"tests": 4, "desc": "no_listener vs not_found vs gone, federated error decoding, bounded alert store, and MC owner attention tests"},
+      {"tests": 1, "desc": "Antigravity native activity hooks bind to the registered session ancestor"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
