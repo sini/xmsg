@@ -708,7 +708,8 @@ own newest-first order without imposing a global order across sources. Failed
 sources preserve their cursors across outages so they can rejoin on later reads.
 Next **Requests** renders the **Decision history** inspector per source with
 explicit coverage and per-source **Load older**, **Retry**, and **Reload**
-controls. Review details and message bodies do not appear in this read.
+controls. If the connection drops while the first page is loading, Next requests
+it again after reconnecting. Review details and message bodies do not appear in this read.
 
 **Staged `History.Bodies` read (default off).** The canonical `xmsg.history.v1.History.Bodies`
 RPC provides a bounded batched keyed body fetch (including sender-bound `RecipientReceipt`

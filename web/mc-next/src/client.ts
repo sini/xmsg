@@ -555,6 +555,8 @@ export class Client {
   }
 
   private suspendReads(): void {
+    this.dh.pending = undefined;
+    this.dh.loading = false;
     if (this.sessionHistory) {
       const req = this.sessionHistory.store.historyRequest;
       if (req && (req.before !== undefined || req.jump)) {

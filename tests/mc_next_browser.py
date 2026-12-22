@@ -523,8 +523,12 @@ class Fixture:
     def reply(self, conn, msg):
         t = msg.get("type")
         if t == "decision_history" and self.decision_history_handler is not None:
+            sources = self.decision_history_handler(msg)
+            if sources is None:
+                ws_send_close(conn, 1001, "restart")
+                return
             ws_send_text(conn, json.dumps({"v": 1, "type": "decision_history_page", "re": msg["id"],
-                                           "sources": self.decision_history_handler(msg)}))
+                                           "sources": sources}))
             return
         if t == "subscribe" and msg["scope"]["kind"] == "executor":
             errors = self.executor_errors.get(msg["scope"]["node"], [])
@@ -3179,6 +3183,25 @@ def cell_request_choice_reconnect(run):
         assert [frame["request_id"] for frame in frames_of(run.fx, "lookup")] == [request_id]
         assert len(frames_of(run.fx, "prepare")) == 1
         assert len(frames_of(run.fx, "commit")) == 1
+    finally:
+        context.close()
+
+
+def cell_decision_history_reconnect(run):
+    calls = []
+
+    def handler(msg):
+        calls.append(msg)
+        if len(calls) == 1:
+            return None
+        return [{"source_id": "src-a", "status": "complete", "facts": []}]
+
+    run.fx.decision_history_handler = handler
+    context, page = run.page("#/requests")
+    try:
+        source = page.locator("[data-decision-source='src-a'][data-coverage='complete']")
+        expect(source).to_contain_text("Complete", timeout=10000)
+        assert len(calls) == 2
     finally:
         context.close()
 
@@ -7767,6 +7790,7 @@ CELLS = {
     "phone-portrait": cell_phone_portrait,
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
+    "decision-history-reconnect": cell_decision_history_reconnect,
     "decision-history-fanout": cell_decision_history_fanout,
 }
 WEBKIT_CELLS = ("close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
