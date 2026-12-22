@@ -1366,7 +1366,8 @@ against its offered options: an unoffered value or a missing required select is
 Commit compares the binding again with no executor I/O on a mismatch. The
 presentation lists one parameter per answered select and the expiry.
 
-A browser reads a pending choice's form with a command-channel message,
+A browser that negotiated `commands` reads a pending choice's form over
+WebSocket. Viewer sessions cannot request the form. The message is
 `{"v":1,"type":"choice_view","id":N,"node":…,"session_id":…,"generation":G,
 "turn_id":…,"choice_id":…}`. Entitlement is checked first (refused
 `not_found_or_denied` with no executor I/O). The reply,

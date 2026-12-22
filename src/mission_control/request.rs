@@ -223,8 +223,8 @@ pub(super) fn decode_for_role_with_public(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" | "decision_history" | "pane_view"
-        | "harness_live"
+        "prepare" | "commit" | "lookup" | "choice_view" | "history" | "decision_history"
+        | "pane_view" | "harness_live"
             if viewer =>
         {
             return Err(RequestError {
@@ -252,7 +252,7 @@ pub(super) fn decode_for_role_with_public(
         }
         "hello" | "subscribe" | "unsubscribe" | "history" | "decision_history" | "pane_view"
         | "transcript" | "harness_transcript" | "harness_live" | "message_body" | "text_batch" => {}
-        "prepare" | "commit" | "lookup" => {
+        "prepare" | "commit" | "lookup" | "choice_view" => {
             return Err(RequestError {
                 code: Code::Unsupported,
                 reply,
@@ -653,6 +653,16 @@ fn client_vectors_hit_the_production_decoder() {
         decode(&command, 16, 4096).unwrap_err().code,
         Code::Unsupported
     );
+    let choice = br#"{"v":1,"type":"choice_view","id":8,"node":"workstation","session_id":"example","generation":1,"turn_id":"t1","choice_id":"ch1"}"#;
+    for (viewer, code) in [(true, Code::Forbidden), (false, Code::Unsupported)] {
+        assert_eq!(
+            decode_for_role(choice, 16, 4096, viewer).unwrap_err(),
+            RequestError {
+                code,
+                reply: Some(8)
+            }
+        );
+    }
     let version = fs::read(root.join("V-I2.json")).unwrap();
     assert!(matches!(
         decode(&version, 16, 4096),
