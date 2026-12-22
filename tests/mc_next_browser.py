@@ -6256,7 +6256,8 @@ def cell_older_page_session_legacy_reconnect(run):
         load_earlier.evaluate("button => button.click()")
         with run.fx.cond:
             assert run.fx.cond.wait_for(
-                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-1" for f in run.fx.frames),
+                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-1" for f in run.fx.frames)
+                and any(f.get("type") == "harness_transcript" and f.get("cursor") for f in run.fx.frames),
                 timeout=5,
             )
         reconn_start = len(run.fx.frames)
@@ -6308,7 +6309,7 @@ def cell_older_page_session_legacy_reconnect(run):
         anchor.evaluate("el => el.scrollIntoView({block: 'start'})")
         expect(anchor).to_be_in_viewport()
         before = anchor.evaluate(measure)
-        archive = [f for f in run.fx.frames[reconn_start:] if f.get("type") == "harness_transcript" and f.get("cursor")]
+        archive = [f for f in run.fx.frames_by_conn[conn] if f.get("type") == "harness_transcript" and f.get("cursor")]
         assert len(archive) == 1, archive
         run.fx.hold_earlier_transcript = False
         run.fx.reply(conn, archive[0])
