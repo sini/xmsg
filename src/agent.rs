@@ -4064,10 +4064,7 @@ async fn resolve_codex_mcp_caller_and_drain(
     // before the rollout JSONL file finishes flushing to disk; wait briefly for it
     // instead of failing the first parallel MCP tool call immediately.
     for _ in 0..40 {
-        let Err(AppError::NotRecipient(ref msg)) = initial_res else {
-            break;
-        };
-        if !msg.contains("rollout persistence is still not ready") {
+        if !matches!(initial_res, Err(AppError::RolloutNotReady(_))) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -4237,7 +4234,7 @@ fn resolve_codex_mcp_caller_with_reg(
             }
             snap
         }
-        Err(msg) => {
+        Err(err) => {
             if let Ok(db) = state.db.lock() {
                 if is_revoked {
                     let _ = crate::storage::invalidate_codex_root(&db, session_id);
@@ -4245,7 +4242,12 @@ fn resolve_codex_mcp_caller_with_reg(
                     let _ = crate::storage::park_codex_root(&db, session_id);
                 }
             }
-            return Err(AppError::NotRecipient(msg));
+            return Err(match err {
+                crate::codex::ValidateRootError::RolloutNotReady(msg) => {
+                    AppError::RolloutNotReady(msg)
+                }
+                crate::codex::ValidateRootError::Rejected(msg) => AppError::NotRecipient(msg),
+            });
         }
     };
 
@@ -4524,13 +4526,15 @@ async fn handle_codex_hook_frame_for_owner(
                 "compact" => {
                     let val_res = {
                         let mut rt = rt_arc.lock().unwrap();
-                        rt.store.validate_or_retry_root(
-                            &cfg,
-                            owner_pid,
-                            &owner_starttime,
-                            session_id,
-                            false,
-                        )
+                        rt.store
+                            .validate_or_retry_root(
+                                &cfg,
+                                owner_pid,
+                                &owner_starttime,
+                                session_id,
+                                false,
+                            )
+                            .map_err(|e| e.to_string())
                     };
                     match val_res {
                         Ok(root_snap) => {
@@ -4942,13 +4946,9 @@ async fn handle_codex_hook_frame_for_owner(
                 })?;
             let val_res = {
                 let mut rt = rt_arc.lock().unwrap();
-                rt.store.validate_or_retry_root(
-                    &cfg,
-                    owner_pid,
-                    &owner_starttime,
-                    session_id,
-                    false,
-                )
+                rt.store
+                    .validate_or_retry_root(&cfg, owner_pid, &owner_starttime, session_id, false)
+                    .map_err(|e| e.to_string())
             };
             let root_snap = match val_res {
                 Ok(snap) => snap,

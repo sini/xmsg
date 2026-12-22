@@ -80,6 +80,9 @@ pub enum AppError {
     #[error("not recipient: {0}")]
     NotRecipient(String),
 
+    #[error("not recipient: {0}")]
+    RolloutNotReady(String),
+
     #[error("credentials stale: {0}")]
     CredentialsStale(String),
 
@@ -160,6 +163,7 @@ impl AppError {
             AppError::MessageCaptureDisabled => (StatusCode::FORBIDDEN, "capture_disabled"),
             AppError::Denied(_)
             | AppError::NotRecipient(_)
+            | AppError::RolloutNotReady(_)
             | AppError::OpDenied(_)
             | AppError::PeerRejected(_)
             | AppError::NoForward(_) => (StatusCode::FORBIDDEN, "denied"),
@@ -211,6 +215,7 @@ impl AppError {
             | AppError::InboxConnectUnavailable(d)
             | AppError::Denied(d)
             | AppError::NotRecipient(d)
+            | AppError::RolloutNotReady(d)
             | AppError::OpDenied(d)
             | AppError::PeerRejected(d)
             | AppError::NoForward(d)

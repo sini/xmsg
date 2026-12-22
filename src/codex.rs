@@ -1724,6 +1724,26 @@ pub struct FreshRootRegistration<'a> {
     pub allow_candidate: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidateRootError {
+    RolloutNotReady(String),
+    Rejected(String),
+}
+
+impl std::fmt::Display for ValidateRootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RolloutNotReady(msg) | Self::Rejected(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<String> for ValidateRootError {
+    fn from(msg: String) -> Self {
+        Self::Rejected(msg)
+    }
+}
+
 impl CodexStore {
     fn registration_label(
         &self,
@@ -2246,14 +2266,16 @@ impl CodexStore {
         owner_starttime: &str,
         root_id: &str,
         allow_candidate_retry: bool,
-    ) -> std::result::Result<CodexRootSnapshot, String> {
+    ) -> std::result::Result<CodexRootSnapshot, ValidateRootError> {
         if !crate::claim::is_uuid_shaped(root_id) {
-            return Err(format!("invalid codex root UUID: {root_id:?}"));
+            return Err(ValidateRootError::Rejected(format!(
+                "invalid codex root UUID: {root_id:?}"
+            )));
         }
         if self.is_revoked(root_id) {
-            return Err(format!(
+            return Err(ValidateRootError::Rejected(format!(
                 "codex root {root_id} is revoked by operator; start a fresh codex thread"
-            ));
+            )));
         }
 
         if allow_candidate_retry && self.candidates.contains_key(root_id) {
@@ -2270,15 +2292,17 @@ impl CodexStore {
             )? {
                 Some(snap) => return Ok(snap),
                 None => {
-                    return Err(format!(
+                    return Err(ValidateRootError::RolloutNotReady(format!(
                         "codex root {root_id} rollout persistence is still not ready"
-                    ));
+                    )));
                 }
             }
         }
 
         let Some(entry) = self.roots.get(root_id) else {
-            return Err(format!("codex root {root_id} is not admitted"));
+            return Err(ValidateRootError::Rejected(format!(
+                "codex root {root_id} is not admitted"
+            )));
         };
         if entry.owner_pid != owner_pid || entry.owner_starttime != owner_starttime {
             if entry
@@ -2288,9 +2312,9 @@ impl CodexStore {
             {
                 self.park_root_for_resume(root_id);
             }
-            return Err(format!(
+            return Err(ValidateRootError::Rejected(format!(
                 "codex root {root_id} does not belong to caller owner pid={owner_pid}"
-            ));
+            )));
         }
 
         let generation = entry.generation;
@@ -2299,7 +2323,7 @@ impl CodexStore {
         if result.is_err() {
             self.park_root_for_resume(root_id);
         }
-        result
+        Ok(result?)
     }
 
     fn admitted_root(
@@ -2391,7 +2415,7 @@ impl CodexStore {
                 Ok(snap) => return Ok((snap, false)),
                 Err(e) => {
                     if self.is_revoked(root_id) || self.roots.contains_key(root_id) {
-                        return Err(e);
+                        return Err(e.to_string());
                     }
                     // Incumbent root lost its lease and was parked into `stale_roots`; fall through
                     // to `rebind_resumed_root` so a new or reloaded owner holding `<root_id>.lock`
@@ -2434,6 +2458,7 @@ impl CodexStore {
         let owner_pid = entry.owner_pid;
         let owner_starttime = entry.owner_starttime.clone();
         self.validate_or_retry_root(config, owner_pid, &owner_starttime, root_id, false)
+            .map_err(|e| e.to_string())
     }
 
     /// Sweep all admitted roots and candidates, returning any root IDs whose writer lease
