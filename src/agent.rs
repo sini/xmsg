@@ -1156,8 +1156,22 @@ async fn run_agent_listener(
                             tracing::warn!("peer PID {peer_pid} died or starttime changed");
                             break;
                         }
+                        if act_frame.harness == crate::activity::ActivityHarness::Agy {
+                            let fallback;
+                            let ancestry = if accept_ancestry.is_empty() {
+                                fallback = crate::process::Ancestry::from_peer(&state_clone.agy_config.proc_root, &peer)
+                                    .take(32).collect::<Vec<_>>();
+                                &fallback
+                            } else {
+                                &accept_ancestry
+                            };
+                            act_frame.owner = agy_activity_owner(&state_clone, &act_frame.session, ancestry);
+                        }
                         let _ = writer.write_all(b"{\"ok\":true}\n").await;
                         let _ = writer.flush().await;
+                        if act_frame.harness == crate::activity::ActivityHarness::Agy && act_frame.owner.is_none() {
+                            continue;
+                        }
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                             let _ = rt.tx.try_send(act_frame);
                         }
@@ -1265,19 +1279,15 @@ async fn run_agent_listener(
                         Ok((outcome, owner)) => {
                             record_codex_executor_launch(&state_clone, &peer, &outcome.root_id, &payload);
                             if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
-                                if let Some(sid) = payload.get("session_id").and_then(|v| v.as_str()) {
-                                    let bg = if outcome.stdout.contains("\"decision\"")
-                                        && outcome.stdout.contains("\"block\"")
-                                    {
-                                        crate::activity::BackgroundPresence::Active
-                                    } else {
-                                        crate::activity::BackgroundPresence::None
-                                    };
-                                    if let Some(frame) =
-                                        codex_activity_frame(&event, sid, &owner, bg)
-                                    {
-                                        let _ = rt.tx.try_send(frame);
-                                    }
+                                let bg = if outcome.stdout.contains("\"decision\"")
+                                    && outcome.stdout.contains("\"block\"")
+                                {
+                                    crate::activity::BackgroundPresence::Active
+                                } else {
+                                    crate::activity::BackgroundPresence::None
+                                };
+                                if let Some(frame) = codex_hook_activity(&event, &payload, &owner, bg) {
+                                    let _ = rt.tx.try_send(frame);
                                 }
                             }
                             let has_handoff = !outcome.handoff_ids.is_empty();
@@ -4374,6 +4384,50 @@ fn find_trusted_codex_owner_for_hook(
     Err(AppError::NotRecipient(format!(
         "peer PID {peer_pid} does not descend from a trusted --codex-exe process"
     )))
+}
+
+fn agy_activity_owner(
+    state: &AppState,
+    session: &str,
+    ancestry: &[(u32, String)],
+) -> Option<crate::activity::OwnerProof> {
+    let store = state.agy_store.read().ok()?;
+    // A nested session cannot name a registered ancestor in place of its own owner.
+    for (pid, start) in ancestry {
+        let mut matches = store
+            .values()
+            .filter(|info| info.pid == *pid && info.starttime == *start);
+        let Some(info) = matches.next() else { continue };
+        if matches.next().is_some()
+            || info.conversation_id != session
+            || !crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
+        {
+            return None;
+        }
+        return Some(crate::activity::OwnerProof {
+            pid: *pid,
+            started_at: start.parse().ok()?,
+        });
+    }
+    None
+}
+
+pub fn codex_hook_activity(
+    event: &str,
+    payload: &serde_json::Value,
+    owner: &(u32, String),
+    background: crate::activity::BackgroundPresence,
+) -> Option<crate::activity::ActivityFrame> {
+    let mut frame = codex_activity_frame(
+        event,
+        payload.get("session_id")?.as_str()?,
+        owner,
+        background,
+    )?;
+    if event == "PreModelRequest" {
+        frame.event_id = crate::activity::hook::opaque_id(payload, "request_id");
+    }
+    Some(frame)
 }
 
 /// The activity frame for a codex hook event, owned by the codex process the trusted-owner walk

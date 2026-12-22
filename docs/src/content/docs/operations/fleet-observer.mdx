@@ -1314,8 +1314,10 @@ one way to configure it, not a requirement.
 1. **Enable:** Start each node daemon with `xmsg serve --activity` (optional
    `--activity-correlated` only where native tool IDs are proven on both edges;
    `turn` resolution is the default).
-2. **Install hooks:** Add `xmsg activity hook <harness>` entries beside (never
-   inside) delivery hooks per harness, or set `XMSG_ACTIVITY=1` for in-process
+2. **Install hooks:** Home Manager wires Claude and Antigravity activity when
+   `programs.xmsg.activity.enable` and the corresponding harness are enabled.
+   Codex uses its existing registration hooks. For manual setups, follow the
+   harness guide, or set `XMSG_ACTIVITY=1` for in-process
    extensions (`opencode`, `pi`, `hermes`). Re-applying the snippet is
    idempotent.
 3. **Budgets & aging:** Daemon ingest uses a separate 256-frame per-endpoint
