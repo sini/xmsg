@@ -4933,6 +4933,17 @@ async fn fed_send_message(
             t
         }
         Err(err) => {
+            if let AppError::NoListener(ref label) = err {
+                if let Ok(db) = fed_state.db.lock() {
+                    let _ = storage::record_no_listener_alert(
+                        &db,
+                        label,
+                        &envelope.id,
+                        &from_name,
+                        storage::now_epoch_secs(),
+                    );
+                }
+            }
             if recovery.is_some() {
                 return Err(err);
             }
@@ -4953,6 +4964,7 @@ async fn fed_send_message(
             }
             let body_len = envelope.body.len();
             let outcome_str = match &err {
+                AppError::NoListener(_) | AppError::NoListenerDetail(_) => "no_listener",
                 AppError::NotFound(_) | AppError::NotFoundDetail(_) => "not_found",
                 AppError::Ambiguous(_) => "ambiguous",
                 AppError::Gone { .. } => "gone",
@@ -7631,33 +7643,7 @@ async fn send_federated_message_request(
         } else {
             let err_resp: Result<WireErrorResponse, _> = serde_json::from_slice(&body_bytes);
             if let Ok(err) = err_resp {
-                match status {
-                    _ if err.error == "peer_mailbox_full" => {
-                        Err(AppError::PeerMailboxFull(err.detail))
-                    }
-                    _ if err.error == "not_live" => Err(AppError::NotLive(err.detail)),
-                    StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
-                    StatusCode::CONFLICT if err.error == "acceptance_gap" => {
-                        Err(AppError::AcceptanceGap)
-                    }
-                    StatusCode::CONFLICT if err.error == "conflict" => {
-                        Err(AppError::Conflict(err.detail))
-                    }
-                    StatusCode::CONFLICT => Err(AppError::Ambiguous(err.detail)),
-                    StatusCode::GONE => Err(AppError::Gone {
-                        session_id: err.detail,
-                        pid: 0,
-                    }),
-                    StatusCode::FORBIDDEN => Err(AppError::OpDenied(err.detail)),
-                    StatusCode::BAD_REQUEST => Err(AppError::BadRequest(err.detail)),
-                    StatusCode::TOO_MANY_REQUESTS => Err(AppError::RateLimited(err.detail)),
-                    StatusCode::PAYLOAD_TOO_LARGE => Err(AppError::PayloadTooLarge {
-                        size: 0,
-                        limit: max_limit,
-                    }),
-                    StatusCode::GATEWAY_TIMEOUT => Err(AppError::PeerUnreachable(err.detail)),
-                    _ => Err(AppError::ServiceUnavailable(err.detail)),
-                }
+                Err(decode_federated_send_error(status, err, max_limit))
             } else {
                 Err(AppError::ServiceUnavailable(format!(
                     "Remote returned status {status}"
@@ -7671,6 +7657,37 @@ async fn send_federated_message_request(
         Err(_) => Err(AppError::PeerUnreachable(
             "Outbound call timed out after 5s".to_string(),
         )),
+    }
+}
+
+fn decode_federated_send_error(
+    status: StatusCode,
+    err: WireErrorResponse,
+    max_limit: usize,
+) -> AppError {
+    match status {
+        _ if err.error == "peer_mailbox_full" => AppError::PeerMailboxFull(err.detail),
+        _ if err.error == "not_live" => AppError::NotLive(err.detail),
+        StatusCode::NOT_FOUND if err.error == "no_listener" => {
+            AppError::NoListenerDetail(err.detail)
+        }
+        StatusCode::NOT_FOUND => AppError::NotFoundDetail(err.detail),
+        StatusCode::CONFLICT if err.error == "acceptance_gap" => AppError::AcceptanceGap,
+        StatusCode::CONFLICT if err.error == "conflict" => AppError::Conflict(err.detail),
+        StatusCode::CONFLICT => AppError::Ambiguous(err.detail),
+        StatusCode::GONE => AppError::Gone {
+            session_id: err.detail,
+            pid: 0,
+        },
+        StatusCode::FORBIDDEN => AppError::OpDenied(err.detail),
+        StatusCode::BAD_REQUEST => AppError::BadRequest(err.detail),
+        StatusCode::TOO_MANY_REQUESTS => AppError::RateLimited(err.detail),
+        StatusCode::PAYLOAD_TOO_LARGE => AppError::PayloadTooLarge {
+            size: 0,
+            limit: max_limit,
+        },
+        StatusCode::GATEWAY_TIMEOUT => AppError::PeerUnreachable(err.detail),
+        _ => AppError::ServiceUnavailable(err.detail),
     }
 }
 
@@ -11840,6 +11857,39 @@ mod locator_readonly_tests {
         assert!(peers.contains_name("person.desktop"));
         assert!(peers.keys().next().is_none());
         known_leaf_is_located_through_its_mailbox(peers, "person.desktop").await;
+    }
+
+    #[test]
+    fn federated_error_decoding_preserves_no_listener_not_found_and_gone() {
+        let no_listener = decode_federated_send_error(
+            StatusCode::NOT_FOUND,
+            WireErrorResponse {
+                error: "no_listener".into(),
+                detail: "no live listener matches 'genie-support'".into(),
+            },
+            1024,
+        );
+        assert_eq!(no_listener.code(), (StatusCode::NOT_FOUND, "no_listener"));
+
+        let not_found = decode_federated_send_error(
+            StatusCode::NOT_FOUND,
+            WireErrorResponse {
+                error: "not_found".into(),
+                detail: "no live recipient matches 'unknown'".into(),
+            },
+            1024,
+        );
+        assert_eq!(not_found.code(), (StatusCode::NOT_FOUND, "not_found"));
+
+        let gone = decode_federated_send_error(
+            StatusCode::GONE,
+            WireErrorResponse {
+                error: "gone".into(),
+                detail: "pi-exited".into(),
+            },
+            1024,
+        );
+        assert_eq!(gone.code(), (StatusCode::GONE, "gone"));
     }
 }
 

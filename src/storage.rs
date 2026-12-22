@@ -507,6 +507,17 @@ pub(crate) const SCHEMA_N: &str = r#"
             fresh_at INTEGER NOT NULL,
             ended_at INTEGER
         );
+
+        CREATE TABLE IF NOT EXISTS no_listener_alerts (
+            label TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (label, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_no_listener_alerts_expires
+            ON no_listener_alerts(expires_at);
         "#;
 
 /// Opens a database at schema N without dropping existing data.
@@ -4310,6 +4321,101 @@ pub fn utc_rfc3339(secs: i64) -> String {
     )
 }
 
+pub const NO_LISTENER_ALERT_RETENTION_SECS: i64 = 900;
+pub const NO_LISTENER_ALERT_MAX_ROWS: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoListenerAlertRecord {
+    pub label: String,
+    pub message_id: String,
+    pub sender: String,
+    pub created_at: i64,
+}
+
+pub fn has_pinned_label(conn: &Connection, label: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM claude_labels WHERE label = ?1
+            UNION ALL
+            SELECT 1 FROM codex_roots WHERE label = ?1
+        )",
+        params![label],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )
+}
+
+pub fn record_no_listener_alert(
+    conn: &Connection,
+    label: &str,
+    message_id: &str,
+    sender: &str,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM no_listener_alerts WHERE expires_at <= ?1",
+        params![now],
+    )?;
+    let expires_at = now.saturating_add(NO_LISTENER_ALERT_RETENTION_SECS);
+    conn.execute(
+        "INSERT INTO no_listener_alerts (label, message_id, sender, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(label, message_id) DO UPDATE SET
+             sender = excluded.sender,
+             expires_at = excluded.expires_at",
+        params![label, message_id, sender, now, expires_at],
+    )?;
+    let excess: i64 = conn.query_row(
+        "SELECT MAX(0, COUNT(*) - ?1) FROM no_listener_alerts",
+        params![NO_LISTENER_ALERT_MAX_ROWS as i64],
+        |r| r.get(0),
+    )?;
+    if excess > 0 {
+        conn.execute(
+            "DELETE FROM no_listener_alerts
+             WHERE rowid IN (
+                 SELECT rowid FROM no_listener_alerts
+                 ORDER BY created_at ASC, label ASC, message_id ASC
+                 LIMIT ?1
+             )",
+            params![excess],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn clear_no_listener_alerts_for_label(conn: &Connection, label: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM no_listener_alerts WHERE label = ?1",
+        params![label],
+    )?;
+    Ok(())
+}
+
+pub fn active_no_listener_alerts(
+    conn: &Connection,
+    now: i64,
+) -> Result<Vec<NoListenerAlertRecord>> {
+    conn.execute(
+        "DELETE FROM no_listener_alerts WHERE expires_at <= ?1",
+        params![now],
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT label, message_id, sender, created_at
+         FROM no_listener_alerts
+         ORDER BY created_at ASC, label ASC, message_id ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![NO_LISTENER_ALERT_MAX_ROWS as i64], |r| {
+        Ok(NoListenerAlertRecord {
+            label: r.get(0)?,
+            message_id: r.get(1)?,
+            sender: r.get(2)?,
+            created_at: r.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
 #[cfg(test)]
 mod queue_tests {
     use super::*;
@@ -4901,5 +5007,44 @@ mod queue_tests {
             )
             .unwrap();
         assert_eq!(revoked_after_rebind, 1);
+    }
+
+    #[test]
+    fn no_listener_alert_store_caps_rows_prunes_expired_and_clears_by_label() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+
+        assert!(!has_pinned_label(&c, "genie-support").unwrap());
+        c.execute(
+            "INSERT INTO claude_labels (id, label, user_name, launch_closed) VALUES ('c1', 'genie-support', 'genie-support', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(has_pinned_label(&c, "genie-support").unwrap());
+        assert!(!has_pinned_label(&c, "unknown-label").unwrap());
+
+        for i in 0..(NO_LISTENER_ALERT_MAX_ROWS + 10) {
+            record_no_listener_alert(
+                &c,
+                "genie-support",
+                &format!("msg-{i:03}"),
+                "alice",
+                1000 + i as i64,
+            )
+            .unwrap();
+        }
+        let active = active_no_listener_alerts(&c, 1200).unwrap();
+        assert_eq!(active.len(), NO_LISTENER_ALERT_MAX_ROWS);
+        assert_eq!(active[0].message_id, "msg-010");
+
+        // Expired rows prune automatically.
+        let after_expiry =
+            active_no_listener_alerts(&c, 1200 + NO_LISTENER_ALERT_RETENTION_SECS + 1).unwrap();
+        assert!(after_expiry.is_empty());
+
+        record_no_listener_alert(&c, "genie-support", "m-live", "alice", 5000).unwrap();
+        assert_eq!(active_no_listener_alerts(&c, 5001).unwrap().len(), 1);
+        clear_no_listener_alerts_for_label(&c, "genie-support").unwrap();
+        assert!(active_no_listener_alerts(&c, 5001).unwrap().is_empty());
     }
 }
