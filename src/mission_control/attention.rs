@@ -212,6 +212,7 @@ mod tests {
                 state: RegistrationState::Registered,
                 source_at: None,
                 label: None,
+                custom_title: None,
                 summary_title: None,
                 model: None,
                 effort: None,

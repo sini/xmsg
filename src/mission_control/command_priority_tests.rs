@@ -224,6 +224,7 @@ async fn backlog_case(overflow: bool) {
     let hub = test.collector.command_read_hub();
     let projection = Projection {
         endpoint_pages: false,
+        endpoint_custom_title: false,
         endpoint_session_metadata: false,
         transcript_grant: false,
         reply_transport_ids: false,

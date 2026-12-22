@@ -72,6 +72,7 @@ fn label(value: &str) -> String {
 #[derive(Default)]
 struct ClaudeSessionMeta {
     user_label: Option<String>,
+    custom_title: Option<String>,
     summary_title: Option<String>,
     terminal: Option<String>,
     started_at: Option<i64>,
@@ -168,14 +169,6 @@ fn claude_labels(
         if matching.is_empty() {
             continue;
         }
-        let user_file_name = if entry.name_source.as_deref() == Some("user") {
-            entry.name.as_deref()
-        } else {
-            None
-        }
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
         let mut custom_title = None;
         let mut summary_title = None;
         if !entry.cwd.is_empty() {
@@ -213,7 +206,8 @@ fn claude_labels(
             labels.insert(
                 claim.address(),
                 ClaudeSessionMeta {
-                    user_label: custom_title.clone().or_else(|| user_file_name.clone()),
+                    user_label: crate::claim::pinned_label(connection, &claim).unwrap_or_default(),
+                    custom_title: custom_title.clone(),
                     summary_title: summary_title.clone(),
                     terminal: terminal.clone(),
                     started_at,
@@ -407,6 +401,7 @@ pub(crate) fn scan_at(
                         state: registration,
                         source_at,
                         label: resolved_label,
+                        custom_title: claude_meta.and_then(|m| m.custom_title.as_deref()).map(label),
                         summary_title,
                         model,
                         effort,
@@ -450,6 +445,7 @@ pub(crate) fn scan_at(
             state: RegistrationState::Registered,
             source_at,
             label: stored.as_deref().filter(|s| !s.is_empty()).map(label),
+            custom_title: None,
             summary_title: None,
             model: None,
             effort: None,
@@ -469,6 +465,7 @@ pub(crate) fn scan_at(
                 state: RegistrationState::Registered,
                 source_at: Some(value.registered_at),
                 label: Some(label(&value.name)),
+                custom_title: None,
                 summary_title: None,
                 model: None,
                 effort: None,
@@ -493,6 +490,7 @@ pub(crate) fn scan_at(
                 state: RegistrationState::Registered,
                 source_at: Some(value.registered_at),
                 label: value.label.as_deref().map(label),
+                custom_title: None,
                 summary_title: None,
                 model: db_meta.and_then(|m| m.model.clone()),
                 effort: db_meta.and_then(|m| m.effort.clone()),
@@ -521,6 +519,7 @@ pub(crate) fn scan_at(
                 state: RegistrationState::Registered,
                 source_at: Some(value.registered_at),
                 label: value.name.as_deref().map(label),
+                custom_title: None,
                 summary_title: None,
                 model: None,
                 effort: None,

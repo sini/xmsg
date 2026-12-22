@@ -398,6 +398,8 @@ fn resolve_caller_session_peer_inner(
                         if claim.id != entry.session_id {
                             continue;
                         }
+                        session.name = crate::claim::pinned_label(c, &claim)
+                            .map_err(|e| AppError::Internal(e.to_string()))?;
                         session.session_id = claim.address();
                         reg = Some(claim.reg());
                     }
@@ -2023,6 +2025,7 @@ async fn handle_agent_frame_in_request(
         AgentFrame::SessionMeta {
             session_id,
             codex_session,
+            claude_launch_label,
             model,
             effort,
             terminal,
@@ -2031,6 +2034,16 @@ async fn handle_agent_frame_in_request(
             context,
             ..
         } => {
+            let launch = match (&caller_trace, claude_launch_label) {
+                (Ok(CallerTrace::SessionWithReg(caller, reg)), Some(label))
+                    if caller.harness == "claude"
+                        && session_id.as_deref() == Some(&caller.session_id)
+                        && crate::claim::is_uuid_shaped(&caller.session_id) =>
+                {
+                    crate::inbox::clean_label(&label).map(|label| (reg.clone(), label))
+                }
+                _ => None,
+            };
             let session = context_owner(
                 state,
                 caller_trace,
@@ -2050,6 +2063,14 @@ async fn handle_agent_frame_in_request(
                 last_active_at,
             };
             if let Ok(db) = state.db.lock() {
+                if let Some((registration, label)) = launch {
+                    if lookup_current_reg(state, &db, &session, None)?.as_ref()
+                        == Some(&registration)
+                    {
+                        crate::claim::pin_claude_launch_label(&db, &session.session_id, &label)
+                            .map_err(|e| AppError::Internal(e.to_string()))?;
+                    }
+                }
                 let _ = crate::session_context::record_metadata(&db, &session.session_id, &meta);
             }
             Ok(serde_json::json!({ "status": "ok" }))
@@ -4020,6 +4041,14 @@ fn send_hook_session_meta(
     if let Some(ctx) = context {
         if let Ok(v) = serde_json::to_value(ctx) {
             frame["context"] = v;
+        }
+    }
+    if !is_codex {
+        if let Some(label) = std::env::var("XMSG_LABEL")
+            .ok()
+            .and_then(|raw| crate::inbox::clean_label(&raw))
+        {
+            frame["claude_launch_label"] = serde_json::Value::String(label);
         }
     }
     let _ = crate::mcp::call_agent_sock(sock, &frame);

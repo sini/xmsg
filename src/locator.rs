@@ -300,7 +300,7 @@ fn local_catalog(local: &Local<'_>, user: &str, detail: bool) -> Result<LocalCat
                     "instance".into(),
                 )) {
                     if row.harness.as_deref() == Some("claude") {
-                        row.label = entry.name.clone();
+                        row.label = crate::claim::pinned_label(&db, &claim).map_err(fail)?;
                         if detail && !entry.cwd.is_empty() {
                             current_cwds
                                 .insert((row.address.clone(), "claude".into()), entry.cwd.clone());
