@@ -10,6 +10,8 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 
 pub const CLAUDE_PERMISSION_ACTION: &str = "claude_permission_request";
+pub const CODEX_PERMISSION_ACTION: &str = "codex_permission_request";
+pub type PermissionHookFrame = ClaudePermissionFrame;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudePermissionFrame {
@@ -139,7 +141,10 @@ impl DaemonRequests {
         &self,
         frame: &ClaudePermissionFrame,
     ) -> Result<(RequestRef, oneshot::Receiver<PermissionDecision>), Status> {
-        if frame.action != CLAUDE_PERMISSION_ACTION {
+        if !matches!(
+            frame.action.as_str(),
+            CLAUDE_PERMISSION_ACTION | CODEX_PERMISSION_ACTION
+        ) {
             return Err(Status::invalid_argument("unexpected action"));
         }
         let request_id = hex::decode(&frame.request_id)

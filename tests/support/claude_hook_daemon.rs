@@ -1,6 +1,48 @@
 #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
 #[tokio::test]
 async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
+    hook_daemon_roundtrip(
+        "claude-permission",
+        "--claude-version",
+        "2.1.347",
+        "2.1.348",
+        r#"{"session_id":"s-live","prompt_id":"p-live","hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"/work/a.txt"},"cwd":"/work"}"#,
+        xmsg::session_reads::wire::ReviewAction::Read,
+        xmsg::session_reads::wire::WorkspaceRelation::Inside,
+        None,
+    )
+    .await;
+}
+
+#[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+#[tokio::test]
+async fn codex_hook_daemon_publishes_decides_once_and_falls_back_on_timeout() {
+    hook_daemon_roundtrip(
+        "codex-permission",
+        "--codex-version",
+        "0.179.0",
+        "0.178.0",
+        r#"{"session_id":"01a29eb5-2465-7780-9df4-5341fdc0186c","turn_id":"01a29eb5-248f-7f93-9664-cf75a30ccfcf","transcript_path":"/tmp/rollout.jsonl","cwd":"/work","hook_event_name":"PermissionRequest","model":"gpt-6.3-astra","permission_mode":"default","tool_name":"Read","tool_input":{"file_path":"/work/a.txt"}}"#,
+        xmsg::session_reads::wire::ReviewAction::Read,
+        xmsg::session_reads::wire::WorkspaceRelation::Inside,
+        Some(
+            r#"{"session_id":"01a29eb5-2465-7780-9df4-5341fdc0186c","turn_id":"01a29eb5-248f-7f93-9664-cf75a30ccfcf","transcript_path":"/tmp/rollout.jsonl","cwd":"/work","hook_event_name":"PermissionRequest","model":"gpt-6.3-astra","permission_mode":"default","tool_name":"Bash","tool_input":{"command":"touch probe_ok.txt","description":"Allow touch probe_ok.txt to run outside the read-only sandbox?","sandbox_permissions":"require_escalated"}}"#,
+        ),
+    )
+    .await;
+}
+
+#[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+async fn hook_daemon_roundtrip(
+    subcommand: &str,
+    version_flag: &str,
+    good_version: &str,
+    bad_version: &str,
+    probe_input: &str,
+    expected_action: xmsg::session_reads::wire::ReviewAction,
+    expected_relation: xmsg::session_reads::wire::WorkspaceRelation,
+    observe_only_bash_input: Option<&str>,
+) {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -8,11 +50,8 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     use xmsg::session_reads::wire::{
         command, command_result, policy_fact, request_change, request_frame, Approval,
         Command as ControlCommand, CommandResult, DecideRequest, Effect, OperationKey,
-        PermissionDecision, RequestCapability, RequestFrame, RequestSelection, ReviewAction,
-        WorkspaceRelation,
+        PermissionDecision, RequestCapability, RequestFrame, RequestSelection,
     };
-
-    const PROBE_INPUT: &str = r#"{"session_id":"s-live","prompt_id":"p-live","hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"/work/a.txt"},"cwd":"/work"}"#;
 
     fn authed_with_principal<T>(
         msg: T,
@@ -227,15 +266,15 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
-    // 1. Version gate fallback: 2.1.348 publishes nothing and prints nothing.
+    // 1. Version gate fallback: unverified version publishes nothing and prints nothing.
     let mut bad_ver = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
         .args([
             "hook",
-            "claude-permission",
+            subcommand,
             "--agent-sock",
             agent_sock.to_str().unwrap(),
-            "--claude-version",
-            "2.1.348",
+            version_flag,
+            bad_version,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -246,7 +285,7 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         .stdin
         .take()
         .unwrap()
-        .write_all(PROBE_INPUT.as_bytes())
+        .write_all(probe_input.as_bytes())
         .await
         .unwrap();
     let bad_out = tokio::time::timeout(Duration::from_secs(5), bad_ver.wait_with_output())
@@ -287,15 +326,15 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         .unwrap();
     assert!(matches!(ready.frame, Some(request_frame::Frame::Ready(_))));
 
-    // 2. Live hook 2.1.347 -> Watch sees PendingRequest -> owner decides once -> native stdout once.
+    // 2. Live hook -> Watch sees PendingRequest -> owner decides once -> native stdout once.
     let mut hook = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
         .args([
             "hook",
-            "claude-permission",
+            subcommand,
             "--agent-sock",
             agent_sock.to_str().unwrap(),
-            "--claude-version",
-            "2.1.347",
+            version_flag,
+            good_version,
             "--timeout-secs",
             "15",
         ])
@@ -307,7 +346,7 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     hook.stdin
         .take()
         .unwrap()
-        .write_all(PROBE_INPUT.as_bytes())
+        .write_all(probe_input.as_bytes())
         .await
         .unwrap();
 
@@ -322,12 +361,12 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     let Some(request_change::Change::Upsert(pending)) = change.change else {
         panic!("expected upsert");
     };
-    assert_eq!(pending.action(), ReviewAction::Read);
+    assert_eq!(pending.action(), expected_action);
     assert_eq!(pending.capability(), RequestCapability::Decide);
     assert_eq!(
         pending.policy_facts[0].fact,
         Some(policy_fact::Fact::WorkspaceRelation(
-            WorkspaceRelation::Inside.into()
+            expected_relation.into()
         ))
     );
     let req_ref = pending.request.clone().unwrap();
@@ -440,11 +479,11 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     let mut hook2 = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
         .args([
             "hook",
-            "claude-permission",
+            subcommand,
             "--agent-sock",
             agent_sock.to_str().unwrap(),
-            "--claude-version",
-            "2.1.347",
+            version_flag,
+            good_version,
             "--timeout-secs",
             "15",
         ])
@@ -457,7 +496,7 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         .stdin
         .take()
         .unwrap()
-        .write_all(PROBE_INPUT.as_bytes())
+        .write_all(probe_input.as_bytes())
         .await
         .unwrap();
     let upsert2 = tokio::time::timeout(Duration::from_secs(5), stream.message())
@@ -491,4 +530,57 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         Some(request_frame::Frame::Change(ref c))
             if matches!(c.change, Some(request_change::Change::Removed(_)))
     ));
+
+    if let Some(bash_input) = observe_only_bash_input {
+        // 4. Live recorded Codex Bash payload -> ObserveOnly in Requests + timeout fallback prints nothing.
+        let mut hook3 = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
+            .args([
+                "hook",
+                subcommand,
+                "--agent-sock",
+                agent_sock.to_str().unwrap(),
+                version_flag,
+                good_version,
+                "--timeout-secs",
+                "1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        hook3
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(bash_input.as_bytes())
+            .await
+            .unwrap();
+        let upsert3 = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Some(request_frame::Frame::Change(change3)) = upsert3.frame else {
+            panic!("expected change upsert for Bash, got {:?}", upsert3.frame);
+        };
+        let Some(request_change::Change::Upsert(pending3)) = change3.change else {
+            panic!("expected upsert for Bash");
+        };
+        assert_eq!(
+            pending3.action(),
+            xmsg::session_reads::wire::ReviewAction::Execute
+        );
+        assert_eq!(pending3.capability(), RequestCapability::ObserveOnly);
+        let hook3_out = tokio::time::timeout(Duration::from_secs(5), hook3.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(hook3_out.status.success());
+        assert!(
+            hook3_out.stdout.is_empty(),
+            "timeout hook printed stdout: {}",
+            String::from_utf8_lossy(&hook3_out.stdout)
+        );
+    }
 }

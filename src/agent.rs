@@ -1173,9 +1173,11 @@ async fn run_agent_listener(
                     crate::session_reads::requests::daemon::ClaudePermissionFrame,
                 >(trimmed)
                 {
-                    if perm_frame.action
-                        == crate::session_reads::requests::daemon::CLAUDE_PERMISSION_ACTION
-                    {
+                    if matches!(
+                        perm_frame.action.as_str(),
+                        crate::session_reads::requests::daemon::CLAUDE_PERMISSION_ACTION
+                            | crate::session_reads::requests::daemon::CODEX_PERMISSION_ACTION
+                    ) {
                         let Some(reqs) = requests_clone.as_ref() else {
                             let _ = writer
                                 .write_all(b"{\"status\":\"unavailable\"}\n")

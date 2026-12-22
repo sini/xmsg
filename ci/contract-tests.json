@@ -69,10 +69,16 @@
       "session_reads::requests::tests::claude_hook_host::sigterm_signal_is_delivered",
       "session_reads::requests::tests::claude_hook_host::sigterm_withdraws_and_prints_nothing",
       "session_reads::requests::tests::claude_hook_host::timeout_withdraws_and_falls_back_to_the_terminal_prompt",
+      "session_reads::requests::tests::codex_hook_host::answer_prints_the_native_reply_once_and_stays_unknown",
+      "session_reads::requests::tests::codex_hook_host::other_versions_and_malformed_input_fall_back_without_publishing",
+      "session_reads::requests::tests::codex_hook_host::parse_codex_version_extracts_semver_from_cli_banner",
+      "session_reads::requests::tests::codex_hook_host::sigterm_withdraws_and_prints_nothing",
+      "session_reads::requests::tests::codex_hook_host::timeout_withdraws_and_falls_back_to_the_terminal_prompt",
       "session_reads::requests::tests::public_request_peer"
     ],
     "tests/gate_dtxj_command_production.rs": [
       "claude_hook_daemon::claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm",
+      "claude_hook_daemon::codex_hook_daemon_publishes_decides_once_and_falls_back_on_timeout",
       "collector_read::peer_client::independent_peer_history"
     ]
   }

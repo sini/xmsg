@@ -8,9 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
 
 pub mod claude_hook;
+pub mod codex_hook;
 mod controls;
 pub mod daemon;
 mod feed;
+mod hook_common;
 #[cfg(test)]
 mod tests;
 
