@@ -151,6 +151,10 @@ pub(crate) fn effect_request(
     Ok((principal, request, target))
 }
 
+fn initial_prompt(id: &str, parent: &str, session: &str, generation: u64, brief: &str) -> String {
+    format!("xmsg message {id} from {parent} for execution {session}/g{generation}. {brief} When done, reply to this message ID using xmsg Reply with completes=true and a request_id.")
+}
+
 fn render_replacement_prompt(record: &crate::protocol::ReplacementRecord) -> String {
     let reason = match record.reason {
         crate::protocol::ReplaceReason::ContextExhausted => "context_exhausted",
@@ -496,6 +500,7 @@ impl Journal {
         tx.commit().map_err(journal::metadata_error)
     }
 
+    #[cfg(test)]
     pub(crate) fn submit_native(
         &mut self,
         id: i64,
@@ -504,6 +509,18 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<bool, ErrorCode> {
+        self.submit_native_with_brief(id, driver, epoch, clock, writer, None)
+    }
+
+    pub(crate) fn submit_native_with_brief(
+        &mut self,
+        id: i64,
+        driver: &mut Driver,
+        epoch: &str,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
+        permit: Option<(&xmsg::client::ExecutorBrief, &crate::content::BriefClaim)>,
+    ) -> Result<bool, ErrorCode> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         #[cfg(test)]
         let deadline = driver
@@ -511,7 +528,14 @@ impl Journal {
             .take()
             .unwrap_or(deadline);
         writer.limit_to(deadline);
-        let Some(submission) = self.reserve_native(id, driver, epoch, clock)? else {
+        let Some(submission) = self.reserve_native_with_brief(
+            id,
+            driver,
+            epoch,
+            clock,
+            permit.map(|(receipt, _)| receipt),
+        )?
+        else {
             return Ok(false);
         };
         // Cancellation preparation also consumes parked choices. Publish it only after commit.
@@ -528,8 +552,13 @@ impl Journal {
                 return Err(ErrorCode::NotSupported);
             }
         };
-        let res =
-            self.write_reserved_frames(&submission, frames, clock, writer, || *driver = staged);
+        let res = self.write_reserved_frames(&submission, frames, clock, writer, || {
+            if permit.is_some_and(|(_, claim)| !claim.current()) {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            *driver = staged;
+            Ok(())
+        });
         if let Err(err) = res {
             if !matches!(
                 err,
@@ -551,7 +580,7 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<bool, ErrorCode> {
-        self.write_reserved_frames(submission, vec![frame], clock, writer, || {})
+        self.write_reserved_frames(submission, vec![frame], clock, writer, || Ok(()))
     }
 
     /// Writes a reserved operation's frames in order; the last one is the operation itself.
@@ -561,7 +590,7 @@ impl Journal {
         frames: Vec<crate::framing::Frame>,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
-        fenced: impl FnOnce(),
+        fenced: impl FnOnce() -> Result<(), ErrorCode>,
     ) -> Result<bool, ErrorCode> {
         let frame = frames.last().ok_or(ErrorCode::Storage)?.clone();
         let id = submission.admission_id;
@@ -624,8 +653,8 @@ impl Journal {
             }
             return Err(code);
         }
-        fenced();
         let result = (|| {
+            fenced()?;
             for frame in &frames {
                 crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)?;
             }
@@ -828,6 +857,15 @@ impl Journal {
         id: i64,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<(), ErrorCode> {
+        self.queue_native_checked(id, clock, true)
+    }
+
+    pub(crate) fn queue_native_checked(
+        &mut self,
+        id: i64,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        enqueue: bool,
+    ) -> Result<(), ErrorCode> {
         let policy = self.runtime_policy.clone();
         let tx = self
             .db
@@ -871,8 +909,19 @@ impl Journal {
         }
         let (count,bytes):(i64,i64) = tx.query_row("SELECT COUNT(*),COALESCE(SUM(length(CAST(a.payload AS BLOB))),0) FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE n.session_id=?1 AND n.generation=?2 AND n.state='queued'",params![session,integer(generation)?],|r|Ok((r.get(0)?,r.get(1)?))).map_err(storage)?;
         let content: i64 = tx.query_row("SELECT COALESCE(SUM(bytes),0) FROM execution_content WHERE session_id=?1 AND generation=?2",params![session,integer(generation)?],|r|r.get(0)).map_err(storage)?;
-        let size =
-            i64::try_from(serde_json::to_vec(&request).map_err(storage)?.len()).map_err(storage)?;
+        let mut size = serde_json::to_vec(&request).map_err(storage)?.len();
+        if let Action::Dispatch(args) = &request.action {
+            if let Some(message_id) = &args.requested.initial_message {
+                let parent:String = tx.query_row(
+                    "SELECT address FROM stall_lead_bindings WHERE session_id=?1 AND generation=?2",
+                    params![session,integer(generation)?],|row|row.get(0)
+                ).map_err(journal::metadata_error)?;
+                size = size.max(
+                    initial_prompt(message_id, &parent, session, generation, &args.brief).len(),
+                );
+            }
+        }
+        let size = i64::try_from(size).map_err(storage)?;
         if count >= MAX_QUEUED
             || bytes
                 .checked_add(content)
@@ -880,6 +929,9 @@ impl Journal {
                 .is_none_or(|n| n > i64::from(selected.budget.max_content_bytes))
         {
             return Err(ErrorCode::ResourceLimit);
+        }
+        if !enqueue {
+            return Ok(());
         }
         let sequence: i64 = tx
             .query_row(
@@ -902,12 +954,24 @@ impl Journal {
         tx.commit().map_err(crate::journal::metadata_error)
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_native(
         &mut self,
         id: i64,
         driver: &Driver,
         transport_epoch: &str,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    ) -> Result<Option<NativeSubmission>, ErrorCode> {
+        self.reserve_native_with_brief(id, driver, transport_epoch, clock, None)
+    }
+
+    pub(crate) fn reserve_native_with_brief(
+        &mut self,
+        id: i64,
+        driver: &Driver,
+        transport_epoch: &str,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        brief: Option<&xmsg::client::ExecutorBrief>,
     ) -> Result<Option<NativeSubmission>, ErrorCode> {
         let policy = self.runtime_policy.clone();
         let tx = self
@@ -997,7 +1061,30 @@ impl Journal {
                 Command::Prompt {
                     native_session_id: native.native_session_id.clone(),
                     turn_id: format!("turn-{id}"),
-                    text: args.brief.clone(),
+                    text: match (&args.requested.initial_message, brief) {
+                        (None, None) => args.brief.clone(),
+                        (Some(id), Some(receipt))
+                            if receipt.submit && *id == receipt.message_id =>
+                        {
+                            let bound:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM stall_lead_bindings WHERE session_id=?1 AND generation=?2 AND address=?3)",
+                                params![session,integer(generation)?,receipt.parent], |row|row.get(0)).map_err(journal::metadata_error)?;
+                            if !bound {
+                                return Err(ErrorCode::PendingMismatch);
+                            }
+                            let text = initial_prompt(
+                                id,
+                                &receipt.parent,
+                                session,
+                                generation,
+                                &args.brief,
+                            );
+                            if text.len() > selected.budget.max_content_bytes as usize {
+                                return Err(ErrorCode::ResourceLimit);
+                            }
+                            text
+                        }
+                        _ => return Err(ErrorCode::PendingMismatch),
+                    },
                 }
             }
             Action::Replace(_) => {

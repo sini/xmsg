@@ -3057,7 +3057,12 @@ pub async fn run_register_server_with_listener_and_timeout(
             if !line.trim().is_empty() {
                 let val: Result<serde_json::Value, _> = serde_json::from_str(line.trim());
                 match val {
-                    Ok(ref v) if v["action"] == "executor_initial_brief" => {
+                    Ok(ref v)
+                        if matches!(
+                            v["action"].as_str(),
+                            Some("executor_initial_brief" | "executor_service_brief")
+                        ) =>
+                    {
                         let response = async {
                             crate::svc::verify_team_executor_peer(
                                 &config_clone.proc_root,
@@ -3078,6 +3083,22 @@ pub async fn run_register_server_with_listener_and_timeout(
                                 return Err(AppError::BadRequest(
                                     "invalid dispatch binding".into(),
                                 ));
+                            }
+                            if v["action"] == "executor_service_brief" {
+                                let service = v["service"].as_str().ok_or_else(|| {
+                                    AppError::BadRequest("missing executor service name".into())
+                                })?;
+                                return crate::team_brief::with_service_worker(
+                                    &state_clone, &peer, service, |db, worker, process| {
+                                        let brief = crate::team_brief::materialize(
+                                            db, &request, worker, Some(process), &state_clone.node_name,
+                                            crate::storage::now_epoch_secs(),
+                                        )?;
+                                        Ok(serde_json::json!({
+                                            "status":"ok", "node":state_clone.node_name, "brief":brief,
+                                        }))
+                                    },
+                                );
                             }
                             let process = crate::team_brief::WorkerProcess::read(
                                 &config_clone.proc_root,

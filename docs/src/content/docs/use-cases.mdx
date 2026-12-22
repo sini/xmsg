@@ -228,6 +228,32 @@ Check `replies` for the marked completion. To stop that worker, use the
 same execution fields with `stop` and a separate request ID such as `stop-42`.
 See [outcomes and recovery](/reference/executor-contracts/#planned-direct-peer-launch).
 
+## Collect a headless ACP worker’s answer
+
+<Status id="teams.acp-initial-brief" />
+
+Suppose the [review template](#spawn-a-codex-teammate-and-collect-its-result)
+uses a qualified local headless ACP worker. Save the `initial_message_id`
+from `spawn`. The worker sees that ID and the lead address in its first
+prompt after its service registers.
+
+For example, the worker calls the executor's [content MCP](/reference/executor-contracts/#managed-content-tools)
+`reply` tool with these arguments, substituting the original ID:
+
+```json
+{
+  "message_id": "team-brief-0123456789abcdef0123456789abcdef",
+  "request_id": "review-1-answer",
+  "text": "I found one missing test for an empty input.",
+  "completes": true
+}
+```
+
+The original lead calls `replies` with that `message_id` to read the marked
+answer. If delivery of the first prompt is unknown, check `status` on the
+same generation before taking further action. A second launch could duplicate
+the work.
+
 ## Let a hosted model talk to your local agents
 
 A hosted model, such as one running in ChatGPT, cannot reach the Unix sockets on your machine. The

@@ -474,6 +474,7 @@ impl Journal {
                 if runtime_policy.as_ref().is_none_or(|policy| policy.configuration.bus.is_none())
                     || selected.harness == crate::protocol::Harness::Demo
                     || !matches!(selected.environment.backend,
+                        crate::protocol::EnvironmentBackend::Headless |
                         crate::protocol::EnvironmentBackend::Multiplexer { adapter: crate::protocol::MultiplexerKind::Tmux })
                 {
                     return Err(ErrorCode::ReplyableBriefUnsupported);
@@ -667,6 +668,20 @@ impl Journal {
                     tx.execute(
                         "INSERT INTO stall_lead_bindings(session_id,generation,address) VALUES (?1,1,?2)",
                         params![session_id, address],
+                    )
+                    .map_err(metadata_error)?;
+                }
+                if matches!(&request.action, Action::Dispatch(args) if args.requested.initial_message.is_some())
+                    && template.resolved.environment.backend
+                        == crate::protocol::EnvironmentBackend::Headless
+                {
+                    tx.execute(
+                        "INSERT INTO terminal_brief_delivery VALUES (?1,1,?2)",
+                        params![
+                            session_id,
+                            serde_json::to_string(&crate::protocol::BriefDelivery::Pending)
+                                .map_err(storage)?
+                        ],
                     )
                     .map_err(metadata_error)?;
                 }

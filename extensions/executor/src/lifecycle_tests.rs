@@ -9574,7 +9574,7 @@ fn f1_commit_contention_arms_keep_outcome_known_and_never_mark_committed() {
     let mut j = f.service.journal.lock().unwrap();
     j.db.busy_timeout(std::time::Duration::ZERO).unwrap();
     let err = j
-        .write_reserved_frames(&sub, frames, &|| Ok(102), &mut writer, || {})
+        .write_reserved_frames(&sub, frames, &|| Ok(102), &mut writer, || Ok(()))
         .unwrap_err();
     assert_eq!(err, ErrorCode::JournalBusy);
     drop(writer);

@@ -1,4 +1,4 @@
-//! The first tmux brief is carried by the native bootstrap. It has no ordinary delivery queue row.
+//! The executor carries the first brief without an ordinary delivery queue row.
 use crate::{
     client::{ExecutorBrief as Brief, ExecutorBriefRequest as Materialize},
     error::AppError,
@@ -341,6 +341,62 @@ fn reserve(
     Ok(id)
 }
 
+pub(crate) fn with_service_worker<T>(
+    state: &crate::http::AppState,
+    peer: &crate::process::PeerCred,
+    service: &str,
+    action: impl FnOnce(&mut Connection, Endpoint, WorkerProcess) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    if !service
+        .strip_prefix("team_")
+        .is_some_and(crate::svc::is_teammate_id)
+    {
+        return Err(denied());
+    }
+    let root = &state.agy_config.proc_root;
+    let mut db = state.db.lock().map_err(|_| denied())?;
+    let services = state.svc_store.read().map_err(|_| denied())?;
+    let info = services.get(service).ok_or_else(denied)?;
+    if info.session_id != service
+        || info.name != service
+        || peer.pid != Some(info.pid)
+        || info.pid <= 1
+        || info.starttime == "0"
+        || crate::svc::observe_svc_process(root, info).0 != "live"
+    {
+        return Err(denied());
+    }
+    let executable =
+        executable_identity(&peer.exe_path(root).map_err(|_| denied())?).ok_or_else(denied)?;
+    if !peer.is_alive(root, &info.starttime) {
+        return Err(denied());
+    }
+    let worker = Endpoint {
+        session: service.into(),
+        harness: "svc".into(),
+        // The same runtime may reconnect its service without changing execution.
+        registration: format!("svc:{}:{}", info.pid, info.starttime),
+    };
+    let process = WorkerProcess {
+        pid: info.pid,
+        start: info.starttime.clone(),
+        boot: crate::process_identity::boot_id_for_proc_root(root).ok_or_else(denied)?,
+        control_socket: None,
+        executable: Some(executable),
+    };
+    action(&mut db, worker, process)
+}
+
+fn service_nonce_matches(service: &str, nonce: &str) -> bool {
+    crate::client::valid_executor_launch_nonce(nonce)
+        && hex::decode(nonce).is_ok_and(|bytes| {
+            let encoded = data_encoding::BASE32_NOPAD
+                .encode(&bytes)
+                .to_ascii_lowercase();
+            service.strip_prefix("team_") == Some(encoded.as_str())
+        })
+}
+
 pub(crate) fn materialize(
     db: &mut Connection,
     request: &Materialize,
@@ -349,6 +405,14 @@ pub(crate) fn materialize(
     node: &str,
     now: i64,
 ) -> Result<Option<Brief>, AppError> {
+    if worker.harness == "svc"
+        && (!service_nonce_matches(&worker.session, &request.nonce)
+            || process
+                .as_ref()
+                .is_none_or(|p| p.pid != request.pane_pid || p.executable.is_none()))
+    {
+        return Err(denied());
+    }
     match request.backend_executable.as_deref() {
         Some(path)
             if worker.harness == "codex"
@@ -496,7 +560,15 @@ pub(crate) fn answer(
     if !claim.matches_worker(worker, process) {
         return Err(denied());
     }
-    if let Some(launch) = &claim.launch {
+    if worker.harness == "svc" {
+        if claim
+            .launch
+            .as_ref()
+            .is_none_or(|launch| !service_nonce_matches(&worker.session, &launch.nonce))
+        {
+            return Err(denied());
+        }
+    } else if let Some(launch) = &claim.launch {
         let current: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM executor_launch_tags

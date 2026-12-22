@@ -2696,29 +2696,57 @@ async fn handle_agent_frame_in_request(
                         "the executor handback requires one text reply with completes=true".into(),
                     ));
                 }
-                let (caller, owner) = team_brief_caller(
-                    state,
-                    caller_trace,
-                    codex_session.as_deref(),
-                    codex_thread.as_deref(),
-                    codex_turn.as_deref(),
-                )?;
-                let reply = {
-                    let mut db = state.db.lock().map_err(|_| {
-                        AppError::Internal("executor brief storage unavailable".into())
-                    })?;
-                    let worker = team_brief_endpoint(state, &db, &caller, &owner)?;
-                    let pid = owner.as_ref().map_or(caller.pid, |(pid, _)| *pid as u32);
-                    let process =
-                        crate::team_brief::WorkerProcess::read(&state.agy_config.proc_root, pid);
-                    crate::team_brief::answer(
-                        &mut db,
-                        &message_id,
-                        &worker,
-                        process.as_ref(),
-                        &text,
-                        crate::storage::now_epoch_secs(),
-                    )?
+                let reply = match caller_trace {
+                    Ok(CallerTrace::Session(caller))
+                        if caller.harness == "svc"
+                            && codex_session.is_none()
+                            && codex_thread.is_none()
+                            && codex_turn.is_none() =>
+                    {
+                        crate::team_brief::with_service_worker(
+                            state,
+                            peer,
+                            &caller.session_id,
+                            |db, worker, process| {
+                                crate::team_brief::answer(
+                                    db,
+                                    &message_id,
+                                    &worker,
+                                    Some(&process),
+                                    &text,
+                                    crate::storage::now_epoch_secs(),
+                                )
+                            },
+                        )?
+                    }
+                    caller_trace => {
+                        let (caller, owner) = team_brief_caller(
+                            state,
+                            caller_trace,
+                            codex_session.as_deref(),
+                            codex_thread.as_deref(),
+                            codex_turn.as_deref(),
+                        )?;
+                        {
+                            let mut db = state.db.lock().map_err(|_| {
+                                AppError::Internal("executor brief storage unavailable".into())
+                            })?;
+                            let worker = team_brief_endpoint(state, &db, &caller, &owner)?;
+                            let pid = owner.as_ref().map_or(caller.pid, |(pid, _)| *pid as u32);
+                            let process = crate::team_brief::WorkerProcess::read(
+                                &state.agy_config.proc_root,
+                                pid,
+                            );
+                            crate::team_brief::answer(
+                                &mut db,
+                                &message_id,
+                                &worker,
+                                process.as_ref(),
+                                &text,
+                                crate::storage::now_epoch_secs(),
+                            )?
+                        }
+                    }
                 };
                 #[cfg(feature = "mail-grpc")]
                 if let Some(federation) = state.fed_state.clone() {
@@ -5892,6 +5920,209 @@ mod tests {
             long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             fed_state: None,
         }
+    }
+
+    #[tokio::test]
+    async fn service_brief_requires_the_live_executor_and_replays_only_its_marked_answer() {
+        use crate::client::{
+            materialize_executor_service_brief as materialize, ClientError, ClientOptions,
+            ExecutorBriefOutcome, ExecutorBriefRequest, RegisteredService,
+        };
+        use sha2::{Digest, Sha256};
+        const SERVICE: &str = "team_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_app_state();
+        state.agy_config.presence_dir = dir.path().join("presence");
+        state.agy_config.proc_locks_path = dir.path().join("locks");
+        let app = Arc::new(state);
+        let uid = crate::client::current_uid();
+        let mut options = ClientOptions {
+            register_socket: dir.path().join("sock/register"),
+            agent_socket: dir.path().join("sock/agent"),
+            max_frame_bytes: 65536,
+            operation_timeout: std::time::Duration::from_secs(5),
+            service: SERVICE.into(),
+            expected_node: Some(app.node_name.clone()),
+            daemon_uid: uid,
+        };
+        let exe = std::env::current_exe().unwrap();
+        let register = crate::agy::bind_register_listener(&options.register_socket, uid)
+            .await
+            .unwrap();
+        let agent = bind_agent_listener(&options.agent_socket, uid)
+            .await
+            .unwrap();
+        let _register = tokio::spawn(crate::agy::run_register_server_with_listener(
+            register,
+            app.clone(),
+            uid,
+            std::collections::HashMap::from([
+                (crate::svc::TEAM_PREFIX_KEY.into(), exe.clone()),
+                ("ordinary".into(), exe.clone()),
+            ]),
+        ));
+        let _agent = tokio::spawn(run_agent_server_with_listener(agent, app.clone(), uid));
+        let now = crate::storage::now_epoch_secs();
+        let parent = crate::team_brief::Endpoint {
+            session: "lead".into(),
+            harness: "claude".into(),
+            registration: "lead-current".into(),
+        };
+        let mut request = ExecutorBriefRequest {
+            request_id: crate::team_brief::scoped_request("lead", "one"),
+            team: "worker".into(),
+            brief_digest: hex::encode(Sha256::digest(b"work")),
+            parent: format!("lead@{}", app.node_name),
+            session: "session-7".into(),
+            generation: 1,
+            nonce: "0".repeat(32),
+            pane_pid: std::process::id(),
+            backend_executable: None,
+        };
+        let id = crate::team_brief::prepare(
+            &mut app.db.lock().unwrap(),
+            &request.request_id,
+            parent.clone(),
+            request.team.clone(),
+            "work",
+            now,
+            60,
+        )
+        .unwrap();
+        let refused = |result| {
+            assert!(
+                matches!(result, Ok(ExecutorBriefOutcome::Refused(_))),
+                "unexpected materialization: {result:?}"
+            )
+        };
+        refused(materialize(&options, &request, SERVICE).await);
+        let service = RegisteredService::register(options.clone()).await.unwrap();
+        let client = service.agent_client();
+        refused(materialize(&options, &request, "team_bbbbbbbbbbbbbbbbbbbbbbbbba").await);
+        request.pane_pid += 1;
+        refused(materialize(&options, &request, SERVICE).await);
+        request.pane_pid -= 1;
+        request.nonce = "1".repeat(32);
+        refused(materialize(&options, &request, SERVICE).await);
+        request.nonce = "0".repeat(32);
+        request.generation = 2;
+        refused(materialize(&options, &request, SERVICE).await);
+        request.generation = 1;
+        let mut untrusted = options.clone();
+        untrusted.register_socket = dir.path().join("sock/untrusted");
+        let listener = crate::agy::bind_register_listener(&untrusted.register_socket, uid)
+            .await
+            .unwrap();
+        let _untrusted = tokio::spawn(crate::agy::run_register_server_with_listener(
+            listener,
+            app.clone(),
+            uid,
+            std::collections::HashMap::from([(SERVICE.into(), exe)]),
+        ));
+        refused(materialize(&untrusted, &request, SERVICE).await);
+        assert!(matches!(
+            client.complete_brief(&id, "answer", None).await,
+            Err(ClientError::Refused { .. })
+        ));
+        let claimed = materialize(&options, &request, SERVICE).await.unwrap();
+        assert!(
+            matches!(claimed, ExecutorBriefOutcome::Brief(Some(ref b)) if b.submit && b.message_id==id),
+            "{claimed:?}"
+        );
+        request.session = "other".into();
+        refused(materialize(&options, &request, SERVICE).await);
+        request.session = "session-7".into();
+        assert!(matches!(
+            client.reply(&id, "answer", None).await,
+            Err(ClientError::Refused { .. })
+        ));
+        let renewed = RegisteredService::register(options.clone()).await.unwrap();
+        drop(service);
+        let claimed = materialize(&options, &request, SERVICE).await.unwrap();
+        assert!(
+            matches!(claimed, ExecutorBriefOutcome::Brief(Some(ref b)) if !b.submit && b.message_id==id),
+            "{claimed:?}"
+        );
+        let renewed_client = renewed.agent_client();
+        let saved: String = app
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT claim FROM executor_initial_briefs WHERE message_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let set_claim = |claim: &str| {
+            assert_eq!(
+                app.db
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE executor_initial_briefs SET claim=?2 WHERE message_id=?1",
+                        rusqlite::params![id, claim]
+                    )
+                    .unwrap(),
+                1
+            );
+        };
+        let mut stale: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        stale["launch"]["process"]["start"] = "stale-generation".into();
+        set_claim(&stale.to_string());
+        assert!(
+            matches!(
+                renewed_client.complete_brief(&id, "answer", None).await,
+                Err(ClientError::Refused { .. })
+            ),
+            "stale runtime completed the brief"
+        );
+        set_claim(&saved);
+        let reply = renewed_client
+            .complete_brief(&id, "answer", Some("key"))
+            .await
+            .unwrap();
+        assert_eq!(reply["pushOutcome"], "stored");
+        assert_eq!(
+            renewed_client
+                .complete_brief(&id, "answer", Some("key"))
+                .await
+                .unwrap(),
+            reply
+        );
+        assert!(matches!(
+            renewed_client
+                .complete_brief(&id, "changed", Some("key"))
+                .await,
+            Err(ClientError::Refused { .. })
+        ));
+        let answers =
+            crate::team_brief::replies(&app.db.lock().unwrap(), &id, &parent, 0, now).unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].session_id, "session-7");
+        assert_eq!(answers[0].generation, 1);
+        assert_eq!(answers[0].replier_session_id, SERVICE);
+        assert_eq!(answers[0].reply_id, reply["reply_id"]);
+        assert!(answers[0].completes);
+        drop(renewed);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.svc_store.read().unwrap().contains_key(SERVICE) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        refused(materialize(&options, &request, SERVICE).await);
+        options.service = "ordinary".into();
+        let ordinary = RegisteredService::register(options.clone()).await.unwrap();
+        refused(materialize(&options, &request, "ordinary").await);
+        assert!(matches!(
+            ordinary
+                .agent_client()
+                .complete_brief(&id, "answer", None)
+                .await,
+            Err(ClientError::Refused { .. })
+        ));
     }
 
     fn c1_proc_stat(proc_root: &Path, pid: u32, start: &str) {
