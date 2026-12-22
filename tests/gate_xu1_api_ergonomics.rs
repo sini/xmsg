@@ -49,7 +49,7 @@ fn write_session_file(
     let session_json = serde_json::json!({
         "pid": pid,
         "sessionId": session_id,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/workspace/test",
         "status": "idle",
         "kind": "interactive",

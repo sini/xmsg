@@ -318,6 +318,7 @@ async fn open(
     let projection = Projection {
         reply_transport_ids: false,
         endpoint_pages: false,
+        endpoint_custom_title: false,
         endpoint_session_metadata: false,
         transcript_grant: false,
         viewer: false,
@@ -475,6 +476,7 @@ impl Reader {
             let projection = Projection {
                 reply_transport_ids: false,
                 endpoint_pages: false,
+                endpoint_custom_title: false,
                 endpoint_session_metadata: false,
                 transcript_grant: false,
                 viewer: false,

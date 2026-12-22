@@ -101,7 +101,7 @@ async fn create_node(
     let session_json = json!({
         "pid": my_pid,
         "sessionId": session_uuid,
-        "name": session_label,
+        "nameSource": "user", "name": session_label,
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

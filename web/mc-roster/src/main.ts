@@ -1521,6 +1521,7 @@ class MissionControlClient {
                 "harness_transcript_tail",
                 "endpoint_transcript_page",
                 "endpoint_session_metadata",
+                "endpoint_custom_title",
                 "message_body",
                 "text_batch",
                 "body_capture_reasons",

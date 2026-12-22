@@ -76,7 +76,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1234-7000-8000-000000001234",
-            "name": "my-worker",
+            "nameSource": "user", "name": "my-worker",
             "cwd": "/workspace/project-a",
             "status": "idle",
             "kind": "interactive",
@@ -93,7 +93,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
     let dead_json = r#"{
         "pid": 4194302,
         "sessionId": "0199cecf-9999-7000-8000-000000009999",
-        "name": "dead-worker",
+        "nameSource": "user", "name": "dead-worker",
         "cwd": "/workspace/project-b",
         "status": "busy",
         "kind": "interactive",
@@ -109,7 +109,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-d000-7000-8000-00000000d000",
-            "name": "dead-sock-worker",
+            "nameSource": "user", "name": "dead-sock-worker",
             "cwd": "/workspace/project-c",
             "status": "busy",
             "kind": "interactive",
@@ -126,7 +126,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1111-7000-8000-000000001111",
-            "name": "twin-worker",
+            "nameSource": "user", "name": "twin-worker",
             "cwd": "/workspace/twin1",
             "status": "idle",
             "kind": "interactive",
@@ -143,7 +143,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-2222-7000-8000-000000002222",
-            "name": "twin-worker",
+            "nameSource": "user", "name": "twin-worker",
             "cwd": "/workspace/twin2",
             "status": "idle",
             "kind": "interactive",

@@ -362,7 +362,7 @@ fn claude_file(node: &Node, tag: &str, pid: u32, id: &str, name: &str, inbox: &P
     let session = json!({
         "pid": pid,
         "sessionId": id,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/w",
         "status": "idle",
         "kind": "interactive",

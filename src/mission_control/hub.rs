@@ -716,6 +716,7 @@ mod tests {
         let fleet = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_custom_title: false,
             endpoint_session_metadata: false,
             transcript_grant: false,
             viewer: true,
@@ -800,6 +801,7 @@ mod tests {
         let snapshot = hub.snapshot(&Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_custom_title: false,
             endpoint_session_metadata: false,
             transcript_grant: false,
             viewer: false,
@@ -840,6 +842,7 @@ mod tests {
         let projection = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_custom_title: false,
             endpoint_session_metadata: false,
             transcript_grant: false,
             viewer: false,
@@ -896,6 +899,7 @@ mod tests {
         let scoped = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_custom_title: false,
             endpoint_session_metadata: false,
             transcript_grant: false,
             viewer: false,

@@ -130,6 +130,80 @@ fn setup_claude_env_with_signal(
 }
 
 #[tokio::test]
+async fn claude_launch_label_comes_from_the_attested_hook_environment() {
+    const SID: &str = "33333333-3333-4333-8333-333333333333";
+    let dir = tempfile::tempdir().unwrap();
+    let (state, sock, sessions) = setup_claude_env(dir.path(), SID);
+    let file = sessions.join(format!("{}.json", std::process::id()));
+    let mut entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    entry["name"] = "named".into();
+    entry["nameSource"] = "user".into();
+    std::fs::write(&file, serde_json::to_vec(&entry).unwrap()).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = tokio::spawn(xmsg::agent::run_agent_server_with_listener(
+        listener,
+        state.clone(),
+        unsafe { libc::geteuid() },
+    ));
+
+    for (id, label, expected) in [
+        (
+            "44444444-4444-4444-8444-444444444444",
+            "wrong-owner",
+            "named",
+        ),
+        (SID, "bad@node", "named"),
+        (SID, " launch-label ", "launch-label"),
+    ] {
+        let socket = sock.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
+                .args(["register", "claude", "--hook", "--sock"])
+                .arg(socket)
+                .env("XMSG_LABEL", label)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = serde_json::json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": id,
+                "claude_launch_label": "forged",
+            });
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let pairs = xmsg::claim::sync_claims(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+        )
+        .await
+        .unwrap();
+        let matches = xmsg::claim::claude_label_matches(&pairs, expected);
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected attested Claude label {expected}"
+        );
+        assert_eq!(matches[0].0.session_id, SID);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn claude_worker_delivers_notice_once_over_real_agent_sock_and_real_ms_session_file() {
     let dir = tempfile::tempdir().unwrap();
     let sid = "33333333-3333-4333-8333-333333333333";

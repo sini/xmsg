@@ -242,6 +242,7 @@ async fn snapshot_response(
     let projection = Projection {
         reply_transport_ids: false,
         endpoint_pages: false,
+        endpoint_custom_title: false,
         endpoint_session_metadata: false,
         transcript_grant: false,
         viewer: record.grants.is_coarse_projection(record.class),

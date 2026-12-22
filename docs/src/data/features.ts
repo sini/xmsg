@@ -86,6 +86,17 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/codex_transcript.rs', anchor: 'pub struct Reader' }],
 		plannedSince: '2026-12-05',
 	},
+	'harness.claude-session-labels': {
+		id: 'harness.claude-session-labels',
+		title: 'Claude Code labels across resumes',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/claim.rs', anchor: 'fn pin_claude_launch_label' },
+			{ path: 'src/agent.rs', anchor: '"XMSG_LABEL"' },
+			{ path: 'web/mc-roster/src/protocol.ts', anchor: 'custom_title?: string' },
+		],
+		plannedSince: '2026-12-22',
+	},
 	'harness.claude-transcript-reader': {
 		id: 'harness.claude-transcript-reader',
 		title: 'Claude Code transcript drilldown',
