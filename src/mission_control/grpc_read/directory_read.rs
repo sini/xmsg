@@ -469,26 +469,29 @@ impl MemoryDirectorySource {
 }
 
 #[cfg(test)]
-fn cursor_scope(selection: &Selection, access: &Access) -> String {
-    let source = if selection.source_id.is_empty() {
-        "fleet"
-    } else {
-        selection.source_id.as_str()
-    };
-    format!(
-        "{}:{}:{}",
-        source, selection.scope_id, access.record.record_id
-    )
+fn build_cursor_binding(
+    selection: &Selection,
+    access: &Access,
+    epoch: &str,
+    order: Order,
+) -> CursorBinding {
+    CursorBinding {
+        source: if selection.source_id.is_empty() {
+            "fleet".to_owned()
+        } else {
+            selection.source_id.clone()
+        },
+        actor: format!("{}:{}", access.record.record_id, access.record.principal),
+        scope: selection.scope_id.clone(),
+        projection_digest: access.binding,
+        epoch: epoch.to_owned(),
+        order,
+    }
 }
 
 #[cfg(test)]
 fn build_watch_binding(selection: &Selection, access: &Access, epoch: &str) -> CursorBinding {
-    CursorBinding {
-        scope: cursor_scope(selection, access),
-        projection_digest: access.binding,
-        epoch: epoch.to_owned(),
-        order: Order::Unspecified,
-    }
+    build_cursor_binding(selection, access, epoch, Order::Unspecified)
 }
 
 #[cfg(test)]
@@ -505,12 +508,7 @@ impl DirectorySource for MemoryDirectorySource {
         Box::pin(async move {
             let limit = limit.clamp(1, MAX_PAGE_ITEMS);
             let mut s = self.state.lock().unwrap();
-            let page_binding = CursorBinding {
-                scope: cursor_scope(&selection, access),
-                projection_digest: access.binding,
-                epoch: s.epoch.clone(),
-                order,
-            };
+            let page_binding = build_cursor_binding(&selection, access, &s.epoch, order);
             let (version, watermark_seq, resume_after_key) = if cursor.is_empty() {
                 (s.version, s.seq, None)
             } else {
@@ -637,7 +635,7 @@ impl DirectorySource for MemoryDirectorySource {
                 s.cursor_keys.insert(cid, last_key);
                 s.cursor_order.push_back(cid);
                 BoundCursor {
-                    binding_digest: page_binding.digest(),
+                    binding_digest: page_binding.aad(),
                     snapshot_id: cid,
                     watermark: version,
                     position: watermark_seq as usize,
@@ -649,7 +647,7 @@ impl DirectorySource for MemoryDirectorySource {
 
             let watch_binding = build_watch_binding(&selection, access, &s.epoch);
             let watch_cursor = BoundCursor {
-                binding_digest: watch_binding.digest(),
+                binding_digest: watch_binding.aad(),
                 snapshot_id: 0,
                 watermark: watermark_seq,
                 position: 0,
@@ -744,7 +742,7 @@ impl DirectorySource for MemoryDirectorySource {
             tokio::spawn(async move {
                 let make_resume = |seq: u64| {
                     BoundCursor {
-                        binding_digest: watch_binding.digest(),
+                        binding_digest: watch_binding.aad(),
                         snapshot_id: 0,
                         watermark: seq,
                         position: 0,
