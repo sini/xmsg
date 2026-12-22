@@ -610,6 +610,35 @@ impl History for Reads {
 #[tonic::async_trait]
 impl Directory for Reads {
     type WatchStream = Output<directory::Update>;
+    type WatchDeltasStream = Output<directory::WatchFrame>;
+
+    async fn describe(
+        &self,
+        req: Request<directory::Selection>,
+    ) -> Result<Response<directory::Capabilities>, Status> {
+        let s = req.get_ref();
+        let a = self
+            .access(&req, &s.source_id, &s.scope_id, false, Mode::Snapshot)
+            .await?;
+        a.release(Response::new(directory::Capabilities {
+            supported: vec![directory::Operation::Snapshot.into()],
+        }))
+    }
+
+    async fn page(
+        &self,
+        _req: Request<directory::PageRequest>,
+    ) -> Result<Response<directory::PageResponse>, Status> {
+        Err(Status::unimplemented("Directory.Page is disabled"))
+    }
+
+    async fn watch_deltas(
+        &self,
+        _req: Request<directory::WatchRequest>,
+    ) -> Result<Response<Self::WatchDeltasStream>, Status> {
+        Err(Status::unimplemented("Directory.WatchDeltas is disabled"))
+    }
+
     async fn snapshot(
         &self,
         req: Request<directory::Selection>,
