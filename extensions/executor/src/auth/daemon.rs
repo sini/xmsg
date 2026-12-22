@@ -128,11 +128,11 @@ impl HostAttestor for ScopedDaemonAttestor {
         {
             return Err(ErrorCode::AttestationBinding);
         }
-        // `remote:` names only a forwarded call's principal; a local caller never takes one.
+        // Only the forwarding daemon can assert a remote or Teams principal.
         if principal.is_empty()
             || principal.len() > 1024
             || principal.chars().any(char::is_control)
-            || principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
+            || crate::control::forwarded_namespace(&principal).is_some()
         {
             return Err(ErrorCode::AttestationBinding);
         }

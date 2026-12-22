@@ -217,10 +217,11 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | Field | Type | Description |
 |---|---|---|
 | `address` | `string` | The peer's `host:port` endpoint. Required, except on a `leaf: true` entry (the hub never dials it), when another entry sets `default_route`, or on an exact-identity entry (a `pin`, or a `ca` entry with one identity) that an enabled [discovery](/concepts/discovery/#the-discovery-key-and-source-availability) source can find. |
+| `grpc_address` | `string` (optional) | Direct gRPC `host:port` for [Teams](#direct-teams-endpoints). Omit to leave this path unavailable. |
 | `pin` | `string` (optional) | Expected SHA-256 certificate fingerprint (`sha256:...`). Mutually exclusive with `ca`. |
 | `ca` | `string` (optional) | Path to PEM trust anchor bundle. Mutually exclusive with `pin`; requires `identities`. |
 | `identities` | `list[string]` (optional) | Single concrete SPIFFE URI SAN (`["spiffe://..."]`). Required with `ca`. |
-| `allow` | `list[string]` | Permitted capabilities (`"send"`, `"reply"`, `"list"`, `"inbox"`, `"forward"`, `"relayed"`; planned `"observe"`). |
+| `allow` | `list[string]` | Permitted operations, including `"send"`, `"reply"`, `"list"`, `"forward"` and `"relayed"`. [Direct Teams](#direct-teams-endpoints) uses `"observe"` and `"execute"` on the destination and `"reply"` on the lead. |
 | `observe_labels` | `bool` (optional, planned) | Default `false`; even an explicit `false` requires `"observe"` in `allow`. Labels also require request opt-in. |
 | `from` | `list[string]` (optional) | Permitted source IP addresses or CIDR blocks for inbound connections. Empty `[]` is refused. |
 | `leaf` | `bool` (optional) | When `true`, this node does not dial the peer. Messages and `list` queries for the peer wait in this node's durable `peer_mailbox` until the peer collects them by long-polling. A send to the peer returns `outcome: "queued"`. Default `false`. |
@@ -230,6 +231,39 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | `default_route` | `bool` (optional) | Use this peer for an explicit `ref@node` destination that is not a direct peer. At most one entry may set it to `true`; direct routes take precedence. See [hub forwarding](/concepts/hubs-and-leaves/#forwarding-through-a-hub). |
 | `route` | `object` (optional) | This peer is the node's designated hub for [transparent routing](#transparent-routing-through-a-hub): `members` (canonical node names reached through it), `allow` (`"send"`, `"reply"`, `"list"`; absent or `[]` denies every routed message and listing), and optional `principals` and `targets`, read as on an entry. At most one entry; not on a `leaf: true` entry. |
 | `routed` | `bool` (optional) | On a hub: relay this peer's sends to every other `routed` peer, and theirs to it. Needs no `forward`. |
+
+### Direct Teams endpoints
+
+<Status id="teams.cross-host-handback" />
+
+Configure both directions. Each direct peer's `grpc_address` selects its
+[staged listener](/reference/cli-and-mcp/#xmsg-serve) using the existing
+federation mTLS identity. Ordinary federation keeps using `address`. In Nix,
+use `grpcAddress` on a fleet node or manual peer. The rendered peers file
+omits the field when unset. A hub relay or outbound-only leaf cannot supply
+the return path.
+
+For example, the lead can accept completions from this enrolled worker node:
+
+```json
+{
+  "peers": {
+    "worker.prod": {
+      "address": "10.0.0.12:7788",
+      "grpc_address": "10.0.0.12:9430",
+      "ca": "/etc/xmsg/spire-bundle.pem",
+      "identities": ["spiffe://example.org/ns/prod/sa/worker"],
+      "allow": ["reply"]
+    }
+  }
+}
+```
+
+On the worker node, configure the lead's own identity and return endpoint.
+Its peer entry needs both `observe` and `execute`. If you restrict `principals`,
+include the lead instance ID. A `targets` filter must allow the declared
+template for launch and the worker session ID for Stop. The destination
+executor also checks its [own grants](/reference/executor-contracts/#planned-direct-peer-launch).
 
 ### Mailbox retention
 

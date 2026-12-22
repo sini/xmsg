@@ -676,3 +676,37 @@ Directory inventories also expose the projected roster's status, delivery,
 last source, success and activity times in milliseconds, activity authority,
 route via a hub, source gaps and endpoint activity staleness. Preserve missing
 values. In particular, a stale activity observation cannot imply current work.
+
+## Staged cross-host Teams handback
+
+The [Teams contract](xmsg/teams/v1/teams.proto) uses direct mTLS. Before launch,
+the lead checks that the destination advertises replyable launch, durable
+handback, and exact Stop. Missing support refuses the request before dispatch.
+Launch and lookup bind the verified lead authority, exact lead registration,
+original brief ID and digest, destination, and operation key. The destination
+uses the declared template and returns the admitted execution without a turn ID.
+
+The destination publishes its durable marked completion to the lead.
+LookupHandback is a read-only recovery path that returns the canonical stored
+reply ID for the launch key, original brief, and exact execution. The same join
+checks the originating authority, destination, exact execution, and brief for
+push and recovery, then records the canonical reply ID. If push precedes the
+admitted launch receipt, the lead reconciles the launch binding before joining.
+There is at most one completion for the original assignment. Replays of that
+completion return the stored receipt, and changed content or a different reply
+ID conflicts. Ordinary message replies do not complete a Teams assignment.
+Exact Stop uses Sessions Controls and its independent authorization check.
+
+Both endpoints serve Describe. Only the destination serves Launch, LookupLaunch
+and LookupHandback for the authenticated origin. Only the original lead
+authority accepts PublishHandback from the bound destination. The destination
+derives the actor from the authenticated origin and verified lead instance.
+The registration binding is opaque. The execution session ID is the executor's
+ID and does not assert a native harness address.
+
+On this direct endpoint, attach the original brief message ID as
+`xmsg-teams-brief` metadata on each Sessions Controls Prepare, Commit and
+Lookup. Use a single operation ID for that Stop and its recovery. The
+destination resolves the actor and execution from the matching launch. Only
+Stop on the exact generation without a turn is accepted. After an uncertain
+Commit, use Lookup. A missing receipt is not evidence that the worker exited.

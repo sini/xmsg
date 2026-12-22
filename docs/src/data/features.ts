@@ -447,6 +447,19 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-02',
 		note: 'Same-UID owner callers, trust_profile (safe/unsafe) reporting, and owner policy revocation on restart; hardened activation is planned.',
 	},
+	'teams.cross-host-handback': {
+		id: 'teams.cross-host-handback',
+		title: 'Direct peer Teams launch, completion recovery and exact Stop',
+		owner: 'sini',
+		evidence: [
+			{ path: 'proto/xmsg/teams/v1/teams.proto', anchor: 'rpc LookupHandback(' },
+			{ path: 'src/teams.rs', anchor: 'pub fn supports_cross_host_teams' },
+			{ path: 'src/team_brief.rs', anchor: 'fn join_remote_completion' },
+			{ path: 'src/fed/teams_control.rs', anchor: 'impl Controls for DirectControls' },
+		],
+		plannedSince: '2026-12-22',
+		note: 'Requires direct federation in both directions and a separately authorized executor. No live pilot is claimed.',
+	},
 	'teams.local-tools': {
 		id: 'teams.local-tools',
 		title: 'Local teams MCP lifecycle tools (spawn, status, stop, result)',
