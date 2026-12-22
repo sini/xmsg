@@ -1,5 +1,6 @@
 """Run the six fake-only source-fault shards against a single daemon build."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 EXECUTOR = Path("extensions/executor")
 RUNNER = EXECUTOR / "scripts/control_faults.py"
@@ -96,6 +98,8 @@ def build_daemon(work, head):
 
 
 def run_shard(work, receipt, metadata, shard, cases):
+    check_source(metadata["head"])
+    started = time.monotonic()
     receipt.mkdir()
     for filename in ("daemon-build.jsonl", "daemon-build.stderr"):
         shutil.copyfile(work / filename, receipt / filename)
@@ -133,6 +137,35 @@ def run_shard(work, receipt, metadata, shard, cases):
             *(arg for case in cases for arg in ("--case", case)),
             env=env,
         )
+    check_source(metadata["head"])
+    print(
+        f"executor runtime shard {shard} passed in {time.monotonic() - started:.1f}s",
+        flush=True,
+    )
+
+
+def run_shards(work, artifacts, metadata, cases):
+    failed = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {
+            pool.submit(
+                run_shard,
+                work,
+                artifacts / f"shard-{shard}",
+                metadata,
+                shard,
+                cases[shard::SHARDS],
+            ): shard
+            for shard in range(SHARDS)
+        }
+        for job in as_completed(jobs):
+            try:
+                job.result()
+            except subprocess.CalledProcessError:
+                failed.append(jobs[job])
+    check_source(metadata["head"])
+    if failed:
+        raise RuntimeError(f"executor runtime shard failures: {sorted(failed)}")
 
 
 def complete(work, artifacts, head):
@@ -170,6 +203,8 @@ def complete(work, artifacts, head):
 
 
 def main(head):
+    started = time.monotonic()
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
     check_source(head)
     if any(
         key.startswith(("GITHUB", "ACTIONS"))
@@ -209,23 +244,9 @@ def main(head):
             "python": sys.version,
             "evidence_class": "fake_only",
         }
-        failed = []
-        for shard in range(SHARDS):
-            check_source(head)
-            try:
-                run_shard(
-                    work,
-                    artifacts / f"shard-{shard}",
-                    metadata,
-                    shard,
-                    cases[shard::SHARDS],
-                )
-            except subprocess.CalledProcessError:
-                failed.append(shard)
-            check_source(head)
-        if failed:
-            raise RuntimeError(f"executor runtime shard failures: {failed}")
+        run_shards(work, artifacts, metadata, cases)
         complete(work, artifacts, head)
+    print(f"executor runtime completed in {time.monotonic() - started:.1f}s")
 
 
 if __name__ == "__main__":

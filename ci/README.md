@@ -65,10 +65,11 @@ When a PR adds, removes, or moves ordinary tests (`cargo test --locked`), insert
 
 ## Source mutant shards
 
-Each family runs its shards in one job. The driver reuses a Cargo target
-and checks local manifests for exact completion before returning. Pairing,
-Mission Control state, tailnet discovery and executor runtime faults retain
-six, five, four and six shards respectively. The executor controller builds
+Each family runs two shards at a time in its own job. Pairing, Mission
+Control state and tailnet discovery build dependencies once per family,
+remove the application from the seed, then give each worker a private
+source tree and target. Local manifest checks still require all six, five
+and four shards respectively. Executor runtime faults keep six shards. The executor controller builds
 one fixture daemon and still compiles each changed source and restored
 witness independently. The state cost model continues to determine assignment.
 
