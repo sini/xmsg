@@ -1131,20 +1131,25 @@ mod tests {
         let (_dir, socket, _, _) = scripted(vec![]);
         let (stream, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let size: libc::c_int = 4096;
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&size as *const libc::c_int).cast(),
-                    std::mem::size_of_val(&size) as _,
-                )
-            },
-            0
-        );
+        for (fd, opt) in [
+            (stream.as_raw_fd(), libc::SO_SNDBUF),
+            (server.as_raw_fd(), libc::SO_RCVBUF),
+        ] {
+            assert_eq!(
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&size as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&size) as _,
+                    )
+                },
+                0
+            );
+        }
         let body = "a".repeat(crate::framing::MAX_FRAME_BYTES / 2);
-        let mut retry = Recovery::new(Script::new(vec![stream]), Duration::from_millis(500), None);
+        let mut retry = Recovery::new(Script::new(vec![stream]), Duration::from_secs(2), None);
         let result = retry.exchange::<_, ControlReply>(&socket, Some(b"proof"), &body, Mode::Once);
         assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
         assert_eq!(retry.driver.dials, 1);
