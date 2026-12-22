@@ -1527,7 +1527,7 @@ mod tests {
 
         let (tx, rx) = bounded_tap_sink(TAP_SINK_CAPACITY);
         let mut out = Vec::new();
-        let (n, status) = tap_passthrough(
+        let (n, status) = tap_passthrough_with_clock(
             &cfg,
             Cursor::new(canary_payload),
             &mut out,
@@ -1535,6 +1535,8 @@ mod tests {
             1,
             1000,
             TapBudgets::default(),
+            || Duration::from_millis(10),
+            || {},
         )
         .unwrap();
         assert_eq!(n as usize, canary_payload.len());
