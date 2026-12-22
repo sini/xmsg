@@ -119,6 +119,76 @@ pub struct CommitReceipt {
     pub exact_target: ::core::option::Option<ExactTarget>,
     #[prost(string, optional, tag = "8")]
     pub workload: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "9")]
+    pub watched_recipient: ::prost::alloc::string::String,
+    #[prost(string, tag = "10")]
+    pub watch_registration: ::prost::alloc::string::String,
+}
+/// Required-watch operations are never downgraded to Submit.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SubmitAwaitedRequest {
+    #[prost(message, optional, tag = "1")]
+    pub intent: ::core::option::Option<SubmitRequest>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AwaitedCapability {
+    #[prost(bool, tag = "1")]
+    pub supported: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AwaitedCursor {
+    #[prost(string, tag = "1")]
+    pub principal: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub epoch: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub seq: u64,
+    #[prost(string, tag = "4")]
+    pub continuation: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AwaitedRelease {
+    #[prost(string, tag = "1")]
+    pub principal: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AwaitedAck {
+    #[prost(string, tag = "1")]
+    pub terminal: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AwaitedEvent {
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub recipient: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub registration: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "6")]
+    pub generation: u64,
+    #[prost(int64, tag = "7")]
+    pub idle_ms: i64,
+    #[prost(string, tag = "8")]
+    pub reply_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AwaitedPage {
+    #[prost(string, tag = "1")]
+    pub epoch: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub reset: bool,
+    #[prost(uint64, tag = "3")]
+    pub snapshot_seq: u64,
+    #[prost(message, repeated, tag = "4")]
+    pub events: ::prost::alloc::vec::Vec<AwaitedEvent>,
+    #[prost(string, tag = "5")]
+    pub continuation: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -128,6 +198,7 @@ pub enum Acceptance {
     Gap = 2,
     Unknown = 3,
     Refused = 4,
+    Unsupported = 5,
 }
 impl Acceptance {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -141,6 +212,7 @@ impl Acceptance {
             Self::Gap => "ACCEPTANCE_GAP",
             Self::Unknown => "ACCEPTANCE_UNKNOWN",
             Self::Refused => "ACCEPTANCE_REFUSED",
+            Self::Unsupported => "ACCEPTANCE_UNSUPPORTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -151,6 +223,7 @@ impl Acceptance {
             "ACCEPTANCE_GAP" => Some(Self::Gap),
             "ACCEPTANCE_UNKNOWN" => Some(Self::Unknown),
             "ACCEPTANCE_REFUSED" => Some(Self::Refused),
+            "ACCEPTANCE_UNSUPPORTED" => Some(Self::Unsupported),
             _ => None,
         }
     }

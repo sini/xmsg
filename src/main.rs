@@ -3269,11 +3269,13 @@ async fn run_serve(
         };
         let enabled = !codex_config.trusted_codex_exes.is_empty();
         let _ = xmsg::codex::init_for_state(&state, codex_config);
+        bg_tasks.push(tokio::spawn(xmsg::awaited_reply::run(
+            state.clone(),
+            Duration::from_secs(args.awaited_reply_grace_secs),
+        )));
+        #[cfg(feature = "mail-grpc")]
+        bg_tasks.push(tokio::spawn(xmsg::fed::awaited::recover(state.clone())));
         if enabled {
-            bg_tasks.push(tokio::spawn(xmsg::awaited_reply::run(
-                state.clone(),
-                Duration::from_secs(args.awaited_reply_grace_secs),
-            )));
             bg_tasks.push(tokio::spawn(xmsg::codex::run_restart_recovery(
                 state.clone(),
             )));

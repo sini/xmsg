@@ -641,8 +641,12 @@ Sends a message to `<id or name>[@<node>]` (at most one `@`):
 - **`to`:** An instance UUID (with an optional `~n`), a delegated sub-address (`<P>/<child>`), a
   service name, or a unique live instance label. `@node` can follow it. xmsg refuses `ref`, `from`
   and a label that contains `' · '`, with a migration hint.
-- **`awaits_reply`:** Set to `true` to track completion from a same-node recipient. Default
-  `false`. Anonymous HTTP callers and cross-node destinations receive `BadRequest` if opted in.
+- **`awaits_reply`:** Set to `true` to track [completion](/concepts/replies/#awaiting-a-completion).
+  Default `false`. Anonymous HTTP callers receive `BadRequest` if opted in.
+  <Status id="xmsg.direct-awaited-reply" /> A [direct remote watch](/concepts/replies/#await-a-reply-from-a-direct-peer)
+  requires a text-only message and a watch-capable recipient. Remote attachments,
+  relayed or outbound-only routes, missing endpoints and missing watch support
+  return `Unsupported` before delivery. The daemon never retries as an ordinary send.
 - **`attachments`:** Optional array of up to `8` [file attachments](/concepts/attachments/). Each
   entry is either `{ path, name?, media_type? }` (an absolute path to a regular file readable by
   `xmsg mcp`, defaulting `media_type` to `application/octet-stream`) or
@@ -689,8 +693,13 @@ sender. If you sent it, the reply is a follow-up to the recipient in the same ex
 
 <Status id="xmsg.awaited-reply" />
 
-Closes an awaited assignment you sent (for unmanaged Codex or Antigravity recipients). The HTTP equivalent is
-`POST /v1/messages/{id}/awaited/release`. It requires the authenticated original sender.
+Closes an awaited assignment you sent. Use the original message ID. The HTTP
+equivalent is `POST /v1/messages/{id}/awaited/release`. Only the authenticated
+original sender can release the watch.
+
+<Status id="xmsg.direct-awaited-reply" /> On a direct peer, release and
+completion race at the recipient's node. The first committed outcome stands.
+Releasing the watch does not prevent a later reply from reaching you.
 
 ### `replies(message_id, wait?)`
 

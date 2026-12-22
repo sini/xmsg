@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/messaging/v1/messaging.proto.
  */
 export const file_xmsg_messaging_v1_messaging: GenFile = /*@__PURE__*/
-  fileDesc("CiF4bXNnL21lc3NhZ2luZy92MS9tZXNzYWdpbmcucHJvdG8SEXhtc2cubWVzc2FnaW5nLnYxIpIDCg1TdWJtaXRSZXF1ZXN0EhcKD2Fzc2VydGVkX29yaWdpbhgBIAEoCRIRCglpbnRlbnRfaWQYAiABKAkSDAoEYm9keRgDIAEoDBIOCgZ0YXJnZXQYBCABKAkSEQoJdGhyZWFkX2lkGAUgASgJEhUKC2luc3RhbmNlX2lkGAYgASgJSAASEQoHc2VydmljZRgHIAEoCUgAEhMKCWFub255bW91cxgIIAEoCUgAEhIKBWxhYmVsGAkgASgJSAGIAQESEgoKY3JlYXRlZF9hdBgKIAEoAxIUCgxzZXJ2aWNlX29ubHkYCyABKAgSFwoKZXhwaXJlc19hdBgMIAEoA0gCiAEBEjIKBW93bmVyGA0gASgLMiMueG1zZy5tZXNzYWdpbmcudjEuT3duZXJBdHRlc3RhdGlvbhI0CgxleGFjdF90YXJnZXQYDiABKAsyHi54bXNnLm1lc3NhZ2luZy52MS5FeGFjdFRhcmdldEILCglwcmluY2lwYWxCCAoGX2xhYmVsQg0KC19leHBpcmVzX2F0IlgKCU9pZGNBY3RvchIOCgZpc3N1ZXIYASABKAkSDwoHc3ViamVjdBgCIAEoCRIZCgxkaXNwbGF5X25hbWUYAyABKAlIAIgBAUIPCg1fZGlzcGxheV9uYW1lIlcKC0V4YWN0VGFyZ2V0EgwKBG5vZGUYASABKAkSEAoIZW5kcG9pbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQijwEKEE93bmVyQXR0ZXN0YXRpb24SKwoFYWN0b3IYASABKAsyHC54bXNnLm1lc3NhZ2luZy52MS5PaWRjQWN0b3ISEgoKbWVzc2FnZV9pZBgCIAEoCRITCgtib2R5X3NoYTI1NhgDIAEoDBIRCglpc3N1ZWRfYXQYBCABKAMSEgoKZXhwaXJlc19hdBgFIAEoAyLqAQoNTG9va3VwUmVxdWVzdBIXCg9hc3NlcnRlZF9vcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhUKC2luc3RhbmNlX2lkGAMgASgJSAASEQoHc2VydmljZRgEIAEoCUgAEhMKCWFub255bW91cxgFIAEoCUgAEisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0QgsKCXByaW5jaXBhbCKuAgoNQ29tbWl0UmVjZWlwdBIOCgZvcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhEKCWNvbW1pdF9pZBgDIAEoCRIxCgphY2NlcHRhbmNlGAQgASgOMh0ueG1zZy5tZXNzYWdpbmcudjEuQWNjZXB0YW5jZRItCghkZWxpdmVyeRgFIAEoDjIbLnhtc2cubWVzc2FnaW5nLnYxLkRlbGl2ZXJ5EisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0EhUKCHdvcmtsb2FkGAggASgJSACIAQFCCwoJX3dvcmtsb2FkKoYBCgpBY2NlcHRhbmNlEhoKFkFDQ0VQVEFOQ0VfVU5TUEVDSUZJRUQQABIYChRBQ0NFUFRBTkNFX0NPTU1JVFRFRBABEhIKDkFDQ0VQVEFOQ0VfR0FQEAISFgoSQUNDRVBUQU5DRV9VTktOT1dOEAMSFgoSQUNDRVBUQU5DRV9SRUZVU0VEEAQqpAEKCERlbGl2ZXJ5EhgKFERFTElWRVJZX1VOU1BFQ0lGSUVEEAASFAoQREVMSVZFUllfVU5LTk9XThABEhMKD0RFTElWRVJZX1FVRVVFRBACEhYKEkRFTElWRVJZX0RFTElWRVJFRBADEhMKD0RFTElWRVJZX0ZBSUxFRBAEEhAKDERFTElWRVJZX0dBUBAFEhQKEERFTElWRVJZX1BFTkRJTkcQBjKnAQoJTWVzc2FnaW5nEkwKBlN1Ym1pdBIgLnhtc2cubWVzc2FnaW5nLnYxLlN1Ym1pdFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0EkwKBkxvb2t1cBIgLnhtc2cubWVzc2FnaW5nLnYxLkxvb2t1cFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0YgZwcm90bzM");
+  fileDesc("CiF4bXNnL21lc3NhZ2luZy92MS9tZXNzYWdpbmcucHJvdG8SEXhtc2cubWVzc2FnaW5nLnYxIpIDCg1TdWJtaXRSZXF1ZXN0EhcKD2Fzc2VydGVkX29yaWdpbhgBIAEoCRIRCglpbnRlbnRfaWQYAiABKAkSDAoEYm9keRgDIAEoDBIOCgZ0YXJnZXQYBCABKAkSEQoJdGhyZWFkX2lkGAUgASgJEhUKC2luc3RhbmNlX2lkGAYgASgJSAASEQoHc2VydmljZRgHIAEoCUgAEhMKCWFub255bW91cxgIIAEoCUgAEhIKBWxhYmVsGAkgASgJSAGIAQESEgoKY3JlYXRlZF9hdBgKIAEoAxIUCgxzZXJ2aWNlX29ubHkYCyABKAgSFwoKZXhwaXJlc19hdBgMIAEoA0gCiAEBEjIKBW93bmVyGA0gASgLMiMueG1zZy5tZXNzYWdpbmcudjEuT3duZXJBdHRlc3RhdGlvbhI0CgxleGFjdF90YXJnZXQYDiABKAsyHi54bXNnLm1lc3NhZ2luZy52MS5FeGFjdFRhcmdldEILCglwcmluY2lwYWxCCAoGX2xhYmVsQg0KC19leHBpcmVzX2F0IlgKCU9pZGNBY3RvchIOCgZpc3N1ZXIYASABKAkSDwoHc3ViamVjdBgCIAEoCRIZCgxkaXNwbGF5X25hbWUYAyABKAlIAIgBAUIPCg1fZGlzcGxheV9uYW1lIlcKC0V4YWN0VGFyZ2V0EgwKBG5vZGUYASABKAkSEAoIZW5kcG9pbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQijwEKEE93bmVyQXR0ZXN0YXRpb24SKwoFYWN0b3IYASABKAsyHC54bXNnLm1lc3NhZ2luZy52MS5PaWRjQWN0b3ISEgoKbWVzc2FnZV9pZBgCIAEoCRITCgtib2R5X3NoYTI1NhgDIAEoDBIRCglpc3N1ZWRfYXQYBCABKAMSEgoKZXhwaXJlc19hdBgFIAEoAyLqAQoNTG9va3VwUmVxdWVzdBIXCg9hc3NlcnRlZF9vcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhUKC2luc3RhbmNlX2lkGAMgASgJSAASEQoHc2VydmljZRgEIAEoCUgAEhMKCWFub255bW91cxgFIAEoCUgAEisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0QgsKCXByaW5jaXBhbCLlAgoNQ29tbWl0UmVjZWlwdBIOCgZvcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhEKCWNvbW1pdF9pZBgDIAEoCRIxCgphY2NlcHRhbmNlGAQgASgOMh0ueG1zZy5tZXNzYWdpbmcudjEuQWNjZXB0YW5jZRItCghkZWxpdmVyeRgFIAEoDjIbLnhtc2cubWVzc2FnaW5nLnYxLkRlbGl2ZXJ5EisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0EhUKCHdvcmtsb2FkGAggASgJSACIAQESGQoRd2F0Y2hlZF9yZWNpcGllbnQYCSABKAkSGgoSd2F0Y2hfcmVnaXN0cmF0aW9uGAogASgJQgsKCV93b3JrbG9hZCJIChRTdWJtaXRBd2FpdGVkUmVxdWVzdBIwCgZpbnRlbnQYASABKAsyIC54bXNnLm1lc3NhZ2luZy52MS5TdWJtaXRSZXF1ZXN0IiYKEUF3YWl0ZWRDYXBhYmlsaXR5EhEKCXN1cHBvcnRlZBgBIAEoCCJUCg1Bd2FpdGVkQ3Vyc29yEhEKCXByaW5jaXBhbBgBIAEoCRINCgVlcG9jaBgCIAEoCRILCgNzZXEYAyABKAQSFAoMY29udGludWF0aW9uGAQgASgJIjcKDkF3YWl0ZWRSZWxlYXNlEhEKCXByaW5jaXBhbBgBIAEoCRISCgptZXNzYWdlX2lkGAIgASgJIh4KCkF3YWl0ZWRBY2sSEAoIdGVybWluYWwYASABKAkinQEKDEF3YWl0ZWRFdmVudBILCgNzZXEYASABKAQSEgoKbWVzc2FnZV9pZBgCIAEoCRIRCglyZWNpcGllbnQYAyABKAkSFAoMcmVnaXN0cmF0aW9uGAQgASgJEgwKBGtpbmQYBSABKAkSEgoKZ2VuZXJhdGlvbhgGIAEoBBIPCgdpZGxlX21zGAcgASgDEhAKCHJlcGx5X2lkGAggASgJIogBCgtBd2FpdGVkUGFnZRINCgVlcG9jaBgBIAEoCRINCgVyZXNldBgCIAEoCBIUCgxzbmFwc2hvdF9zZXEYAyABKAQSLwoGZXZlbnRzGAQgAygLMh8ueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZEV2ZW50EhQKDGNvbnRpbnVhdGlvbhgFIAEoCSqiAQoKQWNjZXB0YW5jZRIaChZBQ0NFUFRBTkNFX1VOU1BFQ0lGSUVEEAASGAoUQUNDRVBUQU5DRV9DT01NSVRURUQQARISCg5BQ0NFUFRBTkNFX0dBUBACEhYKEkFDQ0VQVEFOQ0VfVU5LTk9XThADEhYKEkFDQ0VQVEFOQ0VfUkVGVVNFRBAEEhoKFkFDQ0VQVEFOQ0VfVU5TVVBQT1JURUQQBSqkAQoIRGVsaXZlcnkSGAoUREVMSVZFUllfVU5TUEVDSUZJRUQQABIUChBERUxJVkVSWV9VTktOT1dOEAESEwoPREVMSVZFUllfUVVFVUVEEAISFgoSREVMSVZFUllfREVMSVZFUkVEEAMSEwoPREVMSVZFUllfRkFJTEVEEAQSEAoMREVMSVZFUllfR0FQEAUSFAoQREVMSVZFUllfUEVORElORxAGMuICCglNZXNzYWdpbmcSTAoGU3VibWl0EiAueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0UmVxdWVzdBogLnhtc2cubWVzc2FnaW5nLnYxLkNvbW1pdFJlY2VpcHQSXQoMUHJvYmVBd2FpdGVkEicueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0QXdhaXRlZFJlcXVlc3QaJC54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkQ2FwYWJpbGl0eRJaCg1TdWJtaXRBd2FpdGVkEicueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0QXdhaXRlZFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0EkwKBkxvb2t1cBIgLnhtc2cubWVzc2FnaW5nLnYxLkxvb2t1cFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0MroBCg5Bd2FpdGVkUmVwbGllcxJUChBSZWNvbmNpbGVBd2FpdGVkEiAueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZEN1cnNvchoeLnhtc2cubWVzc2FnaW5nLnYxLkF3YWl0ZWRQYWdlElIKDlJlbGVhc2VBd2FpdGVkEiEueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZFJlbGVhc2UaHS54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkQWNrYgZwcm90bzM");
 
 /**
  * The destination derives the origin node from the peer, never from the assertion.
@@ -304,6 +304,16 @@ export type CommitReceipt = Message<"xmsg.messaging.v1.CommitReceipt"> & {
    * @generated from field: optional string workload = 8;
    */
   workload?: string | undefined;
+
+  /**
+   * @generated from field: string watched_recipient = 9;
+   */
+  watchedRecipient: string;
+
+  /**
+   * @generated from field: string watch_registration = 10;
+   */
+  watchRegistration: string;
 };
 
 /**
@@ -312,6 +322,202 @@ export type CommitReceipt = Message<"xmsg.messaging.v1.CommitReceipt"> & {
  */
 export const CommitReceiptSchema: GenMessage<CommitReceipt> = /*@__PURE__*/
   messageDesc(file_xmsg_messaging_v1_messaging, 5);
+
+/**
+ * Required-watch operations are never downgraded to Submit.
+ *
+ * @generated from message xmsg.messaging.v1.SubmitAwaitedRequest
+ */
+export type SubmitAwaitedRequest = Message<"xmsg.messaging.v1.SubmitAwaitedRequest"> & {
+  /**
+   * @generated from field: xmsg.messaging.v1.SubmitRequest intent = 1;
+   */
+  intent?: SubmitRequest | undefined;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.SubmitAwaitedRequest.
+ * Use `create(SubmitAwaitedRequestSchema)` to create a new message.
+ */
+export const SubmitAwaitedRequestSchema: GenMessage<SubmitAwaitedRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 6);
+
+/**
+ * @generated from message xmsg.messaging.v1.AwaitedCapability
+ */
+export type AwaitedCapability = Message<"xmsg.messaging.v1.AwaitedCapability"> & {
+  /**
+   * @generated from field: bool supported = 1;
+   */
+  supported: boolean;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.AwaitedCapability.
+ * Use `create(AwaitedCapabilitySchema)` to create a new message.
+ */
+export const AwaitedCapabilitySchema: GenMessage<AwaitedCapability> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 7);
+
+/**
+ * @generated from message xmsg.messaging.v1.AwaitedCursor
+ */
+export type AwaitedCursor = Message<"xmsg.messaging.v1.AwaitedCursor"> & {
+  /**
+   * @generated from field: string principal = 1;
+   */
+  principal: string;
+
+  /**
+   * @generated from field: string epoch = 2;
+   */
+  epoch: string;
+
+  /**
+   * @generated from field: uint64 seq = 3;
+   */
+  seq: bigint;
+
+  /**
+   * @generated from field: string continuation = 4;
+   */
+  continuation: string;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.AwaitedCursor.
+ * Use `create(AwaitedCursorSchema)` to create a new message.
+ */
+export const AwaitedCursorSchema: GenMessage<AwaitedCursor> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 8);
+
+/**
+ * @generated from message xmsg.messaging.v1.AwaitedRelease
+ */
+export type AwaitedRelease = Message<"xmsg.messaging.v1.AwaitedRelease"> & {
+  /**
+   * @generated from field: string principal = 1;
+   */
+  principal: string;
+
+  /**
+   * @generated from field: string message_id = 2;
+   */
+  messageId: string;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.AwaitedRelease.
+ * Use `create(AwaitedReleaseSchema)` to create a new message.
+ */
+export const AwaitedReleaseSchema: GenMessage<AwaitedRelease> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 9);
+
+/**
+ * @generated from message xmsg.messaging.v1.AwaitedAck
+ */
+export type AwaitedAck = Message<"xmsg.messaging.v1.AwaitedAck"> & {
+  /**
+   * @generated from field: string terminal = 1;
+   */
+  terminal: string;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.AwaitedAck.
+ * Use `create(AwaitedAckSchema)` to create a new message.
+ */
+export const AwaitedAckSchema: GenMessage<AwaitedAck> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 10);
+
+/**
+ * @generated from message xmsg.messaging.v1.AwaitedEvent
+ */
+export type AwaitedEvent = Message<"xmsg.messaging.v1.AwaitedEvent"> & {
+  /**
+   * @generated from field: uint64 seq = 1;
+   */
+  seq: bigint;
+
+  /**
+   * @generated from field: string message_id = 2;
+   */
+  messageId: string;
+
+  /**
+   * @generated from field: string recipient = 3;
+   */
+  recipient: string;
+
+  /**
+   * @generated from field: string registration = 4;
+   */
+  registration: string;
+
+  /**
+   * @generated from field: string kind = 5;
+   */
+  kind: string;
+
+  /**
+   * @generated from field: uint64 generation = 6;
+   */
+  generation: bigint;
+
+  /**
+   * @generated from field: int64 idle_ms = 7;
+   */
+  idleMs: bigint;
+
+  /**
+   * @generated from field: string reply_id = 8;
+   */
+  replyId: string;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.AwaitedEvent.
+ * Use `create(AwaitedEventSchema)` to create a new message.
+ */
+export const AwaitedEventSchema: GenMessage<AwaitedEvent> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 11);
+
+/**
+ * @generated from message xmsg.messaging.v1.AwaitedPage
+ */
+export type AwaitedPage = Message<"xmsg.messaging.v1.AwaitedPage"> & {
+  /**
+   * @generated from field: string epoch = 1;
+   */
+  epoch: string;
+
+  /**
+   * @generated from field: bool reset = 2;
+   */
+  reset: boolean;
+
+  /**
+   * @generated from field: uint64 snapshot_seq = 3;
+   */
+  snapshotSeq: bigint;
+
+  /**
+   * @generated from field: repeated xmsg.messaging.v1.AwaitedEvent events = 4;
+   */
+  events: AwaitedEvent[];
+
+  /**
+   * @generated from field: string continuation = 5;
+   */
+  continuation: string;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.AwaitedPage.
+ * Use `create(AwaitedPageSchema)` to create a new message.
+ */
+export const AwaitedPageSchema: GenMessage<AwaitedPage> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 12);
 
 /**
  * @generated from enum xmsg.messaging.v1.Acceptance
@@ -341,6 +547,11 @@ export enum Acceptance {
    * @generated from enum value: ACCEPTANCE_REFUSED = 4;
    */
   REFUSED = 4,
+
+  /**
+   * @generated from enum value: ACCEPTANCE_UNSUPPORTED = 5;
+   */
+  UNSUPPORTED = 5,
 }
 
 /**
@@ -408,6 +619,22 @@ export const Messaging: GenService<{
     output: typeof CommitReceiptSchema;
   },
   /**
+   * @generated from rpc xmsg.messaging.v1.Messaging.ProbeAwaited
+   */
+  probeAwaited: {
+    methodKind: "unary";
+    input: typeof SubmitAwaitedRequestSchema;
+    output: typeof AwaitedCapabilitySchema;
+  },
+  /**
+   * @generated from rpc xmsg.messaging.v1.Messaging.SubmitAwaited
+   */
+  submitAwaited: {
+    methodKind: "unary";
+    input: typeof SubmitAwaitedRequestSchema;
+    output: typeof CommitReceiptSchema;
+  },
+  /**
    * @generated from rpc xmsg.messaging.v1.Messaging.Lookup
    */
   lookup: {
@@ -417,4 +644,27 @@ export const Messaging: GenService<{
   },
 }> = /*@__PURE__*/
   serviceDesc(file_xmsg_messaging_v1_messaging, 0);
+
+/**
+ * @generated from service xmsg.messaging.v1.AwaitedReplies
+ */
+export const AwaitedReplies: GenService<{
+  /**
+   * @generated from rpc xmsg.messaging.v1.AwaitedReplies.ReconcileAwaited
+   */
+  reconcileAwaited: {
+    methodKind: "unary";
+    input: typeof AwaitedCursorSchema;
+    output: typeof AwaitedPageSchema;
+  },
+  /**
+   * @generated from rpc xmsg.messaging.v1.AwaitedReplies.ReleaseAwaited
+   */
+  releaseAwaited: {
+    methodKind: "unary";
+    input: typeof AwaitedReleaseSchema;
+    output: typeof AwaitedAckSchema;
+  },
+}> = /*@__PURE__*/
+  serviceDesc(file_xmsg_messaging_v1_messaging, 1);
 

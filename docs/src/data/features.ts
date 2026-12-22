@@ -983,6 +983,19 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-08',
 		note: 'Selection, overrides, activation intervals, and captured body consent.',
 	},
+	'xmsg.direct-awaited-reply': {
+		id: 'xmsg.direct-awaited-reply',
+		title: 'Awaited replies over direct federation',
+		owner: 'sini',
+		evidence: [
+			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'rpc SubmitAwaited(' },
+			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'rpc ReconcileAwaited(' },
+			{ path: 'src/fed/awaited.rs', anchor: 'fn submit_awaited' },
+			{ path: 'src/awaited_sender.rs', anchor: 'fn apply' },
+		],
+		plannedSince: '2026-12-22',
+		note: 'Text-only requests to a watch-capable session on a direct peer.',
+	},
 	'xmsg.awaited-reply': {
 		id: 'xmsg.awaited-reply',
 		title: 'Awaited-reply stall and errored-turn notices (Codex, Antigravity, and Claude Code)',

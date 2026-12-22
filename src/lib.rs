@@ -12,6 +12,10 @@ pub mod approval_action;
 pub mod attachments;
 #[cfg(feature = "daemon")]
 pub mod awaited_reply;
+#[cfg(feature = "mail-grpc")]
+mod awaited_sender;
+#[cfg(feature = "daemon")]
+mod awaited_stream;
 #[cfg(feature = "client")]
 pub mod backoff;
 #[cfg(feature = "daemon")]

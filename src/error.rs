@@ -16,6 +16,8 @@ pub struct ErrorResponse {
 pub enum AppError {
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 
     #[error("bad sender: {0}")]
     BadSender(String),
@@ -160,6 +162,7 @@ impl AppError {
             AppError::ProcessAlreadyRegistered(_) => {
                 (StatusCode::CONFLICT, "process_already_registered")
             }
+            AppError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
             AppError::AcceptanceGap => (StatusCode::CONFLICT, "acceptance_gap"),
             AppError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             AppError::Gone { .. } | AppError::GoneDetail(_) => (StatusCode::GONE, "gone"),
@@ -212,7 +215,8 @@ impl AppError {
                 format!("body {size} exceeds limit {limit}")
             }
             AppError::InboxTimeout => "inbox write timed out after 5s".to_string(),
-            AppError::BadRequest(d)
+            AppError::Unsupported(d)
+            | AppError::BadRequest(d)
             | AppError::GoneDetail(d)
             | AppError::Integrity(d)
             | AppError::NotFoundDetail(d)

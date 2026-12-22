@@ -899,3 +899,376 @@ async fn mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline
         tonic::Code::PermissionDenied
     );
 }
+
+async fn watched_call(node: &TestNode, name: &str, arguments: Value) -> Value {
+    let config = McpConfig::new(
+        vec![node.sessions_dir.clone()],
+        format!("http://{}", node.http_addr),
+    )
+    .with_agent_sock(node.agent_sock_path.clone());
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    let output = tokio::task::spawn_blocking(move || {
+        let mut out = vec![];
+        run_mcp_loop(
+            &config,
+            io::Cursor::new(format!("{call}\n").into_bytes()),
+            &mut out,
+        )
+        .unwrap();
+        out
+    })
+    .await
+    .unwrap();
+    serde_json::from_slice::<Value>(&output).unwrap()["result"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watched_direct_requires_capability_and_replays_only_to_original_sender() {
+    use xmsg::fed::messaging::wire::{
+        awaited_replies_client::AwaitedRepliesClient, AwaitedCursor, AwaitedRelease,
+    };
+    let (b, addr, creds) = setup().await;
+    let sender = "11111111-1111-4111-8111-111111111111";
+    let mut back = config(&b.pin);
+    back.name = "peer-b".into();
+    back.address = b.fed_addr.to_string();
+    back.allow.push("reply".into());
+    let a = create_test_node("node-a", sender, "lead", vec![back], Some(creds.clone())).await;
+    let fs = a.state.fed_state.as_ref().unwrap();
+    let install = |grpc: Option<SocketAddr>| {
+        let mut peer =
+            json!({"address":b.fed_addr.to_string(),"pin":b.pin,"allow":["send","reply"]});
+        if let Some(endpoint) = grpc {
+            peer["grpc_address"] = json!(endpoint.to_string());
+        }
+        fs.fixture_replace_initial_peers(Arc::new(
+            PeersMap::load_from_json(&json!({"peer-b":peer}).to_string()).unwrap(),
+        ));
+    };
+    let send = json!({"to":format!("{TARGET}@peer-b"),"text":"watched direct","awaits_reply":true});
+    install(None);
+    let refused = watched_call(&a, "send", send.clone()).await;
+    assert!(refused.to_string().contains("unsupported"), "{refused}");
+    assert_eq!(counts(&b), (0, 0));
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    install(Some(old.local_addr().unwrap()));
+    let acceptor = xmsg::fed::make_tls_acceptor(
+        &[CertificateDer::from(b.cert_der.clone())],
+        &b.key_der,
+        b.state.fed_state.as_ref().unwrap().current_peers(),
+    )
+    .unwrap();
+    let mut tls = (**acceptor.config()).clone();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let count = probes.clone();
+    let old_peer = tokio::spawn(async move {
+        let (stream, _) = old.accept().await.unwrap();
+        let socket = acceptor.accept(stream).await.unwrap();
+        let service =
+            hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                assert_eq!(
+                    req.uri().path(),
+                    "/xmsg.messaging.v1.Messaging/ProbeAwaited"
+                );
+                count.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok::<_, std::convert::Infallible>(
+                        tonic::Status::unimplemented("old service")
+                            .into_http::<tonic::body::Body>(),
+                    )
+                }
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(socket), service)
+            .await;
+    });
+    let refused = watched_call(&a, "send", send.clone()).await;
+    assert!(refused.to_string().contains("unsupported"), "{refused}");
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&b), (0, 0));
+    old_peer.abort();
+    install(Some(addr));
+    let refused = watched_call(&a, "send", send.clone()).await;
+    assert!(refused.to_string().contains("unsupported"), "{refused}");
+    assert_eq!(counts(&b), (0, 0));
+    let resolver = xmsg::activity::DbOwnerResolver {
+        sessions_dirs: b.state.sessions_dirs.clone(),
+    };
+    let (engine, _, _) = xmsg::activity::ActivityEngine::load_or_init(
+        &mut b.db.lock().unwrap(),
+        true,
+        xmsg::activity::ProofFlags::default(),
+        &resolver,
+        storage::now_epoch_secs(),
+        tokio::time::Instant::now(),
+    )
+    .unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    xmsg::activity::register_runtime(
+        &b.db,
+        xmsg::activity::ActivityRuntime {
+            engine: Arc::new(Mutex::new(engine)),
+            tx,
+        },
+    );
+    // Cut the return path after the mailbox transaction and forward the fresh Lookup.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    install(Some(proxy.local_addr().unwrap()));
+    let database = b.db.clone();
+    let pending = a.db.clone();
+    let cut = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut downstream, _) = proxy.accept().await.unwrap();
+        let mut upstream = TcpStream::connect(addr).await.unwrap();
+        let (mut rx, mut tx) = downstream.split();
+        let (mut source, mut sink) = upstream.split();
+        let intercept = async {
+            let mut buf = [0; 8192];
+            loop {
+                let n = source.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                if database
+                    .lock()
+                    .unwrap()
+                    .query_row("SELECT count(*) FROM awaited_bindings", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap()
+                    == 1
+                {
+                    break;
+                }
+                tx.write_all(&buf[..n]).await.unwrap();
+            }
+        };
+        tokio::select! {
+            _ = tokio::io::copy(&mut rx, &mut sink) => panic!("sender closed before mailbox commit"),
+            _ = intercept => {}
+        }
+        {
+            let db = pending.lock().unwrap();
+            let id: String = db
+                .query_row("SELECT message_id FROM awaited_sender_records", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            storage::reserve_idempotency_key(
+                &db,
+                sender,
+                "interrupted",
+                "watched direct",
+                TARGET,
+                "lead",
+                &id,
+                60,
+            )
+            .unwrap();
+            storage::reconcile_pending_keys(&db, "node-a").unwrap();
+            let held = storage::get_idempotency_record(&db, sender, "interrupted", 60)
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.outcome, "delivery_unknown");
+            assert_eq!(held.message_id, id);
+        }
+        drop(downstream);
+        drop(upstream);
+        let (mut fresh, _) = proxy.accept().await.unwrap();
+        let mut lookup = TcpStream::connect(addr).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut fresh, &mut lookup).await;
+    });
+    let sent = watched_call(&a, "send", send).await;
+    assert_eq!(sent["isError"], false, "{sent}");
+    assert!(
+        !sent.to_string().contains("delivery_unknown"),
+        "lost receipt was not recovered: {sent}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), cut)
+        .await
+        .unwrap()
+        .unwrap();
+    install(Some(addr));
+    let id: String =
+        b.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT m.id FROM messages m JOIN awaited_replies w ON w.message_id=m.id
+         JOIN awaited_bindings b ON b.message_id=m.id WHERE closed=0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(counts(&b), (1, 1));
+    let runtime = xmsg::activity::runtime_for_db(&b.db).unwrap();
+    let pid = std::process::id();
+    let started_at =
+        xmsg::process::starttime(std::path::Path::new(xmsg::process::LIVE_PROC_ROOT), pid)
+            .unwrap()
+            .parse()
+            .unwrap();
+    let stop = json!({"hook_event_name":"Stop","session_id":TARGET,
+        "stop_hook_active":false,"background_tasks":[],"session_crons":[]});
+    let frame = xmsg::activity::hook::normalize_hook_payload(
+        xmsg::activity::ActivityHarness::Claude,
+        stop.to_string().as_bytes(),
+        false,
+        Some(xmsg::activity::OwnerProof { pid, started_at }),
+    )
+    .unwrap();
+    runtime
+        .engine
+        .lock()
+        .unwrap()
+        .ingest(
+            &mut b.db.lock().unwrap(),
+            &frame,
+            &resolver,
+            storage::now_epoch_secs(),
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
+    let watcher = tokio::spawn(xmsg::awaited_reply::run(b.state.clone(), Duration::ZERO));
+    let recovery = tokio::spawn(xmsg::fed::awaited::recover(a.state.clone()));
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            if a.db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM local_notice_outbox WHERE status='delivered'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("remote stall reached the local inbox");
+    watcher.abort();
+    let mut client = AwaitedRepliesClient::new(channel(addr, &creds, &b.pin).await.unwrap());
+    let principal = format!("i:{sender}");
+    let mut release = AwaitedRelease {
+        principal: "i:other".into(),
+        message_id: id.clone(),
+    };
+    assert_eq!(
+        client
+            .release_awaited(release.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let released = watched_call(&a, "release_awaited", json!({"message_id":id})).await;
+    assert_eq!(released["isError"], false, "{released}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status: String =
+                a.db.lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT state FROM awaited_sender_records WHERE message_id=?",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+            if status == "released" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    release.principal = principal.clone();
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .release_awaited(release.clone())
+                .await
+                .unwrap()
+                .into_inner()
+                .terminal,
+            "released"
+        );
+    }
+    let cursor = AwaitedCursor {
+        principal,
+        ..Default::default()
+    };
+    let page = client
+        .reconcile_awaited(cursor.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].kind, "stall");
+    assert_eq!(page.events[1].kind, "released");
+    assert_eq!(page.events[0].message_id, id);
+    assert_eq!(
+        page,
+        client.reconcile_awaited(cursor).await.unwrap().into_inner()
+    );
+    let first_id = id;
+    let mut remote = config(&creds.2);
+    remote.address = a.fed_addr.to_string();
+    remote.allow.push("reply".into());
+    b.state
+        .fed_state
+        .as_ref()
+        .unwrap()
+        .fixture_replace_initial_peers(Arc::new(PeersMap::new(HashMap::from([(
+            remote.name.clone(),
+            remote,
+        )]))));
+    let second = watched_call(
+        &a,
+        "send",
+        json!({"to":format!("{TARGET}@peer-b"),"text":"second assignment","awaits_reply":true}),
+    )
+    .await;
+    assert_eq!(second["isError"], false, "{second}");
+    let next: String =
+        b.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT message_id FROM awaited_bindings WHERE message_id<>?",
+                [&first_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    for marked in [false, true] {
+        let answer = watched_call(
+            &b,
+            "reply",
+            json!({"message_id":next,"text":if marked{"done"}else{"plan"},"completes":marked}),
+        )
+        .await;
+        assert_eq!(answer["isError"], false, "{answer}");
+        let closed: bool =
+            b.db.lock()
+                .unwrap()
+                .query_row(
+                    "SELECT closed FROM awaited_replies WHERE message_id=?",
+                    [&next],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(closed, marked);
+    }
+    tokio::time::timeout(Duration::from_secs(10),async{
+ loop{
+ let done:bool=a.db.lock().unwrap().query_row("SELECT state='completed' AND reply_delivered FROM awaited_sender_records WHERE message_id=?",[&next],|r|r.get(0)).unwrap();
+ if done{break}
+ tokio::time::sleep(Duration::from_millis(100)).await;
+ }
+ }).await.expect("completion and real reply both arrived");
+    recovery.abort();
+    xmsg::activity::unregister_runtime(&b.db);
+}

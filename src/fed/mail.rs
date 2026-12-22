@@ -94,6 +94,14 @@ impl<'a> Intent<'a> {
         })
     }
 
+    pub fn require_watch(&mut self) {
+        self.digest = Sha256::new()
+            .chain_update(b"xmsg-submit-awaited-v1")
+            .chain_update(self.digest)
+            .finalize()
+            .into();
+    }
+
     pub fn bind_actor(
         &mut self,
         origin: &storage::Origin,
@@ -265,6 +273,29 @@ mod tests {
                 .digest
         };
         let initial = digest(&message);
+        let ordinary =
+            Intent::new(&origin, &origin.node, &message, &message.to.r#ref, false).unwrap();
+        let mut watched =
+            Intent::new(&origin, &origin.node, &message, &message.to.r#ref, false).unwrap();
+        watched.require_watch();
+        let db = Connection::open_in_memory().unwrap();
+        storage::init_db(&db).unwrap();
+        db.execute("INSERT INTO mail_acceptance(intent_id,origin,digest,commit_id,target_key,session_id,from_name,bytes)
+            VALUES('i','source',?1,'committed','worker','worker','requests',4)",[watched.digest.as_slice()]).unwrap();
+        assert!(watched.replay(&db, None).unwrap().is_some());
+        assert!(
+            matches!(ordinary.replay(&db, None), Err(AppError::Conflict(_))),
+            "ordinary retry accepted a watched intent"
+        );
+        db.execute(
+            "UPDATE mail_acceptance SET digest=?1",
+            [ordinary.digest.as_slice()],
+        )
+        .unwrap();
+        assert!(
+            matches!(watched.replay(&db, None), Err(AppError::Conflict(_))),
+            "watch attached to an ordinary commit"
+        );
         message.created_at = 20;
         assert_eq!(initial, digest(&message));
         message.to.expires_at = Some(110);

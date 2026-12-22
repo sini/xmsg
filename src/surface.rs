@@ -3302,23 +3302,7 @@ async fn deliver_send(
     let now = storage::now_epoch_secs();
 
     let resolved_node = resolve_send_node(state, node)?;
-    let mut dest = if awaits_reply {
-        let remote = match (resolved_node.as_deref(), state.fed_state.as_ref()) {
-            (Some(node), _) => node != state.node_name,
-            (None, Some(fed)) => !matches!(
-                crate::mesh::resolve(state, fed, target_ref).await?,
-                Dest::Local
-            ),
-            (None, None) => false,
-        };
-        if remote {
-            return Err(AppError::BadRequest(
-                "awaits_reply requires a same-node recipient".into(),
-            ));
-        }
-        prepare_attachment_refs(state, sender, refs).await?;
-        Dest::Local
-    } else {
+    let mut dest = {
         match (resolved_node.as_deref(), state.fed_state.as_ref()) {
             (Some(n), _) if n == state.node_name => Dest::Local,
             (Some(n), Some(fs)) => {
@@ -3377,6 +3361,13 @@ async fn deliver_send(
         }
     };
 
+    if awaits_reply {
+        if matches!(dest, Dest::Local) {
+            prepare_attachment_refs(state, sender, refs).await?;
+        } else if !refs.is_empty() {
+            return Err(AppError::Unsupported("watched remote attachments".into()));
+        }
+    }
     let capture_on_local_resolution = matches!(&dest, Dest::Local);
     let body_sender = match sender {
         Sender::Session(session) => Some(session),
@@ -3544,6 +3535,19 @@ async fn deliver_send(
                 .as_ref()
                 .ok_or_else(|| AppError::UnknownPeer(peer_key.clone()))?
                 .clone();
+            if awaits_reply {
+                if key.contains('@') {
+                    return Err(AppError::Unsupported("watched mail requires a direct peer".into()));
+                }
+                #[cfg(not(feature="mail-grpc"))]
+                return Err(AppError::Unsupported("watched mail requires mail-grpc".into()));
+                #[cfg(feature="mail-grpc")]
+                {
+                    let session=body_sender.ok_or_else(||AppError::BadRequest("sender required".into()))?;
+                    let (address,outcome)=crate::fed::awaited::send(&fed_state,&peer_key,&key,session,&message_id,text,now).await?;
+                    break (address,"fed".into(),outcome,Some(state.node_name.clone()));
+                }
+            }
             let prepared = match crate::discovery::dial::prepare_send(&fed_state, &peer_key).await {
                 Ok(Some(dial)) => match dial.current_policy(&fed_state) {
                     Err(error) => Err(error),
@@ -3729,6 +3733,9 @@ async fn deliver_send(
                     [&message_id],
                 )
                 .map_err(db_err)?;
+                if awaits_reply {
+                    storage::delete_outbound(&tx, &message_id).map_err(db_err)?;
+                }
                 storage::delete_message(&tx, &message_id).map_err(db_err)?;
                 crate::message_body::forget(&tx, &message_id).map_err(db_err)?;
                 tx.commit().map_err(db_err)
@@ -3838,6 +3845,12 @@ pub(crate) fn release_awaited(
     message_id: &str,
 ) -> Result<(), AppError> {
     let db = state.db.lock().map_err(db_err)?;
+    #[cfg(feature = "mail-grpc")]
+    if crate::awaited_sender::release(&db, message_id, &caller.harness, &caller.session_id)
+        .map_err(db_err)?
+    {
+        return Ok(());
+    }
     if crate::awaited_reply::release_awaited(&db, message_id, &caller.harness, &caller.session_id)
         .map_err(db_err)?
     {
@@ -4314,6 +4327,17 @@ pub(crate) async fn stage_codex_reply(
                 )
                 .map_err(db_err)?
             };
+            #[cfg(feature = "mail-grpc")]
+            if let (Some(_), Some(id)) = (return_host, origin.id.as_deref()) {
+                crate::awaited_sender::record_reply(
+                    &tx,
+                    message_id,
+                    &origin.node,
+                    &format!("i:{id}"),
+                    &reply_id,
+                )
+                .map_err(db_err)?;
+            }
             if completes {
                 crate::awaited_reply::complete(&tx, message_id, replier.0, replier.1)
                     .map_err(db_err)?;
@@ -4389,6 +4413,18 @@ async fn deliver_reply(
         attachments: refs,
         completes,
     } = delivery;
+    let watch_registration = if completes
+        && !caller_is_sender
+        && msg
+            .return_host
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && h != state.node_name)
+    {
+        let db = state.db.lock().map_err(db_err)?;
+        crate::awaited_reply::watch_registration(&state.local(), &db, caller)
+    } else {
+        None
+    };
     prepare_attachment_refs(state, &Sender::Session(caller.clone()), &refs).await?;
     let (remote_host, has_inbox, ret_harness, ret_session_id) = if caller_is_sender {
         if msg.recipient_harness == "fed" {
@@ -4788,8 +4824,19 @@ async fn deliver_reply(
             .map_err(db_err)?
         };
         if completes {
-            crate::awaited_reply::complete(&tx, message_id, &caller.harness, &caller.session_id)
-                .map_err(db_err)?;
+            let registration = watch_registration.filter(|reg| {
+                crate::awaited_reply::watch_registration(&state.local(), &tx, caller).as_ref()
+                    == Some(reg)
+            });
+            crate::awaited_reply::complete_registered(
+                &tx,
+                message_id,
+                &caller.harness,
+                &caller.session_id,
+                &reply_id,
+                registration.as_deref(),
+            )
+            .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());

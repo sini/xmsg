@@ -106,6 +106,27 @@ fn envelope(req: SubmitRequest, limit: usize) -> Result<FedEnvelope, Status> {
 
 #[tonic::async_trait]
 impl Messaging for Direct {
+    async fn probe_awaited(
+        &self,
+        request: Request<wire::SubmitAwaitedRequest>,
+    ) -> Result<Reply<wire::AwaitedCapability>, Status> {
+        let source = peer(&self.0, &request)?;
+        let cfg = self
+            .0
+            .current_peers()
+            .get_authenticated_peer_config(&source)
+            .map_err(denied)?;
+        Ok(Reply::new(wire::AwaitedCapability {
+            supported: !cfg.leaf && !cfg.is_outbound(),
+        }))
+    }
+    async fn submit_awaited(
+        &self,
+        request: Request<wire::SubmitAwaitedRequest>,
+    ) -> Result<Reply<CommitReceipt>, Status> {
+        super::awaited::submit_awaited(self.0.clone(), request).await
+    }
+
     async fn lookup(
         &self,
         request: Request<wire::LookupRequest>,
@@ -116,7 +137,7 @@ impl Messaging for Direct {
             .current_peers()
             .get_authenticated_peer_config(&source)
             .map_err(denied)?;
-        Ok(Reply::new(receipt))
+        super::awaited::binding(&self.0, &source, receipt).map(Reply::new)
     }
 
     async fn submit(
@@ -133,8 +154,26 @@ impl Messaging for Direct {
 pub(super) async fn submit(
     state: Arc<FedState>,
     source: Arc<AuthenticatedPeer>,
+    request: SubmitRequest,
+    fence: Option<mail::KeyFence<'_>>,
+) -> Result<CommitReceipt, Status> {
+    submit_inner(state, source, request, fence, false).await
+}
+
+pub(super) async fn submit_watched(
+    state: Arc<FedState>,
+    source: Arc<AuthenticatedPeer>,
+    request: SubmitRequest,
+) -> Result<CommitReceipt, Status> {
+    submit_inner(state, source, request, None, true).await
+}
+
+async fn submit_inner(
+    state: Arc<FedState>,
+    source: Arc<AuthenticatedPeer>,
     mut request: SubmitRequest,
     fence: Option<mail::KeyFence<'_>>,
+    watched: bool,
 ) -> Result<CommitReceipt, Status> {
     let proof = request.owner.take();
     let target = request.exact_target.take();
@@ -195,6 +234,7 @@ pub(super) async fn submit(
         mark,
         None,
         fence,
+        watched,
     )
     .await
     {
@@ -208,6 +248,7 @@ pub(super) async fn submit(
             receipt.actor = proof.and_then(|p| p.actor);
             receipt.exact_target = target;
         }
+        Err(AppError::Unsupported(_)) => receipt.acceptance = Acceptance::Unsupported.into(),
         Err(AppError::AcceptanceGap | AppError::AcceptanceExpired(_)) => {
             receipt.acceptance = Acceptance::Gap.into();
         }
@@ -217,7 +258,7 @@ pub(super) async fn submit(
             | AppError::NotFound(_)
             | AppError::NotFoundDetail(_)
             | AppError::Gone { .. },
-        ) if proof.is_some() => receipt.acceptance = Acceptance::Refused.into(),
+        ) if proof.is_some() || watched => receipt.acceptance = Acceptance::Refused.into(),
         Err(AppError::OpDenied(_) | AppError::PeerRejected(_) | AppError::UnknownPeer(_)) => {
             return Err(Status::permission_denied("peer or target denied"))
         }
@@ -284,6 +325,12 @@ pub async fn serve(
     )
     .max_decoding_message_size(8192);
     tonic::transport::Server::builder()
+        .add_service(
+            wire::awaited_replies_server::AwaitedRepliesServer::new(super::awaited::Direct(
+                state.clone(),
+            ))
+            .max_decoding_message_size(4096),
+        )
         .add_service(MessagingServer::new(Direct(state)).max_decoding_message_size(max))
         .add_service(teams)
         .add_service(controls)
