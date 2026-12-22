@@ -213,7 +213,7 @@ fn test_resolve_caller_session_ancestor_walk() {
     let session_json = serde_json::json!({
         "pid": 1000,
         "sessionId": "0199cecf-a1fa-7000-8000-00000000a1fa",
-        "name": "alpha-agent",
+        "nameSource": "user", "name": "alpha-agent",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",
@@ -533,7 +533,7 @@ async fn test_agent_sock_reply_and_send_flow() {
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": "0199cecf-0123-7000-8000-000000000123",
-        "name": "sender-session",
+        "nameSource": "user", "name": "sender-session",
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

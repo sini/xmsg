@@ -61,7 +61,7 @@ impl Harness {
         fs::write(
             sessions.join(format!("{pid}.json")),
             json!({
-                "pid":pid,"sessionId":TARGET,"name":"recipient","cwd":"/", "status":"idle",
+                "pid":pid,"sessionId":TARGET,"nameSource": "user", "name":"recipient","cwd":"/", "status":"idle",
                 "kind":"interactive","startedAt":1,"updatedAt":1,"procStart":start,
                 "messagingSocketPath":socket
             })

@@ -102,10 +102,16 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
 **Requests**) stay one click away, and IDs, nodes and transport detail live there.
 
 - **Rail.** Each session card shows three lines plus its activity badge:
-  1. **Title** (`customTitle` or user-set label → transcript-gated `summary` → folder/repo → short ID), plus its activity badge (`running`, `awaiting background work`, `idle`, `needs permission` / `needs input`, `activity stale`, `unverified`, or `unknown`). Auto-generated `summary` titles are shown only to viewers who hold the transcript grant for that session. Claude sessions report activity from `UserPromptSubmit`, `PermissionRequest`, `PermissionDenied`, `Notification`, `PostToolUseFailure`, `Stop`, and `StopFailure` hooks; stale working reports are labelled `activity stale` rather than `unknown`.
+  1. **Title** (for Claude Code, `custom_title` → transcript-gated `summary_title` → pinned `label` → folder/repo → short ID), plus its activity badge (`running`, `awaiting background work`, `idle`, `needs permission` / `needs input`, `activity stale`, `unverified`, or `unknown`). Auto-generated `summary` titles are shown only to viewers who hold the transcript grant for that session. Claude sessions report activity from `UserPromptSubmit`, `PermissionRequest`, `PermissionDenied`, `Notification`, `PostToolUseFailure`, `Stop`, and `StopFailure` hooks; stale working reports are labelled `activity stale` rather than `unknown`.
   2. **Repo · branch** (plus a `PR #…` badge when set).
   3. **Harness · model · terminal · last-active age**.
-  Below the agents, **Conversations** lists threads by their participants' names. The filter matches titles, harnesses, hosts, repos, branches, models, and terminals.
+  For Claude Code, a custom title and an authorized summary are for display only.
+  The card and session details show
+  the [routing label](/harnesses/claude-code/#session-labels) separately when it differs.
+  Owner clients request `endpoint_custom_title` independently of `endpoint_session_metadata`.
+  If neither title is available, the card falls back to the label, then to the folder or short ID <Status id="harness.claude-session-labels" />.
+
+  Below the agents, **Conversations** lists threads by their participants' names. The filter matches titles, labels, harnesses, hosts, repos, branches, models, and terminals.
 - **Live sessions first.** A current registration on a reachable host stays in the list when the
   session is idle, waiting on background work, or has no fresh activity reading. Sessions that
   need a person come first, then the rest by most recent activity. Ended sessions, past

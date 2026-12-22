@@ -48,6 +48,7 @@ fn hostile_view() -> NodeView {
                 state: RegistrationState::Unknown,
                 source_at: None,
                 label: Some(hostile.into()),
+                custom_title: None,
                 summary_title: None,
                 model: None,
                 effort: None,

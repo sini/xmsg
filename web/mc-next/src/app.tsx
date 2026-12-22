@@ -1643,6 +1643,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         <button type="button" class="mc-btn" aria-label="Close details" onClick={() => { setDetailsOpen(false); detailsButton.current?.focus(); }}>×</button>
       </div>
       <p class="mc-participant"><Avatar name={conv.name}/><strong>{conv.name}</strong></p>
+      {conv.label && conv.label !== conv.name ? <p>Label: {conv.label}</p> : null}
       <p>{conv.harness} · {conv.node}</p>
       {task ? <><h3>Current work</h3><p>{task}</p></> : null}
       {requests.filter(r => r.decide).map(r => <p key={r.key}><a href={requestsHref(r.key)}>{r.what}</a></p>)}

@@ -317,7 +317,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -423,6 +423,7 @@ export interface EndpointDescriptor {
   state: "registered" | "released" | "seen" | "unknown";
   source_at?: number;
   label?: string;
+  custom_title?: string;
   summary_title?: string;
   model?: string;
   effort?: string;
@@ -1093,7 +1094,8 @@ export type ServerMessage =
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
 const ACTIVITY_KEYS = new Set(["state", "block", "reason", "state_epoch", "incarnation", "revision", "changed_at", "fresh_at"]);
-const DESCRIPTOR_KEYS = new Set(["transcript_page", "id", "node", "kind", "harness", "state", "source_at", "label", "summary_title", "model", "effort", "terminal", "started_at", "last_active_at", "context", "activity"]);
+const DESCRIPTOR_STRINGS = ["label", "custom_title", "summary_title", "model", "effort", "terminal"] as const;
+const DESCRIPTOR_KEYS = new Set(["transcript_page", "id", "node", "kind", "harness", "state", "source_at", ...DESCRIPTOR_STRINGS, "started_at", "last_active_at", "context", "activity"]);
 const ENDPOINT_ENTRY_KEYS = new Set(["descriptor", "activity", "activity_stale"]);
 const EXPORT_EVENT_KEYS = new Set([
   "sequence",
@@ -1186,11 +1188,9 @@ export function decodeDescriptor(v: unknown): EndpointDescriptor {
     out.transcript_page = o.transcript_page;
   }
   if (o.source_at !== undefined) out.source_at = asInt(o.source_at, "descriptor.source_at", 0);
-  if (o.label !== undefined) out.label = asString(o.label, "descriptor.label");
-  if (o.summary_title !== undefined) out.summary_title = asString(o.summary_title, "descriptor.summary_title");
-  if (o.model !== undefined) out.model = asString(o.model, "descriptor.model");
-  if (o.effort !== undefined) out.effort = asString(o.effort, "descriptor.effort");
-  if (o.terminal !== undefined) out.terminal = asString(o.terminal, "descriptor.terminal");
+  for (const key of DESCRIPTOR_STRINGS) {
+    if (o[key] !== undefined) out[key] = asString(o[key], `descriptor.${key}`);
+  }
   if (o.started_at !== undefined) out.started_at = asInt(o.started_at, "descriptor.started_at", 0);
   if (o.last_active_at !== undefined) out.last_active_at = asInt(o.last_active_at, "descriptor.last_active_at", 0);
   if (o.context !== undefined) out.context = decodeSessionContext(o.context);
