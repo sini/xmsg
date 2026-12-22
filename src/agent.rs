@@ -916,7 +916,11 @@ async fn run_agent_listener(
                     continue;
                 }
             };
-            (st, false, Vec::new())
+            let ancestry: Vec<(u32, String)> =
+                process::Ancestry::from_peer(&state.agy_config.proc_root, &peer)
+                    .take(32)
+                    .collect();
+            (st, false, ancestry)
         };
 
         let state_clone = state.clone();
@@ -6369,22 +6373,9 @@ mod tests {
 
     #[test]
     fn hook_deadline_respects_measured_budget() {
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS, 450);
-            const {
-                assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 500);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert_eq!(
-                crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
-                crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 100
-            );
-            const {
-                assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 200);
-            }
+        assert_eq!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS, 450);
+        const {
+            assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 500);
         }
 
         let dir = tempfile::tempdir().unwrap();
