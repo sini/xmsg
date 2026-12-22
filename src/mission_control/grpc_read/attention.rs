@@ -457,18 +457,29 @@ impl MemoryAttentionSource {
 }
 
 #[cfg(test)]
-fn scope_key(selection: &Selection) -> String {
-    format!("{}:{}", selection.source_id, selection.scope_id)
+fn build_cursor_binding(
+    selection: &Selection,
+    access: &Access,
+    epoch: &str,
+    order: Order,
+) -> CursorBinding {
+    CursorBinding {
+        source: if selection.source_id.is_empty() {
+            "fleet".to_owned()
+        } else {
+            selection.source_id.clone()
+        },
+        actor: format!("{}:{}", access.record.record_id, access.record.principal),
+        scope: selection.scope_id.clone(),
+        projection_digest: access.binding,
+        epoch: epoch.to_owned(),
+        order,
+    }
 }
 
 #[cfg(test)]
 fn build_watch_binding(selection: &Selection, access: &Access, epoch: &str) -> CursorBinding {
-    CursorBinding {
-        scope: scope_key(selection),
-        projection_digest: access.binding,
-        epoch: epoch.to_owned(),
-        order: Order::Unspecified,
-    }
+    build_cursor_binding(selection, access, epoch, Order::Unspecified)
 }
 
 #[cfg(test)]
@@ -511,12 +522,7 @@ impl AttentionSource for MemoryAttentionSource {
     ) -> Pin<Box<dyn Future<Output = Result<PageResponse, Status>> + Send + 'a>> {
         Box::pin(async move {
             let mut s = self.state.lock().unwrap();
-            let page_binding = CursorBinding {
-                scope: scope_key(&selection),
-                projection_digest: access.binding,
-                epoch: s.epoch.clone(),
-                order,
-            };
+            let page_binding = build_cursor_binding(&selection, access, &s.epoch, order);
             let (snapshot_id, watermark, position, snapshot_items) = if cursor.is_empty() {
                 let mut ordered: Vec<DomainAttention> = s.items.values().cloned().collect();
                 ordered.sort_by(|a, b| {
@@ -589,7 +595,7 @@ impl AttentionSource for MemoryAttentionSource {
 
             let watch_binding = build_watch_binding(&selection, access, &epoch);
             let watch_cursor = BoundCursor {
-                binding_digest: watch_binding.digest(),
+                binding_digest: watch_binding.aad(),
                 snapshot_id: 0,
                 watermark,
                 position: 0,
@@ -653,7 +659,7 @@ impl AttentionSource for MemoryAttentionSource {
             let has_more = has_remaining_visible && next_pos < snapshot_items.len();
             let next_cursor = if has_more {
                 BoundCursor {
-                    binding_digest: page_binding.digest(),
+                    binding_digest: page_binding.aad(),
                     snapshot_id,
                     watermark,
                     position: next_pos,
@@ -750,7 +756,7 @@ impl AttentionSource for MemoryAttentionSource {
             tokio::spawn(async move {
                 let make_resume = |seq: u64| {
                     BoundCursor {
-                        binding_digest: watch_binding.digest(),
+                        binding_digest: watch_binding.aad(),
                         snapshot_id: 0,
                         watermark: seq,
                         position: 0,
@@ -1600,6 +1606,107 @@ mod tests {
         }
         assert_eq!(replayed, vec!["r-2", "r-3"]);
         assert!(!d1.resume_cursor.is_empty());
+    }
+
+    #[tokio::test]
+    async fn attention_sealed_cursor_rejects_forgery_key_rotation_and_cross_actor() {
+        use crate::transcript_contract::CursorKey;
+
+        let (_dir, issuer, hub, store, native, delegated, _viewer) = setup_fixture().await;
+        let live_a = test_live(&issuer, &native.record).await;
+        let source = Arc::new(MemoryAttentionSource::new("ep-seal"));
+        source.upsert(make_item(
+            "s-1",
+            "fixture.node",
+            100,
+            DomainKind::BlockedInput,
+        ));
+        source.upsert(make_item(
+            "s-2",
+            "fixture.node",
+            200,
+            DomainKind::BlockedInput,
+        ));
+
+        let reads_a = Reads {
+            issuer: issuer.clone(),
+            hub: hub.clone(),
+            store: store.clone(),
+            session: Some((native.record.clone(), live_a)),
+            bodies: None,
+            transcripts: None,
+            attention: Some(source.clone()),
+        };
+
+        let p1 = AttentionTrait::page(
+            &reads_a,
+            Request::new(PageRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                cursor: Vec::new(),
+                limit: 1,
+                order: ProtoOrder::NewestFirst as i32,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!p1.next_cursor.is_empty());
+
+        // 1. Unkeyed/forged cursor must be rejected as STALE_CURSOR.
+        let forged = b"v1:0000:1:0:1".to_vec();
+        let forged_resp = AttentionTrait::page(
+            &reads_a,
+            Request::new(PageRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                cursor: forged,
+                limit: 1,
+                order: ProtoOrder::NewestFirst as i32,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(forged_resp.status, PageStatus::StaleCursor as i32);
+
+        // 2. Cursor sealed under a previous process key (key rotation) must be rejected.
+        let old_key = CursorKey::random();
+        let binding = CursorBinding {
+            source: "fixture.node".into(),
+            actor: format!("{}:{}", native.record.record_id, native.record.principal),
+            scope: "attention".into(),
+            projection_digest: [7u8; 32],
+            epoch: "ep-seal".into(),
+            order: Order::NewestFirst,
+        };
+        let old_sealed = BoundCursor {
+            binding_digest: binding.aad(),
+            snapshot_id: 1,
+            watermark: 1,
+            position: 1,
+        }
+        .encode_with_key(&old_key, &binding);
+        assert!(BoundCursor::decode_verified(&old_sealed, &binding).is_none());
+
+        // 3. Cursor from actor A replayed by actor B must be rejected.
+        let mut binding_b = binding.clone();
+        binding_b.actor = format!(
+            "{}:{}",
+            delegated.record.record_id, delegated.record.principal
+        );
+        let sealed_a = BoundCursor {
+            binding_digest: binding.aad(),
+            snapshot_id: 1,
+            watermark: 1,
+            position: 1,
+        }
+        .encode(&binding);
+        assert!(BoundCursor::decode_verified(&sealed_a, &binding_b).is_none());
     }
 
     #[cfg(feature = "mc-contracts")]
