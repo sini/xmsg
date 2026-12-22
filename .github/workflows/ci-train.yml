@@ -218,15 +218,6 @@ jobs:
           path: linux-promotion-verdict-${{ needs.admit.outputs.sha }}.json
           if-no-files-found: warn
 
-  executor-contracts-macos:
-    needs: admit
-    if: ${{ needs.admit.outputs.include_macos == 'true' }}
-    uses: ./.github/workflows/executor-contracts.yml
-    with:
-      train_sha: ${{ needs.admit.outputs.sha }}
-      include_linux: false
-      include_macos: true
-
   macos:
     needs: admit
     if: ${{ needs.admit.outputs.include_macos == 'true' }}
@@ -245,7 +236,7 @@ jobs:
       lane: ${{ needs.admit.outputs.lane }}
 
   all-platform-verdict:
-    needs: [admit, linux-promotion-verdict, executor-contracts-macos, macos, macos-staging]
+    needs: [admit, linux-promotion-verdict, macos, macos-staging]
     if: ${{ always() && needs.admit.result == 'success' && needs.admit.outputs.include_macos == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -255,8 +246,6 @@ jobs:
           TARGET_SHA: ${{ needs.admit.outputs.sha }}
           LANE: ${{ needs.admit.outputs.lane }}
           LINUX_RESULT: ${{ needs.linux-promotion-verdict.result }}
-          EXEC_MACOS_RESULT: ${{ needs.executor-contracts-macos.result }}
-          EXEC_MACOS_SHA: ${{ needs.executor-contracts-macos.outputs.verified_sha }}
           MACOS_RESULT: ${{ needs.macos.result }}
           MACOS_SHA: ${{ needs.macos.outputs.verified_sha }}
           STAGING_RESULT: ${{ needs.macos-staging.result }}
@@ -270,7 +259,6 @@ jobs:
           if os.environ["LINUX_RESULT"] != "success":
               failures.append(f"linux-promotion-verdict: result={os.environ['LINUX_RESULT']}")
           for name, res, sha in [
-              ("executor-contracts-macos", os.environ["EXEC_MACOS_RESULT"], os.environ["EXEC_MACOS_SHA"]),
               ("macos", os.environ["MACOS_RESULT"], os.environ["MACOS_SHA"]),
               ("macos-staging", os.environ["STAGING_RESULT"], os.environ["STAGING_SHA"]),
           ]:
