@@ -90,12 +90,31 @@ jobs:
         env:
           TRAIN_SHA: ${{ inputs.train_sha || '' }}
           RUSTUP_TOOLCHAIN: ${{ matrix.os == 'ubuntu-latest' && '1.88' || '' }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
           run_contracts() {
+            if [ "$RUNNER_OS" = "macOS" ] && [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+              cache_dir="$HOME/.cache/xmsg/executor-contracts-target"
+              max_kb=$((12 * 1024 * 1024))
+              mkdir -p "$cache_dir"
+              rustc_stamp=$(rustc -vV)
+              stamp_file="$cache_dir/.rustc-version"
+              if [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" != "$rustc_stamp" ]; then
+                rm -rf "$cache_dir"
+                mkdir -p "$cache_dir"
+              fi
+              read -r used_kb _ < <(du -sk "$cache_dir")
+              if [ "${used_kb:-0}" -gt "$max_kb" ]; then
+                rm -rf "$cache_dir"
+                mkdir -p "$cache_dir"
+              fi
+              printf '%s' "$rustc_stamp" > "$stamp_file"
+              export CARGO_TARGET_DIR="$cache_dir"
+            fi
             mkdir -p .artifacts/executor
             XMSG_BUILD_REVISION="${TRAIN_SHA:-$GITHUB_SHA}" cargo build --locked --no-default-features --features daemon --bin xmsg
-            export XMSG_EXECUTOR_FIXTURE_DAEMON="$PWD/target/debug/xmsg"
+            export XMSG_EXECUTOR_FIXTURE_DAEMON="${CARGO_TARGET_DIR:-$PWD/target}/debug/xmsg"
             export XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256
             XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$XMSG_EXECUTOR_FIXTURE_DAEMON")
             export XMSG_EXECUTOR_FIXTURE_PYTHON
