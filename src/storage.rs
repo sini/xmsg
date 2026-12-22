@@ -541,6 +541,9 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::plugin::SCHEMA)?;
         conn.execute_batch(SCHEMA_N)?;
         crate::team_brief::init(conn)?;
+        crate::awaited_stream::init(conn)?;
+        #[cfg(feature = "mail-grpc")]
+        crate::awaited_sender::init(conn)?;
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
@@ -759,6 +762,9 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::plugin::SCHEMA)?;
     tx.execute_batch(SCHEMA_N)?;
     crate::team_brief::init(&tx)?;
+    crate::awaited_stream::init(&tx)?;
+    #[cfg(feature = "mail-grpc")]
+    crate::awaited_sender::init(&tx)?;
     tx.execute_batch(crate::session_context::SCHEMA)?;
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;

@@ -11,10 +11,12 @@ pub(super) struct Binding {
     started: u64,
     generation: Option<u64>,
     parked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_registration: Option<String>,
 }
 
 impl Binding {
-    pub fn of(target: &crate::http::ResolvedTarget) -> Self {
+    pub fn of(target: &crate::http::ResolvedTarget, watch_registration: Option<String>) -> Self {
         use crate::http::ResolvedTarget;
         let s = target.session();
         Self {
@@ -28,6 +30,7 @@ impl Binding {
                 _ => None,
             },
             parked: target.is_parked(),
+            watch_registration,
         }
     }
 }
@@ -54,14 +57,14 @@ pub(super) fn enqueue(
     commit: &str,
     peer: &AuthenticatedPeer,
     envelope: &FedEnvelope,
-    target: &crate::http::ResolvedTarget,
+    binding: Binding,
     owner: (bool, Option<&crate::owner_attested_send::Mark>),
     live_only: bool,
 ) -> Result<(), AppError> {
     let job = Pending {
         peer: peer.clone(),
         envelope: envelope.clone(),
-        binding: Binding::of(target),
+        binding,
         owner_mark: owner.0,
         attestation: owner.1.cloned(),
         live_only,
@@ -181,6 +184,7 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
             claim(&state, &id, &commit, "delivery_failed")?;
             continue;
         }
+        let watched = job.binding.watch_registration.is_some();
         let recovery = Recovery {
             commit: commit.clone(),
             binding: job.binding,
@@ -194,6 +198,7 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
             job.attestation.map(Ok),
             Some(recovery),
             None,
+            watched,
         )
         .await
         {

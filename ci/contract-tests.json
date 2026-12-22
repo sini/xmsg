@@ -39,7 +39,20 @@
       "direct::no_replay_when_legacy_acceptance_cannot_prove_intent",
       "direct::peer_must_still_be_enrolled",
       "direct::restart_cannot_deliver_to_replacement",
-      "direct::typed_owner_reaches_exact_target_and_lookup_never_resubmits"
+      "direct::typed_owner_reaches_exact_target_and_lookup_never_resubmits",
+      "direct::watched_direct_requires_capability_and_replays_only_to_original_sender"
+    ],
+    "src/lib.rs": [
+      "awaited_sender::tests::completion_and_its_actual_reply_are_independent_in_either_order",
+      "awaited_sender::tests::contiguous_prefix_commits_cursor_and_notices_together",
+      "awaited_sender::tests::crash_before_delivery_and_after_inbox_commit_reuses_one_notice",
+      "awaited_sender::tests::event_authority_requires_peer_principal_recipient_and_registration",
+      "awaited_sender::tests::release_fences_delivery_and_preserves_authoritative_terminal_state",
+      "awaited_sender::tests::snapshot_replaces_epoch_then_replays_only_the_live_suffix",
+      "awaited_stream::tests::bounded_reset_preserves_retained_stalls_and_replays_concurrent_suffix",
+      "awaited_stream::tests::reused_peer_alias_cannot_read_the_previous_origin",
+      "awaited_stream::tests::grant_rotation_rebaseline_and_terminal_proof",
+      "awaited_stream::tests::interleaving_starts_each_principal_at_one"
     ]
   },
   "read-grpc": {

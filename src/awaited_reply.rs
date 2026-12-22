@@ -35,7 +35,18 @@ pub(crate) fn complete(
     replier_harness: &str,
     replier_session: &str,
 ) -> rusqlite::Result<()> {
-    db.execute(
+    complete_registered(db, parent_id, replier_harness, replier_session, "", None)
+}
+
+pub(crate) fn complete_registered(
+    db: &Connection,
+    parent_id: &str,
+    replier_harness: &str,
+    replier_session: &str,
+    reply_id: &str,
+    registration: Option<&str>,
+) -> rusqlite::Result<()> {
+    let mut statement = db.prepare(
         "WITH RECURSIVE ancestry(id) AS (
             SELECT ?1
             UNION
@@ -46,9 +57,28 @@ pub(crate) fn complete(
              SELECT m.id FROM ancestry a JOIN messages m ON m.id = a.id
              WHERE m.recipient_harness = ?2 AND m.session_id = ?3
                 AND (m.return_harness <> ?2 OR m.return_session_id <> ?3)
-         )",
-        params![parent_id, replier_harness, replier_session],
+                AND (m.return_host = '' OR EXISTS (
+                    SELECT 1 FROM awaited_bindings b WHERE b.message_id=m.id
+                    AND b.node=m.return_host AND b.recipient=m.session_id
+                    AND b.registration=?4 AND b.terminal='open' AND ?5<>''
+                ))
+         ) RETURNING message_id",
     )?;
+    let closed = statement
+        .query_map(
+            params![
+                parent_id,
+                replier_harness,
+                replier_session,
+                registration,
+                reply_id
+            ],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for root in closed {
+        crate::awaited_stream::complete(db, &root, reply_id)?;
+    }
     Ok(())
 }
 
@@ -114,6 +144,116 @@ fn reg_generation(reg: &str) -> u64 {
     (raw & (i64::MAX as u64)).max(1)
 }
 
+fn opaque(registration: &str) -> String {
+    hex::encode(Sha256::digest(registration.as_bytes()))
+}
+
+fn claude_registration(
+    db: &Connection,
+    entry: &crate::registry::SessionFileEntry,
+) -> Option<String> {
+    let claim =
+        crate::claim::get_active_claim_for_proc(db, entry.pid, &entry.proc_start).ok()??;
+    (claim.address() == entry.session_id && !crate::claim::is_claim_uncertain(db, &claim).ok()?)
+        .then(|| claim.reg())
+}
+
+pub(crate) fn watch_registration(
+    local: &crate::surface::Local<'_>,
+    db: &Connection,
+    session: &crate::registry::Session,
+) -> Option<String> {
+    current_registration(local, db, session).map(|reg| opaque(&reg))
+}
+
+fn current_registration(
+    local: &crate::surface::Local<'_>,
+    db: &Connection,
+    session: &crate::registry::Session,
+) -> Option<String> {
+    let id = &session.session_id;
+    let proc_root = &local.agy_config.proc_root;
+    let registration = match session.harness.as_str() {
+        "claude" => {
+            let entry = claude_live_entry(local.sessions_dirs, proc_root, id)?;
+            if entry.pid != session.pid {
+                return None;
+            }
+            claude_registration(db, &entry)?
+        }
+        "agy" => {
+            let store = local.agy_store.try_read().ok()?;
+            let info = store.get(id)?;
+            if info.pid != session.pid
+                || info.session_key != *id
+                || info.reg.is_empty()
+                || !info.has_credentials()
+                || !crate::claim::is_uuid_shaped(&info.conversation_id)
+                || !crate::agy::is_agy_session_alive(proc_root, info)
+            {
+                return None;
+            }
+            info.reg.clone()
+        }
+        "codex" => {
+            let (generation,start):(i64,String)=db.query_row(
+                "SELECT generation,owner_starttime FROM codex_roots WHERE root_id=?1 AND owner_pid=?2 AND active=1 AND revoked=0 AND restart_pending=0",
+                params![id,session.pid],|r|Ok((r.get(0)?,r.get(1)?))
+            ).ok()?;
+            let generation = u64::try_from(generation).ok()?;
+            if !crate::codex::observe_admitted_root(
+                local.db,
+                id,
+                session.pid,
+                &start,
+                generation,
+                Instant::now() + Duration::from_millis(100),
+            )? {
+                return None;
+            }
+            format!("codex:{generation}")
+        }
+        _ => return None,
+    };
+    Some(registration)
+}
+
+pub(crate) fn target_registration(
+    local: &crate::surface::Local<'_>,
+    db: &Connection,
+    target: &ResolvedTarget,
+) -> Option<String> {
+    if target.is_parked() {
+        return None;
+    }
+    let session = target.session();
+    let raw = current_registration(local, db, session)?;
+    match target {
+        ResolvedTarget::Claude(_, _) => {
+            if crate::activity::runtime_for_db(local.db)?
+                .engine
+                .try_lock()
+                .ok()?
+                .snapshot_activity()
+                .status
+                != crate::activity::ActivityStatus::Enabled
+            {
+                return None;
+            }
+        }
+        ResolvedTarget::Agy(_) => {
+            crate::harness_transcript::config_for_db(local.db)?.agy_conversations?;
+        }
+        ResolvedTarget::Codex(snapshot, _) if raw == format!("codex:{}", snapshot.generation) => {}
+        _ => return None,
+    };
+    let managed:bool=db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM executor_launch_tags WHERE address=?1 AND harness=?2 AND registration=?3)",
+        params![session.session_id,session.harness,raw],|r|r.get(0)
+    ).ok()?;
+    (!managed).then(|| opaque(&raw))
+}
+
 const ELIGIBLE: &str = "
     SELECT m.id, m.session_id, c.generation, m.return_harness AS sender_harness, m.return_session_id AS sender_id,
            max(a.opened_at_ms, a.delivered_at_ms, coalesce(a.last_prompt_ms, 0), c.registered_at * 1000) AS after_ms, CASE WHEN a.stop_generation = c.generation THEN a.stop_turn_id END AS stop_turn_id
@@ -121,7 +261,11 @@ const ELIGIBLE: &str = "
       JOIN messages m ON m.id = a.message_id
       JOIN codex_roots c ON c.root_id = m.session_id
      WHERE a.closed = 0 AND a.delivered_at_ms IS NOT NULL AND m.recipient_harness = 'codex' AND m.outcome = 'delivered'
-       AND m.return_host = '' AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL
+       AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL
+       AND (m.return_host = '' OR (m.return_harness='fed' AND EXISTS (
+           SELECT 1 FROM awaited_bindings b WHERE b.message_id=m.id AND b.node=m.return_host
+             AND b.recipient=m.session_id AND b.terminal='open'
+       )))
        AND c.active = 1 AND c.revoked = 0
        AND NOT EXISTS (
            SELECT 1 FROM awaited_reply_notices n WHERE n.message_id = m.id AND n.generation = c.generation
@@ -141,7 +285,11 @@ const ELIGIBLE_BY_HARNESS: &str = "
       FROM awaited_replies a
       JOIN messages m ON m.id = a.message_id
      WHERE a.closed = 0 AND a.delivered_at_ms IS NOT NULL AND m.recipient_harness = ?1 AND m.outcome = 'delivered'
-       AND m.return_host = '' AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL";
+       AND m.return_harness IS NOT NULL AND m.return_session_id IS NOT NULL
+       AND (m.return_host = '' OR (m.return_harness='fed' AND EXISTS (
+           SELECT 1 FROM awaited_bindings b WHERE b.message_id=m.id AND b.node=m.return_host
+             AND b.recipient=m.session_id AND b.terminal='open'
+       )))";
 
 fn is_notice_or_executor_blocked(
     db: &Connection,
@@ -575,6 +723,7 @@ fn claim_for_harness(
              SELECT eligible.id, ?3, 'attempted' FROM ({ELIGIBLE_BY_HARNESS}) AS eligible
              WHERE eligible.id = ?2
                AND eligible.return_harness = ?4 AND eligible.return_session_id = ?5
+               AND eligible.after_ms <= ?7
                AND NOT EXISTS (
                    SELECT 1 FROM awaited_reply_notices n WHERE n.message_id = eligible.id AND n.generation = ?3
                )
@@ -590,12 +739,44 @@ fn claim_for_harness(
             assignment.sender_harness,
             assignment.sender_id,
             assignment.registration,
+            assignment.opened_ms,
         ],
     )?;
     Ok(changed == 1)
 }
 
-fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
+fn claim_notice(
+    db: &Connection,
+    assignment: &Assignment,
+    registration: &str,
+    idle_ms: i64,
+) -> rusqlite::Result<bool> {
+    let attempt = |db: &Connection| match assignment.recipient_harness.as_str() {
+        "codex" => claim(db, assignment),
+        harness => claim_for_harness(db, assignment, harness),
+    };
+    if assignment.sender_harness != "fed" {
+        return attempt(db);
+    }
+    let tx = db.unchecked_transaction()?;
+    let bound:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM awaited_bindings b JOIN messages m ON m.id=b.message_id
+         WHERE b.message_id=?1 AND b.recipient=?2 AND b.registration=?3 AND b.terminal='open'
+         AND b.node=m.return_host AND b.recipient=m.session_id
+         AND NOT EXISTS(SELECT 1 FROM executor_launch_tags WHERE address=b.recipient AND harness=m.recipient_harness AND registration=?4))",
+        params![assignment.id,assignment.root,opaque(registration),registration], |row|row.get(0),
+    )?;
+    if !bound
+        || !attempt(&tx)?
+        || !crate::awaited_stream::stall(&tx, &assignment.id, assignment.generation, idle_ms)?
+    {
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+fn try_claim(state: &AppState, assignment: &Assignment, idle_ms: i64) -> bool {
     match assignment.recipient_harness.as_str() {
         "codex" => {
             let runtime = codex::for_state(state);
@@ -609,7 +790,7 @@ fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
             let Ok(db) = state.db.try_lock() else {
                 return false;
             };
-            claim(&db, assignment).unwrap_or(false)
+            claim_notice(&db, assignment, &assignment.registration, idle_ms).unwrap_or(false)
         }
         "agy" => {
             let Ok(sessions) = state.agy_store.try_read() else {
@@ -627,27 +808,34 @@ fn try_claim(state: &AppState, assignment: &Assignment) -> bool {
             if !valid {
                 return false;
             }
-            drop(sessions);
             let Ok(db) = state.db.try_lock() else {
                 return false;
             };
-            claim_for_harness(&db, assignment, "agy").unwrap_or(false)
+            claim_notice(&db, assignment, &assignment.registration, idle_ms).unwrap_or(false)
         }
         "claude" => {
-            if claude_live_entry(
+            let Ok(db) = state.db.try_lock() else {
+                return false;
+            };
+            let Some(entry) = claude_live_entry(
                 &state.sessions_dirs,
                 &state.agy_config.proc_root,
                 &assignment.root,
-            )
-            .is_none_or(|entry| {
-                format!("claude:{}:{}", entry.pid, entry.proc_start) != assignment.registration
-            }) {
-                return false;
-            }
-            let Ok(db) = state.db.try_lock() else {
+            ) else {
                 return false;
             };
-            claim_for_harness(&db, assignment, "claude").unwrap_or(false)
+            if format!("claude:{}:{}", entry.pid, entry.proc_start) != assignment.registration {
+                return false;
+            }
+            let registration = if assignment.sender_harness == "fed" {
+                let Some(reg) = claude_registration(&db, &entry) else {
+                    return false;
+                };
+                reg
+            } else {
+                assignment.registration.clone()
+            };
+            claim_notice(&db, assignment, &registration, idle_ms).unwrap_or(false)
         }
         _ => false,
     }
@@ -773,7 +961,13 @@ async fn run_worker(state: Arc<AppState>, grace: Duration, before_release: impl 
             if now.duration_since(observation.first_seen) < grace {
                 continue;
             }
-            let target = crate::http::resolve_target_session(&state, &assignment.sender_id).await;
+            let target = if assignment.sender_harness == "fed" {
+                None
+            } else {
+                crate::http::resolve_target_session(&state, &assignment.sender_id)
+                    .await
+                    .ok()
+            };
             before_release(&assignment.id);
             let state_for_read = state.clone();
             let assignment_for_read = assignment.clone();
@@ -784,10 +978,13 @@ async fn run_worker(state: Arc<AppState>, grace: Duration, before_release: impl 
             .ok()
             .flatten()
                 == Some(idle);
-            let claimed = still_idle && try_claim(&state, &assignment);
+            let claimed = still_idle && try_claim(&state, &assignment, idle.completed_ms);
             if claimed {
                 observations.remove(&assignment.id);
-                if let Ok(target) = target {
+                if assignment.sender_harness == "fed" {
+                    continue;
+                }
+                if let Some(target) = target {
                     if target.session().session_id == assignment.sender_id
                         && target.recipient_harness() == assignment.sender_harness
                     {
@@ -829,6 +1026,122 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn watched_target_requires_live_capable_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "22222222-2222-4222-8222-222222222222";
+        let (state, runtime, ..) = claude_test_state(dir.path(), id);
+        let target = crate::http::resolve_target_session(&state, id)
+            .await
+            .unwrap();
+        let db = state.db.lock().unwrap();
+        let active = || target_registration(&state.local(), &db, &target);
+        let reg = active().expect("live Claude target should support a watch");
+        assert_eq!(
+            reg,
+            watch_registration(&state.local(), &db, target.session()).unwrap()
+        );
+        assert!(target_registration(
+            &state.local(),
+            &db,
+            &ResolvedTarget::Svc(target.session().clone())
+        )
+        .is_none());
+        crate::activity::unregister_runtime(&state.db);
+        assert!(
+            active().is_none(),
+            "watch admitted without an activity provider"
+        );
+        crate::activity::register_runtime(&state.db, runtime);
+        assert_eq!(active().as_deref(), Some(reg.as_str()));
+        let claim = crate::claim::get_active_claims_for_id(&db, id)
+            .unwrap()
+            .remove(0);
+        db.execute(
+            "INSERT INTO executor_launch_tags VALUES ('nonce',?1,'claude',?2)",
+            params![id, claim.reg()],
+        )
+        .unwrap();
+        assert!(active().is_none(), "managed target acquired a watch");
+        db.execute("DELETE FROM executor_launch_tags", []).unwrap();
+        db.execute("UPDATE instance_claims SET released=1 WHERE id=?1", [id])
+            .unwrap();
+        assert!(active().is_none(), "retired registration acquired a watch");
+        crate::activity::unregister_runtime(&state.db);
+    }
+
+    #[test]
+    fn remote_watch_claims_stall_and_completion_on_the_bound_registration() {
+        let db = delivered_assignment();
+        let binding = opaque("codex:1");
+        db.execute_batch("UPDATE messages SET return_host='origin',return_harness='fed';
+             INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome,recipient_harness,return_harness,return_session_id,thread_id)
+             VALUES ('plan-id',2,'lead','worker',4,'delivered','fed','codex','worker','brief');
+             INSERT INTO replies(message_id,created_at,replier_session_id,text,pushed_message_id)
+             VALUES ('brief',2,'worker','plan','plan-id'),('plan-id',3,'lead','continue','followup-id');").unwrap();
+        crate::awaited_stream::authorize(&db, "origin", "i:lead", &crate::fed::PeersMap::empty())
+            .unwrap();
+        crate::awaited_stream::bind(&db, "brief", "origin", "i:lead", "worker", &binding).unwrap();
+        let choose = || {
+            eligible(
+                &db,
+                &crate::agy::new_agy_store(),
+                std::path::Path::new("/nonexistent"),
+                "",
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+        };
+        let chosen = choose();
+        assert_eq!(chosen.sender_harness, "fed");
+        db.execute("UPDATE codex_roots SET generation=2", [])
+            .unwrap();
+        let moved = choose();
+        assert!(
+            !claim_notice(&db, &moved, &moved.registration, 100).unwrap(),
+            "replacement registration inherited an open watch"
+        );
+        db.execute("UPDATE codex_roots SET generation=1", [])
+            .unwrap();
+        db.execute_batch("CREATE TEMP TRIGGER refuse_event BEFORE INSERT ON awaited_events BEGIN SELECT RAISE(ABORT,'fail event'); END;").unwrap();
+        assert!(claim_notice(&db, &chosen, &chosen.registration, 100).is_err());
+        assert_eq!(
+            choose(),
+            chosen,
+            "failed event must roll back the stall claim"
+        );
+        db.execute_batch("DROP TRIGGER refuse_event").unwrap();
+        assert!(claim_notice(&db, &chosen, &chosen.registration, 100).unwrap());
+        assert!(!claim_notice(&db, &chosen, &chosen.registration, 100).unwrap());
+        let finish = |parent: &str, reg: &str, reply: &str| {
+            let tx = db.unchecked_transaction().unwrap();
+            complete_registered(&tx, parent, "codex", "worker", reply, Some(reg)).unwrap();
+            tx.commit().unwrap();
+        };
+        finish("unrelated", &binding, "wrong-ancestry");
+        finish("followup-id", &opaque("codex:2"), "wrong-generation");
+        assert!(
+            is_open(&db, "brief").unwrap(),
+            "unverified completion closed the watch"
+        );
+        finish("followup-id", &binding, "actual-reply");
+        finish("followup-id", &binding, "retry");
+        assert!(!is_open(&db, "brief").unwrap());
+        let rows:(String,String,String,i64)=db.query_row(
+            "SELECT terminal,reply_id,(SELECT group_concat(kind,',') FROM (SELECT kind FROM awaited_events ORDER BY seq)),(SELECT idle_ms FROM awaited_events WHERE seq=1)
+             FROM awaited_bindings WHERE message_id='brief'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(
+            rows,
+            (
+                "completed".into(),
+                "actual-reply".into(),
+                "stall,completed".into(),
+                100
+            )
+        );
     }
 
     #[test]
@@ -1326,9 +1639,9 @@ mod tests {
         .unwrap();
         ingest_claude(&state, &rt, &resolver, &f_idle);
         let b_idle = current_claude_boundary(&state, &chosen[0]).unwrap();
-        assert!(try_claim(&state, &chosen[0]));
+        assert!(try_claim(&state, &chosen[0], b_idle.completed_ms));
         assert!(
-            !try_claim(&state, &chosen[0]),
+            !try_claim(&state, &chosen[0], b_idle.completed_ms),
             "must notify at most once per registration"
         );
 
