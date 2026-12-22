@@ -6232,6 +6232,7 @@ def cell_older_page_session_legacy_reconnect(run):
         "sess-older-2": (base + [older_1, older_2], None),
     }
     context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    BODIES["m-sess-older-1"] = "Earlier session message"
     page = context.new_page()
     try:
         page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
@@ -6241,6 +6242,9 @@ def cell_older_page_session_legacy_reconnect(run):
         # 1. Session-scoped history positive same-scope reissue.
         load_earlier = region.get_by_role("button", name="Load earlier")
         expect(load_earlier).to_be_enabled()
+        transcript = region.locator("[data-harness-row]")
+        expect(transcript).to_have_count(42)
+        run.fx.hold_earlier_transcript = True
         run.fx.hold_older_history = True
         load_earlier.evaluate("button => button.click()")
         with run.fx.cond:
@@ -6291,7 +6295,18 @@ def cell_older_page_session_legacy_reconnect(run):
         expect(region.get_by_role("button", name="Loading history…")).to_be_disabled()
         assert not page.evaluate("window.earlierClicked")
         measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        # Resolve the body before pinning the row, then force the archive reply after measurement.
+        anchor.scroll_into_view_if_needed()
+        expect(anchor).to_contain_text("Earlier session message")
+        anchor.evaluate("el => el.scrollIntoView({block: 'start'})")
+        expect(anchor).to_be_in_viewport()
         before = anchor.evaluate(measure)
+        archive = [f for f in run.fx.frames[reconn_start:] if f.get("type") == "harness_transcript" and f.get("cursor")]
+        assert len(archive) == 1, archive
+        run.fx.hold_earlier_transcript = False
+        run.fx.reply(conn, archive[0])
+        expect(transcript).to_have_count(43)
+        assert abs(anchor.evaluate(measure) - before) <= 2
         release_page(None)
         page.wait_for_function("() => window.earlierClicked === true")
         with run.fx.cond:
@@ -6319,6 +6334,7 @@ def cell_older_page_session_legacy_reconnect(run):
         ), f"stale session cursor replayed after node removal: {run.fx.frames[removed_start:]}"
     finally:
         context.close()
+        del BODIES["m-sess-older-1"]
 
     # 3. Legacy server (!read_continuity) never reissues an interrupted older-page cursor after reconnect.
     run.fx.visible_nodes = None
