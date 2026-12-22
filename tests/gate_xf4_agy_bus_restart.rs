@@ -762,7 +762,7 @@ async fn c3_escrow_refused_for_unattested_and_claude_callers() {
             "updatedAt": 1700000000u64,
             "kind": "interactive",
             "entrypoint": "cli",
-            "name": "claude-peer",
+            "nameSource": "user", "name": "claude-peer",
             "status": "idle"
         })
         .to_string(),

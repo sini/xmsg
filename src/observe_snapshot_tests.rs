@@ -393,6 +393,14 @@ fn live_claude_fixture(
         .unwrap();
         if released {
             crate::storage::mark_live(&db, LIVE_CLAUDE, "claude", now).unwrap();
+        } else {
+            crate::claim::sync_claims_db(
+                &db,
+                &fixture.state.agy_config.proc_root,
+                &fixture.state.sessions_dirs,
+                "post-auth.node",
+            )
+            .unwrap();
         }
     }
     fixture
@@ -1394,6 +1402,7 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
         sessions.join("4242.json"),
         json!({
             "pid": 4242, "sessionId": LIVE_CLAUDE,
+            "name": "route-name", "nameSource": "user",
             "cwd": cwd.to_str().unwrap(),
             "status": "busy", "kind": "interactive",
             "startedAt": 1700000000000u64, "updatedAt": 1700000050000u64,
@@ -1427,9 +1436,27 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
         )
         .unwrap();
     }
+    let list_label = || async {
+        crate::surface::listing_live(&fixture.state.local(), fixture.state.reply_ttl, "fixture")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == LIVE_CLAUDE)
+            .unwrap()
+            .label
+    };
+    assert_eq!(list_label().await.as_deref(), Some("route-name"));
+    let file = fixture.state.sessions_dirs[0].join("4242.json");
+    let mut resumed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    resumed["nameSource"] = json!("auto");
+    resumed["name"] = json!("unrelated-title");
+    std::fs::write(file, resumed.to_string()).unwrap();
+    let bus = list_label().await;
+    assert_eq!(bus.as_deref(), Some("route-name"));
     let scope_no_tr = crate::observe_export::Scope::new("post-auth.node", "peer", None, true)
         .unwrap()
         .with_session_metadata(true);
+    let scope_no_tr = scope_no_tr.with_custom_title(true);
     let (records, _) = crate::observe_snapshot::collect(&fixture.state);
     let snap_no_tr = crate::observe_export::project_snapshot(
         &scope_no_tr,
@@ -1443,7 +1470,14 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
         .iter()
         .find(|e| e.id == format!("{LIVE_CLAUDE}@post-auth.node"))
         .unwrap();
-    assert_eq!(ep_no_tr.label.as_deref(), Some("Initial Custom Title"));
+    assert_eq!(
+        ep_no_tr.label, bus,
+        "MC and list labels differ after resume"
+    );
+    assert_eq!(
+        ep_no_tr.custom_title.as_deref(),
+        Some("Initial Custom Title")
+    );
     assert!(
         ep_no_tr.summary_title.is_none(),
         "observer without transcript grant must never receive summary_title"
@@ -1488,6 +1522,8 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
         .to_string(),
     )
     .unwrap();
+    assert!(ep_with_tr.custom_title.is_none());
+    let scope_with_tr = scope_with_tr.with_custom_title(true);
     let (records2, _) = crate::observe_snapshot::collect(&fixture.state);
     let snap2 = crate::observe_export::project_snapshot(
         &scope_with_tr,
@@ -1501,6 +1537,7 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
         .iter()
         .find(|e| e.id == format!("{LIVE_CLAUDE}@post-auth.node"))
         .unwrap();
-    assert_eq!(ep2.label.as_deref(), Some("Renamed Title"));
+    assert_eq!(ep2.label, bus);
+    assert_eq!(ep2.custom_title.as_deref(), Some("Renamed Title"));
     assert_eq!(ep2.summary_title.as_deref(), Some("Updated Summary"));
 }

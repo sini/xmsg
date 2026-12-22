@@ -60,6 +60,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "reply_transport_ids",
     "read_continuity",
     "endpoint_transcript_page",
+    "endpoint_custom_title",
     "endpoint_session_metadata",
     "session_history_v1",
     #[cfg(feature = "mc-contracts")]
@@ -95,6 +96,7 @@ struct Subscription {
     continuity_pending: bool,
     read_continuity: bool,
     endpoint_pages: bool,
+    endpoint_custom_title: bool,
     endpoint_session_metadata: bool,
 }
 
@@ -432,6 +434,7 @@ async fn session(
     }
     let read_continuity = capabilities.contains(&"read_continuity");
     let endpoint_pages = capabilities.contains(&"endpoint_transcript_page");
+    let endpoint_custom_title = capabilities.contains(&"endpoint_custom_title");
     let endpoint_session_metadata = capabilities.contains(&"endpoint_session_metadata");
     if read_continuity {
         if let Some((proof, _)) = read_scope(&issuer, &hub, &record, observe_activity) {
@@ -1402,7 +1405,7 @@ async fn session(
                                     live.insert(sub, state);
                                     continue;
                                 }
-                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution,reply_transport_ids,read_continuity,endpoint_pages,endpoint_session_metadata).await {
+                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution,reply_transport_ids,read_continuity,endpoint_pages,endpoint_custom_title,endpoint_session_metadata).await {
                                     Ok(Some(state)) => { subscriptions.insert(sub,state); }
                                     Ok(None) => {}
                                     Err(()) => break,
@@ -2346,6 +2349,7 @@ fn read_scope(
     let projection = Projection {
         reply_transport_ids: false,
         endpoint_pages: false,
+        endpoint_custom_title: false,
         endpoint_session_metadata: false,
         transcript_grant: record
             .grants
@@ -2448,6 +2452,7 @@ async fn begin_subscription(
     reply_transport_ids: bool,
     read_continuity: bool,
     endpoint_pages: bool,
+    endpoint_custom_title: bool,
     endpoint_session_metadata: bool,
 ) -> Result<Option<Subscription>, ()> {
     if matches!(scope, Scope::Executor { .. }) && !observe_executor {
@@ -2463,6 +2468,7 @@ async fn begin_subscription(
     let projection = Projection {
         reply_transport_ids,
         endpoint_pages,
+        endpoint_custom_title,
         endpoint_session_metadata,
         transcript_grant,
         viewer: record.grants.is_coarse_projection(record.class),
@@ -2528,11 +2534,13 @@ async fn begin_subscription(
         continuity_pending: read_continuity,
         read_continuity,
         endpoint_pages,
+        endpoint_custom_title,
         endpoint_session_metadata,
     };
     let projection = Projection {
         reply_transport_ids,
         endpoint_pages,
+        endpoint_custom_title,
         endpoint_session_metadata,
         transcript_grant,
         viewer: record.grants.is_coarse_projection(record.class),
@@ -2630,6 +2638,7 @@ async fn drain(
         let projection = Projection {
             reply_transport_ids: state.reply_transport_ids,
             endpoint_pages: state.endpoint_pages,
+            endpoint_custom_title: state.endpoint_custom_title,
             endpoint_session_metadata: state.endpoint_session_metadata,
             transcript_grant: record
                 .grants

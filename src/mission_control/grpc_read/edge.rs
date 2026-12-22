@@ -69,10 +69,15 @@ impl Edge {
             })
             .collect::<Result<_, _>>()
             .map_err(|_| ())?;
-        let mut contexts = node
+        let mut projected = node
             .endpoints
             .into_iter()
-            .map(|old| (old.descriptor.id, old.descriptor.context))
+            .map(|old| {
+                (
+                    old.descriptor.id,
+                    (old.descriptor.context, old.descriptor.custom_title),
+                )
+            })
             .collect::<BTreeMap<_, _>>();
         node.endpoints = inventory.endpoints.into_iter().map(|e| {
             let kind = match e.kind() {
@@ -91,7 +96,7 @@ impl Edge {
                 directory::TranscriptPage::V1 => TranscriptPageCapability::PageV1,
                 _ => TranscriptPageCapability::Unavailable,
             });
-            let context = contexts.remove(&e.id).flatten();
+            let (context, custom_title) = projected.remove(&e.id).unwrap_or_default();
             let activity = e.activity.map(|a| {
                 let state = a.state().as_str_name().trim_start_matches("STATE_").to_ascii_lowercase();
                 serde_json::from_value(json!({
@@ -105,7 +110,7 @@ impl Edge {
                     id:e.id, node:e.node, kind, state,
                     harness:serde_json::from_value(json!(e.harness)).map_err(|_| ())?,
                     source_at:e.source_at, label:e.label,
-                    summary_title:None, model:None, effort:None, terminal:None, started_at:None, last_active_at:None,
+                    custom_title, summary_title:None, model:None, effort:None, terminal:None, started_at:None, last_active_at:None,
                     context, activity:None, transcript_page,
                 },
                 activity, activity_stale:e.activity_stale,
@@ -141,6 +146,7 @@ impl Edge {
             activity: false,
             viewer: false,
             endpoint_pages: false,
+            endpoint_custom_title: false,
             endpoint_session_metadata: false,
             transcript_grant: false,
             reply_transport_ids: true,

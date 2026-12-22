@@ -1575,6 +1575,7 @@ impl Issuer {
                             let projection = protocol::Projection {
                                 reply_transport_ids: false,
                                 endpoint_pages: false,
+                                endpoint_custom_title: false,
                                 endpoint_session_metadata: false,
                                 transcript_grant: false,
                                 scope: &scope,

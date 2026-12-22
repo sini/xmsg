@@ -337,7 +337,7 @@ fn claude_session(sessions_dir: &Path, session_id: &str, name: &str) -> Arc<Mute
         )
     };
     let session = json!({
-        "pid": pid, "sessionId": sess_uuid, "name": name, "cwd": "/workspace",
+        "pid": pid, "sessionId": sess_uuid, "nameSource": "user", "name": name, "cwd": "/workspace",
         "status": "idle", "kind": "interactive", "startedAt": 1000, "updatedAt": 2000,
         "procStart": proc_start, "messagingSocketPath": sock_path.display().to_string(),
     });

@@ -73,7 +73,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1234-7000-8000-000000001234",
-            "name": "my-worker",
+            "nameSource": "user", "name": "my-worker",
             "cwd": "/workspace/project-a",
             "status": "idle",
             "kind": "interactive",

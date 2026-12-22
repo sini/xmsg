@@ -338,7 +338,7 @@ fn claude_session(sessions_dir: &Path, session_id: &str, name: &str) -> Arc<Mute
         )
     };
     let session = json!({
-        "pid": pid, "sessionId": sess_uuid, "name": name, "cwd": "/workspace",
+        "pid": pid, "sessionId": sess_uuid, "nameSource": "user", "name": name, "cwd": "/workspace",
         "status": "idle", "kind": "interactive", "startedAt": 1000, "updatedAt": 2000,
         "procStart": proc_start, "messagingSocketPath": sock_path.display().to_string(),
     });
@@ -1394,7 +1394,7 @@ fn late_session(sessions_dir: &Path, session_id: &str, name: &str) -> PathBuf {
         )
     };
     let session = json!({
-        "pid": pid, "sessionId": sess_uuid, "name": name, "cwd": "/workspace",
+        "pid": pid, "sessionId": sess_uuid, "nameSource": "user", "name": name, "cwd": "/workspace",
         "status": "idle", "kind": "interactive", "startedAt": 1000, "updatedAt": 2000,
         "procStart": proc_start, "messagingSocketPath": sock_path.display().to_string(),
     });
@@ -1455,7 +1455,7 @@ async fn test_idem_keyed_retry_after_peer_delivery_failure_delivers() {
         let proc_start =
             xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
         let session = json!({
-            "pid": pid, "sessionId": uid, "name": "Uma", "cwd": "/workspace",
+            "pid": pid, "sessionId": uid, "nameSource": "user", "name": "Uma", "cwd": "/workspace",
             "status": "idle", "kind": "interactive", "startedAt": 1000, "updatedAt": 2000,
             "procStart": proc_start, "messagingSocketPath": usock.display().to_string(),
         });
