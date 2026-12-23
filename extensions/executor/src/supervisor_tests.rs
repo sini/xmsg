@@ -11712,18 +11712,29 @@ impl Drop for IsolatedDummyGroup {
     }
 }
 
-fn dummy_group_script(ignore_term: bool) -> String {
+fn dummy_group_script(ignore_term: bool, ready_file: Option<&std::path::Path>) -> String {
     let trap = if ignore_term {
         "trap '' TERM"
     } else {
         "trap 'exit 0' TERM"
     };
-    format!("{trap}; ppid=$PPID; while kill -0 \"$ppid\" 2>/dev/null; do sleep 0.1; done")
+    let ready_cmd = match ready_file {
+        Some(path) => {
+            let p = path.to_string_lossy();
+            let quoted = format!("'{}'", p.replace('\'', "'\\''"));
+            let quoted_tmp = format!("'{}.tmp'", p.replace('\'', "'\\''"));
+            format!("printf ready > {quoted_tmp} && mv {quoted_tmp} {quoted}; ")
+        }
+        None => String::new(),
+    };
+    format!(
+        "{trap}; ppid=$PPID; {ready_cmd}while kill -0 \"$ppid\" 2>/dev/null; do sleep 0.1; done"
+    )
 }
 
 fn spawn_isolated_dummy_group(ignore_term: bool) -> IsolatedDummyGroup {
     use std::os::unix::process::CommandExt;
-    let script = dummy_group_script(ignore_term);
+    let script = dummy_group_script(ignore_term, None);
     let mut cmd = std::process::Command::new("sh");
     cmd.args(["-c", &script]);
     unsafe {
@@ -12005,7 +12016,9 @@ fn s11_f2_dummy_group_exits_when_parent_dies_and_drop_kills_group() {
         "Drop guard must killpg and reap the dummy group"
     );
 
-    let dummy_script = dummy_group_script(false);
+    let ready_dir = tempfile::tempdir().unwrap();
+    let ready_file = ready_dir.path().join("ready");
+    let dummy_script = dummy_group_script(false, Some(&ready_file));
     let quoted_script = format!("'{}'", dummy_script.replace('\'', "'\\''"));
     let parent_script = format!("sh -c {quoted_script} </dev/null >/dev/null 2>&1 & echo $!; wait");
     let mut parent = std::process::Command::new("sh")
@@ -12019,21 +12032,14 @@ fn s11_f2_dummy_group_exits_when_parent_dies_and_drop_kills_group() {
     let dummy_pid: libc::pid_t = pid_line.trim().parse().unwrap();
     assert_eq!(unsafe { libc::kill(dummy_pid, 0) }, 0);
 
-    // Ensure the dummy shell has executed `ppid=$PPID` and entered its sleep loop
-    // before killing the parent, otherwise reparenting happens before `$PPID` is read.
-    if std::path::Path::new("/proc").exists() {
-        let children_path = format!("/proc/{dummy_pid}/task/{dummy_pid}/children");
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < ready_deadline {
-            if let Ok(children) = std::fs::read_to_string(&children_path) {
-                if !children.trim().is_empty() {
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    } else {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    // Block on the dummy's portable readiness signal (written strictly after `ppid=$PPID`).
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "dummy process {dummy_pid} did not signal readiness within 5s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
     parent.kill().unwrap();
