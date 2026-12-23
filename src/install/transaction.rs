@@ -300,8 +300,24 @@ fn atomic(path: &Path, bytes: &[u8], uid: u32) -> Result<(), Error> {
     rename(&temp, path)
 }
 pub(super) struct Lock(File);
+
+impl Lock {
+    pub(super) fn acquire(file: File) -> Result<Self, Error> {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(Self(file))
+    }
+
+    #[cfg(test)]
+    pub(super) fn file_for_test(&self) -> &File {
+        &self.0
+    }
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
+        // A concurrent fork can retain this open file description until exec.
         let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
@@ -326,10 +342,7 @@ pub(super) fn lock(request: &Request) -> Result<Lock, Error> {
     if !meta.is_file() || meta.uid() != request.uid || meta.mode() & 0o777 != 0o600 {
         return Err(Error::Unsafe);
     }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Busy);
-    }
-    Ok(Lock(file))
+    Lock::acquire(file)
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

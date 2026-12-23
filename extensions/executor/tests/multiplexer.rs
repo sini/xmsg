@@ -562,7 +562,11 @@ fn alive(pid: u64) -> bool {
 }
 
 fn wait_gone(pid: u64) -> bool {
-    let until = Instant::now() + Duration::from_secs(5);
+    wait_gone_within(pid, Duration::from_secs(5))
+}
+
+fn wait_gone_within(pid: u64, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
     while alive(pid) {
         if Instant::now() >= until {
             return false;
@@ -2610,8 +2614,9 @@ done
 
 #[test]
 fn multiplexer_starter_timeout_records_composer_phase() {
+    const STARTUP_MS: u64 = 15_000;
     let Some(f) = start_with(&[], |_, socket, configuration| {
-        configuration.startup_timeout_ms = Some(15_000);
+        configuration.startup_timeout_ms = Some(STARTUP_MS);
         configuration.programs[0].terminal.as_mut().unwrap().starter = true;
         configuration.bus = Some(xmsg_executor::content::BusConfig {
             node: "fixture.local".into(),
@@ -2664,7 +2669,16 @@ fn multiplexer_starter_timeout_records_composer_phase() {
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     assert!(f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
 
+    // The parent reaps the stopped runtime before cleaning up the pane and publishing failure.
+    assert!(
+        wait_gone_within(pid as u64, Duration::from_secs(30)),
+        "parent did not reap the stopped runtime"
+    );
     let failed = f.status_until("composer timeout", |s| s["startup_failure"].is_object());
+    assert_eq!(
+        failed["startup_failure"]["timeout_ms"], STARTUP_MS,
+        "{failed}"
+    );
     assert_eq!(
         failed["startup_failure"]["code"], "startup_timeout",
         "{failed}"
