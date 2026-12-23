@@ -416,7 +416,18 @@ fn command(
     args: &[&str],
     deadline: Instant,
 ) -> Result<Vec<u8>, ErrorCode> {
-    if Instant::now() >= deadline {
+    command_with_clock(config, socket, artifact, args, deadline, Instant::now)
+}
+
+fn command_with_clock(
+    config: &MultiplexerConfig,
+    socket: &Path,
+    artifact: &ExecutableArtifact,
+    args: &[&str],
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> Result<Vec<u8>, ErrorCode> {
+    if now() >= deadline {
         return Err(ErrorCode::DeadlineExpired);
     }
     artifact.unchanged()?;
@@ -440,7 +451,7 @@ fn command(
         let mut buffer = [0u8; 4096];
         let mut eof = false;
         loop {
-            if Instant::now() >= deadline {
+            if now() >= deadline {
                 return Err(ErrorCode::DeadlineExpired);
             }
             if !eof {
@@ -618,7 +629,7 @@ mod tests {
         let path = dir.path().join("fixture");
         for (script, expected) in [
             (
-                "while :; do printf '%01024d' 0; done",
+                r#"i=0; while [ "$i" -lt 33 ]; do printf '%01024d' 0; i=$((i + 1)); done"#,
                 ErrorCode::ResourceLimit,
             ),
             ("while :; do :; done", ErrorCode::DeadlineExpired),
@@ -637,14 +648,16 @@ mod tests {
                 session_prefix: "test".into(),
                 systemd_run: None,
             };
+            // Hold time still for overflow. Expire the stalled child after its first read attempt.
+            let start = Instant::now();
+            let deadline = start + COMMAND_BUDGET;
+            let mut ticks = [start, start].into_iter();
+            let clock = || match expected {
+                ErrorCode::DeadlineExpired => ticks.next().unwrap_or(deadline),
+                _ => start,
+            };
             assert_eq!(
-                command(
-                    &config,
-                    &path,
-                    &artifact,
-                    &[],
-                    Instant::now() + COMMAND_BUDGET
-                ),
+                command_with_clock(&config, &path, &artifact, &[], deadline, clock),
                 Err(expected)
             );
         }
