@@ -1036,6 +1036,7 @@ def run_oracle_c11_with_homes(
     assert hm_mcp_server["args"] == ["mcp"]
     assert hm_mcp_server["env_vars"] == ["XDG_RUNTIME_DIR"]
     assert hm_mcp_server["default_tools_approval_mode"] == "approve"
+    assert hm_mcp_server["startup_timeout_sec"] == 30
 
     # 2. Enumerate startup/resume/clear/compact/fork in the real codex binary
     raw_bytes = Path(codex_bin).read_bytes()

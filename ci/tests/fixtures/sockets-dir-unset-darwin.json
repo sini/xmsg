@@ -262,7 +262,8 @@
       "default_tools_approval_mode": "approve",
       "env_vars": [
         "XDG_RUNTIME_DIR"
-      ]
+      ],
+      "startup_timeout_sec": 30
     }
   },
   "opencode": "static",
