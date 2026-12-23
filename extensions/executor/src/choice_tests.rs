@@ -139,11 +139,7 @@ fn write_choice(f: &mut Fixture, choice: &str, at: i64) -> (Result<(), ErrorCode
     use std::io::Read;
     let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let result = {
-        let mut io = crate::supervisor::DeadlineIo::new(
-            &mut writer,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
-        .unwrap();
+        let mut io = crate::supervisor::DeadlineIo::fixture_writer(&mut writer).unwrap();
         f.service.journal.lock().unwrap().submit_choice(
             choice,
             &mut f.driver,

@@ -19,6 +19,7 @@ use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::oneshot;
 
 mod http_child;
 
@@ -228,14 +229,32 @@ fn inbox(delay: Duration) -> Inbox {
 
 /// An inbox at `sock` in `dir`, bound now (a target whose inbox was down comes back).
 fn bind_inbox(dir: TempDir, sock: PathBuf, delay: Duration) -> Inbox {
+    bind_inbox_gated(dir, sock, delay, None)
+}
+
+type ReleaseRead = oneshot::Sender<()>;
+
+fn bind_inbox_gated(
+    dir: TempDir,
+    sock: PathBuf,
+    delay: Duration,
+    mut first: Option<oneshot::Sender<ReleaseRead>>,
+) -> Inbox {
     let listener = UnixListener::bind(&sock).unwrap();
     let lines = Arc::new(Mutex::new(Vec::new()));
     let rx = lines.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let rx = rx.clone();
+            let gate = first.take();
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
+                if let Some(accepted) = gate {
+                    let (release, wait) = oneshot::channel();
+                    accepted.send(release).unwrap();
+                    wait.await.unwrap();
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
                 let mut buf = String::new();
                 let _ = stream.read_to_string(&mut buf).await;
                 rx.lock().unwrap().push(buf);
@@ -296,6 +315,23 @@ fn slow_target(node: &Node, delay: Duration) -> (Sleeper, Inbox) {
     (sleeper, inbox)
 }
 
+fn gated_target(node: &Node) -> (Sleeper, Inbox, oneshot::Receiver<ReleaseRead>) {
+    let sleeper = Sleeper::new();
+    let (accepted, ready) = oneshot::channel();
+    let dir = tempdir().unwrap();
+    let sock = dir.path().join("inbox.sock");
+    let target = bind_inbox_gated(dir, sock, Duration::ZERO, Some(accepted));
+    claude_file(node, "target", sleeper.0.id(), ID_T, &target.sock);
+    (sleeper, target, ready)
+}
+
+async fn wait_for_delivery(ready: oneshot::Receiver<ReleaseRead>) -> ReleaseRead {
+    tokio::time::timeout(Duration::from_secs(30), ready)
+        .await
+        .expect("first delivery must connect")
+        .unwrap()
+}
+
 // =============================================================================
 // Oracle 1. Two concurrent sends with one key deliver once, and both answers carry the
 // same message ID.
@@ -332,13 +368,15 @@ async fn test_oracle_1_concurrent_sends_one_key_deliver_once() {
 async fn test_oracle_2_retry_during_slow_delivery_is_pending_same_id() {
     let tmp = tempdir().unwrap();
     let node = Node::start(tmp.path(), &[]);
-    let (_t, target) = slow_target(&node, Duration::from_millis(4000));
+    let (_t, target, ready) = gated_target(&node);
     let text = "y".repeat(slow_body_len());
 
     let first = node.send("ci", ID_T, &text, "k-slow");
     let retry = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        node.send("ci", ID_T, &text, "k-slow").await
+        let release = wait_for_delivery(ready).await;
+        let response = node.send("ci", ID_T, &text, "k-slow").await;
+        release.send(()).unwrap();
+        response
     };
     let (first, retry) = tokio::join!(first, retry);
     assert_eq!(first["outcome"], "delivered", "{first}");
@@ -655,7 +693,7 @@ async fn test_oracle_6_post_delivery_failure_still_delivered() {
 async fn test_oracle_7_restart_mid_delivery_retry_delivers() {
     let tmp = tempdir().unwrap();
     let mut node = Node::start(tmp.path(), &[]);
-    let (_t, target) = slow_target(&node, Duration::from_millis(4000));
+    let (_t, target, ready) = gated_target(&node);
     let len = slow_body_len();
     let text = "r".repeat(len);
     let sock = node.http_sock.clone();
@@ -671,15 +709,16 @@ async fn test_oracle_7_restart_mid_delivery_retry_delivers() {
             Duration::from_secs(30),
         )
     });
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    let release = wait_for_delivery(ready).await;
     let _ = node.child.kill();
     let _ = node.child.wait();
+    release.send(()).unwrap();
     let _ = first.await;
     for s in [&node.http_sock, &node.agent_sock, &node.register_sock] {
         let _ = fs::remove_file(s);
     }
     let node2 = Node::start(tmp.path(), &[]);
-    // The killed delivery's partial line is read 4 s after its connection.
+    // Drain the killed delivery before counting the retry.
     let before = target.settled_count(Duration::from_millis(4500)).await;
     let (st, r) = node2
         .http_within("POST", "/v1/messages", Some(body), Duration::from_secs(30))

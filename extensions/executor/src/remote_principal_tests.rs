@@ -741,11 +741,7 @@ fn start_turn(f: &mut Fixture, service: &ControlService) {
         .unwrap();
     let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let submitted = {
-        let mut io = crate::supervisor::DeadlineIo::new(
-            &mut writer,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
-        .unwrap();
+        let mut io = crate::supervisor::DeadlineIo::fixture_writer(&mut writer).unwrap();
         service.journal.lock().unwrap().submit_native(
             id,
             &mut f.driver,

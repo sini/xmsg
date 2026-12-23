@@ -1588,7 +1588,7 @@ mod tests {
         let expected_hash = sha256_hex(&one_mib);
         let (tx3, rx3) = bounded_tap_sink(TAP_SINK_CAPACITY);
         let mut out3 = Vec::new();
-        let (n3, status3) = tap_passthrough(
+        let (n3, status3) = tap_passthrough_with_clock(
             &cfg,
             Cursor::new(&one_mib),
             &mut out3,
@@ -1596,6 +1596,8 @@ mod tests {
             1,
             1000,
             TapBudgets::default(),
+            || Duration::from_millis(10),
+            || {},
         )
         .unwrap();
         assert_eq!(n3 as usize, one_mib.len());

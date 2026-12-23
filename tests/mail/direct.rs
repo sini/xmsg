@@ -12,6 +12,7 @@ use xmsg::fed::messaging::{
 };
 use xmsg::fed::{make_tls_connector, FedEnvelope, FedTarget, WIRE_VERSION};
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const TARGET: &str = "22222222-2222-4222-8222-222222222222";
 type Credentials = (Vec<u8>, Vec<u8>, String);
 
@@ -54,7 +55,7 @@ async fn channel(
     config.alpn_protocols = vec![b"h2".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
     Endpoint::from_static("http://peer-b")
-        .timeout(Duration::from_secs(5))
+        .timeout(RPC_TIMEOUT)
         .connect_with_connector(tower::service_fn(move |_| {
             let tls = tls.clone();
             async move {
@@ -758,7 +759,9 @@ async fn mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline
     let mut bounded = request(&creds, "picg-bounded-1");
     bounded.target = "guard".into();
     bounded.service_only = true;
-    bounded.expires_at = Some(now + 1);
+    // Rounding down to epoch seconds must still leave a full RPC budget for admission.
+    let deadline = now + RPC_TIMEOUT.as_secs() as i64 + 1;
+    bounded.expires_at = Some(deadline);
     let no_deadline = request(&creds, "picg-no-deadline-1");
 
     let first = client.submit(bounded.clone()).await.unwrap().into_inner();
@@ -812,8 +815,14 @@ async fn mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline
     assert_eq!(svc_queued(&node.db.lock().unwrap()), 1);
     assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
 
-    // Wait past the bound deadline (1 s) and prune with grace=0.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The deadline is part of the intent digest, so the retry must keep it unchanged.
+    tokio::time::timeout(RPC_TIMEOUT + Duration::from_secs(2), async {
+        while storage::now_epoch_secs() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("wall clock did not reach the receipt deadline");
     {
         let db = node.db.lock().unwrap();
         assert_eq!(storage::purge_mail_acceptance(&db, 0).unwrap(), 1);

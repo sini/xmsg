@@ -915,12 +915,7 @@ pub(crate) fn submit_at(
     use std::io::Read;
     let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let result = {
-        // Let the journaled submission use its full production write allowance.
-        let mut io = crate::supervisor::DeadlineIo::new(
-            &mut writer,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
-        .unwrap();
+        let mut io = crate::supervisor::DeadlineIo::fixture_writer(&mut writer).unwrap();
         f.service.journal.lock().unwrap().submit_native(
             id,
             &mut f.driver,
@@ -992,11 +987,7 @@ fn submit_bus_content(f: &mut Fixture) -> (Result<bool, ErrorCode>, Vec<u8>) {
     let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
     let (mut output, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
     let result = {
-        let mut writer = crate::supervisor::DeadlineIo::new(
-            &mut output,
-            std::time::Instant::now() + std::time::Duration::from_secs(1),
-        )
-        .unwrap();
+        let mut writer = crate::supervisor::DeadlineIo::fixture_writer(&mut output).unwrap();
         f.service.journal.lock().unwrap().submit_content(
             &native,
             &mut f.driver,

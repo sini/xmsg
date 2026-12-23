@@ -306,7 +306,7 @@ async fn claude_worker_delivers_notice_once_over_real_agent_sock_and_real_ms_ses
 async fn claude_subagent_stop_and_stop_failure_and_prompt_clear_over_agent_sock() {
     let dir = tempfile::tempdir().unwrap();
     let sid = "44444444-4444-4444-8444-444444444444";
-    let (state, agent_sock, _) = setup_claude_env(dir.path(), sid);
+    let (state, agent_sock, _, mut ingested) = setup_claude_env_with_signal(dir.path(), sid);
 
     {
         let db = state.db.lock().unwrap();
@@ -326,14 +326,8 @@ async fn claude_subagent_stop_and_stop_failure_and_prompt_clear_over_agent_sock(
         .unwrap();
     }
 
-    let listener = UnixListener::bind(&agent_sock).unwrap();
-    let server_state = state.clone();
-    let server = tokio::spawn(async move {
-        let _ = xmsg::agent::run_agent_server_with_listener(listener, server_state, unsafe {
-            libc::geteuid()
-        })
-        .await;
-    });
+    let listener = std::os::unix::net::UnixListener::bind(&agent_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
 
     // Subagent Stop over real agent.sock must be silent (M3).
     let sock_clone = agent_sock.clone();
@@ -351,8 +345,21 @@ async fn claude_subagent_stop_and_stop_failure_and_prompt_clear_over_agent_sock(
     .await
     .unwrap()
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // No acceptor has run yet, so even an already-closed hook connection would be queued.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert!(xmsg::activity::runtime_snapshot_state(&state.db, sid).is_none());
+
+    let listener = UnixListener::from_std(listener).unwrap();
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, server_state, unsafe {
+            libc::geteuid()
+        })
+        .await;
+    });
 
     // StopFailure over real agent.sock decides errored even with no transcript configured (C3).
     let sock_clone = agent_sock.clone();
@@ -369,7 +376,10 @@ async fn claude_subagent_stop_and_stop_failure_and_prompt_clear_over_agent_sock(
     .unwrap()
     .unwrap();
     assert!(t0.elapsed() < Duration::from_secs(2));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(10), ingested.wait_for(|&n| n >= 1))
+        .await
+        .expect("StopFailure frame must reach activity ingest")
+        .unwrap();
     let (desc, stop_failed) =
         xmsg::activity::runtime_snapshot_state_with_stop_failure(&state.db, sid).unwrap();
     assert_eq!(desc.state, xmsg::activity::ActivityState::Idle);
@@ -402,7 +412,10 @@ async fn claude_subagent_stop_and_stop_failure_and_prompt_clear_over_agent_sock(
     .unwrap()
     .unwrap();
     assert!(t0.elapsed() < Duration::from_secs(2));
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(10), ingested.wait_for(|&n| n >= 2))
+        .await
+        .expect("UserPromptSubmit frame must reach activity ingest")
+        .unwrap();
     let after_prompt: Option<i64> = state
         .db
         .lock()

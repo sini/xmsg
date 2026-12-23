@@ -648,6 +648,12 @@ fn run_session(
             session.journal.native_transport_unknown(&session.binding)?;
             return Err(SupervisorError::Unknown);
         }
+        // Keep the fairness fixture's setup barrier outside the control request budget.
+        #[cfg(test)]
+        if !held_buffer && !session.draining_close() && !reader.inner_mut().buffer().is_empty() {
+            fixture_notice(&manifest, b'B', true, expires)?;
+            held_buffer = true;
+        }
         let authority_deadline = expires.min(Instant::now() + Duration::from_secs(2));
         if retry_metadata(&mut session.journal, authority_deadline, |journal| {
             journal.administrative_stop_needed(&manifest.identity)
@@ -658,11 +664,6 @@ fn run_session(
         }
         let drain = session.draining_close();
         let buffered = !drain && !reader.inner_mut().buffer().is_empty();
-        #[cfg(test)]
-        if buffered && !held_buffer {
-            fixture_notice(&manifest, b'B', true, expires)?;
-            held_buffer = true;
-        }
         if buffered {
             let frame = native_frame(&mut reader, expires)?;
             #[cfg(test)]
@@ -833,6 +834,8 @@ fn fixture_notice(
     )?;
     bounded.write_all(&[notice])?;
     if wait {
+        // The parent queues both control requests before releasing this fixture barrier.
+        bounded.set_deadline(expires);
         let mut release = [0];
         bounded.read_exact(&mut release)?;
         if release[0] != b'R' {
@@ -3771,6 +3774,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
+        resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
         session.harness_resolver = Some(resolver);
         session
@@ -3926,6 +3930,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
+        resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
         session.harness_resolver = Some(resolver);
         session

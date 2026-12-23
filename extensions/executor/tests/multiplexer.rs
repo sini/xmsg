@@ -3030,7 +3030,8 @@ exec '{}' "$@"
 
 #[test]
 fn pane_view_rechecks_binding_after_capturing_text() {
-    let Some(f) = start_pane_capture_fixture(
+    let Some(f) = start_pane_capture_fixture_with(
+        Some(Duration::from_secs(3)),
         r#"content=$('TMUX_BIN' "$@") || exit
         case "$content" in
             *"fake-tui ready "*) ;;
@@ -3039,6 +3040,7 @@ fn pane_view_rechecks_binding_after_capturing_text() {
         'TMUX_BIN' -S 'SOCKET' rename-session -t '=xmsg-team-session-1-g1' moved || exit
         printf '%s\n' "$content"
         exit 0"#,
+        |_| {},
     ) else {
         return;
     };
@@ -3122,12 +3124,14 @@ fn pane_runtime_is_suspended(pid: i32) -> bool {
 
 #[test]
 fn pane_view_refuses_replaced_generation_after_capture() {
-    let Some(f) = start_pane_capture_fixture(
+    let Some(f) = start_pane_capture_fixture_with(
+        Some(Duration::from_secs(3)),
         r#"content=$('TMUX_BIN' "$@") || exit
         : > 'SOCKET.captured'
         while [ ! -f 'SOCKET.release' ]; do :; done
         printf '%s\n' "$content"
         exit 0"#,
+        |_| {},
     ) else {
         return;
     };

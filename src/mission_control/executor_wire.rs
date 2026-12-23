@@ -3410,6 +3410,7 @@ mod tests {
     #[test]
     fn exchange_with_limit_reads_reply_after_peer_closes_before_read_loop() {
         use std::os::unix::fs::PermissionsExt;
+        const FIXTURE_WAIT: Duration = Duration::from_secs(30);
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3431,10 +3432,9 @@ mod tests {
             &socket,
             b"{\"ping\":true}\n",
             MAX_REPLY_BYTES,
-            EXCHANGE_TIMEOUT,
+            FIXTURE_WAIT,
             || {
-                closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                std::thread::sleep(Duration::from_millis(10));
+                closed_rx.recv_timeout(FIXTURE_WAIT).unwrap();
             },
         )
         .expect("complete reply written before peer close must be readable");

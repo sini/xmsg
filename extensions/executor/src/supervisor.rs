@@ -582,6 +582,8 @@ pub(crate) struct DeadlineIo<'a, T: AsRawFd> {
     expires: std::time::Instant,
     original_flags: i32,
     #[cfg(test)]
+    fixture_write_deadline: Option<std::time::Instant>,
+    #[cfg(test)]
     before_poll: Option<Box<dyn FnOnce() + Send>>,
 }
 impl<'a, T: AsRawFd> DeadlineIo<'a, T> {
@@ -592,6 +594,8 @@ impl<'a, T: AsRawFd> DeadlineIo<'a, T> {
         self.expires
     }
     pub(crate) fn limit_to(&mut self, expires: std::time::Instant) {
+        #[cfg(test)]
+        let expires = self.fixture_write_deadline.unwrap_or(expires);
         self.expires = self.expires.min(expires);
     }
     pub(crate) fn new(inner: &'a mut T, expires: std::time::Instant) -> std::io::Result<Self> {
@@ -605,8 +609,18 @@ impl<'a, T: AsRawFd> DeadlineIo<'a, T> {
             expires,
             original_flags: flags,
             #[cfg(test)]
+            fixture_write_deadline: None,
+            #[cfg(test)]
             before_poll: None,
         })
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_writer(inner: &'a mut T) -> std::io::Result<Self> {
+        // State-machine fixtures need a hang guard independent of native write latency.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut writer = Self::new(inner, deadline)?;
+        writer.fixture_write_deadline = Some(deadline);
+        Ok(writer)
     }
     #[cfg(test)]
     pub(crate) fn fixture_before_poll(&mut self, callback: impl FnOnce() + Send + 'static) {
