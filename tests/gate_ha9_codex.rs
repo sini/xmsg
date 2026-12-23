@@ -11283,7 +11283,8 @@ async fn awaited_resume_fences_old_rollout_events() {
     .await
     .unwrap();
     env.write_fake_proc(9212, 1, "9212", &env.codex_exe);
-    env.create_writer_lock(&env.codex_home, 9212, G546_RECIPIENT, 3);
+    // A delayed Darwin NOTE_FUNLOCK from the old owner must not reach the new lease.
+    env.recreate_writer_lock(&env.codex_home, 9212, G546_RECIPIENT, 3);
     handle_codex_hook_frame(
         &env.state,
         &env.peer(9212),
