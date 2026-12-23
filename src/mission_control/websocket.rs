@@ -37,7 +37,7 @@ use super::hub::{Frozen, Reset, Sequenced};
 use super::protocol::Projection;
 use super::request::{self, Code, Request as ClientMessage};
 use super::transport::{
-    grants, partition, project_executor_delta, project_executor_view, SnapshotMessage,
+    grants, partition_for_client, project_executor_delta, project_executor_view, SnapshotMessage,
 };
 use super::upstream::ReadHub;
 use super::writer::SessionWriter;
@@ -50,6 +50,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "public_roster",
     "observe",
     "activity",
+    "attention_no_listener",
     "executor",
     "commands",
     "approval_review_detail_v1",
@@ -378,6 +379,11 @@ async fn session(
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
+    writer.attention_capabilities = capabilities
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("attention_"))
+        .collect();
     writer.destination_receipts = capabilities.contains(&"destination_receipts");
     #[cfg(feature = "mc-contracts")]
     if capabilities.contains(&"history_watch") {
@@ -2505,7 +2511,8 @@ async fn begin_subscription(
         })
         .await
         .map_err(|_| ())?;
-    let partition = partition(&scope, record).map_err(|_| ())?;
+    let partition =
+        partition_for_client(&scope, record, &writer.attention_capabilities).map_err(|_| ())?;
     #[cfg(feature = "mc-contracts")]
     let cursor = cursor.filter(|_| writer.reads.is_none() || scope != Scope::Fleet);
     let resume = cursor
@@ -2707,6 +2714,14 @@ async fn drain(
             send_value(socket, writer, json!({"v":1,"type":"gap","sub":sub,"reason":"coalesced","unknown_loss":false,"reset":false})).await?;
         }
         for event in batch.events {
+            use super::protocol::Delta;
+            if let Delta::AttentionUpserted { item }
+            | Delta::AttentionCleared { removed: item, .. } = &event.delta
+            {
+                if !writer.supports_attention(item) {
+                    continue;
+                }
+            }
             #[cfg(feature = "mc-contracts")]
             if writer.reads.is_some()
                 && state.scope == Scope::Fleet
@@ -2852,6 +2867,9 @@ async fn parts(
         number += 1;
         let guards: Vec<_> = node.history_nodes().collect();
         send(socket, writer, &guards, None, frame).await?;
+    }
+    if let Some(items) = &mut snapshot.attention {
+        items.retain(|item| writer.supports_attention(item));
     }
     let mut attention = snapshot.attention.as_deref();
     loop {

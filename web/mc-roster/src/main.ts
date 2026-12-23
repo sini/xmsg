@@ -1,3 +1,4 @@
+import { ATTENTION_CAPABILITIES } from "./attention_schema.ts";
 import { accountLifecycle, nextReturn } from "./account.ts";
 import { ExecutorRetry } from "./executor-retry.ts";
 import { probeUpgradeAuth, SessionClient } from "./session-client.ts";
@@ -1509,7 +1510,7 @@ class MissionControlClient {
           protocol: 1,
           // live_view is offered for owner browsers so "Watch live" knows if the server granted it.
           capabilities: this.viewer
-            ? ["observe", "activity"]
+            ? ["observe", "activity", ...ATTENTION_CAPABILITIES]
             : [
                 "observe",
                 "activity",
@@ -1529,6 +1530,7 @@ class MissionControlClient {
                 "read_continuity",
                 ...(this.offeredLive ? ["live_view"] : []),
                 "pane_view",
+                ...ATTENTION_CAPABILITIES,
               ],
           require: ["observe"],
           client: { name: "mc-web", version: "0.1.0" },

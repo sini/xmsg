@@ -444,6 +444,7 @@ def make_handler(state: FixtureState):
                     return
                 key = self.headers.get("Sec-WebSocket-Key", "")
                 accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+                self.protocol_version = "HTTP/1.1"  # WebKit rejects an HTTP/1.0 upgrade.
                 self.send_response(101, "Switching Protocols")
                 self.send_header("Upgrade", "websocket")
                 self.send_header("Connection", "Upgrade")
@@ -550,6 +551,8 @@ def make_handler(state: FixtureState):
                         if msg.get("type") == "hello":
                             state.client_hellos.append(msg)
                             caps = ["observe", "activity"]
+                            if "attention_no_listener" in msg["capabilities"]:
+                                caps.append("attention_no_listener")
                             if state.harness_transcript and state.grant_harness_transcript and "harness_transcript" in msg["capabilities"]:
                                 caps.append("harness_transcript")
                                 if state.harness_tail and "harness_transcript_tail" in msg["capabilities"]:
@@ -1004,6 +1007,7 @@ def check_no_listener_snapshot_and_delta(browser, origin, state):
         page.get_by_role("button", name="Requests", exact=True).click(timeout=5000)
         snap_row = page.locator('[data-attention-id="att_nl_snap"]')
         expect(snap_row).to_be_visible(timeout=5000)
+        assert "attention_no_listener" in state.client_hellos[-1]["capabilities"]
         expect(snap_row).to_contain_text("no listener for worker: message m-snap-1 from alice")
         unknown_row = page.locator('[data-coverage-id="att_unknown_1"]')
         expect(unknown_row).to_be_visible(timeout=5000)
@@ -1614,7 +1618,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view", "attention_no_listener"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -2660,7 +2664,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view", "attention_no_listener"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")

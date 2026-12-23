@@ -14,7 +14,7 @@ export const SUB_RE = /^[a-z0-9_-]{1,32}$/;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-import { ATTENTION_DETAIL_KEY_LIST, ATTENTION_KIND_LIST, type KnownAttentionKind } from "./attention_schema.ts";
+import { ATTENTION_CAPABILITIES, ATTENTION_DETAIL_KEY_LIST, ATTENTION_KIND_LIST, type KnownAttentionKind } from "./attention_schema.ts";
 
 export class DecodeError extends Error {
   constructor(message: string) {
@@ -312,7 +312,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set([...ATTENTION_CAPABILITIES, "observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 

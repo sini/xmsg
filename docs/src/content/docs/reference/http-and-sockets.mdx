@@ -1256,8 +1256,16 @@ and the stream carries subsequent events, gaps, and heartbeats.
 Snapshot uses a browser cookie or a suitably scoped bearer. Stream uses a
 native or machine bearer.
 
-A WebSocket hello can offer up to 32 capabilities. Unknown optional names
+A WebSocket hello can offer up to 64 capabilities. Unknown optional names
 are ignored. An unsupported name in the required list still prevents admission.
+
+<Status id="mc.attention-kinds" />. The six original attention kinds need no
+extra capability. For each newer kind, offer `attention_<kind>` in the
+WebSocket hello. For example, a client that understands `no_listener` offers
+`attention_no_listener`. The server echoes negotiated names. It omits other
+new kinds from snapshots, live updates, clears and replay. Changing the
+negotiated kinds on reconnect starts a fresh attention snapshot. These
+capabilities do not grant access to additional nodes or sessions.
 
 <Status id="mc.mobile-read-continuity" />. A browser offering `read_continuity`
 can receive `actor.read_scope` in its hello response. The collector reports the

@@ -2295,7 +2295,7 @@ fn web_client_closed_enums_match_export_vocabulary() {
 fn attention_kind_and_detail_match_mc_roster_schema() {
     use super::protocol::{AttentionDetail, AttentionKind};
     let schema = include_str!("../../web/mc-roster/src/attention_schema.ts");
-    let kinds = [
+    let variants = [
         AttentionKind::BlockedInput,
         AttentionKind::BlockedPermission,
         AttentionKind::NodeStale,
@@ -2303,16 +2303,19 @@ fn attention_kind_and_detail_match_mc_roster_schema() {
         AttentionKind::NodeDenied,
         AttentionKind::CoverageGap,
         AttentionKind::NoListener,
-    ]
-    .into_iter()
-    .map(|k| {
-        serde_json::to_value(k)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned()
-    })
-    .collect::<std::collections::BTreeSet<_>>();
+    ];
+    let offered = quoted_list_after(schema, "export const ATTENTION_CAPABILITIES = [");
+    let mut gated = std::collections::BTreeSet::new();
+    for kind in variants {
+        if let Some(name) = kind.capability() {
+            let wire = serde_json::to_value(kind).unwrap();
+            assert_eq!(name, format!("attention_{}", wire.as_str().unwrap()));
+            assert!(super::websocket::SERVER_CAPABILITIES.contains(&name));
+            gated.insert(name.to_owned());
+        }
+    }
+    assert_eq!(gated, offered);
+    let kinds = wire_names(&variants);
     assert_eq!(
         quoted_list_after(schema, "export const ATTENTION_KIND_LIST = ["),
         kinds,

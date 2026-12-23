@@ -586,6 +586,8 @@ class Fixture:
                 self.continuity_sockets.add(conn)
             if self.workspace_live and "live_view" in offered:
                 caps.append("live_view")
+            if "attention_no_listener" in offered:
+                caps.append("attention_no_listener")
             pane_advertisement = {}
             if self.workspace_pane and "pane_view" in offered:
                 caps.append("pane_view")
@@ -1857,12 +1859,31 @@ def cell_draft_tab_only(run):
 def cell_authority_first(run):
     """An authority error answering an in-flight read clears everything and sends no further read."""
     run.fx.revoke_at_read = 4
+    run.fx.hold_latest_history = True
     context = run.browser.new_context(viewport=run.viewport)
     page = context.new_page()
+    received = []
+    page.on("websocket", lambda ws: ws.on("framereceived", lambda data: received.append(json.loads(data))))
     page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
     try:
+        # The transcript can fill the viewport before the fourth message body is visible.
+        expect(page.locator("[data-harness-row]").first).to_be_attached()
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: frames_of(run.fx, "history"), timeout=5)
+        run.fx.hold_latest_history = False
+        run.fx.reply(run.fx.conns[0], frames_of(run.fx, "history")[0])
+        page.wait_for_function("""selector => {
+            if (document.querySelector("[data-state='revoked']")) return true;
+            const row = document.querySelector(selector);
+            if (!row) return false;
+            row.scrollIntoView({block: "center"});
+            return true;
+        }""", arg=f"[data-item='msg:m-{PAIRS - run.fx.revoke_at_read}:']", timeout=5000)
         expect(page.locator("[data-state='revoked']")).to_be_visible(timeout=8000)
         at = run.fx.body_reads
+        assert at == run.fx.revoke_at_read
+        fourth = frames_of(run.fx, "message_body")[at - 1]
+        assert {"v": 1, "type": "error", "re": fourth["id"], "code": "revoked", "fatal": True} in received
         page.wait_for_timeout(1500)
         # The old connection's later snapshot, history and text never repopulate the page.
         expect(page.locator("[data-state='revoked']")).to_be_visible()
@@ -7619,6 +7640,7 @@ def cell_attention_no_listener_snapshot_and_delta(run: Run):
         page.goto(f"{run.origin}/next/#/requests")
         snap_row = page.locator('[data-attention-id="att_nl_snap"]')
         expect(snap_row).to_be_visible(timeout=5000)
+        assert "attention_no_listener" in frames_of(run.fx, "hello")[0]["capabilities"]
         expect(snap_row).to_contain_text("no listener for worker: message m-snap-1 from alice")
         unknown_row = page.locator('[data-attention-id="att_unknown_1"][data-attention-unsupported="future_attention_kind"]')
         expect(unknown_row).to_be_visible(timeout=5000)
@@ -7677,6 +7699,7 @@ def cell_attention_no_listener_snapshot_and_delta(run: Run):
             )
             new_conn = run.fx.conns[-1]
         expect(snap_row).to_be_visible(timeout=5000)
+        assert "attention_no_listener" in frames_of(run.fx, "hello")[-1]["capabilities"]
         expect(unknown_row).to_be_visible(timeout=5000)
 
         ws_send_text(new_conn, json.dumps({

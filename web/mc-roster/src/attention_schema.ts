@@ -10,6 +10,10 @@ export const ATTENTION_KIND_LIST = [
   "no_listener",
 ] as const;
 
+export const ATTENTION_CAPABILITIES = [
+  "attention_no_listener",
+] as const;
+
 export type KnownAttentionKind = (typeof ATTENTION_KIND_LIST)[number];
 
 export const ATTENTION_DETAIL_KEY_LIST = [
