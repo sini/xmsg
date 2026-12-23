@@ -278,6 +278,7 @@
       {"tests": 3, "desc": "cross-host Teams contract bounds, gRPC addressing and durable handback"},
       {"tests": 1, "desc": "revalidate Teams ownership across Stop and brief expiry"},
       {"tests": 1, "desc": "xmsg-mzsv.2 early Claude hook ack under post-accept delay"},
+      {"tests": 1, "desc": "Mission Control attention kind and detail schema parity test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
