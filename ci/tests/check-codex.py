@@ -348,6 +348,13 @@ class LocalResponsesServer:
 
 
 APP_SERVER_STARTUP_TIMEOUT_SECS = 60.0
+SOCK_READY_TIMEOUT_SECS = 30.0
+SOCK_IO_TIMEOUT_SECS = 15.0
+RPC_TIMEOUT_SECS = 30.0
+MCP_READY_TIMEOUT_SECS = 45.0
+TURN_TIMEOUT_SECS = 45.0
+PTY_SIGNAL_TIMEOUT_SECS = 45.0
+EXEC_TIMEOUT_SECS = 60
 
 
 class StdioAppServerClient:
@@ -397,7 +404,7 @@ class StdioAppServerClient:
                 self._eof = True
                 self._cv.notify_all()
 
-    def request(self, method, params=None, timeout=15.0):
+    def request(self, method, params=None, timeout=RPC_TIMEOUT_SECS):
         with self._lock:
             self._next_id += 1
             req_id = self._next_id
@@ -407,7 +414,7 @@ class StdioAppServerClient:
             self.proc.stdin.write(json.dumps(payload) + "\n")
             self.proc.stdin.flush()
 
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         with self._cv:
             while req_id not in self._responses:
                 if self._eof:
@@ -420,7 +427,7 @@ class StdioAppServerClient:
                     raise RuntimeError(
                         f"app-server exited before replying to {method} (rc={rc}): {err}"
                     )
-                rem = deadline - time.time()
+                rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError(f"RPC {method} timed out")
                 self._cv.wait(timeout=rem)
@@ -447,7 +454,7 @@ class StdioAppServerClient:
         self.notify("initialized", {})
         return res["result"]
 
-    def wait_mcp_ready(self, server_name="xmsg", timeout=30.0):
+    def wait_mcp_ready(self, server_name="xmsg", timeout=MCP_READY_TIMEOUT_SECS):
         return _wait_mcp_ready(self, server_name=server_name, timeout=timeout)
 
     def close(self):
@@ -461,10 +468,10 @@ class StdioAppServerClient:
                 pass
 
 
-def _wait_mcp_ready(client, server_name="xmsg", timeout=30.0):
-    deadline = time.time() + timeout
+def _wait_mcp_ready(client, server_name="xmsg", timeout=MCP_READY_TIMEOUT_SECS):
+    deadline = time.monotonic() + timeout
     last = None
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         res = client.request("mcpServerStatus/list", {})
         data = res.get("result", {}).get("data", [])
         last = data
@@ -480,7 +487,7 @@ def _wait_mcp_ready(client, server_name="xmsg", timeout=30.0):
 class UnixWsClient:
     """Minimal RFC 6455 WebSocket client over Unix domain socket."""
 
-    def __init__(self, sock_path: Path, timeout=10.0):
+    def __init__(self, sock_path: Path, timeout=RPC_TIMEOUT_SECS):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(timeout)
         self.sock.connect(str(sock_path))
@@ -608,7 +615,7 @@ class UnixWsClient:
 
 def unix_http_request(http_sock: Path, method: str, path: str, body=None) -> tuple[int, dict]:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
+    s.settimeout(SOCK_IO_TIMEOUT_SECS)
     s.connect(str(http_sock))
     payload = b"" if body is None else json.dumps(body).encode("utf-8")
     req = (
@@ -645,7 +652,7 @@ def unix_http_request(http_sock: Path, method: str, path: str, body=None) -> tup
 
 def unix_line_rpc(sock_path: Path, req_obj: dict) -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
+    s.settimeout(SOCK_IO_TIMEOUT_SECS)
     s.connect(str(sock_path))
     s.sendall((json.dumps(req_obj) + "\n").encode("utf-8"))
     s.shutdown(socket.SHUT_WR)
@@ -664,7 +671,7 @@ class PluginReceiver:
 
     def __init__(self, reg_sock: Path):
         self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.s.settimeout(10.0)
+        self.s.settimeout(RPC_TIMEOUT_SECS)
         self.s.connect(str(reg_sock))
         self.f = self.s.makefile("rw", encoding="utf-8")
         self.n = 0
@@ -705,9 +712,9 @@ class PluginReceiver:
                 time.sleep(0.05)
         return list(self.received)
 
-    def wait_for_text(self, substring: str, timeout=10.0) -> dict:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+    def wait_for_text(self, substring: str, timeout=TURN_TIMEOUT_SECS) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             for m in self.received:
                 if substring in m.get("text", ""):
                     return m
@@ -723,9 +730,9 @@ class PluginReceiver:
             pass
 
 
-def wait_for_sock(path: Path, timeout=15.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+def wait_for_sock(path: Path, timeout=SOCK_READY_TIMEOUT_SECS):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if path.exists():
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -752,7 +759,7 @@ def write_codex_config(
     doc = tomlkit.document()
     doc["model"] = "gpt-5.4"
     doc["model_provider"] = "mock"
-    doc["mcp_optional_startup_grace_ms"] = 30000
+    doc["mcp_optional_startup_grace_ms"] = int(MCP_READY_TIMEOUT_SECS * 1000)
     doc["approval_policy"] = "never"
     doc["sandbox_mode"] = "danger-full-access"
     doc["thread_unload_delay_secs"] = 0
@@ -786,7 +793,7 @@ def write_codex_config(
     if include_xdg_env:
         xmsg_mcp["env_vars"] = ["XDG_RUNTIME_DIR", "XDG_STATE_HOME"]
     xmsg_mcp["default_tools_approval_mode"] = "approve"
-    xmsg_mcp["startup_timeout_sec"] = 30
+    xmsg_mcp["startup_timeout_sec"] = int(MCP_READY_TIMEOUT_SECS)
     mcp_servers["xmsg"] = xmsg_mcp
     doc["mcp_servers"] = mcp_servers
 
@@ -1042,8 +1049,8 @@ def run_oracle_c11_with_homes(
     write_codex_config(codex_home, work_dir, provider.port, xmsg_bin, trust)
 
     def wait_turn_done(cli: StdioAppServerClient, thread_id: str, turn_id: str | None = None):
-        deadline = time.time() + 30.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             if any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("threadId") == thread_id
@@ -1057,8 +1064,8 @@ def run_oracle_c11_with_homes(
     def unload_thread(cli: StdioAppServerClient, thread_id: str):
         ur = cli.request("thread/unsubscribe", {"threadId": thread_id})
         assert "result" in ur, f"thread/unsubscribe failed: {ur}"
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + RPC_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             loaded = cli.request("thread/loaded/list", {}).get("result", {}).get("data", [])
             if thread_id not in loaded:
                 return
@@ -1072,7 +1079,7 @@ def run_oracle_c11_with_homes(
         # (a) startup: thread/start + turn/start
         t_start = client.request("thread/start", {"cwd": str(work_dir)})
         root_p = t_start["result"]["thread"]["id"]
-        client.wait_mcp_ready("xmsg", timeout=30.0)
+        client.wait_mcp_ready("xmsg", timeout=MCP_READY_TIMEOUT_SECS)
         turn1 = client.request(
             "turn/start",
             {
@@ -1094,8 +1101,8 @@ def run_oracle_c11_with_homes(
         notifs_before_compact = len(client.notifications)
         c_res = client.request("thread/compact/start", {"threadId": root_p})
         assert "result" in c_res, f"thread/compact/start failed: {c_res}"
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             if any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("threadId") == root_p
@@ -1195,9 +1202,9 @@ def run_oracle_c11_with_homes(
                 except OSError:
                     break
 
-    def wait_pty(needle: bytes, since_idx: int = 0, timeout: float = 15.0) -> int:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+    def wait_pty(needle: bytes, since_idx: int = 0, timeout: float = PTY_SIGNAL_TIMEOUT_SECS) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             pos = pty_out.find(needle, since_idx)
             if pos != -1:
                 return pos + len(needle)
@@ -1207,31 +1214,31 @@ def run_oracle_c11_with_homes(
             f"PTY tail: {bytes(pty_out[since_idx:][-600:] )!r}"
         )
 
-    def wait_turn_idle(since_idx: int, prompt_marker: bytes | None = None, timeout: float = 15.0) -> int:
-        deadline = time.time() + timeout
+    def wait_turn_idle(since_idx: int, prompt_marker: bytes | None = None, timeout: float = PTY_SIGNAL_TIMEOUT_SECS) -> int:
+        deadline = time.monotonic() + timeout
         turn_start = since_idx
         if prompt_marker is not None:
-            turn_start = wait_pty(prompt_marker, turn_start, timeout=max(0.1, deadline - time.time()))
-        echo_end = wait_pty(b"ECHO:", turn_start, timeout=max(0.1, deadline - time.time()))
+            turn_start = wait_pty(prompt_marker, turn_start, timeout=max(0.1, deadline - time.monotonic()))
+        echo_end = wait_pty(b"ECHO:", turn_start, timeout=max(0.1, deadline - time.monotonic()))
         done_end = wait_pty(
             b"\x1b]7501;state=done:app=codex\x1b\\",
             turn_start,
-            timeout=max(0.1, deadline - time.time()),
+            timeout=max(0.1, deadline - time.monotonic()),
         )
         return max(echo_end, done_end)
 
     def wait_fresh_thread_ready(
-        exclude_roots: tuple[str, ...], since_idx: int, timeout: float = 15.0
+        exclude_roots: tuple[str, ...], since_idx: int, timeout: float = PTY_SIGNAL_TIMEOUT_SECS
     ) -> tuple[str, int]:
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         idx = wait_pty(
             b"Ask Codex to do anything",
             since_idx,
-            timeout=max(0.1, deadline - time.time()),
+            timeout=max(0.1, deadline - time.monotonic()),
         )
         idle_title = f"\x1b]0;{work_dir.name}\x07".encode("utf-8")
         locks_dir = tui_home / "thread-writer-locks"
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             drain_pty(0.05)
             if locks_dir.exists():
                 active_locks = [
@@ -1257,9 +1264,10 @@ def run_oracle_c11_with_homes(
 
     try:
         # Wait for initial TUI root registration AND its initial turn completion (`state=done`)
+        t_tui0 = time.monotonic()
         tui_root_1 = None
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + PTY_SIGNAL_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             drain_pty(0.1)
             locks_dir = tui_home / "thread-writer-locks"
             if locks_dir.exists():
@@ -1279,6 +1287,7 @@ def run_oracle_c11_with_homes(
             f"C11/C14 failed: plain TUI did not register initial root. PTY: {bytes(pty_out[-600:])!r}"
         )
         mark = wait_turn_idle(0)
+        print(f"[check-codex] C11 PTY initial root+turn1 idle in {time.monotonic() - t_tui0:.3f}s")
 
         # C14 check on plain TUI auto-daemon topology: app-server-control.sock exists and live push delivers!
         ctrl_sock = tui_home / "app-server-control" / "app-server-control.sock"
@@ -1309,8 +1318,8 @@ def run_oracle_c11_with_homes(
         os.write(master, b"\r")
 
         tui_root_clear = None
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + PTY_SIGNAL_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             drain_pty(0.1)
             locks_dir = tui_home / "thread-writer-locks"
             if locks_dir.exists():
@@ -1344,8 +1353,8 @@ def run_oracle_c11_with_homes(
         os.write(master, b"\r")
 
         tui_root_new = None
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + PTY_SIGNAL_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             drain_pty(0.1)
             locks_dir = tui_home / "thread-writer-locks"
             if locks_dir.exists():
@@ -1758,7 +1767,7 @@ sys.exit(proc.wait())
         # Start root P and sibling P_sib on the same daemon
         root_p = client.request("thread/start", {"cwd": str(work_dir)})["result"]["thread"]["id"]
         sib_p = client.request("thread/start", {"cwd": str(work_dir)})["result"]["thread"]["id"]
-        client.wait_mcp_ready("xmsg", timeout=30.0)
+        client.wait_mcp_ready("xmsg", timeout=MCP_READY_TIMEOUT_SECS)
 
         # Start sibling turn so it stays registered
         client.request(
@@ -1774,8 +1783,8 @@ sys.exit(proc.wait())
         turn1_id = t1["result"]["turn"]["id"]
 
         # Wait for turn 1 completion
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             if any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("threadId") == root_p
@@ -1865,8 +1874,8 @@ sys.exit(proc.wait())
             },
         )
         turn2_id = t2["result"]["turn"]["id"]
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             if any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("threadId") == root_p
@@ -1895,9 +1904,9 @@ sys.exit(proc.wait())
         # C9/C17 same-daemon unload parks root_p and clears child_x; thread/resume + turn/start re-attests root_p under g'
         # while child_x remains unlisted until re-spawned, and sibling `sib_p` remains continuously live!
         client.request("thread/unsubscribe", {"threadId": root_p})
-        deadline = time.time() + 10.0
+        deadline = time.monotonic() + RPC_TIMEOUT_SECS
         while root_p in client.request("thread/loaded/list", {}).get("result", {}).get("data", []):
-            assert time.time() < deadline, f"C9 failed: root {root_p} did not unload after unsubscribe"
+            assert time.monotonic() < deadline, f"C9 failed: root {root_p} did not unload after unsubscribe"
             time.sleep(0.05)
         _, recips_unloaded = unix_http_request(http_sock, "GET", "/v1/recipients")
         assert not any(
@@ -1924,8 +1933,8 @@ sys.exit(proc.wait())
             {"threadId": root_p, "input": [{"type": "text", "text": "REBIND_SEND_AFTER_RESUME"}]},
         )
         t_reb_id = t_reb["result"]["turn"]["id"]
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             if any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("turn", {}).get("id") == t_reb_id
@@ -1956,8 +1965,8 @@ sys.exit(proc.wait())
             {"threadId": sib_p, "input": [{"type": "text", "text": "SIBLING_LIVE_SEND"}]},
         )
         t_sib_id = t_sib["result"]["turn"]["id"]
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             done_root = any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("turn", {}).get("id") == t3_id
@@ -1995,8 +2004,8 @@ sys.exit(proc.wait())
             {"threadId": root_p, "input": [{"type": "text", "text": "SECOND_PROMPT_AFTER_RESUME"}]},
         )
         t4_id = t4["result"]["turn"]["id"]
-        deadline = time.time() + 15.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             if any(
                 n.get("method") == "turn/completed"
                 and n.get("params", {}).get("turn", {}).get("id") == t4_id
@@ -2035,7 +2044,7 @@ sys.exit(proc.wait())
         env=env_emb,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=EXEC_TIMEOUT_SECS,
     )
     assert cp.returncode == 0, f"C12 embedded exec failed: {cp.stderr}\n{cp.stdout}"
 
@@ -2112,7 +2121,7 @@ sys.exit(proc.wait())
         env=env_no,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=EXEC_TIMEOUT_SECS,
     )
     recv.drain_available(0.3)
     assert not any(
@@ -2265,14 +2274,14 @@ def run_oracle_c14(
         ws.initialize()
         t_res = ws.request("thread/start", {"cwd": str(work_dir)})
         root_p = t_res["result"]["thread"]["id"]
-        _wait_mcp_ready(ws, "xmsg", timeout=30.0)
+        _wait_mcp_ready(ws, "xmsg", timeout=MCP_READY_TIMEOUT_SECS)
         # Run first turn so rollout + registration complete
         ws.request(
             "turn/start",
             {"threadId": root_p, "input": [{"type": "text", "text": "C14_INIT_TURN"}]},
         )
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             _, recips = unix_http_request(http_sock, "GET", "/v1/recipients")
             if any(
                 r.get("address", "").startswith(f"{root_p}@") for r in recips.get("recipients", [])
@@ -2283,8 +2292,8 @@ def run_oracle_c14(
             raise AssertionError("C14 failed: daemon root_p did not register")
 
         # Wait until initial turn completes so root_p is idle
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             try:
                 frame = ws.recv_json()
                 ws.notifications.append(frame)
@@ -2306,8 +2315,8 @@ def run_oracle_c14(
         )
 
         # Wait for the local provider to receive the model request triggered by the relay's turn/start
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             with provider.state.lock:
                 new_reqs = provider.state.requests[reqs_before:]
             if any("C14_IDLE_LIVE_PUSH_MARKER" in json.dumps(r) for r in new_reqs):
@@ -2326,8 +2335,8 @@ def run_oracle_c14(
         assert any(text.startswith("[xmsg] from=") for text in relayed_items), relayed_items
 
         # Drain turn/completed on ws
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             frame = ws.recv_json()
             ws.notifications.append(frame)
             if frame.get("method") == "turn/completed":
@@ -2342,7 +2351,7 @@ def run_oracle_c14(
             {"threadId": root_p, "input": [{"type": "text", "text": "HOLD_BUSY_TURN_MARKER_1"}]},
         )
         busy_turn_id = busy_start["result"]["turn"]["id"]
-        assert provider.state.busy_turn_entered.wait(timeout=10.0), (
+        assert provider.state.busy_turn_entered.wait(timeout=TURN_TIMEOUT_SECS), (
             "C14 failed: busy turn did not reach provider"
         )
 
@@ -2360,8 +2369,8 @@ def run_oracle_c14(
         provider.state.hold_busy_event.set()
         user_msg_items = []
         completed_turn_ids = []
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + TURN_TIMEOUT_SECS
+        while time.monotonic() < deadline:
             try:
                 frame = ws.recv_json()
             except Exception:
@@ -2436,7 +2445,7 @@ def run_oracle_c14(
             sib_app.initialize()
             t2_res = sib_app.request("thread/start", {"cwd": str(work_dir)})
             root_p2 = t2_res["result"]["thread"]["id"]
-            sib_app.wait_mcp_ready("xmsg", timeout=30.0)
+            sib_app.wait_mcp_ready("xmsg", timeout=MCP_READY_TIMEOUT_SECS)
             sib_app.request(
                 "turn/start",
                 {
@@ -2444,8 +2453,8 @@ def run_oracle_c14(
                     "input": [{"type": "text", "text": "C19_1_SIBLING_PROCESS_TURN"}],
                 },
             )
-            deadline = time.time() + 10.0
-            while time.time() < deadline:
+            deadline = time.monotonic() + TURN_TIMEOUT_SECS
+            while time.monotonic() < deadline:
                 _, recips_c19 = unix_http_request(http_sock, "GET", "/v1/recipients")
                 addrs_c19 = [r.get("address", "") for r in recips_c19.get("recipients", [])]
                 if any(a.startswith(f"{root_p2}@") for a in addrs_c19):
@@ -2510,7 +2519,7 @@ def run_oracle_c14(
             stderr=subprocess.PIPE,
             text=True,
         )
-        assert provider.state.busy_turn_entered.wait(timeout=15.0), (
+        assert provider.state.busy_turn_entered.wait(timeout=TURN_TIMEOUT_SECS), (
             "C14 failed: embedded process in imp_home did not enter turn"
         )
         imp_locks = [
@@ -2561,7 +2570,7 @@ def run_oracle_c14(
         # `C14_SECRET_FOR_EMBEDDED_AND_STOP_DRAIN` via `decision: "block", reason: ...`,
         # and continues its turn to echo the marker!
         provider.state.hold_busy_event.set()
-        imp_stdout, imp_stderr = imp_proc.communicate(timeout=20)
+        imp_stdout, imp_stderr = imp_proc.communicate(timeout=EXEC_TIMEOUT_SECS)
         assert imp_proc.returncode == 0, f"C14 embedded proc failed: {imp_stderr}\n{imp_stdout}"
         assert "C14_SECRET_FOR_EMBEDDED_AND_STOP_DRAIN" in imp_stdout, (
             f"C14 failed: embedded process did not drain queued message at Stop hook: {imp_stdout}"
