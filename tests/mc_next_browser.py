@@ -2328,6 +2328,88 @@ def cell_transcript_live_history(run):
         context.close()
 
 
+def cell_long_follow(run):
+    run.fx.harness_live = True
+    run.fx.harness_tail = True
+    run.fx.harness_live_history = True
+    run.fx.harness_live_claude = True
+    run.fx.harness_live_timestamps = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        request = wait_live_open(run.fx, 1)
+        region = page.locator("[data-stream]")
+        jump = page.get_by_role("button", name=re.compile("^Jump to live"))
+
+        def append(start, n=1):
+            start += 10000
+            rows = [(i, f"Long row {i}. " + "Long displayable text. " * (10 + i % 40))
+                    for i in range(start, start + n)]
+            live_frame(run.fx, request, "01J00000000000000000000001", rows, start + n - 1,
+                       snapshot=start == 10001, node=WS1, times={i: iso_at(NOW + i) for i, _ in rows})
+            expect(region.locator(f'[data-harness-row="{start + n - 1}"]')).to_have_count(1)
+
+        def following():
+            gap = region.evaluate("""async el => {
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                return el.scrollHeight - el.clientHeight - el.scrollTop;
+            }""")
+            assert abs(gap) < 4, f"live tail gap {gap}px, {jump.all_text_contents()}"
+            expect(jump).to_have_count(0)
+
+        def late_resize():
+            region.evaluate("""el => new Promise(resolve => {
+                const items = el.querySelector('.mc-items');
+                const observer = new ResizeObserver(() => {
+                    observer.disconnect();
+                    const row = items.lastElementChild;
+                    row.style.minHeight = (row.offsetHeight + 120) + 'px';
+                    resolve();
+                });
+                observer.observe(items);
+            })""")
+            following()
+
+        # Force a font swap after the follow write but before its queued scroll event.
+        region.evaluate("""el => {
+            const observer = new MutationObserver(() => {
+                if (!el.querySelector('[data-harness-row="10032"]')) return;
+                observer.disconnect();
+                el.style.fontSize = '1.3rem';
+            });
+            observer.observe(el, {childList:true, subtree:true});
+        }""")
+        append(1, 32)
+        following()
+        late_resize()
+        for start in range(33, 321, 32):
+            append(start, 32)
+            following()
+        expect(region.locator("[data-harness-row]")).to_have_count(256)
+        assert not frames_of(run.fx, "harness_transcript")
+        region.evaluate("el => { el.scrollTop -= 1500; }")
+        expect(jump).to_have_text("Jump to live")
+        append(321, 2)
+        expect(jump).to_have_text("Jump to live · 2 new")
+        assert region.evaluate("el => el.scrollHeight - el.clientHeight - el.scrollTop") > 500
+        region.evaluate("""el => {
+            const observer = new MutationObserver(() => {
+                if (el.querySelector('.mc-btn-go')) return;
+                observer.disconnect();
+                el.style.fontSize = '1.6rem';
+            });
+            observer.observe(el, {childList:true, subtree:true});
+        }""")
+        jump.click()
+        following()
+        late_resize()
+        for start in range(323, 331):
+            append(start)
+            following()
+        assert not frames_of(run.fx, "harness_transcript")
+    finally:
+        context.close()
+
+
 def cell_transcript_live_follow(run):
     run.fx.harness_live = True
     context, page = run.page(conv_hash(BOX, BUILD))
@@ -7843,6 +7925,7 @@ CELLS = {
     "reply-page-overlap": cell_reply_page_overlap,
     "transcript-live": cell_transcript_live,
     "claude-live": cell_claude_live,
+    "long-follow": cell_long_follow,
     "transcript-live-follow": cell_transcript_live_follow,
     "transcript-live-history": cell_transcript_live_history,
     "live-error-reason": cell_live_error_reason,
@@ -7921,7 +8004,7 @@ CELLS = {
     "decision-history-fanout": cell_decision_history_fanout,
     "attention-no-listener": cell_attention_no_listener_snapshot_and_delta,
 }
-WEBKIT_CELLS = ("close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers", "attention-no-listener",
