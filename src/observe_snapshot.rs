@@ -79,15 +79,6 @@ struct ClaudeSessionMeta {
     last_active_at: Option<i64>,
 }
 
-fn encode_claude_project_dir(cwd: &str) -> String {
-    cwd.encode_utf16()
-        .map(|unit| match char::from_u32(unit.into()) {
-            Some(c) if c.is_ascii_alphanumeric() => c,
-            _ => '-',
-        })
-        .collect()
-}
-
 fn read_claude_index_titles(
     project_dir: &std::path::Path,
 ) -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
@@ -172,7 +163,7 @@ fn claude_labels(
         let mut custom_title = None;
         let mut summary_title = None;
         if !entry.cwd.is_empty() {
-            let encoded = encode_claude_project_dir(&entry.cwd);
+            let encoded = crate::registry::encode_claude_project_dir(&entry.cwd);
             for dir in sessions_dirs {
                 if let Some(root) = dir.parent() {
                     let project_dir = root.join("projects").join(&encoded);

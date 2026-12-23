@@ -367,6 +367,23 @@ pub(crate) const SCHEMA_N: &str = r#"
             launch_closed INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS claude_label_successions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_id TEXT NOT NULL,
+            child_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            prior_user_name TEXT,
+            action TEXT NOT NULL,
+            recorded_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS claude_lineage_decisions (
+            child_id TEXT PRIMARY KEY NOT NULL,
+            parent_id TEXT,
+            decision TEXT NOT NULL,
+            recorded_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS instance_claim_uncertainty (
             id TEXT NOT NULL,
             pid INTEGER NOT NULL,
@@ -726,6 +743,23 @@ pub fn init_db(conn: &Connection) -> Result<()> {
                 "ALTER TABLE agy_pending_messages ADD COLUMN attempt_claimed_at INTEGER",
             )?;
         }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS claude_label_successions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_id TEXT NOT NULL,
+                child_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                prior_user_name TEXT,
+                action TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS claude_lineage_decisions (
+                child_id TEXT PRIMARY KEY NOT NULL,
+                parent_id TEXT,
+                decision TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL
+            );",
+        )?;
         return Ok(());
     }
     if version > 0 {

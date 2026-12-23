@@ -86,8 +86,14 @@ the label even if Claude now reports `auto`. If xmsg first sees the session
 after resume and sees only an automatic name, use `/rename` to set a label.
 
 Only the process holding the plain ID keeps the label. Address a concurrent
-fork by its full address from `xmsg list`, including any `~2` suffix. A branch
-with a new ID starts without the parent's label. See
+fork by its full address from `xmsg list`, including any `~2` suffix. When a
+branch or resume creates a new session ID, it inherits the parent's pinned
+label automatically (moving the pin from the parent) only if the parent is no
+longer live; while the parent is still live, the parent keeps the label and the
+branch starts without it. Multiple branches of one non-live parent resolve
+deterministically in claim order, and `/rename` or `XMSG_LABEL` on either
+session always sets the new explicit label. After a downgrade, a revived parent
+may re-take its old name, as before this feature. See
 [sender labels](/concepts/addressing/#sender-labels) for valid names.
 
 A custom conversation title in Mission Control can differ from the pinned

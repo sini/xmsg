@@ -139,6 +139,10 @@ pub struct SessionFileEntry {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_source: Option<String>,
+    #[serde(skip)]
+    pub forked_from: Option<String>,
+    #[serde(skip)]
+    pub sessions_root: Option<PathBuf>,
     pub cwd: String,
     pub status: String,
     pub kind: String,
@@ -173,6 +177,119 @@ pub struct Session {
 
 fn default_unknown_harness() -> String {
     "unknown".to_string()
+}
+
+/// Encodes a working directory into Claude Code's `projects/<dir>` segment.
+pub(crate) fn encode_claude_project_dir(cwd: &str) -> String {
+    cwd.encode_utf16()
+        .map(|unit| match char::from_u32(unit.into()) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect()
+}
+
+fn is_uuid_shape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClaudeLineageRead {
+    Unresolved,
+    NotForked,
+    ForkedFrom(String),
+}
+
+/// Reads `forkedFrom.sessionId` from the head of a Claude transcript in `sessions_dir`'s root
+/// (bounded to 64 KiB / 64 lines, verifying row `sessionId == session_id`).
+/// Only concludes `NotForked` once a complete conversation/system/user/assistant/attachment record
+/// is observed without a trailing partial line; otherwise returns `Unresolved` so callers retry.
+pub(crate) fn read_claude_forked_from_in_root(
+    sessions_dir: &Path,
+    cwd: &str,
+    session_id: &str,
+) -> ClaudeLineageRead {
+    use std::io::Read;
+
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+    const MAX_HEAD_LINES: usize = 64;
+
+    if !is_uuid_shape(session_id) {
+        return ClaudeLineageRead::NotForked;
+    }
+    if cwd.is_empty() {
+        return ClaudeLineageRead::Unresolved;
+    }
+    let Some(root) = sessions_dir.parent() else {
+        return ClaudeLineageRead::Unresolved;
+    };
+    let project_dir = root.join("projects").join(encode_claude_project_dir(cwd));
+    let Ok(dir) = crate::transcript_fs::open_owned_directory(&project_dir) else {
+        return ClaudeLineageRead::Unresolved;
+    };
+    let file_name = format!("{session_id}.jsonl");
+    let Ok(file) = crate::transcript_fs::open_owned_file(&dir, file_name.as_ref()) else {
+        return ClaudeLineageRead::Unresolved;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take((MAX_HEAD_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return ClaudeLineageRead::Unresolved;
+    }
+    let hit_byte_cap = buf.len() > MAX_HEAD_BYTES;
+    if hit_byte_cap {
+        buf.truncate(MAX_HEAD_BYTES);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let has_trailing_partial = !hit_byte_cap && !text.is_empty() && !text.ends_with('\n');
+    let mut saw_conclusive_record = false;
+    let mut saw_partial_line = has_trailing_partial;
+
+    for raw_line in text.lines().take(MAX_HEAD_LINES) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            saw_partial_line = true;
+            continue;
+        };
+        if val.get("sessionId").and_then(|s| s.as_str()) != Some(session_id) {
+            continue;
+        }
+        if let Some(parent_id) = val
+            .get("forkedFrom")
+            .and_then(|f| f.get("sessionId"))
+            .and_then(|s| s.as_str())
+        {
+            if parent_id != session_id && is_uuid_shape(parent_id) {
+                return ClaudeLineageRead::ForkedFrom(parent_id.to_string());
+            }
+        }
+        if matches!(
+            val.get("type").and_then(|t| t.as_str()),
+            Some("user" | "assistant" | "system" | "attachment")
+        ) {
+            saw_conclusive_record = true;
+        }
+    }
+    if saw_conclusive_record && !saw_partial_line {
+        ClaudeLineageRead::NotForked
+    } else {
+        ClaudeLineageRead::Unresolved
+    }
 }
 
 impl From<SessionFileEntry> for Session {
@@ -396,7 +513,7 @@ pub(crate) fn read_session_entries_with_witness(
                 continue;
             }
         }
-        let files = match std::fs::read_dir(dir) {
+        let files = match std::fs::read_dir(&dir) {
             Ok(files) => files,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
@@ -465,7 +582,10 @@ pub(crate) fn read_session_entries_with_witness(
                 continue;
             }
             match serde_json::from_slice::<SessionFileEntry>(&bytes) {
-                Ok(entry) if validate_session_file_entry(&entry) => entries.push(entry),
+                Ok(mut entry) if validate_session_file_entry(&entry) => {
+                    entry.sessions_root = Some(dir.clone());
+                    entries.push(entry);
+                }
                 _ => partial = true,
             }
         }

@@ -441,8 +441,14 @@ pub fn sync_claims_entries_with_observation(
     AppError,
 > {
     let initial_claims = active_claims(conn)?;
-    let observations =
-        ClaimObservations::collect(proc_root, raw_entries, dir_partial, &initial_claims);
+    let resolved_lineage = resolved_lineage_ids(conn)?;
+    let observations = ClaimObservations::collect(
+        proc_root,
+        raw_entries,
+        dir_partial,
+        &initial_claims,
+        &resolved_lineage,
+    );
     apply_claims(conn, observations, initial_claims, node_name)
 }
 
@@ -471,16 +477,33 @@ fn active_claims(conn: &Connection) -> Result<Vec<InstanceClaim>, AppError> {
     rows.collect::<Result<_, _>>().map_err(claim_db_error)
 }
 
+fn resolved_lineage_ids(conn: &Connection) -> Result<std::collections::HashSet<String>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM claude_labels
+             UNION
+             SELECT child_id FROM claude_lineage_decisions",
+        )
+        .map_err(claim_db_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(claim_db_error)?;
+    rows.collect::<Result<_, _>>().map_err(claim_db_error)
+}
+
 fn claim_db_error(error: impl std::fmt::Display) -> AppError {
     AppError::Internal(error.to_string())
 }
 
 type ObservedProcess = (u32, String);
 
+type LineageCacheKey = (std::path::PathBuf, String, String);
+
 struct ClaimObservations {
     entries: Vec<(SessionFileEntry, ProcLiveness)>,
     by_process: HashMap<ObservedProcess, HashMap<String, usize>>,
     missing: HashMap<ObservedProcess, ProcLiveness>,
+    lineage_reads: HashMap<LineageCacheKey, registry::ClaudeLineageRead>,
     backend: ProbeBackend,
     partial: bool,
 }
@@ -491,6 +514,7 @@ impl ClaimObservations {
         raw: Vec<SessionFileEntry>,
         partial: bool,
         active: &[InstanceClaim],
+        resolved_lineage: &std::collections::HashSet<String>,
     ) -> Self {
         let backend = classify_probe_backend(proc_root);
         let mut probes = HashMap::new();
@@ -528,14 +552,84 @@ impl ClaimObservations {
         } else {
             HashMap::new()
         };
+        let mut lineage_reads = HashMap::new();
+        for (entry, liveness) in &entries {
+            if *liveness != ProcLiveness::Live
+                || entry.name_source.as_deref() == Some("user")
+                || entry.forked_from.is_some()
+                || resolved_lineage.contains(&entry.session_id)
+            {
+                continue;
+            }
+            if let Some(root) = entry.sessions_root.as_deref() {
+                let key = (
+                    root.to_path_buf(),
+                    entry.cwd.clone(),
+                    entry.session_id.clone(),
+                );
+                lineage_reads.entry(key).or_insert_with(|| {
+                    registry::read_claude_forked_from_in_root(root, &entry.cwd, &entry.session_id)
+                });
+            }
+        }
         Self {
             entries,
             by_process,
             missing,
+            lineage_reads,
             backend,
             partial,
         }
     }
+}
+
+fn transfer_inherited_label_if_held(
+    conn: &Connection,
+    new_holder_id: &str,
+    label: &str,
+    action: &str,
+    now: i64,
+) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT CASE
+             WHEN s.parent_id = ?1 THEN s.child_id
+             ELSE s.parent_id
+         END AS other_id,
+         l.user_name
+         FROM claude_label_successions s
+         JOIN claude_labels l ON l.id = CASE
+             WHEN s.parent_id = ?1 THEN s.child_id
+             ELSE s.parent_id
+         END
+         WHERE s.label = ?2
+           AND (s.parent_id = ?1 OR s.child_id = ?1)
+           AND l.label = ?2",
+    )?;
+    let prior_holders: Vec<(String, Option<String>)> = stmt
+        .query_map(params![new_holder_id, label], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    if prior_holders.is_empty() {
+        return Ok(());
+    }
+    for (prior_id, prior_user_name) in prior_holders {
+        conn.execute("DELETE FROM claude_labels WHERE id = ?1", [&prior_id])?;
+        conn.execute(
+            "INSERT INTO claude_label_successions(parent_id,child_id,label,prior_user_name,action,recorded_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![prior_id, new_holder_id, label, prior_user_name, action, now],
+        )?;
+        tracing::info!(
+            from_id = %prior_id,
+            to_id = %new_holder_id,
+            label = %label,
+            action = %action,
+            "claude label succession: transferred label to explicit holder"
+        );
+    }
+    crate::observe::inventory_changed(conn);
+    Ok(())
 }
 
 pub(crate) fn pin_claude_launch_label(conn: &Connection, address: &str, label: &str) -> Result<()> {
@@ -550,6 +644,13 @@ pub(crate) fn pin_claude_launch_label(conn: &Connection, address: &str, label: &
         params![address, label],
     )?;
     if changed > 0 {
+        transfer_inherited_label_if_held(
+            conn,
+            address,
+            &label,
+            "launch_transfer",
+            now_epoch_secs(),
+        )?;
         crate::observe::inventory_changed(conn);
     }
     Ok(())
@@ -566,22 +667,191 @@ pub(crate) fn pinned_label(conn: &Connection, claim: &InstanceClaim) -> Result<O
     )
 }
 
-fn claim_entry(
+fn inherit_claude_parent_label(
+    conn: &Connection,
+    child_id: &str,
+    parent_id: &str,
+    live_session_ids: &std::collections::HashSet<String>,
+    now: i64,
+) -> Result<()> {
+    if child_id == parent_id {
+        conn.execute(
+            "INSERT OR IGNORE INTO claude_lineage_decisions(child_id,parent_id,decision,recorded_at)
+             VALUES (?1,NULL,'no_fork',?2)",
+            params![child_id, now],
+        )?;
+        return Ok(());
+    }
+    let child_has_label: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claude_labels WHERE id=?1)",
+        [child_id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )?;
+    if child_has_label {
+        return Ok(());
+    }
+    let parent_live_in_db: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM instance_claims WHERE id=?1 AND released=0)",
+        [parent_id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )?;
+    if live_session_ids.contains(parent_id) || parent_live_in_db {
+        conn.execute(
+            "INSERT OR IGNORE INTO claude_lineage_decisions(child_id,parent_id,decision,recorded_at)
+             VALUES (?1,?2,'parent_live',?3)",
+            params![child_id, parent_id, now],
+        )?;
+        return Ok(());
+    }
+    let parent_row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT label, user_name FROM claude_labels WHERE id=?1",
+            [parent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((label, prior_user_name)) = parent_row else {
+        conn.execute(
+            "INSERT OR IGNORE INTO claude_lineage_decisions(child_id,parent_id,decision,recorded_at)
+             VALUES (?1,?2,'parent_unpinned',?3)",
+            params![child_id, parent_id, now],
+        )?;
+        return Ok(());
+    };
+    let deleted = conn.execute("DELETE FROM claude_labels WHERE id=?1", [parent_id])?;
+    if deleted == 0 {
+        return Ok(());
+    }
+    // Keep launch_closed=0 so an explicit XMSG_LABEL or /rename on the branch still wins.
+    conn.execute(
+        "INSERT INTO claude_labels(id,label,user_name,launch_closed)
+         VALUES (?1,?2,NULL,0)",
+        params![child_id, label],
+    )?;
+    conn.execute(
+        "INSERT INTO claude_label_successions(parent_id,child_id,label,prior_user_name,action,recorded_at)
+         VALUES (?1,?2,?3,?4,'inherit',?5)",
+        params![parent_id, child_id, label, prior_user_name, now],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO claude_lineage_decisions(child_id,parent_id,decision,recorded_at)
+         VALUES (?1,?2,'inherited',?3)",
+        params![child_id, parent_id, now],
+    )?;
+    tracing::info!(
+        parent_id = %parent_id,
+        child_id = %child_id,
+        label = %label,
+        "claude label succession: moved pinned label from non-live parent"
+    );
+    crate::observe::inventory_changed(conn);
+    Ok(())
+}
+
+fn resolve_claude_lineage_for_plain_claim(
+    conn: &Connection,
+    claim_id: &str,
+    entry: &SessionFileEntry,
+    lineage_reads: &HashMap<LineageCacheKey, registry::ClaudeLineageRead>,
+    live_session_ids: &std::collections::HashSet<String>,
+    now: i64,
+) -> Result<()> {
+    if entry.name_source.as_deref() == Some("user") {
+        return Ok(());
+    }
+    let has_label: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claude_labels WHERE id=?1)",
+        [claim_id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )?;
+    if has_label {
+        return Ok(());
+    }
+    let has_decision: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claude_lineage_decisions WHERE child_id=?1)",
+        [claim_id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )?;
+    if has_decision {
+        return Ok(());
+    }
+    let lineage = if let Some(parent_id) = entry.forked_from.as_deref() {
+        registry::ClaudeLineageRead::ForkedFrom(parent_id.to_string())
+    } else if let Some(root) = entry.sessions_root.as_deref() {
+        let key = (
+            root.to_path_buf(),
+            entry.cwd.clone(),
+            entry.session_id.clone(),
+        );
+        lineage_reads
+            .get(&key)
+            .cloned()
+            .unwrap_or(registry::ClaudeLineageRead::Unresolved)
+    } else {
+        registry::ClaudeLineageRead::NotForked
+    };
+    match lineage {
+        registry::ClaudeLineageRead::Unresolved => Ok(()),
+        registry::ClaudeLineageRead::NotForked => {
+            conn.execute(
+                "INSERT OR IGNORE INTO claude_lineage_decisions(child_id,parent_id,decision,recorded_at)
+                 VALUES (?1,NULL,'no_fork',?2)",
+                params![claim_id, now],
+            )?;
+            Ok(())
+        }
+        registry::ClaudeLineageRead::ForkedFrom(parent_id) => {
+            inherit_claude_parent_label(conn, claim_id, &parent_id, live_session_ids, now)
+        }
+    }
+}
+
+fn sync_claude_label_for_claim(
     conn: &Connection,
     claim: &InstanceClaim,
     raw: &SessionFileEntry,
-) -> Result<SessionFileEntry> {
-    let mut entry = raw.clone();
-    entry.name = None;
+) -> Result<()> {
     if claim.suffix != 1 {
-        return Ok(entry);
+        return Ok(());
     }
-    if let Some(name) = raw
+    let clean_user = raw
         .name
         .as_deref()
         .filter(|_| raw.name_source.as_deref() == Some("user"))
-        .and_then(inbox::clean_label)
-    {
+        .and_then(inbox::clean_label);
+    let has_label_row: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claude_labels WHERE id=?1)",
+        [&claim.id],
+        |r| r.get::<_, i64>(0).map(|v| v != 0),
+    )?;
+    let revive_decision: Option<String> = conn.query_row(
+        "SELECT (SELECT decision FROM claude_lineage_decisions WHERE child_id=?1)",
+        [&claim.id],
+        |r| r.get(0),
+    )?;
+    if let Some(name) = clean_user {
+        let stale_revive_name: Option<String> = if !has_label_row
+            && revive_decision.as_deref() != Some("revive_cleared")
+        {
+            conn.query_row(
+                    "SELECT (SELECT prior_user_name FROM claude_label_successions
+                         WHERE parent_id=?1 AND action IN ('inherit','reclaim_transfer','launch_transfer')
+                         ORDER BY id DESC LIMIT 1)",
+                    [&claim.id],
+                    |r| r.get(0),
+                )?
+        } else {
+            None
+        };
+        if stale_revive_name.as_deref() == Some(name.as_str()) {
+            conn.execute(
+                "INSERT INTO claude_lineage_decisions(child_id,parent_id,decision,recorded_at)
+                 VALUES (?1,NULL,'revive_suppressed',?2)
+                 ON CONFLICT(child_id) DO UPDATE SET decision='revive_suppressed', recorded_at=excluded.recorded_at",
+                params![claim.id, now_epoch_secs()],
+            )?;
+            return Ok(());
+        }
         // Remember the file spelling so a repeated scan cannot undo a hook override.
         let changed = conn.execute(
             "INSERT INTO claude_labels(id,label,user_name) VALUES (?1,?2,?2)
@@ -590,9 +860,31 @@ fn claim_entry(
             params![claim.id, name],
         )?;
         if changed > 0 {
+            transfer_inherited_label_if_held(
+                conn,
+                &claim.id,
+                &name,
+                "reclaim_transfer",
+                now_epoch_secs(),
+            )?;
             crate::observe::inventory_changed(conn);
         }
+    } else if !has_label_row && revive_decision.as_deref() == Some("revive_suppressed") {
+        // Parent was later seen without the stale user spelling; a subsequent /rename is explicit.
+        conn.execute(
+            "UPDATE claude_lineage_decisions SET decision='revive_cleared' WHERE child_id=?1",
+            [&claim.id],
+        )?;
     }
+    Ok(())
+}
+
+fn read_claimed_entry(
+    conn: &Connection,
+    claim: &InstanceClaim,
+    raw: &SessionFileEntry,
+) -> Result<SessionFileEntry> {
+    let mut entry = raw.clone();
     entry.name = pinned_label(conn, claim)?;
     Ok(entry)
 }
@@ -613,6 +905,7 @@ fn apply_claims(
         entries,
         by_process,
         missing,
+        lineage_reads,
         backend,
         partial,
     } = observations;
@@ -740,12 +1033,33 @@ fn apply_claims(
     }
 
     // 3. For each ID with new observations, sort by (procStart, pid) and assign suffixes
-    let mut newly_plain = Vec::new();
-    for (id, mut entries) in new_observations_by_id {
-        entries.sort_by(|a, b| {
-            cmp_proc_start(&a.proc_start, &b.proc_start).then_with(|| a.pid.cmp(&b.pid))
-        });
+    //    Deterministically order IDs by earliest (procStart, pid, id) so multiple branches
+    //    of one dead parent resolve in claim order.
+    let live_session_ids: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|(entry, liveness)| {
+            *liveness == ProcLiveness::Live && !non_claude.contains(entry.session_id.as_str())
+        })
+        .map(|(entry, _)| entry.session_id.clone())
+        .collect();
 
+    let mut ordered_observations: Vec<(String, Vec<SessionFileEntry>)> = new_observations_by_id
+        .into_iter()
+        .map(|(id, mut entries)| {
+            entries.sort_by(|a, b| {
+                cmp_proc_start(&a.proc_start, &b.proc_start).then_with(|| a.pid.cmp(&b.pid))
+            });
+            (id, entries)
+        })
+        .collect();
+    ordered_observations.sort_by(|(id_a, entries_a), (id_b, entries_b)| {
+        cmp_proc_start(&entries_a[0].proc_start, &entries_b[0].proc_start)
+            .then_with(|| entries_a[0].pid.cmp(&entries_b[0].pid))
+            .then_with(|| id_a.cmp(id_b))
+    });
+
+    let mut newly_plain = Vec::new();
+    for (id, entries) in ordered_observations {
         for entry in entries {
             // Is plain ID (suffix 1) currently held by a live process?
             let mut plain_held_stmt = conn
@@ -823,18 +1137,44 @@ fn apply_claims(
         })
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
+    let mut live_claims = Vec::new();
     for claim_res in active_claim_rows {
         let claim = claim_res.map_err(|e| AppError::Internal(e.to_string()))?;
         if let Some((entry, ProcLiveness::Live)) = lookup(&claim) {
-            active_pairs.push((
-                claim.clone(),
-                claim_entry(conn, &claim, entry).map_err(claim_db_error)?,
-            ));
-            claims_by_id
-                .entry(claim.id.clone())
-                .or_default()
-                .push(claim);
+            live_claims.push((claim, entry));
         }
+    }
+    // Sort by (proc_start, pid, id) BEFORE resolving lineage so a reclaimed higher-pid row
+    // cannot beat an earlier-started plain branch.
+    live_claims.sort_by(|(claim_a, entry_a), (claim_b, entry_b)| {
+        cmp_proc_start(&entry_a.proc_start, &entry_b.proc_start)
+            .then_with(|| claim_a.pid.cmp(&claim_b.pid))
+            .then_with(|| claim_a.id.cmp(&claim_b.id))
+    });
+    for (claim, entry) in &live_claims {
+        if claim.suffix == 1 {
+            resolve_claude_lineage_for_plain_claim(
+                conn,
+                &claim.id,
+                entry,
+                &lineage_reads,
+                &live_session_ids,
+                now,
+            )
+            .map_err(claim_db_error)?;
+            sync_claude_label_for_claim(conn, claim, entry).map_err(claim_db_error)?;
+        }
+    }
+    live_claims.sort_by_key(|(claim, _)| claim.suffix);
+    for (claim, entry) in live_claims {
+        active_pairs.push((
+            claim.clone(),
+            read_claimed_entry(conn, &claim, entry).map_err(claim_db_error)?,
+        ));
+        claims_by_id
+            .entry(claim.id.clone())
+            .or_default()
+            .push(claim);
     }
 
     // 5. Fork notices: one per (pair, recipient process). Each notice is
@@ -1275,11 +1615,12 @@ async fn claim_scan<T>(
         if retry_delay_ms != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms)).await;
         }
-        let (claims, subagents) = {
+        let (claims, subagents, resolved_lineage) = {
             let conn = db.lock().map_err(claim_db_error)?;
             (
                 active_claims(&conn)?,
                 storage::list_all_subagents(&conn).map_err(claim_db_error)?,
+                resolved_lineage_ids(&conn)?,
             )
         };
         #[cfg(test)]
@@ -1293,8 +1634,13 @@ async fn claim_scan<T>(
                     registry::read_session_entries_with_witness(&dirs, |path, meta| {
                         witnesses.push((path.to_owned(), meta.map(FileWitness::from)));
                     });
-                let observations =
-                    ClaimObservations::collect(&proc_root, entries.clone(), partial, &claims);
+                let observations = ClaimObservations::collect(
+                    &proc_root,
+                    entries.clone(),
+                    partial,
+                    &claims,
+                    &resolved_lineage,
+                );
                 let ready = subagents
                     .iter()
                     .filter(|sub| !is_subagent_in_turn(&proc_root, sub))
@@ -1861,5 +2207,559 @@ mod label_tests {
                 .unwrap()
                 .is_ok());
         }
+    }
+
+    #[test]
+    fn dead_parent_branch_inherits_pinned_label_and_moves_succession() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+
+        // Parent dies (empty scan retires claim)
+        assert!(scan(&db, vec![]).is_empty());
+
+        // Branch with new session ID and forkedFrom = parent ID inherits parent's pinned label.
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let mut branch = entry(2, "Claude auto branch title", "derived");
+        branch.session_id = child_id.into();
+        branch.forked_from = Some(ID.into());
+        let pairs = scan(&db, vec![branch.clone()]);
+        assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+        assert_eq!(
+            pinned_label(&db, &pairs[0].0).unwrap().as_deref(),
+            Some("original")
+        );
+
+        // Succession moved the row: parent has NO claude_labels row, and audit row is recorded.
+        let parent_has_row: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM claude_labels WHERE id=?1)",
+                [ID],
+                |r| r.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .unwrap();
+        assert!(!parent_has_row);
+        let (p, c, lbl, act): (String, String, String, String) = db
+            .query_row(
+                "SELECT parent_id, child_id, label, action FROM claude_label_successions ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (p.as_str(), c.as_str(), lbl.as_str(), act.as_str()),
+            (ID, child_id, "original", "inherit")
+        );
+
+        // If the parent is later revived with its old user_name, it does NOT reclaim the label.
+        let revived_parent = entry(3, "original", "user");
+        let pairs = scan(&db, vec![branch.clone(), revived_parent]);
+        let child_pair = pairs.iter().find(|(c, _)| c.id == child_id).unwrap();
+        let parent_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+        assert_eq!(child_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(parent_pair.1.name, None);
+
+        // Explicit /rename to a new name on the parent sets the new label.
+        let renamed_parent = entry(3, "parent-renamed", "user");
+        let pairs = scan(&db, vec![branch.clone(), renamed_parent]);
+        let parent_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+        assert_eq!(parent_pair.1.name.as_deref(), Some("parent-renamed"));
+
+        // Explicit /rename back to `original` transfers `original` from child to parent (never two pins).
+        let retake_parent = entry(3, "original", "user");
+        let pairs = scan(&db, vec![branch, retake_parent]);
+        let child_pair = pairs.iter().find(|(c, _)| c.id == child_id).unwrap();
+        let parent_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+        assert_eq!(parent_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(child_pair.1.name, None);
+    }
+
+    #[test]
+    fn live_parent_plus_branch_in_same_scan_keeps_parent_label() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        // Retire parent so both parent and older branch appear in the same scan.
+        assert!(scan(&db, vec![]).is_empty());
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let mut branch = entry(1, "auto-branch", "derived");
+        branch.session_id = child_id.into();
+        branch.forked_from = Some(ID.into());
+        // Parent has higher pid/proc_start so branch sorts first, yet parent is live in this scan.
+        let parent = entry(50, "original", "user");
+        let pairs = scan(&db, vec![branch, parent]);
+        assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+        let parent_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+        let branch_pair = pairs.iter().find(|(c, _)| c.id == child_id).unwrap();
+        assert_eq!(parent_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(branch_pair.1.name, None);
+
+        // Because parent was live when branch was evaluated, parent dying later does not let branch steal.
+        let mut branch_still = entry(1, "auto-branch", "derived");
+        branch_still.session_id = child_id.into();
+        branch_still.forked_from = Some(ID.into());
+        let pairs = scan(&db, vec![branch_still]);
+        assert_eq!(pairs[0].1.name, None);
+    }
+
+    #[test]
+    fn incomplete_transcript_retries_on_same_claim_until_resolved() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = "/tmp/work";
+        let project_dir = tmp
+            .path()
+            .join("projects")
+            .join(registry::encode_claude_project_dir(cwd));
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let transcript_path = project_dir.join(format!("{child_id}.jsonl"));
+        // First scan: incomplete/empty transcript -> unresolved, same pid/procStart stays eligible.
+        std::fs::write(&transcript_path, "{incomplete\n").unwrap();
+        let mut branch = entry(2, "auto", "derived");
+        branch.session_id = child_id.into();
+        branch.cwd = cwd.into();
+        branch.sessions_root = Some(sessions_dir.clone());
+        let pairs = scan(&db, vec![branch.clone()]);
+        assert_eq!(pairs[0].1.name, None);
+
+        // Second scan on the SAME claim (pid=2, procStart="2"): transcript now has forkedFrom.
+        std::fs::write(
+            &transcript_path,
+            format!("{{\"type\":\"user\",\"sessionId\":\"{child_id}\",\"forkedFrom\":{{\"sessionId\":\"{ID}\"}}}}\n"),
+        )
+        .unwrap();
+        let pairs = scan(&db, vec![branch]);
+        assert_eq!(pairs[0].1.name.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn live_parent_branch_with_new_id_does_not_inherit_label() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+
+        let parent = entry(1, "original", "user");
+        let mut branch = entry(2, "Claude auto branch title", "derived");
+        branch.session_id = "22222222-2222-4222-8222-222222222222".into();
+        branch.forked_from = Some(ID.into());
+        let pairs = scan(&db, vec![parent, branch]);
+        assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+        let parent_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+        let branch_pair = pairs
+            .iter()
+            .find(|(c, _)| c.id == "22222222-2222-4222-8222-222222222222")
+            .unwrap();
+        assert_eq!(parent_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(branch_pair.1.name, None);
+    }
+
+    #[test]
+    fn multiple_branches_of_dead_parent_first_wins_deterministically() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let mut b2 = entry(20, "auto-2", "derived");
+        b2.session_id = "22222222-2222-4222-8222-222222222222".into();
+        b2.forked_from = Some(ID.into());
+
+        let mut b1 = entry(10, "auto-1", "derived");
+        b1.session_id = "33333333-3333-4333-8333-333333333333".into();
+        b1.forked_from = Some(ID.into());
+
+        // Pass in reverse order; deterministic claim sort (procStart 10 < 20) must pick b1.
+        let pairs = scan(&db, vec![b2, b1]);
+        assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+        let b1_pair = pairs
+            .iter()
+            .find(|(c, _)| c.id == "33333333-3333-4333-8333-333333333333")
+            .unwrap();
+        let b2_pair = pairs
+            .iter()
+            .find(|(c, _)| c.id == "22222222-2222-4222-8222-222222222222")
+            .unwrap();
+        assert_eq!(b1_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(b2_pair.1.name, None);
+    }
+
+    #[test]
+    fn session_file_forked_from_ignored_and_transcript_session_id_checked() {
+        let parsed: SessionFileEntry = serde_json::from_value(serde_json::json!({
+            "sessionId": "22222222-2222-4222-8222-222222222222",
+            "pid": 2,
+            "procStart": "2",
+            "cwd": "/tmp",
+            "kind": "interactive",
+            "startedAt": 1,
+            "updatedAt": 1,
+            "status": "idle",
+            "messagingSocketPath": "/tmp/claude-label-fixture/2.sock",
+            "forkedFrom": {"sessionId": ID}
+        }))
+        .unwrap();
+        assert_eq!(parsed.forked_from, None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = "/tmp/work";
+        let project_dir = tmp
+            .path()
+            .join("projects")
+            .join(registry::encode_claude_project_dir(cwd));
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let child_id = "55555555-5555-4555-8555-555555555555";
+        let other_id = "77777777-7777-4777-8777-777777777777";
+        std::fs::write(
+            project_dir.join(format!("{child_id}.jsonl")),
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{other_id}\",\"forkedFrom\":{{\"sessionId\":\"{ID}\"}}}}\n\
+                 {{\"type\":\"user\",\"sessionId\":\"{child_id}\",\"forkedFrom\":{{\"sessionId\":\"{ID}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            registry::read_claude_forked_from_in_root(&sessions_dir, cwd, child_id),
+            registry::ClaudeLineageRead::ForkedFrom(ID.into())
+        );
+
+        let bad_id = "66666666-6666-4666-8666-666666666666";
+        std::fs::write(
+            project_dir.join(format!("{bad_id}.jsonl")),
+            format!("{{\"type\":\"user\",\"sessionId\":\"{bad_id}\",\"forkedFrom\":{{\"sessionId\":\"not-a-uuid\"}}}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            registry::read_claude_forked_from_in_root(&sessions_dir, cwd, bad_id),
+            registry::ClaudeLineageRead::NotForked
+        );
+    }
+
+    #[test]
+    fn launch_label_supersedes_inherited_label_and_rename_wins() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let mut branch = entry(2, "auto", "derived");
+        branch.session_id = child_id.into();
+        branch.forked_from = Some(ID.into());
+        let pairs = scan(&db, vec![branch.clone()]);
+        assert_eq!(pairs[0].1.name.as_deref(), Some("original"));
+
+        // Explicit XMSG_LABEL=x on launch supersedes the inherited label.
+        pin_claude_launch_label(&db, child_id, "x").unwrap();
+        let pairs = scan(&db, vec![branch]);
+        assert_eq!(pairs[0].1.name.as_deref(), Some("x"));
+        assert!(claude_label_matches(&pairs, "original").is_empty());
+
+        // Explicit /rename on the branch wins over launch.
+        let mut renamed = entry(2, "branch-renamed", "user");
+        renamed.session_id = child_id.into();
+        let pairs = scan(&db, vec![renamed]);
+        assert_eq!(pairs[0].1.name.as_deref(), Some("branch-renamed"));
+        assert_eq!(claude_label_matches(&pairs, "branch-renamed").len(), 1);
+    }
+
+    #[test]
+    fn downgrade_read_sees_single_holder() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let mut branch = entry(2, "auto", "derived");
+        branch.session_id = child_id.into();
+        branch.forked_from = Some(ID.into());
+        scan(&db, vec![branch]);
+
+        // Legacy query: SELECT id, label FROM claude_labels -> exactly one holder (child_id).
+        let mut stmt = db
+            .prepare("SELECT id, label FROM claude_labels WHERE label='original'")
+            .unwrap();
+        let holders: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            holders,
+            vec![(child_id.to_string(), "original".to_string())]
+        );
+
+        // Documented rollback limit: a legacy binary (without succession suppression) that later
+        // sees the revived parent with its stale nameSource="user" re-inserts the parent row.
+        db.execute(
+            "INSERT INTO claude_labels(id,label,user_name) VALUES (?1,?2,?2)
+             ON CONFLICT(id) DO UPDATE SET label=excluded.label,user_name=excluded.user_name,launch_closed=1
+             WHERE user_name IS NOT excluded.user_name",
+            params![ID, "original"],
+        )
+        .unwrap();
+        let legacy_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM claude_labels WHERE label='original'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_count, 2);
+    }
+
+    #[test]
+    fn unrelated_launch_pin_not_deleted_by_other_session_rename() {
+        let db = Connection::open_in_memory().unwrap();
+        storage::init_db(&db).unwrap();
+
+        let id_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let id_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let mut a = entry(1, "auto-a", "derived");
+        a.session_id = id_a.into();
+        let mut b = entry(2, "auto-b", "derived");
+        b.session_id = id_b.into();
+        scan(&db, vec![a.clone(), b]);
+
+        // Unrelated A pins XMSG_LABEL=desk (user_name IS NULL, launch_closed=1).
+        pin_claude_launch_label(&db, id_a, "desk").unwrap();
+
+        // Unrelated B runs /rename desk -> must NOT delete A's launch pin.
+        let mut b_renamed = entry(2, "desk", "user");
+        b_renamed.session_id = id_b.into();
+        let pairs = scan(&db, vec![a, b_renamed]);
+        assert_eq!(claude_label_matches(&pairs, "desk").len(), 2);
+        let a_pair = pairs.iter().find(|(c, _)| c.id == id_a).unwrap();
+        let b_pair = pairs.iter().find(|(c, _)| c.id == id_b).unwrap();
+        assert_eq!(a_pair.1.name.as_deref(), Some("desk"));
+        assert_eq!(b_pair.1.name.as_deref(), Some("desk"));
+    }
+
+    #[test]
+    fn succession_pair_last_explicit_rename_wins_even_after_intermediate_renames() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let mut branch = entry(2, "auto", "derived");
+        branch.session_id = child_id.into();
+        branch.forked_from = Some(ID.into());
+        scan(&db, vec![branch]);
+
+        // Child renames to `new`, then back to `original` (so child now has user_name='original').
+        let mut c_new = entry(2, "new", "user");
+        c_new.session_id = child_id.into();
+        scan(&db, vec![c_new]);
+        let mut c_orig = entry(2, "original", "user");
+        c_orig.session_id = child_id.into();
+        scan(&db, vec![c_orig.clone()]);
+
+        // Parent revives as `different`, then explicitly renames to `original`.
+        let p_diff = entry(3, "different", "user");
+        scan(&db, vec![c_orig.clone(), p_diff]);
+        let p_orig = entry(3, "original", "user");
+        let pairs = scan(&db, vec![c_orig.clone(), p_orig.clone()]);
+        assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+        let p_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+        let c_pair = pairs.iter().find(|(c, _)| c.id == child_id).unwrap();
+        assert_eq!(p_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(c_pair.1.name, None);
+
+        let audit_count_after_transfer: i64 = db
+            .query_row("SELECT COUNT(*) FROM claude_label_successions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        for _ in 0..4 {
+            let pairs = scan(&db, vec![c_orig.clone(), p_orig.clone()]);
+            assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+            let p_pair = pairs.iter().find(|(c, _)| c.id == ID).unwrap();
+            let c_pair = pairs.iter().find(|(c, _)| c.id == child_id).unwrap();
+            assert_eq!(p_pair.1.name.as_deref(), Some("original"));
+            assert_eq!(c_pair.1.name, None);
+        }
+        let audit_count_after_repeats: i64 = db
+            .query_row("SELECT COUNT(*) FROM claude_label_successions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(audit_count_after_repeats, audit_count_after_transfer);
+    }
+
+    #[test]
+    fn reclaimed_higher_pid_branch_does_not_beat_earlier_started_branch() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let earlier_id = "11111111-2222-4333-8444-555555555555";
+        let later_id = "22222222-2222-4222-8222-222222222222";
+
+        // later_id had an older released claim at pid 22.
+        let mut later_old = entry(22, "auto", "derived");
+        later_old.session_id = later_id.into();
+        scan(&db, vec![later_old]);
+        assert!(scan(&db, vec![]).is_empty());
+
+        // Now both earlier_id (pid 11, procStart 11) and later_id (reclaimed pid 22, procStart 22)
+        // appear in the same scan. Earlier-started pid 11 must win.
+        let mut b_later = entry(22, "auto-22", "derived");
+        b_later.session_id = later_id.into();
+        b_later.forked_from = Some(ID.into());
+
+        let mut b_earlier = entry(11, "auto-11", "derived");
+        b_earlier.session_id = earlier_id.into();
+        b_earlier.forked_from = Some(ID.into());
+
+        let pairs = scan(&db, vec![b_later, b_earlier]);
+        let e_pair = pairs.iter().find(|(c, _)| c.id == earlier_id).unwrap();
+        let l_pair = pairs.iter().find(|(c, _)| c.id == later_id).unwrap();
+        assert_eq!(e_pair.1.name.as_deref(), Some("original"));
+        assert_eq!(l_pair.1.name, None);
+    }
+
+    #[test]
+    fn non_conclusive_transcript_head_retries_until_forked_row_completes() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = "/tmp/work";
+        let project_dir = tmp
+            .path()
+            .join("projects")
+            .join(registry::encode_claude_project_dir(cwd));
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let transcript_path = project_dir.join(format!("{child_id}.jsonl"));
+        // First scan: only `session-owner` (not a conclusive conversation/system record)
+        // followed by a partial second line -> must stay Unresolved (not cached as no_fork!).
+        std::fs::write(
+            &transcript_path,
+            format!("{{\"type\":\"session-owner\",\"sessionId\":\"{child_id}\"}}\n{{\"type\":\"system\""),
+        )
+        .unwrap();
+        let mut branch = entry(2, "auto", "derived");
+        branch.session_id = child_id.into();
+        branch.cwd = cwd.into();
+        branch.sessions_root = Some(sessions_dir);
+        let pairs = scan(&db, vec![branch.clone()]);
+        assert_eq!(pairs[0].1.name, None);
+
+        // Second scan on the same claim: forked row completes -> inherits!
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{{\"type\":\"session-owner\",\"sessionId\":\"{child_id}\"}}\n\
+                 {{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"sessionId\":\"{child_id}\",\"forkedFrom\":{{\"sessionId\":\"{ID}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        let pairs = scan(&db, vec![branch]);
+        assert_eq!(pairs[0].1.name.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn line_64_partial_at_eof_stays_unresolved_and_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = "/tmp/work";
+        let project_dir = tmp
+            .path()
+            .join("projects")
+            .join(registry::encode_claude_project_dir(cwd));
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        let transcript_path = project_dir.join(format!("{child_id}.jsonl"));
+        let mut content = format!("{{\"type\":\"user\",\"sessionId\":\"{child_id}\"}}\n");
+        for _ in 0..62 {
+            content.push_str(&format!(
+                "{{\"type\":\"api-request-route\",\"sessionId\":\"{child_id}\"}}\n"
+            ));
+        }
+        // Line 64 is partial (no trailing newline, incomplete JSON): must be Unresolved!
+        content.push_str("{\"type\":\"system\",\"forkedFrom\":");
+        std::fs::write(&transcript_path, &content).unwrap();
+        assert_eq!(
+            registry::read_claude_forked_from_in_root(&sessions_dir, cwd, child_id),
+            registry::ClaudeLineageRead::Unresolved
+        );
+
+        // Once line 64 completes with forkedFrom, it resolves cleanly.
+        content.push_str(&format!(
+            "{{\"sessionId\":\"{ID}\"}},\"sessionId\":\"{child_id}\"}}\n"
+        ));
+        std::fs::write(&transcript_path, &content).unwrap();
+        assert_eq!(
+            registry::read_claude_forked_from_in_root(&sessions_dir, cwd, child_id),
+            registry::ClaudeLineageRead::ForkedFrom(ID.into())
+        );
+    }
+
+    #[test]
+    fn lineage_cache_keyed_by_root_and_cwd_so_other_root_cannot_poison_plain_claim() {
+        let db = Connection::open_in_memory().unwrap();
+        named(&db);
+        assert!(scan(&db, vec![]).is_empty());
+
+        let tmp1 = tempfile::tempdir().unwrap();
+        let tmp2 = tempfile::tempdir().unwrap();
+        let dir1 = tmp1.path().join("sessions");
+        let dir2 = tmp2.path().join("sessions");
+        let cwd = "/tmp/work";
+        let proj1 = tmp1
+            .path()
+            .join("projects")
+            .join(registry::encode_claude_project_dir(cwd));
+        let proj2 = tmp2
+            .path()
+            .join("projects")
+            .join(registry::encode_claude_project_dir(cwd));
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::create_dir_all(&proj1).unwrap();
+        std::fs::create_dir_all(&proj2).unwrap();
+
+        let child_id = "22222222-2222-4222-8222-222222222222";
+        // dir1 has a non-forked transcript; dir2 has the real forked transcript.
+        std::fs::write(
+            proj1.join(format!("{child_id}.jsonl")),
+            format!("{{\"type\":\"user\",\"sessionId\":\"{child_id}\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            proj2.join(format!("{child_id}.jsonl")),
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{child_id}\",\"forkedFrom\":{{\"sessionId\":\"{ID}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Plain claim (lower pid 10) is in dir2; ~2 fork (higher pid 20) is in dir1.
+        // Pass ~2 first in raw_entries so dir1 is observed first.
+        let mut copy_in_dir1 = entry(20, "auto", "derived");
+        copy_in_dir1.session_id = child_id.into();
+        copy_in_dir1.cwd = cwd.into();
+        copy_in_dir1.sessions_root = Some(dir1);
+
+        let mut plain_in_dir2 = entry(10, "auto", "derived");
+        plain_in_dir2.session_id = child_id.into();
+        plain_in_dir2.cwd = cwd.into();
+        plain_in_dir2.sessions_root = Some(dir2);
+
+        let pairs = scan(&db, vec![copy_in_dir1, plain_in_dir2]);
+        let plain_pair = pairs.iter().find(|(c, _)| c.suffix == 1).unwrap();
+        assert_eq!(plain_pair.1.name.as_deref(), Some("original"));
     }
 }

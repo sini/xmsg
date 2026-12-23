@@ -86,6 +86,8 @@ fn file(f: &Fixture, pid: u32, start: &str, id: &str) {
         session_id: id.into(),
         name: None,
         name_source: None,
+        forked_from: None,
+        sessions_root: None,
         cwd: "/".into(),
         status: "idle".into(),
         kind: "interactive".into(),
