@@ -52,10 +52,12 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
     const pending = new Map<string, { label: string; request?: PendingRequest; choice?: ChoiceTarget }>();
     const recent: Array<{ key: string; label: string }> = [];
     const ownerAlerts = [...client.store.attention.values()]
-      .filter((a) => a.kind === "no_listener" && !client.store.nodes.get(a.node)?.history_hidden)
+      .filter((a): a is import("../../mc-roster/src/protocol.ts").KnownAttentionItem =>
+        a.kind === "no_listener" && !client.store.nodes.get(a.node)?.history_hidden)
       .sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
     const unsupportedAlerts = [...client.store.attention.values()]
-      .filter((a) => a.kind === "unsupported" && !client.store.nodes.get(a.node)?.history_hidden)
+      .filter((a): a is import("../../mc-roster/src/protocol.ts").UnsupportedAttentionItem =>
+        a.kind === "unsupported" && !client.store.nodes.get(a.node)?.history_hidden)
       .sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
     if (!client.viewer) {
       for (const conv of conversations) {
