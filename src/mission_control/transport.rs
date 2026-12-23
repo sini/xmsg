@@ -181,7 +181,21 @@ pub(super) fn project_executor_delta<'a>(
 }
 
 pub(super) fn partition(scope: &Scope, record: &Record) -> Result<Partition, Refusal> {
-    let bytes = serde_json::to_vec(scope).map_err(|_| Refusal::UNAVAILABLE)?;
+    partition_for_client(scope, record, &[])
+}
+
+pub(super) fn partition_for_client(
+    scope: &Scope,
+    record: &Record,
+    attention: &[&str],
+) -> Result<Partition, Refusal> {
+    // A changed attention vocabulary needs a snapshot even when no items changed.
+    let bytes = if *scope == Scope::Attention && !attention.is_empty() {
+        serde_json::to_vec(&(scope, attention))
+    } else {
+        serde_json::to_vec(scope)
+    }
+    .map_err(|_| Refusal::UNAVAILABLE)?;
     let partition = Partition::new(
         &bytes,
         record.record_id.as_bytes(),

@@ -280,6 +280,7 @@
       {"tests": 1, "desc": "xmsg-mzsv.2 early Claude hook ack under post-accept delay"},
       {"tests": 1, "desc": "Mission Control attention kind and detail schema parity test"},
       {"tests": 2, "desc": "watched direct mail registration, stall and completion fences"},
+      {"tests": 1, "desc": "Mission Control attention hello snapshot and delta compatibility"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

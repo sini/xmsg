@@ -1,3 +1,4 @@
+import { ATTENTION_CAPABILITIES } from "../../mc-roster/src/attention_schema.ts";
 import { ExecutorRetry } from "../../mc-roster/src/executor-retry.ts";
 import { reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
 import { probeUpgradeAuth, SessionClient } from "../../mc-roster/src/session-client.ts";
@@ -840,9 +841,9 @@ export class Client {
         this.store.wsOpen = false;
         this.send({
           v: 1, type: "hello", id: this.nextId++, protocol: 1,
-          capabilities: this.viewer ? ["observe", "activity"]
+          capabilities: this.viewer ? ["observe", "activity", ...ATTENTION_CAPABILITIES]
             // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-            : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view"],
+            : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", ...ATTENTION_CAPABILITIES],
           require: ["observe"],
           client: { name: "mc-next", version: "0.1.0" },
         });

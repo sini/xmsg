@@ -586,6 +586,8 @@ class Fixture:
                 self.continuity_sockets.add(conn)
             if self.workspace_live and "live_view" in offered:
                 caps.append("live_view")
+            if "attention_no_listener" in offered:
+                caps.append("attention_no_listener")
             pane_advertisement = {}
             if self.workspace_pane and "pane_view" in offered:
                 caps.append("pane_view")
@@ -7638,6 +7640,7 @@ def cell_attention_no_listener_snapshot_and_delta(run: Run):
         page.goto(f"{run.origin}/next/#/requests")
         snap_row = page.locator('[data-attention-id="att_nl_snap"]')
         expect(snap_row).to_be_visible(timeout=5000)
+        assert "attention_no_listener" in frames_of(run.fx, "hello")[0]["capabilities"]
         expect(snap_row).to_contain_text("no listener for worker: message m-snap-1 from alice")
         unknown_row = page.locator('[data-attention-id="att_unknown_1"][data-attention-unsupported="future_attention_kind"]')
         expect(unknown_row).to_be_visible(timeout=5000)
@@ -7696,6 +7699,7 @@ def cell_attention_no_listener_snapshot_and_delta(run: Run):
             )
             new_conn = run.fx.conns[-1]
         expect(snap_row).to_be_visible(timeout=5000)
+        assert "attention_no_listener" in frames_of(run.fx, "hello")[-1]["capabilities"]
         expect(unknown_row).to_be_visible(timeout=5000)
 
         ws_send_text(new_conn, json.dumps({
