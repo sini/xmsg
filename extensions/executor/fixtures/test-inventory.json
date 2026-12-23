@@ -733,6 +733,7 @@
   "supervisor::tests::runtime_namespace_identity_collision_never_adopts_existing_root",
   "supervisor::tests::runtime_namespace_refuses_precreation_without_taking_it_over",
   "supervisor::tests::s11_f1_unknown_execution_settles_stopped_when_owned_exit_and_group_absence_proven",
+  "supervisor::tests::s11_f2_dummy_group_exits_when_parent_dies_and_drop_kills_group",
   "supervisor::tests::s11_f2_stop_escalates_sigterm_when_supervisor_unreachable_and_settles_stopped",
   "supervisor::tests::s11_f2_stop_never_signals_when_deadline_expires_during_grace",
   "supervisor::tests::s11_f2_stop_never_signals_when_identity_mismatch_or_grant_revoked",
