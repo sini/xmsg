@@ -50,13 +50,31 @@ pub const XMSG_ENV_SCRUB_KEYS: &[&str] = &[
     "XMSG_URL",
 ];
 
+/// Ambient agent-session and terminal-multiplexer env vars that can leak into
+/// spawned test binaries when `cargo test` is run from a live agent session.
+#[allow(dead_code)]
+pub const AMBIENT_SESSION_ENV_SCRUB_KEYS: &[&str] = &[
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_CSRF_TOKEN",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "HERDR_PANE_ID",
+    "TMUX_PANE",
+    "ZELLIJ_SESSION_NAME",
+];
+
 fn scrub_with(mut remove: impl FnMut(&OsStr)) {
     for key in XMSG_ENV_SCRUB_KEYS {
         remove(OsStr::new(key));
     }
+    for key in AMBIENT_SESSION_ENV_SCRUB_KEYS {
+        remove(OsStr::new(key));
+    }
     for (key, _) in std::env::vars_os() {
         if let Some(name) = key.to_str() {
-            if name.starts_with("XMSG_") && !name.starts_with("XMSG_TEST_") {
+            if (name.starts_with("XMSG_") && !name.starts_with("XMSG_TEST_"))
+                || name.starts_with("ANTIGRAVITY_")
+                || name.starts_with("HERDR_")
+            {
                 remove(&key);
             }
         }
