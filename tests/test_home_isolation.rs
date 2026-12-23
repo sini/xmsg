@@ -128,9 +128,33 @@ fn planted_xmsg_env_is_scrubbed_from_spawned_children() {
     let _g1 = EnvGuard("XMSG_AGENT_SOCK", std::env::var_os("XMSG_AGENT_SOCK"));
     let _g2 = EnvGuard("XMSG_HTTP_SOCK", std::env::var_os("XMSG_HTTP_SOCK"));
     let _g3 = EnvGuard("XMSG_DB_PATH", std::env::var_os("XMSG_DB_PATH"));
+    let _g4 = EnvGuard("HERDR_PANE_ID", std::env::var_os("HERDR_PANE_ID"));
+    let _g5 = EnvGuard(
+        "ANTIGRAVITY_LS_ADDRESS",
+        std::env::var_os("ANTIGRAVITY_LS_ADDRESS"),
+    );
+    let _g6 = EnvGuard(
+        "ANTIGRAVITY_CSRF_TOKEN",
+        std::env::var_os("ANTIGRAVITY_CSRF_TOKEN"),
+    );
+    let _g7 = EnvGuard(
+        "ANTIGRAVITY_CONVERSATION_ID",
+        std::env::var_os("ANTIGRAVITY_CONVERSATION_ID"),
+    );
+    let _g8 = EnvGuard("TMUX_PANE", std::env::var_os("TMUX_PANE"));
+    let _g9 = EnvGuard(
+        "ZELLIJ_SESSION_NAME",
+        std::env::var_os("ZELLIJ_SESSION_NAME"),
+    );
     std::env::set_var("XMSG_AGENT_SOCK", &decoy_sock);
     std::env::set_var("XMSG_HTTP_SOCK", &decoy_http);
     std::env::set_var("XMSG_DB_PATH", &decoy_db);
+    std::env::set_var("HERDR_PANE_ID", "bogus-herdr");
+    std::env::set_var("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:1");
+    std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", "bogus-csrf");
+    std::env::set_var("ANTIGRAVITY_CONVERSATION_ID", "bogus-conv");
+    std::env::set_var("TMUX_PANE", "%999");
+    std::env::set_var("ZELLIJ_SESSION_NAME", "bogus-zellij");
 
     // 1. A spawned `xmsg list` child must not inherit XMSG_AGENT_SOCK or connect to the decoy.
     let list_out = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
@@ -144,16 +168,16 @@ fn planted_xmsg_env_is_scrubbed_from_spawned_children() {
         "xmsg list should fail when XMSG_AGENT_SOCK is scrubbed and no daemon is running"
     );
 
-    // 2. A spawned shell child must not see any of the planted XMSG_* variables.
+    // 2. A spawned shell child must not see any of the planted XMSG_* or ambient session variables.
     let sh_out = spawn::command("sh")
         .args([
             "-c",
-            "printf '%s|%s|%s' \"${XMSG_AGENT_SOCK:-}\" \"${XMSG_HTTP_SOCK:-}\" \"${XMSG_DB_PATH:-}\"",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"${XMSG_AGENT_SOCK:-}\" \"${XMSG_HTTP_SOCK:-}\" \"${XMSG_DB_PATH:-}\" \"${HERDR_PANE_ID:-}\" \"${ANTIGRAVITY_LS_ADDRESS:-}\" \"${ANTIGRAVITY_CSRF_TOKEN:-}\" \"${ANTIGRAVITY_CONVERSATION_ID:-}\" \"${TMUX_PANE:-}\" \"${ZELLIJ_SESSION_NAME:-}\"",
         ])
         .output()
         .unwrap();
     assert!(sh_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&sh_out.stdout), "||");
+    assert_eq!(String::from_utf8_lossy(&sh_out.stdout), "||||||||");
 
     stop.store(true, Ordering::Relaxed);
     let _ = accept_thread.join();
