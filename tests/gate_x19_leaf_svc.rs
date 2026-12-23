@@ -346,6 +346,18 @@ async fn create_leaf_test_node_opts(
     leaf_principal: impl Into<xmsg::svc::LeafAdmission>,
     spawn_inbox_task: bool,
 ) -> LeafTestNode {
+    create_leaf_test_node_with_limit(name, peers, creds, leaf_principal, spawn_inbox_task, 65536)
+        .await
+}
+
+async fn create_leaf_test_node_with_limit(
+    name: &str,
+    peers: Vec<PeerConfig>,
+    creds: (Vec<u8>, Vec<u8>, String),
+    leaf_principal: impl Into<xmsg::svc::LeafAdmission>,
+    spawn_inbox_task: bool,
+    max_body: usize,
+) -> LeafTestNode {
     let leaf_principal = leaf_principal.into();
     let temp = tempdir().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -423,7 +435,7 @@ async fn create_leaf_test_node_opts(
         svc_store: svc_store.clone(),
         svc_notify_tx: svc_notify_tx.clone(),
         notify_tx: notify_tx.clone(),
-        max_body: 65536,
+        max_body,
         is_leaf: true,
         leaf_principal: Some(leaf_principal.clone()),
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
@@ -445,7 +457,7 @@ async fn create_leaf_test_node_opts(
         svc_store: svc_store.clone(),
         svc_notify_tx: svc_notify_tx.clone(),
         node_name: name.to_string(),
-        max_body: 65536,
+        max_body,
         request_counter: AtomicU64::new(1),
         db: db.clone(),
         notify_tx: notify_tx.clone(),
@@ -4627,13 +4639,35 @@ async fn multi_leaf_binds_each_connection_to_one_live_service() {
     );
 }
 
-async fn registration_pair() -> LeafTestNode {
-    create_leaf_test_node_opts(
+fn buffered_payload() -> String {
+    use std::io::{ErrorKind, Write};
+    // Measure how far the kernel lets a sender advance without any reader.
+    let (mut sender, _receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+    sender.set_nonblocking(true).unwrap();
+    let chunk = vec![0; 65536];
+    let mut capacity = 0;
+    loop {
+        match sender.write(&chunk) {
+            Ok(0) => panic!("socket closed during capacity probe"),
+            Ok(n) => capacity += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => panic!("capacity probe failed: {e}"),
+        }
+    }
+    assert!(capacity > 0);
+    // JSON escapes each control character to six bytes. Leave twice the measured room.
+    "\u{1}".repeat((capacity * 2).div_ceil(6).max(60_000))
+}
+
+async fn registration_pair(max_body: usize) -> LeafTestNode {
+    create_leaf_test_node_with_limit(
         "leaf",
         vec![],
         generate_self_signed_ed25519("leaf").unwrap(),
         xmsg::svc::LeafAdmission::new(vec!["svc:alpha".into(), "svc:beta".into()]).unwrap(),
         false,
+        max_body,
     )
     .await
 }
@@ -4641,7 +4675,7 @@ fn registration_options(f: &LeafTestNode, s: &str) -> xmsg::client::ClientOption
     xmsg::client::ClientOptions {
         register_socket: f.reg_sock.clone(),
         agent_socket: f.agent_sock.clone(),
-        max_frame_bytes: 2 * 1024 * 1024,
+        max_frame_bytes: 16 * 1024 * 1024,
         operation_timeout: Duration::from_secs(5),
         service: s.into(),
         expected_node: Some("leaf".into()),
@@ -4651,7 +4685,7 @@ fn registration_options(f: &LeafTestNode, s: &str) -> xmsg::client::ClientOption
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retired_handle_cannot_bind_to_a_replacement() {
     use xmsg::client::RegisteredService as R;
-    let f = registration_pair().await;
+    let f = registration_pair(65536).await;
     let alpha = R::register(registration_options(&f, "alpha"))
         .await
         .unwrap();
@@ -4693,7 +4727,8 @@ async fn retired_handle_cannot_bind_to_a_replacement() {
 async fn retirement_cuts_off_buffered_delivery_and_replays_once() {
     use std::os::fd::AsRawFd;
     use xmsg::client::RegisteredService as R;
-    let f = registration_pair().await;
+    let payload = buffered_payload();
+    let f = registration_pair(payload.len()).await;
     let (mut rx, mut tx) = connect_svc(&f.reg_sock).await;
     tx.write_all(b"{\"harness\":\"svc\",\"name\":\"alpha\"}\n")
         .await
@@ -4701,7 +4736,6 @@ async fn retirement_cuts_off_buffered_delivery_and_replays_once() {
     assert_eq!(read_json_line(&mut rx).await["status"], "ok");
     let original = f.fed_state.svc_store.read().unwrap()["alpha"].token;
     let beta = R::register(registration_options(&f, "beta")).await.unwrap();
-    let payload = "\u{1}".repeat(60000);
     let sent = beta
         .send_service("alpha@leaf", &payload, Some("buffered"))
         .await
@@ -4731,7 +4765,7 @@ async fn retirement_cuts_off_buffered_delivery_and_replays_once() {
     assert_ne!(original, current);
     let prefix = queued();
     assert!(
-        prefix > 0 && prefix < 360000,
+        prefix > 0 && prefix < payload.len() * 6,
         "need a partial response, observed {prefix}"
     );
     let mut row = String::new();
@@ -4758,7 +4792,8 @@ async fn retirement_cuts_off_buffered_delivery_and_replays_once() {
 async fn retirement_cuts_off_buffered_replies() {
     use std::os::fd::AsRawFd;
     use xmsg::client::RegisteredService as R;
-    let f = registration_pair().await;
+    let payload = buffered_payload();
+    let f = registration_pair(payload.len()).await;
     let alpha = R::register(registration_options(&f, "alpha"))
         .await
         .unwrap();
@@ -4769,7 +4804,6 @@ async fn retirement_cuts_off_buffered_replies() {
         .unwrap();
     let required = beta.poll(0).await.unwrap().unwrap();
     assert_eq!(required.message_id(), sent.message_id);
-    let payload = "\u{1}".repeat(60000);
     beta.reply(required.message_id(), &payload, Some("answer"))
         .await
         .unwrap();
@@ -4804,7 +4838,7 @@ async fn retirement_cuts_off_buffered_replies() {
     );
     let prefix = queued();
     assert!(
-        prefix > 0 && prefix < 360000,
+        prefix > 0 && prefix < payload.len() * 6,
         "need a partial response, observed {prefix}"
     );
     let mut row = String::new();
