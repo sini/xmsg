@@ -139,6 +139,14 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    pub(crate) fn check_live_position(&self, position: u64, fresh: bool) -> Result<(), ReadError> {
+        // A fresh snapshot must fence the file tail, not the next window of a stale index.
+        if fresh && self.end()?.saturating_sub(position) > WINDOW_BYTES {
+            return Err(ReadError::Changed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn append_anchor(&self, position: u64) -> Result<String, ReadError> {
         let bytes = self.read(position.saturating_sub(4096), position)?;
         Ok(hex::encode(Sha256::digest(bytes)))

@@ -248,12 +248,14 @@ pub(crate) fn read_live_span(
     config: &CodexConfig,
     root_id: &str,
     after: Option<(u64, &str)>,
+    fresh: bool,
 ) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let root = verified_root(store, root_id)?;
     verify_writer(root, config, deadline)?;
     let source = verified_rollout(root, root_id, deadline)?;
     if let Some((position, expected)) = after {
+        source.check_live_position(position, fresh)?;
         if source.append_anchor(position)? != expected {
             return Err(ReadError::Changed);
         }

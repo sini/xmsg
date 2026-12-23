@@ -370,8 +370,8 @@ export function readingItems(
   };
   rows.forEach((row, i) => {
     const text = texts[i];
-    if (text.kind === "none") {
-      if (filters.xmsgMeta) run.push({ row, text });
+    if (text.kind === "none" && filters.xmsgMeta) {
+      run.push({ row, text });
       return;
     }
     const want = row.reply_id !== undefined ? filters.xmsgReply : filters.xmsgSend;
@@ -393,7 +393,7 @@ function signature(items: Item[], names: string): string {
     : it.kind === "section" ? `${it.key}:${it.label}`
     : it.kind === "outgoing" ? `${it.key}:${it.send.stage}:${it.send.code ?? ""}`
     : it.kind === "tx" ? `${it.key}:${it.ev.kind}`
-    : `${it.row.key}:${it.row.outgoing?.actor?.key ?? ""}:${it.row.outgoing?.actor?.name ?? ""}:${it.row.outgoing?.mine ?? ""}:${it.row.projectedReply ?? false}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
+    : `${it.row.key}:${it.row.outgoing?.actor?.key ?? ""}:${it.row.outgoing?.actor?.name ?? ""}:${it.row.outgoing?.mine ?? ""}:${it.row.projectedReply ?? false}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : it.text.kind === "none" ? it.text.why : ""}`).join("|");
 }
 
 interface ListProps {
@@ -411,7 +411,6 @@ interface ListProps {
   onWant: (job: FetchJob) => void;
   onPlace: () => void;
   onEarlier?: () => void;
-  onUnderfill?: () => void;
   earlier?: ComponentChildren;
   after?: ComponentChildren;
   requestShortcut?: ComponentChildren;
@@ -460,7 +459,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private observer: IntersectionObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private pinnedRows = new Set<Element>();
-  private jobs = new Map<Element, FetchJob[]>();
+  private jobs = new Map<Element, FetchJob>();
   private restoring = true;
   private pinAnchor = true;
   private restoringAnchor: { row: string; offset: number } | null = null;
@@ -468,8 +467,6 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private adjustingTop: number | null = null;
   private adjustingFrame = 0;
   private unmounted = false;
-  private underfillFrame = 0;
-  private underfillPages = 0;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
   private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; this.syncPinnedRows(); };
@@ -482,10 +479,10 @@ export class MessageList extends Component<ListProps, ReadingState> {
   componentDidMount(): void {
     this.observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        const jobs = e.isIntersecting ? this.jobs.get(e.target) : undefined;
-        if (jobs) for (const job of jobs) this.props.onWant(job);
+        const job = e.isIntersecting ? this.jobs.get(e.target) : undefined;
+        if (job) this.props.onWant(job);
       }
-    }, { root: this.box, rootMargin: "400px 0px" });
+    }, { root: this.box });
     const items = this.box?.querySelector(".mc-items");
     const notices = this.box?.querySelector("[data-stream-notices]");
     if (typeof ResizeObserver !== "undefined" && items) {
@@ -529,13 +526,11 @@ export class MessageList extends Component<ListProps, ReadingState> {
     this.restore();
     this.observePending();
     this.syncPinnedRows();
-    this.fillViewport();
   }
 
   componentWillUnmount(): void {
     this.unmounted = true;
     cancelAnimationFrame(this.adjustingFrame);
-    cancelAnimationFrame(this.underfillFrame);
     this.observer?.disconnect();
     this.resizeObserver?.disconnect();
     document.removeEventListener("selectionchange", this.onSelection);
@@ -600,7 +595,6 @@ export class MessageList extends Component<ListProps, ReadingState> {
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
     this.syncPinnedRows();
-    this.fillViewport();
   }
 
   private rowForKey(key: string): HTMLElement | null | undefined {
@@ -713,18 +707,6 @@ export class MessageList extends Component<ListProps, ReadingState> {
     this.adjustingFrame = requestAnimationFrame(() => { this.adjusting = false; this.adjustingTop = null; });
   }
 
-  private fillViewport(): void {
-    if (this.underfillFrame || this.underfillPages >= 2 || !this.props.onUnderfill) return;
-    this.underfillFrame = requestAnimationFrame(() => {
-      this.underfillFrame = 0;
-      const box = this.box;
-      const load = this.props.onUnderfill;
-      if (!box || !box.clientHeight || !load || box.scrollHeight > box.clientHeight + 1) return;
-      this.underfillPages++;
-      load();
-    });
-  }
-
   private recordAnchor(): void {
     if (this.restoring || (this.adjusting && this.box?.scrollTop === this.adjustingTop)) return;
     const top = this.box?.scrollTop ?? 0;
@@ -763,17 +745,19 @@ export class MessageList extends Component<ListProps, ReadingState> {
     for (const el of this.box.querySelectorAll<HTMLElement>("[data-pending]")) {
       const it = this.props.items.find((i) => i.kind === "msg" && i.row.key === el.dataset.item);
       if (it?.kind === "msg" && it.text.kind === "pending") {
-        this.jobs.set(el, [it.text.job]);
+        this.jobs.set(el, it.text.job);
         this.observer.observe(el);
       }
     }
     for (const el of this.box.querySelectorAll<HTMLElement>("[data-fold]")) {
       const it = this.props.items.find((i) => i.kind === "fold" && i.key === el.dataset.item);
       if (it?.kind === "fold") {
-        const jobs = it.rows.flatMap((r) => (r.text.kind === "pending" ? [r.text.job] : []));
-        if (jobs.length > 0) {
-          this.jobs.set(el, jobs);
-          this.observer.observe(el);
+        for (const child of el.querySelectorAll<HTMLElement>("[data-fold-pending]")) {
+          const text = it.rows[Number(child.dataset.foldPending)].text;
+          if (text.kind === "pending") {
+            this.jobs.set(child, text.job);
+            this.observer.observe(child);
+          }
         }
       }
     }
@@ -887,6 +871,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant, previous, pare
           target.focus({ preventScroll: true });
           target.scrollIntoView({ block: "center" });
         }}>{parents.get(parent) ?? "View original"}</button> : null}
+      {text.kind === "none" ? <small class="mc-muted" data-missing-body>{plainWhy(text.why)}</small> : null}
       {text.kind === "pending" ? <small class="mc-muted" data-event-kind={row.stages[0]?.kind}>
         {row.stages[0]?.kind.replaceAll("_", " ")} · {loading ? "Loading text…" : "Recipient text unavailable"}
       </small> : null}
@@ -919,15 +904,15 @@ function FoldRow({ item, names, serverNow, folds }: {
       <details open={folds.get(item.key) ?? false}
         onToggle={(e) => folds.set(item.key, (e.currentTarget as HTMLDetailsElement).open)}>
         <summary data-fold-reason>
-          {n} message{n === 1 ? "" : "s"} without text: {reason}{pending > 0 ? ` (loading ${pending})` : ""} · {first === last ? first : `${first}–${last}`}
+          {n} message{n === 1 ? "" : "s"} without text: {reason}{pending > 0 ? ` (pending ${pending})` : ""} · {first === last ? first : `${first}–${last}`}
         </summary>
         <ul class="mc-fold-rows">
-          {item.rows.map(({ row, text }) => {
+          {item.rows.map(({ row, text }, index) => {
             const from = names(row.from);
             const to = names(row.to);
             return (
-              <li key={row.key}><span title={from.title}>{from.text}</span> → <span title={to.title}>{to.text}</span> · {formatWhen(row.first_at * 1000, serverNow)}
-                {row.reply_id !== undefined || row.projectedReply ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · loading"}</li>
+              <li key={row.key} data-fold-pending={text.kind === "pending" ? index : undefined}><span title={from.title}>{from.text}</span> → <span title={to.title}>{to.text}</span> · {formatWhen(row.first_at * 1000, serverNow)}
+                {row.reply_id !== undefined || row.projectedReply ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · pending"}</li>
             );
           })}
         </ul>
@@ -1380,20 +1365,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     ? read : null;
   const showXmsg = filter !== "transcript";
   const showHarness = filter !== "xmsg" && hasAnyTranscriptFilter(filters);
-  const searchedHistory = useRef(new Set<string>());
   useEffect(() => {
-    if (sessionHistoryEnabled) {
-      if (showXmsg && store.wsOpen && (!scopedHistory || (scopedHistory.refreshNeeded && !scopedHistory.error))) client.requestSessionHistory(conv);
-      return;
-    }
-    const cursor = store.historyCursor;
-    if (client.viewer || !store.wsOpen || !showXmsg || !cursor || store.historyLoading
-      || client.historyError || searchedHistory.current.size >= 2 || searchedHistory.current.has(cursor)
-      || rowsFor(store, conv.id).length) return;
-    searchedHistory.current.add(cursor);
-    client.requestHistory(cursor);
-  }, [client, client.historyError, conv, rows.length, scopedHistory, sessionHistoryEnabled, showXmsg,
-    store.wsOpen, store.historyCursor, store.historyLoading]);
+    if (sessionHistoryEnabled && showXmsg && store.wsOpen &&
+        (!scopedHistory || (scopedHistory.refreshNeeded && !scopedHistory.error))) client.requestSessionHistory(conv);
+  }, [client, conv, scopedHistory, sessionHistoryEnabled, showXmsg, store.wsOpen]);
   const wsOpen = store.wsOpen;
   useEffect(() => {
     if (!wsOpen) return;
@@ -1763,7 +1738,6 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           requestShortcut={reviews && requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
           onEarlier={wsOpen && !paging && !mine?.error && !historyError && (canPageXmsg || reverseHarness)
             ? () => loadEarlier(true) : undefined}
-          onUnderfill={wsOpen && !paging && !mine?.error && reverseHarness ? loadEarlierHarness : undefined}
           rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
       {unknown
