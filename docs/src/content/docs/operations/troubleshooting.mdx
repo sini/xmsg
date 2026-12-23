@@ -86,6 +86,22 @@ or admission caches during a handshake, but make no persistent or application-st
 writes. An older or unavailable daemon leaves the result unknown.
 The response deadline is bounded, but the system DNS resolver may finish an in-flight lookup after its request is cancelled.
 
+## Strict service delivery to a bare leaf
+
+A leaf with `--leaf-principal guard` can receive ordinary messages. A strict
+`send_service` to `guard@leaf` returns `not_found` even if a local process
+registered as `guard`. Registration alone does not make a bare principal a
+service recipient.
+
+If the leaf serves that service, configure `--leaf-principal svc:guard`,
+check that the hub admits that service identity, and restart the leaf.
+Keep the destination `guard@leaf` and verify delivery with a strict send.
+A leaf intended only for ordinary messages can keep its bare principal.
+
+The planned startup warning identifies bare principals before the first
+strict send. The planned refusal detail names the recipient and the required
+`--leaf-principal` value.
+
 ## Upgrade path refusals
 
 <Status id="xmsg.install-contract" />

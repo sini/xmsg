@@ -3523,8 +3523,19 @@ async fn send_service_via_agent_sock(
     read_json_line(&mut reader).await
 }
 
+fn capture_leaf_warnings() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
 #[tokio::test]
 async fn strict_service_delivery_through_leaf_mailbox_succeeds_and_enforces_expiry() {
+    let (log, _guard) = capture_leaf_warnings();
     let creds_hub = generate_self_signed_ed25519("hub").unwrap();
     let creds_leaf = generate_self_signed_ed25519("leaf").unwrap();
 
@@ -3577,6 +3588,12 @@ async fn strict_service_delivery_through_leaf_mailbox_succeeds_and_enforces_expi
 
     let (_sock, _claude_rx) =
         create_claude_session_fixture(&hub.proc_root, &hub.sessions_dir, "sess-alice", "alice");
+
+    let warnings = std::fs::read_to_string(log.path()).unwrap();
+    assert!(
+        !warnings.contains("this leaf has a bare principal"),
+        "{warnings}"
+    );
 
     let expired = send_service_via_agent_sock(
         &hub.agent_sock,
@@ -3632,6 +3649,7 @@ async fn strict_service_delivery_through_leaf_mailbox_succeeds_and_enforces_expi
 
 #[tokio::test]
 async fn strict_service_delivery_to_leaf_label_refused_without_fallback() {
+    let (log, _guard) = capture_leaf_warnings();
     let creds_hub = generate_self_signed_ed25519("hub").unwrap();
     let creds_leaf = generate_self_signed_ed25519("leaf").unwrap();
 
@@ -3686,6 +3704,9 @@ async fn strict_service_delivery_to_leaf_label_refused_without_fallback() {
     let (_sock, claude_rx) =
         create_claude_session_fixture(&hub.proc_root, &hub.sessions_dir, "sess-alice", "alice");
 
+    let startup = std::fs::read_to_string(log.path()).unwrap();
+    assert!(startup.contains("this leaf has a bare principal 'label-only'. Strict service delivery to it will be refused. If it serves a service, use --leaf-principal svc:label-only"), "{startup}");
+
     let resp = send_service_via_agent_sock(
         &hub.agent_sock,
         "label-only@leaf",
@@ -3699,10 +3720,14 @@ async fn strict_service_delivery_to_leaf_label_refused_without_fallback() {
     let mut got_rejection = false;
     for _ in 0..100 {
         let lines = claude_rx.lock().unwrap().clone();
-        if lines
+        if let Some(line) = lines
             .iter()
-            .any(|l| l.contains("not_found") && l.contains(&msg_id))
+            .find(|l| l.contains("not_found") && l.contains(&msg_id))
         {
+            let detail = "recipient label-only@leaf is a bare principal, not a registered service. Strict service delivery requires --leaf-principal svc:label-only";
+            assert!(line.contains(detail), "{line}");
+            let warnings = std::fs::read_to_string(log.path()).unwrap();
+            assert!(warnings.contains(detail), "{warnings}");
             got_rejection = true;
             break;
         }

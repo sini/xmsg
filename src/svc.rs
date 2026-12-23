@@ -988,6 +988,11 @@ pub async fn run_leaf_register_server_with_listener(
     my_uid: u32,
     leaf_principal: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if !leaf_principal.starts_with("svc:") {
+        tracing::warn!(
+            "this leaf has a bare principal '{leaf_principal}'. Strict service delivery to it will be refused. If it serves a service, use --leaf-principal svc:{leaf_principal}"
+        );
+    }
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(conn) => conn,
@@ -1210,19 +1215,28 @@ pub async fn run_leaf_inbox_task(
                 // F1 (liveness): If target is not the leaf principal (or a strict service send
                 // targets a non-service leaf), do not enqueue it locally. Ack at the hub and
                 // reply not_found to the sender.
-                if (service_only && !leaf_principal.starts_with("svc:"))
-                    || target_session_id != leaf_name
-                {
+                let rejection = if target_session_id != leaf_name {
                     tracing::warn!(
                         "message {} target '{target_session_id}' does not match leaf principal '{leaf_principal}'; rejecting and acking at hub",
                         msg.id
                     );
-
+                    Some(format!("{target_session_id} is not served by this leaf"))
+                } else if service_only && !leaf_principal.starts_with("svc:") {
+                    let detail = format!(
+                        "recipient {leaf_name}@{} is a bare principal, not a registered service. Strict service delivery requires --leaf-principal svc:{leaf_name}",
+                        fed_state.node_name
+                    );
+                    tracing::warn!("message {} rejected and acking at hub: {detail}", msg.id);
+                    Some(detail)
+                } else {
+                    None
+                };
+                if let Some(detail) = rejection {
                     let replier = storage::Origin::service(leaf_name, &fed_state.node_name);
 
                     let reply_text = serde_json::json!({
                         "error": "not_found",
-                        "detail": format!("{target_session_id} is not served by this leaf"),
+                        "detail": detail,
                     })
                     .to_string();
 
