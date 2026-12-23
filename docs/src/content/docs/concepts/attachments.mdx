@@ -59,8 +59,12 @@ The default length, and the maximum, is the node's message-body limit. Offsets c
 UTF-8 read ends at a character boundary. xmsg refuses an offset inside a character. Other data is
 base64 encoded. Follow `next` until there is no `next`. A message's sender and recipient can read
 its files. Ordinarily, a reply's pushed message ID permits reading its files.
-On a planned multi-service leaf, the bound service must also be a local
-participant. Another service cannot use that ID to read or forward the files.
+
+**Leaf attachment access.** <Status id="xmsg.multi-service-leaf" />
+On a [multi-service leaf](/reference/service-client/#multi-service-leaves),
+only a local participant can read or forward a file. A pushed reply ID alone
+does not grant access. Returning to a single service keeps the other
+services’ files private.
 
 The Rust service client returns `AttachmentRead::Ready(range)` or `AttachmentRead::Pending`
 from `AgentClient::read_attachment`. A pending read is a normal result; poll the same item and

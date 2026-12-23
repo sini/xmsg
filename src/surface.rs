@@ -2519,7 +2519,7 @@ fn is_message_sender(state: &AppState, msg: &MessageRecord, caller: &Session) ->
     if msg.return_session_id.as_deref() != Some(&caller.session_id) {
         return false;
     }
-    if state.multi_principal_leaf() {
+    if state.is_leaf() {
         // Remote service names can coincide with a different local registration.
         return caller.harness == "svc"
             && msg.return_harness.as_deref() == Some("svc")
@@ -2532,6 +2532,11 @@ fn is_message_sender(state: &AppState, msg: &MessageRecord, caller: &Session) ->
         || msg.return_harness.as_deref() == Some("fed")
 }
 
+fn is_participant(state: &AppState, msg: &MessageRecord, caller: &Session) -> bool {
+    (caller.harness == msg.recipient_harness && caller.session_id == msg.session_id)
+        || is_message_sender(state, msg, caller)
+}
+
 fn participant_message(
     state: &AppState,
     db: &rusqlite::Connection,
@@ -2539,7 +2544,7 @@ fn participant_message(
 ) -> Result<Option<MessageRecord>, AppError> {
     let mut record = storage::get_message(db, id).map_err(db_err)?;
     // Older remote replies copied the sender's svc harness into the destination.
-    if state.multi_principal_leaf() {
+    if state.is_leaf() {
         if let Some(message) = record.as_mut().filter(|m| m.recipient_harness == "svc") {
             if storage::get_outbound(db, id).map_err(db_err)?.is_some() {
                 message.recipient_harness = "fed".into();
@@ -2576,7 +2581,7 @@ fn authorize_attachments(
                     rusqlite::params![
                         caller.session_id,
                         caller.harness,
-                        state.multi_principal_leaf().then_some(&state.node_name)
+                        state.is_leaf().then_some(&state.node_name)
                     ],
                     |r| r.get::<_, String>(0),
                 )
@@ -2613,7 +2618,7 @@ async fn prepare_attachment_refs(
                     .query(rusqlite::params![
                         caller.session_id,
                         caller.harness,
-                        state.multi_principal_leaf().then_some(&state.node_name),
+                        state.is_leaf().then_some(&state.node_name),
                         attachment.sha256,
                         attachment.size as i64,
                         storage::now_epoch_secs()
@@ -2835,15 +2840,11 @@ fn readable_attachment(
 ) -> Result<attachments::AttachmentRow, AppError> {
     let db = state.db.lock().map_err(db_err)?;
     let reply = storage::get_reply_by_pushed_id(&db, item_id).map_err(db_err)?;
-    if reply.is_none() || state.multi_principal_leaf() {
+    if reply.is_none() || state.is_leaf() {
         let parent = reply.as_ref().map_or(item_id, |r| r.message_id.as_str());
         let msg = participant_message(state, &db, parent)?
             .ok_or_else(|| AppError::NotFound(item_id.to_string()))?;
-        let allowed = caller.is_some_and(|c| {
-            (c.harness == msg.recipient_harness && c.session_id == msg.session_id)
-                || is_message_sender(state, &msg, c)
-        });
-        if !allowed {
+        if !caller.is_some_and(|c| is_participant(state, &msg, c)) {
             return Err(AppError::Denied(
                 "caller may not read this attachment".to_string(),
             ));
@@ -4618,7 +4619,7 @@ async fn deliver_reply(
                         };
                         insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
                     } else {
-                        if state.multi_principal_leaf() {
+                        if state.is_leaf() {
                             msg.return_harness = Some("fed".into());
                         }
                         record_pushed_reply(
@@ -4862,7 +4863,33 @@ async fn deliver_reply(
 // replies
 // -----------------------------------------------------------------------------
 
-/// Ordinary and single-principal callers retain the message-ID read contract (A15).
+pub(crate) fn history_message(
+    state: &AppState,
+    db: &rusqlite::Connection,
+    id: &str,
+    caller: Option<&Session>,
+) -> Result<Option<MessageRecord>, AppError> {
+    let record = participant_message(state, db, id)?;
+    if !state.is_leaf() {
+        return Ok(record);
+    }
+    // A singleton has an implicit reader, even when the database retains other services.
+    let allowed = record
+        .as_ref()
+        .is_some_and(|message| match state.leaf_principal() {
+            Some(principal) => {
+                let service = service_session(leaf_service_name(principal));
+                caller.is_none_or(|c| c.harness == "svc" && c.session_id == service.session_id)
+                    && is_participant(state, message, &service)
+            }
+            None => caller.is_some_and(|c| is_message_sender(state, message, c)),
+        });
+    if !allowed {
+        return Err(AppError::NotFound(format!("message '{id}'")));
+    }
+    Ok(record)
+}
+
 pub async fn replies(
     state: &AppState,
     message_id: &str,
@@ -4889,22 +4916,10 @@ async fn read_replies(
     after: i64,
     wait: u64,
 ) -> Result<Vec<ReplyRecord>, AppError> {
-    let require_owner = |msg: Option<&MessageRecord>| {
-        if state.multi_principal_leaf()
-            && !msg
-                .zip(caller)
-                .is_some_and(|(msg, caller)| is_message_sender(state, msg, caller))
-        {
-            return Err(AppError::NotFound(format!("message '{message_id}'")));
-        }
-        Ok(())
-    };
     let wait_secs = wait.min(MAX_WAIT_SECS);
     let outbound = {
         let db = state.db.lock().map_err(db_err)?;
-        let msg = storage::get_message(&db, message_id).map_err(db_err)?;
-        // Outbound-only records identify a route, not the originating service.
-        require_owner(msg.as_ref())?;
+        let msg = history_message(state, &db, message_id, caller)?;
         let out = storage::get_outbound(&db, message_id)
             .map_err(db_err)?
             .filter(|o| storage::outcome_reached(&o.outcome));
@@ -4930,12 +4945,8 @@ async fn read_replies(
 
     let stored = |state: &AppState| -> Result<Vec<ReplyRecord>, AppError> {
         let db = state.db.lock().map_err(db_err)?;
-        if state.multi_principal_leaf() {
-            require_owner(
-                storage::get_message(&db, message_id)
-                    .map_err(db_err)?
-                    .as_ref(),
-            )?;
+        if state.is_leaf() {
+            history_message(state, &db, message_id, caller)?;
         }
         storage::get_replies_after(&db, message_id, after)
             .map_err(db_err)?
@@ -4965,12 +4976,8 @@ async fn read_replies(
             )
             .await?;
             let db = state.db.lock().map_err(db_err)?;
-            if state.multi_principal_leaf() {
-                require_owner(
-                    storage::get_message(&db, message_id)
-                        .map_err(db_err)?
-                        .as_ref(),
-                )?;
+            if state.is_leaf() {
+                history_message(state, &db, message_id, caller)?;
             }
             let known = storage::get_replies_after(&db, message_id, 0).map_err(db_err)?;
             for r in &remote {

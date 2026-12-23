@@ -1067,10 +1067,13 @@ async fn run_agent_listener(
                 }
 
                 if state_clone.multi_principal_leaf() {
-                    let response = leaf::dispatch(&state_clone, &peer, &mut leaf_binding, trimmed)
-                        .await.unwrap_or_else(|error| error.frame());
-                    writer.write_all(format!("{response}\n").as_bytes()).await.ok();
-                    if leaf_binding.is_none() {
+                    let response = leaf::dispatch(&state_clone, &peer, &mut leaf_binding, trimmed).await;
+                    let written = match (&leaf_binding, response) {
+                        (Some(bound), Ok(value)) => bound.generation.write(&mut writer, format!("{value}\n").as_bytes()).await,
+                        (_, Err(error)) => writer.write_all(format!("{}\n", error.frame()).as_bytes()).await,
+                        (None, Ok(_)) => break,
+                    };
+                    if written.is_err() || leaf_binding.is_none() {
                         break;
                     }
                     continue;

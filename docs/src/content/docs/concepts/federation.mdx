@@ -572,7 +572,8 @@ only for the entries with the ID or name they resolve, never its whole listing.
 
 ### Policy defaults matter
 
-**Planned multi-service leaves.** The hub applies its sender filter to the
+**Multi-service leaves.** <Status id="xmsg.multi-service-leaf" />
+The hub applies its sender filter to the
 actual service on each envelope. For example, admitting both `svc:bridge` and
 `svc:review` on the leaf still lets a hub with `"principals": ["review"]`
 refuse sends from `bridge`. The names in the hub filter omit the `svc:`

@@ -822,6 +822,8 @@ async fn leaf_service_history_survives_additive_restart_and_rollback() {
     fs::create_dir(root.join("sessions")).unwrap();
     let reg = root.join("r.sock");
     let agent = root.join("a.sock");
+    let mut prior_registration = None;
+    let mut second: Option<(String, String)> = None;
     let mut original = None;
     let poll = json!({"action":"poll","waitSecs":0});
     for multi in [false, true, true, false] {
@@ -881,10 +883,27 @@ async fn leaf_service_history_survives_additive_restart_and_rollback() {
             &format!("xmsg-gateway@{}", registered["node"].as_str().unwrap())
         );
         let mut caller = connect_svc(&agent).await;
+        assert_eq!(registered.get("registration_id").is_some(), multi);
         if multi {
+            let current = registered["registration_id"].as_str().unwrap().to_owned();
+            if let Some(previous) = prior_registration.replace(current.clone()) {
+                assert_ne!(previous, current);
+                let mut stale = connect_svc(&agent).await;
+                let old = frame(
+                    &mut stale,
+                    json!({
+                        "action":"bind_service","name":"xmsg-gateway","registration_id":previous
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    old["status"], "error",
+                    "pre-restart registration inherited access"
+                );
+            }
             let bound = frame(
                 &mut caller,
-                json!({"action":"bind_service","name":"xmsg-gateway"}),
+                json!({"action":"bind_service","name":"xmsg-gateway","registration_id":registered["registration_id"]}),
             )
             .await;
             assert_eq!(bound["address"], *address);
@@ -937,13 +956,98 @@ async fn leaf_service_history_survives_additive_restart_and_rollback() {
             let mut new_caller = connect_svc(&agent).await;
             let bound = frame(
                 &mut new_caller,
-                json!({"action":"bind_service","name":"gemini"}),
+                json!({"action":"bind_service","name":"gemini","registration_id":new_peer["registration_id"]}),
             )
             .await;
             assert_eq!(bound["address"], new_peer["address"]);
             let denied = frame(&mut new_caller, history).await;
             assert_eq!(denied["status"], "error", "{denied}");
             assert!(denied.get("replies").is_none());
+            let fresh = frame(
+                &mut new_caller,
+                json!({
+                    "action":"send_service", "to":new_peer["address"], "text":"fresh",
+                    "idempotency_key":"request-key"
+                }),
+            )
+            .await;
+            assert_eq!(fresh["status"], "ok", "{fresh}");
+            let other = fresh["message_id"].as_str().unwrap();
+            assert_ne!(other, id);
+            if second.is_none() {
+                let delivery = frame(&mut new_inbox, poll.clone()).await;
+                assert_eq!(delivery["messageId"], other);
+                let ack = frame(&mut new_inbox, json!({"action":"ack","messageId":other})).await;
+                assert_eq!(ack["status"], "ok", "{ack}");
+                let staged = frame(&mut new_caller, json!({
+                    "action":"attach", "name":"second.txt", "data":"cHJpdmF0ZQ==", "media_type":"text/plain"
+                })).await;
+                assert_eq!(staged["status"], "ok", "{staged}");
+                let receipt = frame(
+                    &mut new_inbox,
+                    json!({
+                        "action":"reply", "messageId":other, "text":"new service receipt",
+                        "idempotencyKey":"reply-key", "attachments":[staged["attachment"]]
+                    }),
+                )
+                .await;
+                assert_eq!(receipt["status"], "ok", "{receipt}");
+                let delivery = frame(&mut new_inbox, poll.clone()).await;
+                assert_eq!(delivery["messageId"], receipt["messageId"]);
+                let ack = frame(
+                    &mut new_inbox,
+                    json!({"action":"ack","messageId":delivery["messageId"]}),
+                )
+                .await;
+                assert_eq!(ack["status"], "ok", "{ack}");
+                second = Some((
+                    other.to_owned(),
+                    receipt["messageId"].as_str().unwrap().to_owned(),
+                ));
+            }
+            let (request_id, reply_id) = second.as_ref().unwrap();
+            assert_eq!(request_id, other);
+            let req = json!({"action":"replies","message_id":other,"wait":0});
+            let own = frame(&mut new_caller, req.clone()).await;
+            assert_eq!(own["replies"][0]["text"], "new service receipt");
+            assert_eq!(frame(&mut caller, req).await["error"], "not_found");
+            let read = json!({"action":"read_attachment","message_id":reply_id,"index":0});
+            assert_eq!(
+                frame(&mut new_caller, read.clone()).await["data"],
+                "private"
+            );
+            assert_eq!(frame(&mut caller, read).await["error"], "denied");
+        } else if let Some((other, reply_id)) = &second {
+            let cross = frame(
+                &mut caller,
+                json!({"action":"replies","message_id":other,"wait":0}),
+            )
+            .await;
+            assert_eq!(
+                cross["error"], "not_found",
+                "removed peer history visible on rollback"
+            );
+            assert!(cross.get("replies").is_none());
+            let read = json!({"action":"read_attachment","message_id":reply_id,"index":0});
+            assert_eq!(
+                frame(&mut caller, read).await["error"],
+                "denied",
+                "removed peer attachment visible on rollback"
+            );
+            for (path, status) in [
+                (id.to_owned(), 200),
+                (format!("{id}/replies"), 200),
+                (other.clone(), 404),
+                (format!("{other}/replies"), 404),
+                (format!("{reply_id}/attachments/0"), 403),
+            ] {
+                let response = http
+                    .get(format!("{base}/v1/messages/{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "rollback GET {path}");
+            }
         }
         // Leave both deliveries unacknowledged so each fresh process must replay the same rows.
         let snapshot = (
