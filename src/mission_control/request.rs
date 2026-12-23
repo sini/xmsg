@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::authority::Scope;
 
-const MAX_HELLO_CAPABILITIES: usize = 32;
+const MAX_HELLO_CAPABILITIES: usize = 64;
 const SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
