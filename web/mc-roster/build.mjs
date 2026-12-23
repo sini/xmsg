@@ -11,6 +11,39 @@ const repoRoot = path.resolve(__dirname, "../..");
 const srcDir = path.join(__dirname, "src");
 const assetsDir = path.join(repoRoot, "assets/mc-roster");
 const rustAssetsPath = path.join(repoRoot, "src/mission_control/assets.rs");
+const attentionProtoPath = path.join(repoRoot, "proto/xmsg/attention/v1/attention.proto");
+const attentionSchemaPath = path.join(srcDir, "attention_schema.ts");
+
+function deriveAttentionSchema() {
+  const proto = fs.readFileSync(attentionProtoPath, "utf8");
+  const enumMatch = proto.match(/enum\s+AttentionKind\s*\{([\s\S]*?)\}/);
+  if (!enumMatch) throw new Error("AttentionKind enum missing in attention.proto");
+  const kinds = [];
+  for (const m of enumMatch[1].matchAll(/\bATTENTION_KIND_([A-Z0-9_]+)\s*=\s*\d+/g)) {
+    if (m[1] !== "UNSPECIFIED") kinds.push(m[1].toLowerCase());
+  }
+  const detailMatch = proto.match(/message\s+AttentionDetail\s*\{([\s\S]*?)\}/);
+  if (!detailMatch) throw new Error("AttentionDetail message missing in attention.proto");
+  const detailKeys = [];
+  for (const line of detailMatch[1].split("\n")) {
+    const clean = line.replace(/\/\/.*$/, "").trim();
+    const m = clean.match(/^(?:optional\s+|repeated\s+)?[A-Za-z0-9_.]+\s+([a-z0-9_]+)\s*=\s*\d+\s*;/);
+    if (m) detailKeys.push(m[1]);
+  }
+  const fmtList = (items) => items.map((x) => `  ${JSON.stringify(x)},`).join("\n");
+  return `// Generated from proto/xmsg/attention/v1/attention.proto by web/mc-roster/build.mjs. Do not edit by hand.
+
+export const ATTENTION_KIND_LIST = [
+${fmtList(kinds)}
+] as const;
+
+export type KnownAttentionKind = (typeof ATTENTION_KIND_LIST)[number];
+
+export const ATTENTION_DETAIL_KEY_LIST = [
+${fmtList(detailKeys)}
+] as const;
+`;
+}
 
 const BANNED_SINK_PATTERNS = [
   /\binnerHTML\b/,
@@ -72,6 +105,19 @@ pub const CSS_BYTES: &[u8] = include_bytes!("../../assets/mc-roster/${cssName}")
 }
 
 const checkOnly = process.argv.includes("--check");
+if (checkOnly || fs.existsSync(attentionProtoPath)) {
+  const attentionSchemaSrc = deriveAttentionSchema();
+  if (checkOnly) {
+    if (!fs.existsSync(attentionSchemaPath) || fs.readFileSync(attentionSchemaPath, "utf8") !== attentionSchemaSrc) {
+      console.error("Stale attention_schema.ts (run node web/mc-roster/build.mjs)");
+      process.exit(1);
+    }
+  } else {
+    fs.writeFileSync(attentionSchemaPath, attentionSchemaSrc);
+  }
+} else if (!fs.existsSync(attentionSchemaPath)) {
+  throw new Error(`Missing both ${attentionProtoPath} and ${attentionSchemaPath}`);
+}
 const { jsOut, cssOut, jsName, cssName, rustSrc } = buildArtifacts();
 
 if (checkOnly) {

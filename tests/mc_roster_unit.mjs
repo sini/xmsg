@@ -2074,3 +2074,119 @@ test("endpointStatus uses descriptor.activity fallback, labels stale working act
   assert.equal(endpointHasFallbackShortId({ ...baseDesc, summary_title: "Summary" }), false);
   assert.equal(endpointHasFallbackShortId({ ...baseDesc, context: { repo: "id:xmsg", updated_at: 1000, generation: 1, stale: false } }), false);
 });
+
+test("attention decodes no_listener snapshot+delta and tolerates unknown kinds/details as unsupported", () => {
+  const store = new RosterStore();
+  const attSub = store.allocSub("attention").sub;
+  const noListenerSnap = {
+    id: "att_nolistener_1",
+    kind: "no_listener",
+    node: "n1",
+    since: 1_700_000_000_000,
+    detail: {
+      delivery: "live",
+      label: "worker",
+      message_id: "m-snap-1",
+      sender: "alice",
+    },
+  };
+  const futureUnknownKind = {
+    id: "att_future_1",
+    kind: "future_attention_kind",
+    node: "n1",
+    since: 1_700_000_001_000,
+    detail: { delivery: "live", future_field: 42 },
+  };
+  const futureDetailOnKnown = {
+    id: "att_future_2",
+    kind: "blocked_input",
+    node: "n1",
+    endpoint: "s1",
+    since: 1_700_000_002_000,
+    detail: { delivery: "delayed", reason: "need_input", extra_flag: true },
+  };
+  const snapMsg = decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "snapshot",
+    sub: attSub,
+    part: 0,
+    final: true,
+    stream_epoch: "ep1",
+    cursor: "c1",
+    server_at: 1_700_000_005_000,
+    truncated: false,
+    nodes: [],
+    attention: [noListenerSnap, futureUnknownKind, futureDetailOnKnown],
+  }));
+  assert.equal(snapMsg.type, "snapshot");
+  assert.equal(snapMsg.attention.length, 3);
+  assert.equal(snapMsg.attention[0].kind, "no_listener");
+  assert.deepEqual(snapMsg.attention[0].detail, {
+    delivery: "live",
+    label: "worker",
+    message_id: "m-snap-1",
+    sender: "alice",
+  });
+  assert.equal(snapMsg.attention[1].kind, "unsupported");
+  assert.equal(snapMsg.attention[1].raw_kind, "future_attention_kind");
+  assert.equal(snapMsg.attention[2].kind, "unsupported");
+  assert.equal(snapMsg.attention[2].raw_kind, "blocked_input");
+  store.applyMessage(snapMsg, 512, 1_700_000_005_000);
+  assert.equal(store.attention.get("att_nolistener_1").kind, "no_listener");
+  assert.equal(store.attention.get("att_future_1").kind, "unsupported");
+
+  const deltaUpsert = decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "event",
+    sub: attSub,
+    seq: 1,
+    cursor: "c2",
+    at: 1_700_000_006_000,
+    delta: {
+      kind: "attention_upserted",
+      item: {
+        id: "att_nolistener_2",
+        kind: "no_listener",
+        node: "n1",
+        since: 1_700_000_006_000,
+        detail: {
+          delivery: "delayed",
+          label: "reviewer",
+          message_id: "m-delta-2",
+          sender: "bob",
+        },
+      },
+    },
+  }));
+  store.applyMessage(deltaUpsert, 256, 1_700_000_006_000);
+  assert.equal(store.attention.get("att_nolistener_2").detail.label, "reviewer");
+  assert.equal(store.attention.get("att_nolistener_2").detail.message_id, "m-delta-2");
+  assert.equal(store.attention.get("att_nolistener_2").detail.sender, "bob");
+
+  const deltaClear = decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "event",
+    sub: attSub,
+    seq: 2,
+    cursor: "c3",
+    at: 1_700_000_007_000,
+    delta: { kind: "attention_cleared", id: "att_nolistener_1", cleared_at: 1_700_000_007_000 },
+  }));
+  store.applyMessage(deltaClear, 128, 1_700_000_007_000);
+  assert.equal(store.attention.has("att_nolistener_1"), false);
+  assert.equal(store.attention.has("att_nolistener_2"), true);
+
+  // Malformed base envelope still throws DecodeError.
+  assert.throws(() => decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "event",
+    sub: attSub,
+    seq: 3,
+    cursor: "c4",
+    at: 1_700_000_008_000,
+    delta: {
+      kind: "attention_upserted",
+      item: { id: "bad", kind: "no_listener", node: "n1", since: -1, detail: {} },
+    },
+  })), DecodeError);
+});

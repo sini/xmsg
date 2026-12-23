@@ -51,6 +51,12 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
   }) {
     const pending = new Map<string, { label: string; request?: PendingRequest; choice?: ChoiceTarget }>();
     const recent: Array<{ key: string; label: string }> = [];
+    const ownerAlerts = [...client.store.attention.values()]
+      .filter((a) => a.kind === "no_listener" && !client.store.nodes.get(a.node)?.history_hidden)
+      .sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
+    const unsupportedAlerts = [...client.store.attention.values()]
+      .filter((a) => a.kind === "unsupported" && !client.store.nodes.get(a.node)?.history_hidden)
+      .sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
     if (!client.viewer) {
       for (const conv of conversations) {
         for (const request of requestsFor(client, conv, now)) {
@@ -141,7 +147,16 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
           <h2>Inbox</h2>
           {verified.length ? <><h3>Needs you</h3><ul>{verified}</ul></> : null}
           {unverified.length ? <><h3>Other requests</h3><p class="mc-muted">Personal attention unverified</p><ul>{unverified}</ul></> : null}
-          {!pending.size ? <p>No visible pending requests.</p> : null}
+          {ownerAlerts.length ? <><h3>Owner alerts</h3><ul>{ownerAlerts.map((a) => {
+            const target = a.detail.label ? `no listener for ${a.detail.label}` : "no listener";
+            const msg = a.detail.message_id ? `message ${a.detail.message_id}` : "message";
+            const from = a.detail.sender ? ` from ${a.detail.sender}` : "";
+            return <li key={a.id} data-attention-id={a.id}>{`${a.node} · ${target}: ${msg}${from}`}</li>;
+          })}</ul></> : null}
+          {unsupportedAlerts.length ? <><h3>Unsupported attention</h3><ul>{unsupportedAlerts.map((a) => (
+            <li key={a.id} data-attention-id={a.id} data-attention-unsupported={a.raw_kind}>{`${a.node} · unsupported item (${a.raw_kind})`}</li>
+          ))}</ul></> : null}
+          {!pending.size && !ownerAlerts.length && !unsupportedAlerts.length ? <p>No visible pending requests.</p> : null}
           {!coverage.complete ? <p class="mc-muted">Partial coverage · {coverage.unread.join(", ")}</p> : null}
         </nav>
         <div class="mc-canvas" key={selectedKey}>

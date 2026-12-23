@@ -774,8 +774,19 @@ def make_handler(state: FixtureState):
 
         def _send_initial_snapshot(self, conn, sub, kind, node_name):
             if kind == "attention":
+                state.last_att_sub = (conn, sub)
                 items = [{"id": "att_1", "kind": "node_unreachable", "node": "laptop-stale",
                           "since": 1794999990000, "detail": {"delivery": "delayed"}}]
+                if state.scenario == "no_listener":
+                    items.extend([
+                        {"id": "att_nl_snap", "kind": "no_listener", "node": "laptop-a",
+                         "since": 1794999990001,
+                         "detail": {"delivery": "live", "label": "worker",
+                                    "message_id": "m-snap-1", "sender": "alice"}},
+                        {"id": "att_unknown_1", "kind": "future_attention_kind", "node": "laptop-a",
+                         "since": 1794999990002,
+                         "detail": {"delivery": "live", "future_field": 42}},
+                    ])
                 if state.scenario in ("requests_owner", "requests_viewer"):
                     permission_detail = {"delivery": "delayed"}
                     if state.scenario == "requests_owner":
@@ -981,6 +992,62 @@ def check_requests(browser, origin, state):
         finally:
             ctx.close()
     print("VR-6 Requests browser gate PASS")
+
+
+def check_no_listener_snapshot_and_delta(browser, origin, state):
+    state.scenario = "no_listener"
+    state.last_att_sub = None
+    ctx = browser.new_context()
+    try:
+        page = ctx.new_page()
+        page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
+        page.get_by_role("button", name="Requests", exact=True).click(timeout=5000)
+        snap_row = page.locator('[data-attention-id="att_nl_snap"]')
+        expect(snap_row).to_be_visible(timeout=5000)
+        expect(snap_row).to_contain_text("no listener for worker: message m-snap-1 from alice")
+        unknown_row = page.locator('[data-coverage-id="att_unknown_1"]')
+        expect(unknown_row).to_be_visible(timeout=5000)
+        expect(unknown_row).to_contain_text("unsupported (future_attention_kind)")
+
+        assert state.last_att_sub is not None
+        conn, sub = state.last_att_sub
+        ws_send_text(conn, json.dumps({
+            "v": 1, "type": "event", "sub": sub, "seq": 1, "cursor": "att_c2",
+            "at": 1795000000200,
+            "delta": {
+                "kind": "attention_upserted",
+                "item": {
+                    "id": "att_nl_delta",
+                    "kind": "no_listener",
+                    "node": "laptop-a",
+                    "since": 1795000000200,
+                    "detail": {
+                        "delivery": "delayed",
+                        "label": "reviewer",
+                        "message_id": "m-delta-2",
+                        "sender": "bob",
+                    },
+                },
+            },
+        }))
+        delta_row = page.locator('[data-attention-id="att_nl_delta"]')
+        expect(delta_row).to_be_visible(timeout=5000)
+        expect(delta_row).to_contain_text("no listener for reviewer: message m-delta-2 from bob")
+
+        ws_send_text(conn, json.dumps({
+            "v": 1, "type": "event", "sub": sub, "seq": 2, "cursor": "att_c3",
+            "at": 1795000000300,
+            "delta": {
+                "kind": "attention_cleared",
+                "id": "att_nl_snap",
+                "cleared_at": 1795000000300,
+            },
+        }))
+        expect(snap_row).to_have_count(0, timeout=5000)
+        expect(delta_row).to_be_visible(timeout=5000)
+    finally:
+        ctx.close()
+    print("VR-6b no_listener snapshot+delta browser gate PASS")
 
 
 def check_exact_navigation(browser, origin, state):
@@ -1521,6 +1588,7 @@ def main():
 
                     check_control_states(browser, origin, state)
                     check_requests(browser, origin, state)
+                    check_no_listener_snapshot_and_delta(browser, origin, state)
                     check_exact_navigation(browser, origin, state)
 
                     # WR-1, WR-2, WR-6, WR-7 under bypass_csp=False and True

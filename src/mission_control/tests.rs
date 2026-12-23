@@ -2291,6 +2291,56 @@ fn web_client_closed_enums_match_export_vocabulary() {
     }
 }
 
+#[test]
+fn attention_kind_and_detail_match_mc_roster_schema() {
+    use super::protocol::{AttentionDetail, AttentionKind};
+    let schema = include_str!("../../web/mc-roster/src/attention_schema.ts");
+    let kinds = [
+        AttentionKind::BlockedInput,
+        AttentionKind::BlockedPermission,
+        AttentionKind::NodeStale,
+        AttentionKind::NodeUnreachable,
+        AttentionKind::NodeDenied,
+        AttentionKind::CoverageGap,
+        AttentionKind::NoListener,
+    ]
+    .into_iter()
+    .map(|k| {
+        serde_json::to_value(k)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    })
+    .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        quoted_list_after(schema, "export const ATTENTION_KIND_LIST = ["),
+        kinds,
+        "ATTENTION_KIND_LIST in attention_schema.ts differs from Rust AttentionKind"
+    );
+
+    let full_detail = serde_json::to_value(AttentionDetail {
+        reason: Some(crate::activity::model::ActivityReason::ALL[0]),
+        unknown_loss: Some(false),
+        delivery: super::protocol::Delivery::Live,
+        label: Some("worker".into()),
+        message_id: Some("m-1".into()),
+        sender: Some("alice".into()),
+    })
+    .unwrap();
+    let detail_keys = full_detail
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        quoted_list_after(schema, "export const ATTENTION_DETAIL_KEY_LIST = ["),
+        detail_keys,
+        "ATTENTION_DETAIL_KEY_LIST in attention_schema.ts differs from Rust AttentionDetail"
+    );
+}
+
 #[tokio::test]
 async fn g3_g6_signed_group_grants_keep_conflict_names_in_owner_audit() {
     let oidc = Fixture::new_at(now_epoch_secs()).await;

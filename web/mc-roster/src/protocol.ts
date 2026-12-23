@@ -14,6 +14,8 @@ export const SUB_RE = /^[a-z0-9_-]{1,32}$/;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
+import { ATTENTION_DETAIL_KEY_LIST, ATTENTION_KIND_LIST, type KnownAttentionKind } from "./attention_schema.ts";
+
 export class DecodeError extends Error {
   constructor(message: string) {
     super(message);
@@ -284,14 +286,7 @@ const STREAM_GAP_REASON = new Set([
   "coalesced",
   "generation_changed",
 ]);
-const ATTENTION_KIND = new Set([
-  "blocked_input",
-  "blocked_permission",
-  "node_stale",
-  "node_unreachable",
-  "node_denied",
-  "coverage_gap",
-]);
+const ATTENTION_KIND: Set<string> = new Set(ATTENTION_KIND_LIST);
 const ERROR_CODE = new Set([
   "bad_message",
   "unsupported_type",
@@ -497,14 +492,33 @@ export interface NodeView {
   source_gaps: ExportGap[];
 }
 
-export interface AttentionItem {
+export interface KnownAttentionItem {
   id: string;
-  kind: "blocked_input" | "blocked_permission" | "node_stale" | "node_unreachable" | "node_denied" | "coverage_gap";
+  kind: KnownAttentionKind;
   node: string;
   endpoint?: string;
   since: number;
-  detail: { reason?: string; unknown_loss?: boolean; delivery: "live" | "delayed" };
+  detail: {
+    reason?: string;
+    unknown_loss?: boolean;
+    delivery: "live" | "delayed";
+    label?: string;
+    message_id?: string;
+    sender?: string;
+  };
 }
+
+export interface UnsupportedAttentionItem {
+  id: string;
+  kind: "unsupported";
+  raw_kind: string;
+  node: string;
+  endpoint?: string;
+  since: number;
+  detail: { delivery?: "live" | "delayed" };
+}
+
+export type AttentionItem = KnownAttentionItem | UnsupportedAttentionItem;
 
 export type ExecutorAvailability =
   | { state: "ok" }
@@ -1131,7 +1145,7 @@ const NODE_VIEW_KEYS = new Set([
   "source_gaps",
 ]);
 const ATTENTION_KEYS = new Set(["id", "kind", "node", "endpoint", "since", "detail"]);
-const ATTENTION_DETAIL_KEYS = new Set(["reason", "unknown_loss", "delivery"]);
+const ATTENTION_DETAIL_KEYS: Set<string> = new Set(ATTENTION_DETAIL_KEY_LIST);
 
 function decodeSessionContext(v: unknown): SessionContext {
   const o = asObject(v, "context", SESSION_CTX_KEYS);
@@ -1276,20 +1290,49 @@ function decodeNodeView(v: unknown): NodeView {
 
 export function decodeAttentionItem(v: unknown): AttentionItem {
   const o = asObject(v, "AttentionItem", ATTENTION_KEYS);
-  const det = asObject(o.detail, "AttentionItem.detail", ATTENTION_DETAIL_KEYS);
-  const detail: AttentionItem["detail"] = {
+  if (typeof o.detail !== "object" || o.detail === null || Array.isArray(o.detail)) {
+    throw new DecodeError("AttentionItem.detail: expected object");
+  }
+  const det = o.detail as Record<string, unknown>;
+  const id = asString(o.id, "AttentionItem.id");
+  const rawKind = asString(o.kind, "AttentionItem.kind");
+  const node = asString(o.node, "AttentionItem.node");
+  const since = asInt(o.since, "AttentionItem.since", 0);
+  const endpoint = o.endpoint !== undefined ? asString(o.endpoint, "AttentionItem.endpoint") : undefined;
+
+  const hasUnknownDetail = Object.keys(det).some((k) => !ATTENTION_DETAIL_KEYS.has(k));
+  if (!ATTENTION_KIND.has(rawKind) || hasUnknownDetail) {
+    const unsupported: UnsupportedAttentionItem = {
+      id,
+      kind: "unsupported",
+      raw_kind: rawKind,
+      node,
+      since,
+      detail: {
+        ...(det.delivery === "live" || det.delivery === "delayed" ? { delivery: det.delivery } : {}),
+      },
+    };
+    if (endpoint !== undefined) unsupported.endpoint = endpoint;
+    return unsupported;
+  }
+
+  asObject(o.detail, "AttentionItem.detail", ATTENTION_DETAIL_KEYS);
+  const detail: KnownAttentionItem["detail"] = {
     delivery: asEnum(det.delivery, DELIVERY, "AttentionItem.detail.delivery"),
   };
   if (det.reason !== undefined) detail.reason = asEnum(det.reason, ACTIVITY_REASON, "AttentionItem.detail.reason");
   if (det.unknown_loss !== undefined) detail.unknown_loss = asBool(det.unknown_loss, "AttentionItem.detail.unknown_loss");
-  const out: AttentionItem = {
-    id: asString(o.id, "AttentionItem.id"),
-    kind: asEnum(o.kind, ATTENTION_KIND, "AttentionItem.kind"),
-    node: asString(o.node, "AttentionItem.node"),
-    since: asInt(o.since, "AttentionItem.since", 0),
+  if (det.label !== undefined) detail.label = asString(det.label, "AttentionItem.detail.label");
+  if (det.message_id !== undefined) detail.message_id = asString(det.message_id, "AttentionItem.detail.message_id");
+  if (det.sender !== undefined) detail.sender = asString(det.sender, "AttentionItem.detail.sender");
+  const out: KnownAttentionItem = {
+    id,
+    kind: rawKind as KnownAttentionItem["kind"],
+    node,
+    since,
     detail,
   };
-  if (o.endpoint !== undefined) out.endpoint = asString(o.endpoint, "AttentionItem.endpoint");
+  if (endpoint !== undefined) out.endpoint = endpoint;
   return out;
 }
 

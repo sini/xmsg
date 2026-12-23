@@ -5844,8 +5844,8 @@ def cell_perf_150_sessions(run):
             f"active_dom={active_dom} hosts={host_options - 1}",
             flush=True,
         )
-        # Next Requests and older-page reconnect recovery share this bundle.
-        assert js_bytes <= 207 * 1024, f"JS bundle too large: {js_bytes}"
+        # Next Requests, older-page reconnect recovery, and no_listener/unsupported attention share this bundle.
+        assert js_bytes <= 208 * 1024, f"JS bundle too large: {js_bytes}"
         assert css_bytes <= 20 * 1024, f"CSS bundle too large: {css_bytes}"
         assert host_options == 5, f"expected All hosts + 4 hosts, got {host_options}"
         assert active_dom >= 90, active_dom
@@ -7432,6 +7432,109 @@ def cell_sub_attention_dropped_recovers(run: Run):
         context.close()
 
 
+def cell_attention_no_listener_snapshot_and_delta(run: Run):
+    run.fx.attention = [
+        {
+            "id": "att_nl_snap",
+            "kind": "no_listener",
+            "node": WS1,
+            "since": NOW_MS - 5000,
+            "detail": {
+                "delivery": "live",
+                "label": "worker",
+                "message_id": "m-snap-1",
+                "sender": "alice",
+            },
+        },
+        {
+            "id": "att_unknown_1",
+            "kind": "future_attention_kind",
+            "node": WS1,
+            "since": NOW_MS - 4000,
+            "detail": {"delivery": "live", "future_field": 42},
+        },
+    ]
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        page.goto(f"{run.origin}/next/#/requests")
+        snap_row = page.locator('[data-attention-id="att_nl_snap"]')
+        expect(snap_row).to_be_visible(timeout=5000)
+        expect(snap_row).to_contain_text("no listener for worker: message m-snap-1 from alice")
+        unknown_row = page.locator('[data-attention-id="att_unknown_1"][data-attention-unsupported="future_attention_kind"]')
+        expect(unknown_row).to_be_visible(timeout=5000)
+        expect(unknown_row).to_contain_text("unsupported item (future_attention_kind)")
+        expect(page.locator('[data-reload-required="true"]')).to_have_count(0)
+
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f["type"] == "subscribe" and f["scope"]["kind"] == "attention" for f in run.fx.frames),
+                timeout=8,
+            )
+            att_sub = next(
+                f["sub"] for f in reversed(run.fx.frames)
+                if f["type"] == "subscribe" and f["scope"]["kind"] == "attention"
+            )
+            conn = run.fx.conns[-1]
+
+        ws_send_text(conn, json.dumps({
+            "v": 1, "type": "event", "sub": att_sub, "seq": 1, "cursor": f"{att_sub}_c2",
+            "at": NOW_MS + 200,
+            "delta": {
+                "kind": "attention_upserted",
+                "item": {
+                    "id": "att_nl_delta",
+                    "kind": "no_listener",
+                    "node": WS1,
+                    "since": NOW_MS + 200,
+                    "detail": {
+                        "delivery": "delayed",
+                        "label": "reviewer",
+                        "message_id": "m-delta-2",
+                        "sender": "bob",
+                    },
+                },
+            },
+        }))
+        delta_row = page.locator('[data-attention-id="att_nl_delta"]')
+        expect(delta_row).to_be_visible(timeout=5000)
+        expect(delta_row).to_contain_text("no listener for reviewer: message m-delta-2 from bob")
+
+        # Reconnect preserves snapshot-backed no_listener and unsupported items.
+        conns_before = len(run.fx.conns)
+        frames_before = len(run.fx.frames)
+        conn.shutdown(2)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: len(run.fx.conns) > conns_before and any(
+                    f.get("type") == "subscribe" and f.get("scope", {}).get("kind") == "attention"
+                    for f in run.fx.frames[frames_before:]
+                ),
+                timeout=8,
+            )
+            new_att_sub = next(
+                f["sub"] for f in reversed(run.fx.frames[frames_before:])
+                if f.get("type") == "subscribe" and f.get("scope", {}).get("kind") == "attention"
+            )
+            new_conn = run.fx.conns[-1]
+        expect(snap_row).to_be_visible(timeout=5000)
+        expect(unknown_row).to_be_visible(timeout=5000)
+
+        ws_send_text(new_conn, json.dumps({
+            "v": 1, "type": "event", "sub": new_att_sub, "seq": 1, "cursor": f"{new_att_sub}_c2",
+            "at": NOW_MS + 300,
+            "delta": {
+                "kind": "attention_cleared",
+                "id": "att_nl_snap",
+                "cleared_at": NOW_MS + 300,
+            },
+        }))
+        expect(snap_row).to_have_count(0, timeout=5000)
+        expect(unknown_row).to_be_visible(timeout=5000)
+    finally:
+        context.close()
+
+
 def cell_close_classification(run):
     """4400 -> reload required (context/draft kept, 0 retries); non-lease 4401 -> sign-in (0 retries); lease 4401 & 1006 -> reconnect + cursor resume."""
     # 1. Malformed frame after admission -> 4400 reload required, 0 retries, context & draft kept
@@ -7816,11 +7919,12 @@ CELLS = {
     "perf-150-sessions": cell_perf_150_sessions,
     "decision-history-reconnect": cell_decision_history_reconnect,
     "decision-history-fanout": cell_decision_history_fanout,
+    "attention-no-listener": cell_attention_no_listener_snapshot_and_delta,
 }
 WEBKIT_CELLS = ("close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
-                "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
+                "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers", "attention-no-listener",
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [

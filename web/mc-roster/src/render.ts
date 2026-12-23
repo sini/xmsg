@@ -1383,8 +1383,27 @@ export class RosterRenderer {
           row.appendChild(decide);
         }
         requests.appendChild(row);
+      } else if (item.kind === "no_listener") {
+        if (store.nodes.get(item.node)?.history_hidden) continue;
+        const target = item.detail.label ? `no listener for ${item.detail.label}` : "no listener";
+        const msg = item.detail.message_id ? `message ${item.detail.message_id}` : "message";
+        const from = item.detail.sender ? ` from ${item.detail.sender}` : "";
+        const row = el("li", undefined, `${item.node} · ${target}: ${msg}${from} · ${age} ago`);
+        row.setAttribute("data-attention-id", item.id);
+        const node = store.nodes.get(item.node);
+        if (node && node.status !== "removed_retained") {
+          const detail = el("button", "mc-btn mc-btn-small", "Node detail");
+          detail.type = "button";
+          detail.addEventListener("click", () => {
+            this.view = "roster";
+            cb.onSelectNode(item.node);
+            cb.onSelectView("roster");
+          });
+          row.appendChild(detail);
+        }
+        requests.appendChild(row);
       } else {
-        const status = item.kind.replaceAll("_", " ");
+        const status = item.kind === "unsupported" ? `unsupported (${item.raw_kind})` : item.kind.replaceAll("_", " ");
         const row = el("li", undefined, `${item.node} · ${status} · ${age} ago`);
         row.setAttribute("data-coverage-id", item.id);
         coverage.appendChild(row);
