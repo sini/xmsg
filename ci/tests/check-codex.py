@@ -424,6 +424,9 @@ class StdioAppServerClient:
         self.notify("initialized", {})
         return res["result"]
 
+    def wait_mcp_ready(self, server_name="xmsg", timeout=30.0):
+        return _wait_mcp_ready(self, server_name=server_name, timeout=timeout)
+
     def close(self):
         try:
             self.proc.terminate()
@@ -433,6 +436,22 @@ class StdioAppServerClient:
                 self.proc.kill()
             except Exception:
                 pass
+
+
+def _wait_mcp_ready(client, server_name="xmsg", timeout=30.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        res = client.request("mcpServerStatus/list", {})
+        data = res.get("result", {}).get("data", [])
+        last = data
+        for srv in data:
+            if srv.get("name") == server_name and srv.get("tools"):
+                return
+        time.sleep(0.1)
+    raise AssertionError(
+        f"MCP server {server_name!r} did not become ready within {timeout}s: {last}"
+    )
 
 
 class UnixWsClient:
@@ -699,6 +718,7 @@ def write_codex_config(
     doc = tomlkit.document()
     doc["model"] = "gpt-5.4"
     doc["model_provider"] = "mock"
+    doc["mcp_optional_startup_grace_ms"] = 30000
     doc["approval_policy"] = "never"
     doc["sandbox_mode"] = "danger-full-access"
     doc["thread_unload_delay_secs"] = 0
@@ -732,6 +752,7 @@ def write_codex_config(
     if include_xdg_env:
         xmsg_mcp["env_vars"] = ["XDG_RUNTIME_DIR", "XDG_STATE_HOME"]
     xmsg_mcp["default_tools_approval_mode"] = "approve"
+    xmsg_mcp["startup_timeout_sec"] = 30
     mcp_servers["xmsg"] = xmsg_mcp
     doc["mcp_servers"] = mcp_servers
 
@@ -987,7 +1008,7 @@ def run_oracle_c11_with_homes(
     write_codex_config(codex_home, work_dir, provider.port, xmsg_bin, trust)
 
     def wait_turn_done(cli: StdioAppServerClient, thread_id: str, turn_id: str | None = None):
-        deadline = time.time() + 15.0
+        deadline = time.time() + 30.0
         while time.time() < deadline:
             if any(
                 n.get("method") == "turn/completed"
@@ -1017,6 +1038,7 @@ def run_oracle_c11_with_homes(
         # (a) startup: thread/start + turn/start
         t_start = client.request("thread/start", {"cwd": str(work_dir)})
         root_p = t_start["result"]["thread"]["id"]
+        client.wait_mcp_ready("xmsg", timeout=30.0)
         turn1 = client.request(
             "turn/start",
             {
@@ -1702,6 +1724,7 @@ sys.exit(proc.wait())
         # Start root P and sibling P_sib on the same daemon
         root_p = client.request("thread/start", {"cwd": str(work_dir)})["result"]["thread"]["id"]
         sib_p = client.request("thread/start", {"cwd": str(work_dir)})["result"]["thread"]["id"]
+        client.wait_mcp_ready("xmsg", timeout=30.0)
 
         # Start sibling turn so it stays registered
         client.request(
@@ -2208,6 +2231,7 @@ def run_oracle_c14(
         ws.initialize()
         t_res = ws.request("thread/start", {"cwd": str(work_dir)})
         root_p = t_res["result"]["thread"]["id"]
+        _wait_mcp_ready(ws, "xmsg", timeout=30.0)
         # Run first turn so rollout + registration complete
         ws.request(
             "turn/start",
@@ -2378,6 +2402,7 @@ def run_oracle_c14(
             sib_app.initialize()
             t2_res = sib_app.request("thread/start", {"cwd": str(work_dir)})
             root_p2 = t2_res["result"]["thread"]["id"]
+            sib_app.wait_mcp_ready("xmsg", timeout=30.0)
             sib_app.request(
                 "turn/start",
                 {
