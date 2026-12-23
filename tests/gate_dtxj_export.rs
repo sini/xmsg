@@ -1830,6 +1830,50 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
         json!([])
     );
 
+    drop(again);
+    task.abort();
+    let _ = task.await;
+    let pad = json!({"type":"ignored","data":"x".repeat(8192)});
+    writeln!(rollout, "{}", user("first unseen".into())).unwrap();
+    for _ in 0..140 {
+        writeln!(rollout, "{pad}").unwrap();
+    }
+    let resume = json!({"incarnation":next["page"]["incarnation"],"offset":2});
+    let (mut resumed, task) = open_live(&fixture, resume, &witness).await;
+    let exact = live_frame(&mut resumed).await.unwrap();
+    assert_eq!(exact["snapshot"], false);
+    assert_eq!(exact["page"]["rows"][0]["offset"], 3);
+    assert_eq!(
+        exact["page"]["rows"][0]["display"]["content"]["text"],
+        "first unseen"
+    );
+    drop(resumed);
+    task.abort();
+    let _ = task.await;
+
+    writeln!(rollout, "{}", user("stale middle".into())).unwrap();
+    for _ in 0..140 {
+        writeln!(rollout, "{pad}").unwrap();
+    }
+    for i in 0..40 {
+        writeln!(rollout, "{}", user(format!("latest {i}"))).unwrap();
+    }
+    let (mut again, task) = open_live(&fixture, Value::Null, &witness).await;
+    let fresh = live_frame(&mut again).await.unwrap();
+    let rows = fresh["page"]["rows"].as_array().unwrap();
+    assert_eq!(fresh["snapshot"], true);
+    assert_eq!(
+        rows.last().unwrap()["display"]["content"]["text"],
+        "latest 39"
+    );
+    assert_eq!(rows.len(), 32);
+    assert_eq!(rows[0]["display"]["content"]["text"], "latest 8");
+    for _ in 0..2 {
+        let poll = live_frame(&mut again).await.unwrap();
+        assert_eq!(poll["page"]["rows"], json!([]));
+        assert_eq!(poll["page"]["watermark"], fresh["page"]["watermark"]);
+    }
+
     fixture.configure(|peer| peer["observe_transcript"] = json!(false));
     writeln!(rollout, "{}", user("revoked before release".into())).unwrap();
     assert!(live_frame(&mut again).await.is_none());
@@ -2869,9 +2913,25 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
     assert_ne!(rotated["page"]["incarnation"], incarnation);
     rotated_task.abort();
 
+    let mut replacement = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(replacement, "{}", message("stale middle")).unwrap();
+    let pad = json!({"type":"file-history-snapshot","data":"x".repeat(8192)});
+    for _ in 0..140 {
+        writeln!(replacement, "{pad}").unwrap();
+    }
+    writeln!(replacement, "{}", message("latest Claude")).unwrap();
     let (response, task) = open(Value::Null, true).await;
     let mut live = response.into_body();
-    assert_eq!(frame(&mut live).await.unwrap()["snapshot"], true);
+    let fresh = frame(&mut live).await.unwrap();
+    assert_eq!(fresh["snapshot"], true);
+    assert_eq!(
+        fresh["page"]["rows"][0]["display"]["content"]["text"],
+        "latest Claude"
+    );
+    assert_eq!(frame(&mut live).await.unwrap()["page"]["rows"], json!([]));
     f.configure(|peer| peer["observe_transcript"] = json!(false));
     assert!(
         frame(&mut live).await.is_none(),

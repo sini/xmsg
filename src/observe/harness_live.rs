@@ -386,12 +386,14 @@ pub(crate) fn capture(
                 .map_err(|_| ReadError::Changed)
         })
         .transpose()?;
+    let fresh = query.selection.checkpoint.is_none();
     let read = |after| {
         if let Some(project) = &project {
             return crate::claude_transcript::read_live_span(
                 project,
                 &query.selection.session,
                 after,
+                fresh,
             );
         }
         let runtime = crate::codex::for_db(&fs.db);
@@ -408,6 +410,7 @@ pub(crate) fn capture(
             &runtime.config,
             &query.selection.session,
             after,
+            fresh,
         )
     };
     let (span, reset) = match read(after) {

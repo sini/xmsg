@@ -1534,6 +1534,11 @@ def cell_replacement(run):
         ws_send_close(main_conn, 4403, "policy_changed")
         page.wait_for_timeout(300)
         page.goto(f"{run.origin}/next/{conv_hash(BOX, BUILD)}")
+        expect(page.locator("[data-missing-body]").last).to_contain_text("not found or denied")
+        # Visit every row under the replacement grant before checking the all-missing summary.
+        for row in page.locator("[data-stream] .mc-msg").all():
+            row.scroll_into_view_if_needed()
+            expect(row.locator("[data-missing-body]")).to_contain_text("not found or denied")
         expect(page.locator("[data-state='bodies-unavailable']")).to_contain_text("not found or denied", timeout=8000)
         whole = page.locator("body").inner_text()
         assert send_text(PAIRS - 1) not in whole and reply_text(PAIRS - 1) not in whole, \
@@ -1631,11 +1636,8 @@ def exercise_return_exact_delayed(run, *, reflow=False):
                 }
             };
         """)
-        if reflow:
-            held_reads = {mid: (threading.Event(), threading.Event()) for mid in ("m-0", "m-1")}
-            run.fx.body_gates = held_reads
-        else:
-            run.fx.delay = {"m-1": 1.5, "m-0": 3.0}
+        held_reads = {mid: (threading.Event(), threading.Event()) for mid in ("m-0", "m-1")}
+        run.fx.body_gates = held_reads
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
         again.get_by_role("button", name="Jump to last read").click()
@@ -1693,13 +1695,18 @@ def exercise_return_exact_delayed(run, *, reflow=False):
             assert again.locator("[data-stream] " + selector).evaluate(
                 "el => window.resizeWitness.has(el)"
             ), f"missing resize notification for {selector}"
+        assert held_reads["m-1"][0].wait(5)
+        held_reads["m-1"][1].set()
         expect(again.locator("[data-item='msg:m-1:'] [data-text]")).to_have_text(send_text(1), timeout=5000)
         post = saved.evaluate(measure)
         assert abs(post - place[1]) <= 2, (place, post)
         # Deliberately scroll to a new position, then wait for a second delayed row (m-0) to arrive;
         # the view must hold the new position and not snap back to `place`.
+        # Bring the older row into view to initiate its read before moving past it.
+        again.locator("[data-item='msg:m-0:']").evaluate("el => el.scrollIntoView({block:'start'})")
+        assert held_reads["m-0"][0].wait(5)
         again.locator("[data-stream]").hover()
-        again.mouse.wheel(0, 140)
+        again.mouse.wheel(0, 340)
         wait_quiet(again, 300)
         moved = again.locator("[data-stream]").evaluate(probe)
         assert moved != place, f"scroll did not move anchor: {place}"
@@ -1717,6 +1724,7 @@ def exercise_return_exact_delayed(run, *, reflow=False):
             });
             mo.observe(target, { childList: true, subtree: true });
         }""")
+        held_reads["m-0"][1].set()
         expect(again.locator("[data-item='msg:m-0:'] [data-text]")).to_have_text(send_text(0), timeout=6000)
         again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         final = again.locator("[data-stream]").evaluate(probe)
@@ -2385,6 +2393,7 @@ def cell_long_follow(run):
             append(start, 32)
             following()
         expect(region.locator("[data-harness-row]")).to_have_count(256)
+        assert [r["query"]["checkpoint"] for r in frames_of(run.fx, "harness_live")] == [None]
         assert not frames_of(run.fx, "harness_transcript")
         region.evaluate("el => { el.scrollTop -= 1500; }")
         expect(jump).to_have_text("Jump to live")
@@ -2704,6 +2713,51 @@ def cell_both_source_status(run):
         context.close()
 
 
+def cell_viewport_bodies(run):
+    fx = run.fx
+    fx.batch = fx.harness_tail = fx.harness_tail_short = True
+    rows = [{"kind": "exchange", "node": WS1, "event": event(
+        i, NOW - 201 + i, "message_recorded", LEAD, BUILD, f"missing-{i}", "not_recorded")}
+        for i in range(1, 201)]
+    fx.history_pages = {None: (rows, "fleet-older")}
+    fx.session_history_pages = {None: (rows, "session-older")}
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        region = page.locator("[data-stream]")
+        expect(region.locator("[data-missing-body]").last).to_be_attached()
+        expect(region.locator("[data-harness-row]").first).to_be_attached()
+
+        def asked():
+            return [item["message_id"] for batch in frames_of(fx, "text_batch") for item in batch["items"]]
+
+        wait_quiet(page)
+        first = asked()
+        capacity = region.evaluate("""el => {
+            const heights = [...el.querySelectorAll('.mc-msg')].map(row => row.offsetHeight);
+            return Math.ceil(el.clientHeight / Math.min(...heights)) + 2;
+        }""")
+        assert 0 < len(first) <= capacity < 100, (len(first), capacity)
+        assert "missing-200" in first and "missing-1" not in first
+        heartbeats(fx, 3, 200, page)
+        assert asked() == first, "settled rows exposed older bodies"
+        reads = frames_of(fx, "history")
+        assert sorted(r["scope"]["kind"] for r in reads) == ["fleet", "session"]
+        assert all("before" not in r and "resume" not in r for r in reads)
+        archive = frames_of(fx, "harness_transcript")
+        assert len(archive) == 1 and archive[0]["tail_v1"] and "cursor" not in archive[0]
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
+        fold = region.locator("[data-fold] summary")
+        expect(fold).to_have_count(1)
+        wait_quiet(page)
+        assert asked() == first, "closed fold requested bodies"
+        fold.click()
+        page.wait_for_function("() => document.querySelector('[data-fold] details').open")
+        wait_quiet(page)
+        assert len(first) < len(asked()) < 200, "expanded fold must read only visible bodies"
+    finally:
+        context.close()
+
+
 def cell_transcript_tail_underfill(run):
     run.fx.harness_tail = True
     run.fx.harness_tail_short = True
@@ -2711,6 +2765,11 @@ def cell_transcript_tail_underfill(run):
     context, page = run.page(conv_hash(WS1, LEAD), context=ipad)
     try:
         click_session_option(page, page.locator("[data-source-tab='transcript']"))
+        earlier = page.get_by_role("button", name="Load earlier", exact=True)
+        expect(earlier).to_be_visible()
+        wait_quiet(page)
+        assert [r.get("cursor") for r in frames_of(run.fx, "harness_transcript")] == [None]
+        earlier.click()
         expect(page.get_by_text(TX_PAGE2, exact=True)).to_be_visible()
         reads = frames_of(run.fx, "harness_transcript")
         assert [read.get("cursor") for read in reads] == [None, "a" * 32], reads
@@ -2780,7 +2839,7 @@ def cell_availability_words_delayed_read(run):
         assert arrived.wait(8), "the middle body read never reached the fixture"
         summary = page.locator("[data-fold] summary")
         expect(summary).to_have_count(1)
-        expect(summary).to_contain_text("(loading ")
+        expect(summary).to_contain_text("(pending ")
         expect(page.locator("[data-item='msg:m-code-internal:']")).to_have_count(0)
         allow.set()
         expect(summary).to_contain_text(f"{3 + len(CODE_SENTENCES)} messages without text:", timeout=8000)
@@ -3863,7 +3922,6 @@ def cell_scoped_send_reply(run):
         inbound.get_by_role("button", name="Jump to original message").click()
         expect(outbound).to_be_focused()
 
-        # A bodyless marker disappears after its read when metadata-only rows are hidden.
         BODIES[marker_id] = "Earlier page with overlapping send and reply"
         marker = {"kind": "exchange", "node": WS1,
                   "event": event(962, NOW - 7200, "message_recorded", LEAD, SENDER, marker_id, "retained_at_capture")}
@@ -4256,7 +4314,7 @@ def iso_at(sec):
 
 
 def cell_stream_filter_defaults(run):
-    """All stream filters start on except xmsgMeta, which starts off and hides metadata-only rows."""
+    """Metadata-only starts off and groups missing bodies when enabled."""
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
         for k in ("txUser", "txAssistant", "txToolCall", "txToolResult", "txTurn", "xmsgSend", "xmsgReply"):
@@ -4304,7 +4362,7 @@ def cell_stream_filter_kinds(run):
             ("txToolCall", "[data-stream] [data-tx-kind='txToolCall']", 1),
             ("txToolResult", "[data-stream] [data-tx-kind='txToolResult']", 1),
             ("txTurn", "[data-stream] [data-tx-kind='txTurn']", 2),
-            ("xmsgSend", "[data-stream] .mc-msg:not(.mc-reply)", PAIRS + 3),
+            ("xmsgSend", "[data-stream] .mc-msg:not(.mc-reply)", PAIRS + 4),
             ("xmsgReply", "[data-stream] .mc-msg.mc-reply", PAIRS),
         ]
         for filt, sel, count in checks:
@@ -4314,7 +4372,7 @@ def cell_stream_filter_kinds(run):
             click_session_option(page, page.locator(f"[data-filter='{filt}']"))
             expect(page.locator(sel)).to_have_count(count)
 
-        # xmsgMeta starts off (hiding m-meta-filter) and toggles on
+        # Metadata-only folds settled placeholders on demand.
         expect(page.locator("[data-fold]")).to_have_count(0)
         click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-fold]")).to_have_count(1)
@@ -5210,6 +5268,15 @@ def cell_empty_session_history(run):
             start = len(run.fx.frames)
             context, page = run.page(conv_hash(WS1, LEAD))
             try:
+                click_session_option(page, page.locator("[data-source-tab='xmsg']"))
+                more = page.get_by_role("button", name=re.compile(r"^Load (earlier|more)$"))
+                expect(page.locator("[data-state='history-incomplete']")).to_be_visible()
+                wait_quiet(page)
+                assert [f.get("before") for f in run.fx.frames[start:] if f["type"] == "history"] == [None]
+                more.evaluate("button => button.click()")
+                if not found:
+                    expect(page.locator("[data-state='history-incomplete']")).to_contain_text("No messages for this session")
+                    more.evaluate("button => button.click()")
                 if found:
                     expect(page.locator(f"[data-item='msg:{matched}:']")).to_contain_text(BODIES[matched])
                 else:
@@ -7919,6 +7986,7 @@ CELLS = {
     "transcript-tail-anchor": cell_transcript_tail_anchor,
     "transcript-tail-retry": cell_transcript_tail_retry,
     "transcript-tail-legacy": cell_transcript_tail_legacy,
+    "viewport-bodies": cell_viewport_bodies,
     "transcript-tail-underfill": cell_transcript_tail_underfill,
     "both-source-status": cell_both_source_status,
     "source-reason-touch": cell_source_reason_touch,
@@ -8004,7 +8072,7 @@ CELLS = {
     "decision-history-fanout": cell_decision_history_fanout,
     "attention-no-listener": cell_attention_no_listener_snapshot_and_delta,
 }
-WEBKIT_CELLS = ("long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("viewport-bodies", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers", "attention-no-listener",
@@ -8283,7 +8351,7 @@ MUTANTS = [
     ('empty-stays-on-xmsg', 'empty-opens-transcript', 'app.tsx', 'const showHarness = filter !== "xmsg"', 'const showHarness = filter === "transcript"'),
     ('transcript-unlabelled', 'transcript-readonly', 'app.tsx', '"Harness transcript · read-only"', '"Transcript"'),
     ("reason-behind-click", "fold-reason-inline", "app.tsx",
-     ' without text: {reason}{pending > 0 ? ` (loading ${pending})` : ""} · {first', " without text · {first"),
+     ' without text: {reason}{pending > 0 ? ` (pending ${pending})` : ""} · {first', " without text · {first"),
     ("code-word-missing", "availability-words", "app.tsx",
      '  internal: "Mission Control failed to read it",\n', ""),
     ("null-body-generic", "availability-words", "model.ts",

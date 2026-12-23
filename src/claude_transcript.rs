@@ -157,17 +157,22 @@ pub(crate) fn read_live_span(
     project_dir: &Path,
     session: &str,
     after: Option<(u64, &str)>,
+    fresh: bool,
 ) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
-    live_span(session, after, || open_verified(project_dir, session))
+    live_span(session, after, fresh, || {
+        open_verified(project_dir, session)
+    })
 }
 
 fn live_span(
     session: &str,
     after: Option<(u64, &str)>,
+    fresh: bool,
     open: impl Fn() -> Result<(Source, Binding), ReadError>,
 ) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
     let (source, binding) = open()?;
     if let Some((position, expected)) = after {
+        source.check_live_position(position, fresh)?;
         if live_anchor(&source, binding, position)? != expected {
             return Err(ReadError::Changed);
         }
@@ -528,7 +533,7 @@ mod tests {
         );
         assert!(data.lock().unwrap().reads.is_empty());
 
-        let span = live_span(ROOT, None, open).unwrap();
+        let span = live_span(ROOT, None, true, open).unwrap();
         record(2 * WINDOW_BYTES);
         let checkpoint = (span.position as u64, span.anchor.as_str());
         let mut reader = Reader::default();
@@ -569,7 +574,7 @@ mod tests {
                 .unwrap();
                 assert!(anchor_current(open, checkpoint.0, checkpoint.1));
                 record(128 * 1024);
-                let next = live_span(ROOT, Some(checkpoint), open).unwrap();
+                let next = live_span(ROOT, Some(checkpoint), false, open).unwrap();
                 assert_eq!(next.rows.len(), 1);
                 record(WINDOW_BYTES);
             }
@@ -624,7 +629,7 @@ mod tests {
         );
         write(&project, &[side]);
         assert!(matches!(
-            read_live_span(&project, ROOT, None),
+            read_live_span(&project, ROOT, None, true),
             Err(ReadError::NoTailIdentity)
         ));
         assert_eq!(
@@ -662,7 +667,7 @@ mod tests {
             .read(&project, "scope", ROOT, None)
             .unwrap();
         assert_eq!(page.events.len(), 1);
-        let span = read_live_span(&project, ROOT, None).unwrap();
+        let span = read_live_span(&project, ROOT, None, true).unwrap();
         assert_eq!(span.rows.len(), 1);
         writeln!(
             OpenOptions::new()
@@ -673,8 +678,13 @@ mod tests {
             row(ROOT, "assistant", json!("live"))
         )
         .unwrap();
-        let next =
-            read_live_span(&project, ROOT, Some((span.position as u64, &span.anchor))).unwrap();
+        let next = read_live_span(
+            &project,
+            ROOT,
+            Some((span.position as u64, &span.anchor)),
+            false,
+        )
+        .unwrap();
         assert_eq!(next.rows.len(), 1);
         assert!(next.position > span.position);
         assert!(live_current(

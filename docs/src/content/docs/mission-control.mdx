@@ -365,8 +365,9 @@ In this first version you can:
   replaced session at the same address. Messages that arrive while the page is open follow under
   **Live since you opened this session**. A session that reports no generation shows only history,
   and keeps no draft or place.
-- **See why text is missing.** Messages without text are kept out of the reading stream and hidden by
-  default under the **Metadata-only** filter. Turn **Metadata-only** on in the filter bar to show each
+- **See why text is missing.** Planned: Next leaves a short reason in place when a body is missing.
+  This keeps older messages from moving into view and triggering more reads. Next requests text
+  for visible rows only. Turn **Metadata-only** on in the filter bar to group each
   run of them as one line that says why, such as "2 messages without text: recorded before text capture
   was enabled at its node, or since purged · 00:37 UTC". When a run has more than one reason, the line
   lists each with its count. Delivery and metadata events without a message ID stay out of the count.
@@ -392,8 +393,8 @@ In this first version you can:
   across sessions and reloads. Scroll up or choose **Load earlier** to request older entries from
   each visible source with more history. The view keeps your place as pages arrive.
   Planned: Next requests the selected session’s newest retained messages separately from fleet
-  history. With an older collector, it searches up to two earlier fleet pages if the first page
-  has no messages for the selection. After reconnect, Next refreshes the selected messages once
+  history. With an older collector, use **Load earlier** if the current fleet page has no
+  messages for the selection. After reconnect, Next refreshes the selected messages once
   the read scope is confirmed. If an older page was interrupted, Next finishes it and shows
   **Loading history…** while it refreshes. When **Load earlier** becomes available again,
   it requests the next older page. The transcript keeps its own paging position. When you are away
@@ -416,8 +417,9 @@ In this first version you can:
   **Coverage** shows how many messages have text and how far back history goes.
   Planned: when a live transcript cannot open, the preview distinguishes an unavailable source
   connection or response from a collector access check or audit failure.
-  Planned: on a tail-capable transcript, Next fills a short first screen with up to
-  two earlier requests and fetches another page as you scroll toward the top.
+  Planned: Next opens one newest page on a tail-capable transcript, even on a short screen.
+  A fresh live open starts at the tail even if the saved index is far behind. A reconnect with
+  a checkpoint resumes from there. Scroll toward the top or choose **Load earlier** for older entries.
   Older nodes may return their oldest page first. Next labels that page and
   leaves forward paging to the reader. Coverage shows transcript event counts,
   requests, and the time from the first request to the first events received.
