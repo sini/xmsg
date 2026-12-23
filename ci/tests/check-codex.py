@@ -347,6 +347,9 @@ class LocalResponsesServer:
 # ---------------------------------------------------------------------------
 
 
+APP_SERVER_STARTUP_TIMEOUT_SECS = 60.0
+
+
 class StdioAppServerClient:
     def __init__(self, codex_bin, codex_home, env_extra=None):
         env = os.environ.copy()
@@ -368,24 +371,30 @@ class StdioAppServerClient:
         self._next_id = 0
         self.notifications = []
         self._responses = {}
+        self._eof = False
         self._cv = threading.Condition()
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
 
     def _read_loop(self):
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
+        try:
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                with self._cv:
+                    if "id" in msg and ("result" in msg or "error" in msg):
+                        self._responses[msg["id"]] = msg
+                    else:
+                        self.notifications.append(msg)
+                    self._cv.notify_all()
+        finally:
             with self._cv:
-                if "id" in msg and ("result" in msg or "error" in msg):
-                    self._responses[msg["id"]] = msg
-                else:
-                    self.notifications.append(msg)
+                self._eof = True
                 self._cv.notify_all()
 
     def request(self, method, params=None, timeout=15.0):
@@ -401,6 +410,16 @@ class StdioAppServerClient:
         deadline = time.time() + timeout
         with self._cv:
             while req_id not in self._responses:
+                if self._eof:
+                    rc = self.proc.poll()
+                    err = ""
+                    try:
+                        err = self.proc.stderr.read()
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"app-server exited before replying to {method} (rc={rc}): {err}"
+                    )
                 rem = deadline - time.time()
                 if rem <= 0:
                     raise TimeoutError(f"RPC {method} timed out")
@@ -415,11 +434,15 @@ class StdioAppServerClient:
             self.proc.stdin.write(json.dumps(payload) + "\n")
             self.proc.stdin.flush()
 
-    def initialize(self):
+    def initialize(self, timeout=APP_SERVER_STARTUP_TIMEOUT_SECS):
+        t0 = time.monotonic()
         res = self.request(
             "initialize",
             {"clientInfo": {"name": "check-codex", "version": "0.1.0"}},
+            timeout=timeout,
         )
+        elapsed = time.monotonic() - t0
+        print(f"[check-codex] stdio app-server initialize completed in {elapsed:.3f}s")
         assert "result" in res, f"initialize failed: {res}"
         self.notify("initialized", {})
         return res["result"]
@@ -532,18 +555,25 @@ class UnixWsClient:
             if opcode in (0x1, 0x2):
                 return json.loads(data.decode("utf-8"))
 
-    def request(self, method, params=None):
+    def request(self, method, params=None, timeout=None):
         self._next_id += 1
         req_id = self._next_id
         msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             msg["params"] = params
-        self.send_json(msg)
-        while True:
-            frame = self.recv_json()
-            if frame.get("id") == req_id and ("result" in frame or "error" in frame):
-                return frame
-            self.notifications.append(frame)
+        prev_timeout = self.sock.gettimeout()
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        try:
+            self.send_json(msg)
+            while True:
+                frame = self.recv_json()
+                if frame.get("id") == req_id and ("result" in frame or "error" in frame):
+                    return frame
+                self.notifications.append(frame)
+        finally:
+            if timeout is not None:
+                self.sock.settimeout(prev_timeout)
 
     def notify(self, method, params=None):
         msg = {"jsonrpc": "2.0", "method": method}
@@ -551,11 +581,15 @@ class UnixWsClient:
             msg["params"] = params
         self.send_json(msg)
 
-    def initialize(self):
+    def initialize(self, timeout=APP_SERVER_STARTUP_TIMEOUT_SECS):
+        t0 = time.monotonic()
         res = self.request(
             "initialize",
             {"clientInfo": {"name": "check-codex-ws", "version": "0.1.0"}},
+            timeout=timeout,
         )
+        elapsed = time.monotonic() - t0
+        print(f"[check-codex] ws app-server initialize completed in {elapsed:.3f}s")
         assert "result" in res, f"WS initialize failed: {res}"
         self.notify("initialized", {})
         return res["result"]
@@ -2224,7 +2258,7 @@ def run_oracle_c14(
         text=True,
     )
     ctrl_sock = codex_home / "app-server-control" / "app-server-control.sock"
-    wait_for_sock(ctrl_sock, timeout=15.0)
+    wait_for_sock(ctrl_sock, timeout=APP_SERVER_STARTUP_TIMEOUT_SECS)
 
     ws = UnixWsClient(ctrl_sock)
     try:
