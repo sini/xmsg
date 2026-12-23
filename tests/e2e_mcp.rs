@@ -952,7 +952,7 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     .unwrap();
     assert_eq!(
         foreign["result"]["structuredContent"],
-        json!({"status":"refused","code":"federation_not_configured"}),
+        json!({"status":"unavailable","code":"federation_not_configured"}),
         "{foreign}"
     );
     assert!(

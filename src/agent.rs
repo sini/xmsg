@@ -2166,12 +2166,12 @@ async fn handle_agent_frame_in_request(
                     codex_thread,
                     codex_turn,
                 );
-                let code = if state.fed_state.is_some() {
-                    "cross_host_teams_unsupported"
+                let (status, code) = if state.fed_state.is_some() {
+                    ("refused", "cross_host_teams_unsupported")
                 } else {
-                    "federation_not_configured"
+                    ("unavailable", "federation_not_configured")
                 };
-                Ok(serde_json::json!({"status":"refused","code":code}))
+                Ok(serde_json::json!({"status": status, "code": code}))
             }
         }
         AgentFrame::RemoteTeamsLookup {
@@ -6103,7 +6103,7 @@ mod tests {
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].session_id, "session-7");
         assert_eq!(answers[0].generation, 1);
-        assert_eq!(answers[0].replier_session_id, SERVICE);
+        assert_eq!(answers[0].replier_session_id.as_deref(), Some(SERVICE));
         assert_eq!(answers[0].reply_id, reply["reply_id"]);
         assert!(answers[0].completes);
         drop(renewed);

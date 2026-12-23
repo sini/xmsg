@@ -361,6 +361,7 @@ mod tests {
                 source_gaps: vec![],
                 activity_authority: Default::default(),
                 history_hidden: false,
+                no_listener_alerts: vec![],
             },
             1_700_000_000_000,
         );
