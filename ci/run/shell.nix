@@ -47,6 +47,7 @@ in
         openssl
         actionlint
       ]
+      ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ]
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (
         with pkgs;
         [
@@ -60,7 +61,10 @@ in
       );
     # Keep the harness's suite runner available behind the repository command.
     devshell.startup.xmsg-ci.text = ''
-      ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin "export CI_RUSTUP=${pkgs.rustup}/bin/rustup"}
+      ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+        export CI_RUSTUP=${pkgs.rustup}/bin/rustup
+        export LIBRARY_PATH="${lib.getLib pkgs.libiconv}/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}"
+      ''}
       export XMSG_HARNESS_CI="$(command -v ci)"
       export PATH="${entry}/bin:$PATH"
     '';
