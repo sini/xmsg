@@ -88,6 +88,7 @@ let
   codexMcpServer = mcpEntry // {
     env_vars = [ "XDG_RUNTIME_DIR" ];
     default_tools_approval_mode = "approve";
+    startup_timeout_sec = 30;
   };
 
   codexStableBin = "${config.xdg.dataHome}/xmsg/bin/xmsg";
@@ -979,7 +980,7 @@ in
           type = types.attrs;
           readOnly = true;
           default = codexMcpServer;
-          defaultText = lib.literalExpression "{ command = lib.getExe config.programs.xmsg.package; args = [ \"mcp\" ]; env_vars = [ \"XDG_RUNTIME_DIR\" ]; default_tools_approval_mode = \"approve\"; }";
+          defaultText = lib.literalExpression "{ command = lib.getExe config.programs.xmsg.package; args = [ \"mcp\" ]; env_vars = [ \"XDG_RUNTIME_DIR\" ]; default_tools_approval_mode = \"approve\"; startup_timeout_sec = 30; }";
           description = "Read-only MCP server data assigned to `programs.codex.settings.mcp_servers.xmsg`.";
         };
       };
@@ -1652,7 +1653,10 @@ in
       mkIf cfg.harnesses.codex.enable {
         programs.codex = {
           skills.xmsg = skill;
-          settings.mcp_servers.xmsg = codexMcpServer;
+          settings = {
+            mcp_optional_startup_grace_ms = 30000;
+            mcp_servers.xmsg = codexMcpServer;
+          };
         };
       }
     ))

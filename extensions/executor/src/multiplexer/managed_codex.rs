@@ -3,7 +3,7 @@ use crate::{control::ErrorCode, supervisor::SupervisorError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -113,7 +113,7 @@ pub(super) fn run(
     let mut backend = OwnedChild(backend.spawn()?);
     let identity = BackendIdentity::current(backend.0.id(), nonce.clone())?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
+    let connected_stream = loop {
         if let Ok(stream) = UnixStream::connect(&socket) {
             let peer = crate::unix::peer(&stream)?;
             if peer.uid != xmsg::client::current_uid()
@@ -122,12 +122,17 @@ pub(super) fn run(
             {
                 return Err(ErrorCode::PeerUid.into());
             }
-            break;
+            break stream;
         }
         if backend.0.try_wait()?.is_some() || Instant::now() >= deadline {
             return Err(SupervisorError::BackendUnavailable);
         }
         std::thread::sleep(Duration::from_millis(20));
+    };
+    if codex_home_has_xmsg_mcp(&handoff.environment) {
+        wait_for_xmsg_mcp_ready(connected_stream, &mut backend.0, deadline)?;
+    } else {
+        drop(connected_stream);
     }
     let mut record = OpenOptions::new()
         .write(true)
@@ -156,6 +161,255 @@ pub(super) fn run(
             return Err(SupervisorError::BackendUnavailable);
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn codex_home_has_xmsg_mcp(environment: &[(String, String)]) -> bool {
+    let home = environment
+        .iter()
+        .find_map(|(k, v)| (k == "CODEX_HOME").then(|| PathBuf::from(v)))
+        .or_else(|| {
+            environment
+                .iter()
+                .find_map(|(k, v)| (k == "HOME").then(|| PathBuf::from(v).join(".codex")))
+        });
+    let Some(config_path) = home.map(|h| h.join("config.toml")) else {
+        return false;
+    };
+    let Ok(contents) = std::fs::read_to_string(config_path) else {
+        return false;
+    };
+    contents.lines().any(|raw| {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        line == "[mcp_servers.xmsg]" || line.starts_with("mcp_servers.xmsg.")
+    })
+}
+
+fn wait_for_xmsg_mcp_ready(
+    stream: UnixStream,
+    backend: &mut Child,
+    deadline: Instant,
+) -> Result<(), SupervisorError> {
+    let mut ws = WsUnixClient::handshake(stream, deadline)?;
+    let init = ws.request(
+        1,
+        "initialize",
+        serde_json::json!({"clientInfo": {"name": "xmsg-executor", "version": "0.1.0"}}),
+        deadline,
+    )?;
+    if init.get("result").is_none() {
+        return Err(SupervisorError::BackendUnavailable);
+    }
+    ws.notify("initialized", serde_json::json!({}))?;
+    let mut next_id = 2u64;
+    loop {
+        if backend.try_wait()?.is_some() || Instant::now() >= deadline {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        let res = ws.request(
+            next_id,
+            "mcpServerStatus/list",
+            serde_json::json!({}),
+            deadline,
+        )?;
+        next_id += 1;
+        if let Some(servers) = res.pointer("/result/data").and_then(|v| v.as_array()) {
+            let ready = servers.iter().any(|srv| {
+                srv.get("name").and_then(|n| n.as_str()) == Some("xmsg")
+                    && match srv.get("tools") {
+                        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+                        Some(serde_json::Value::Array(arr)) => !arr.is_empty(),
+                        _ => false,
+                    }
+            });
+            if ready {
+                return Ok(());
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+struct WsUnixClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+}
+
+impl WsUnixClient {
+    fn handshake(stream: UnixStream, deadline: Instant) -> Result<Self, SupervisorError> {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        let mut client = Self {
+            stream,
+            buf: Vec::new(),
+        };
+        let req = "GET / HTTP/1.1\r\n\
+            Host: localhost\r\n\
+            Upgrade: websocket\r\n\
+            Connection: Upgrade\r\n\
+            Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        client
+            .stream
+            .write_all(req.as_bytes())
+            .map_err(|_| SupervisorError::BackendUnavailable)?;
+        client
+            .stream
+            .flush()
+            .map_err(|_| SupervisorError::BackendUnavailable)?;
+        let mut header_end = None;
+        let mut tmp = [0u8; 1024];
+        while header_end.is_none() {
+            if Instant::now() >= deadline {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            let n = client
+                .stream
+                .read(&mut tmp)
+                .map_err(|_| SupervisorError::BackendUnavailable)?;
+            if n == 0 {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            client.buf.extend_from_slice(&tmp[..n]);
+            if client.buf.len() > 16384 {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            header_end = client
+                .buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4);
+        }
+        let end = header_end.unwrap();
+        let status_line = client.buf[..end]
+            .split(|&b| b == b'\n')
+            .next()
+            .unwrap_or(&[]);
+        if !status_line.windows(3).any(|w| w == b"101") {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        client.buf.drain(..end);
+        Ok(client)
+    }
+
+    fn write_text(&mut self, payload: &[u8]) -> Result<(), SupervisorError> {
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x81);
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream
+            .write_all(&frame)
+            .map_err(|_| SupervisorError::BackendUnavailable)?;
+        self.stream
+            .flush()
+            .map_err(|_| SupervisorError::BackendUnavailable)?;
+        Ok(())
+    }
+
+    fn read_exact_bytes(
+        &mut self,
+        need: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, SupervisorError> {
+        let mut tmp = [0u8; 4096];
+        while self.buf.len() < need {
+            if Instant::now() >= deadline {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            let n = self
+                .stream
+                .read(&mut tmp)
+                .map_err(|_| SupervisorError::BackendUnavailable)?;
+            if n == 0 {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(self.buf.drain(..need).collect())
+    }
+
+    fn read_text(&mut self, deadline: Instant) -> Result<serde_json::Value, SupervisorError> {
+        loop {
+            let hdr = self.read_exact_bytes(2, deadline)?;
+            let opcode = hdr[0] & 0x0f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7f) as u64;
+            if len == 126 {
+                let ext = self.read_exact_bytes(2, deadline)?;
+                len = u16::from_be_bytes([ext[0], ext[1]]) as u64;
+            } else if len == 127 {
+                let ext = self.read_exact_bytes(8, deadline)?;
+                len = u64::from_be_bytes(ext.try_into().unwrap());
+            }
+            if len > 1024 * 1024 {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            let mask = if masked {
+                Some(self.read_exact_bytes(4, deadline)?)
+            } else {
+                None
+            };
+            let mut payload = self.read_exact_bytes(len as usize, deadline)?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            match opcode {
+                0x1 => {
+                    return serde_json::from_slice(&payload)
+                        .map_err(|_| SupervisorError::BackendUnavailable);
+                }
+                0x8 => return Err(SupervisorError::BackendUnavailable),
+                0x9 | 0xa => continue,
+                _ => continue,
+            }
+        }
+    }
+
+    fn notify(&mut self, method: &str, params: serde_json::Value) -> Result<(), SupervisorError> {
+        let msg = serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let bytes = serde_json::to_vec(&msg).map_err(|_| SupervisorError::BackendUnavailable)?;
+        self.write_text(&bytes)
+    }
+
+    fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, SupervisorError> {
+        let msg =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let bytes = serde_json::to_vec(&msg).map_err(|_| SupervisorError::BackendUnavailable)?;
+        self.write_text(&bytes)?;
+        loop {
+            let value = self.read_text(deadline)?;
+            if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                return Ok(value);
+            }
+        }
     }
 }
 
@@ -253,5 +507,178 @@ mod tests {
         std::fs::write(b.join("exit"), []).unwrap();
         assert_eq!(run_b.join().unwrap().unwrap(), 0);
         assert_eq!(backend_pid(&b, nonce_b), None);
+    }
+
+    fn delayed_mcp_fixture(dir: &Path, ready_after_polls: usize) -> (PathBuf, PathBuf, PathBuf) {
+        let codex_home = dir.join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "[mcp_servers.xmsg]\ncommand = \"xmsg\"\nargs = [\"mcp\"]\nstartup_timeout_sec = 30\n",
+        )
+        .unwrap();
+        let fake_codex = dir.join("fake-codex");
+        let ready_marker = dir.join("mcp-ready-marker");
+        let script = r#"import base64, hashlib, json, os, socket, struct, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+ready_after = int(os.environ["READY_AFTER_POLLS"])
+marker = Path(os.environ["MCP_READY_MARKER"])
+
+def recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+def read_ws_text(conn):
+    hdr = recv_exact(conn, 2)
+    if not hdr:
+        return None
+    masked = (hdr[1] & 0x80) != 0
+    length = hdr[1] & 0x7f
+    if length == 126:
+        length = struct.unpack("!H", recv_exact(conn, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", recv_exact(conn, 8))[0]
+    mask = recv_exact(conn, 4) if masked else b""
+    payload = bytearray(recv_exact(conn, length))
+    if masked:
+        for i in range(len(payload)):
+            payload[i] ^= mask[i % 4]
+    return json.loads(payload.decode("utf-8"))
+
+def write_ws_text(conn, obj):
+    data = json.dumps(obj).encode("utf-8")
+    hdr = bytearray([0x81])
+    if len(data) < 126:
+        hdr.append(len(data))
+    elif len(data) <= 65535:
+        hdr.append(126)
+        hdr.extend(struct.pack("!H", len(data)))
+    else:
+        hdr.append(127)
+        hdr.extend(struct.pack("!Q", len(data)))
+    conn.sendall(bytes(hdr) + data)
+
+if args[0] == "app-server":
+    endpoint = args[2].removeprefix("unix://")
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(endpoint)
+    os.chmod(endpoint, 0o600)
+    srv.listen()
+    polls = 0
+    while True:
+        conn, _ = srv.accept()
+        with conn:
+            req = b""
+            while b"\r\n\r\n" not in req:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                req += chunk
+            key = ""
+            for line in req.decode().splitlines():
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
+            while True:
+                msg = read_ws_text(conn)
+                if msg is None:
+                    break
+                method = msg.get("method")
+                if method == "initialize":
+                    write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"userAgent": "fake"}})
+                elif method == "mcpServerStatus/list":
+                    polls += 1
+                    tools = {"send": {}} if polls >= ready_after else {}
+                    if tools:
+                        marker.write_text(str(polls))
+                    write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"data": [{"name": "xmsg", "tools": tools}]}})
+else:
+    assert args[0] == "--remote"
+    assert marker.exists(), "TUI launched before xmsg MCP became ready!"
+"#;
+        std::fs::write(&fake_codex, format!("#!/usr/bin/env python3\n{script}")).unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&ready_marker, "").ok();
+        let _ = std::fs::remove_file(&ready_marker);
+        let _ = ready_after_polls;
+        (codex_home, fake_codex, ready_marker)
+    }
+
+    #[test]
+    fn managed_codex_waits_for_delayed_xmsg_mcp_readiness_before_launching_tui() {
+        let dir = tempfile::Builder::new().prefix("mcw-").tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (codex_home, fake_codex, ready_marker) = delayed_mcp_fixture(&root, 4);
+        let runtime = root.join("rt");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let handoff = TerminalExec {
+            program: crate::runtime_config::PinnedExecutable {
+                path: fake_codex,
+                sha256: "0".repeat(64),
+            },
+            arguments: vec![],
+            workspace: root,
+            environment: vec![
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                (
+                    "XMSG_EXECUTOR_LAUNCH".into(),
+                    "0123456789abcdef0123456789abcdef".into(),
+                ),
+                ("CODEX_HOME".into(), codex_home.to_string_lossy().into()),
+                ("READY_AFTER_POLLS".into(), "4".into()),
+                (
+                    "MCP_READY_MARKER".into(),
+                    ready_marker.to_string_lossy().into(),
+                ),
+            ],
+            managed_codex_timeout_ms: Some(5000),
+        };
+        let status = run(handoff, &runtime, 5000).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(std::fs::read_to_string(&ready_marker).unwrap(), "4");
+    }
+
+    #[test]
+    fn managed_codex_times_out_if_xmsg_mcp_never_becomes_ready() {
+        let dir = tempfile::Builder::new().prefix("mct-").tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (codex_home, fake_codex, ready_marker) = delayed_mcp_fixture(&root, 999);
+        let runtime = root.join("rt");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let handoff = TerminalExec {
+            program: crate::runtime_config::PinnedExecutable {
+                path: fake_codex,
+                sha256: "0".repeat(64),
+            },
+            arguments: vec![],
+            workspace: root,
+            environment: vec![
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                (
+                    "XMSG_EXECUTOR_LAUNCH".into(),
+                    "0123456789abcdef0123456789abcdef".into(),
+                ),
+                ("CODEX_HOME".into(), codex_home.to_string_lossy().into()),
+                ("READY_AFTER_POLLS".into(), "999".into()),
+                (
+                    "MCP_READY_MARKER".into(),
+                    ready_marker.to_string_lossy().into(),
+                ),
+            ],
+            managed_codex_timeout_ms: Some(300),
+        };
+        let err = run(handoff, &runtime, 300).unwrap_err();
+        assert!(matches!(err, SupervisorError::BackendUnavailable));
+        assert!(!ready_marker.exists());
     }
 }

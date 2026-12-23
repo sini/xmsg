@@ -828,12 +828,14 @@ in
             args = [ "mcp" ];
             env_vars = [ "XDG_RUNTIME_DIR" ];
             default_tools_approval_mode = "approve";
+            startup_timeout_sec = 30;
           };
           mcpOption = {
             command = exe;
             args = [ "mcp" ];
             env_vars = [ "XDG_RUNTIME_DIR" ];
             default_tools_approval_mode = "approve";
+            startup_timeout_sec = 30;
           };
           skill = ../../assets/claude/xmsg;
           stableBin = exe;
