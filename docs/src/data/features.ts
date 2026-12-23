@@ -142,6 +142,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-13',
 		evidence: [{ path: 'tests/mc_next_browser.py', anchor: 'def cell_send_timeline' }],
 	},
+	'mc.attention-kinds': {
+		id: 'mc.attention-kinds',
+		title: 'Mission Control attention capabilities',
+		owner: 'sini',
+		plannedSince: '2026-12-23',
+		evidence: [
+			{ path: 'src/mission_control/websocket.rs', anchor: 'attention_no_listener' },
+			{ path: 'src/mission_control/live_view_tests.rs', anchor: 'attention_hello_gates_snapshot_and_changes' },
+		],
+	},
 	'mc.mobile-read-continuity': {
 		id: 'mc.mobile-read-continuity',
 		title: 'Mission Control read continuity during reconnect',

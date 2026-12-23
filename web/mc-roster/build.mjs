@@ -19,8 +19,10 @@ function deriveAttentionSchema() {
   const enumMatch = proto.match(/enum\s+AttentionKind\s*\{([\s\S]*?)\}/);
   if (!enumMatch) throw new Error("AttentionKind enum missing in attention.proto");
   const kinds = [];
-  for (const m of enumMatch[1].matchAll(/\bATTENTION_KIND_([A-Z0-9_]+)\s*=\s*\d+/g)) {
+  const capabilities = [];
+  for (const m of enumMatch[1].matchAll(/\bATTENTION_KIND_([A-Z0-9_]+)\s*=\s*(\d+)/g)) {
     if (m[1] !== "UNSPECIFIED") kinds.push(m[1].toLowerCase());
+    if (Number(m[2]) > 6) capabilities.push("attention_" + m[1].toLowerCase());
   }
   const detailMatch = proto.match(/message\s+AttentionDetail\s*\{([\s\S]*?)\}/);
   if (!detailMatch) throw new Error("AttentionDetail message missing in attention.proto");
@@ -35,6 +37,10 @@ function deriveAttentionSchema() {
 
 export const ATTENTION_KIND_LIST = [
 ${fmtList(kinds)}
+] as const;
+
+export const ATTENTION_CAPABILITIES = [
+${fmtList(capabilities)}
 ] as const;
 
 export type KnownAttentionKind = (typeof ATTENTION_KIND_LIST)[number];

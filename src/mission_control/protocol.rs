@@ -103,6 +103,20 @@ pub(super) enum AttentionKind {
     NoListener,
 }
 
+impl AttentionKind {
+    pub(super) fn capability(self) -> Option<&'static str> {
+        match self {
+            Self::BlockedInput
+            | Self::BlockedPermission
+            | Self::NodeStale
+            | Self::NodeUnreachable
+            | Self::NodeDenied
+            | Self::CoverageGap => None,
+            Self::NoListener => Some("attention_no_listener"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Attention {

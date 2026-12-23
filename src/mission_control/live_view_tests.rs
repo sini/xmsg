@@ -95,6 +95,26 @@ impl Session {
 
     /// `None` when the collector refuses the upgrade itself.
     async fn try_open(collector: &Fixture, handle: &str) -> Option<Self> {
+        Self::with_capabilities(
+            collector,
+            handle,
+            json!([
+                "observe",
+                "activity",
+                "commands",
+                "live_view",
+                "input",
+                "terminal"
+            ]),
+        )
+        .await
+    }
+
+    async fn with_capabilities(
+        collector: &Fixture,
+        handle: &str,
+        capabilities: Value,
+    ) -> Option<Self> {
         let mut url = reqwest::Url::parse(&collector.url).unwrap();
         url.set_scheme("ws").unwrap();
         url.set_path("/v1/mission-control/session");
@@ -115,7 +135,7 @@ impl Session {
         };
         session
             .send(json!({"v":1,"type":"hello","id":1,"protocol":1,
-                "capabilities":["observe","activity","commands","live_view","input","terminal"]}))
+                "capabilities":capabilities}))
             .await;
         let hello = session.next().await.unwrap();
         assert_eq!(hello["type"], "hello");
@@ -895,4 +915,124 @@ async fn remote_live_views_share_the_node_and_pace_repeated_reads() {
         snapshots.insert(snapshot["sub"].as_str().unwrap().to_owned());
     }
     assert_eq!(snapshots, subscriptions.map(str::to_owned).into());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attention_hello_gates_snapshot_and_changes() {
+    use crate::observe_collector_store::{CachedSnapshot, NodeStatus, NodeView};
+    use crate::observe_export::{ExportSnapshot, NoListenerAlert, SnapshotAvailability};
+    let now = crate::storage::now_epoch_secs();
+    let oidc = Oidc::new_at(now).await;
+    let directory = tempfile::tempdir().unwrap();
+    let issuer = live_view_transport_fixture(&oidc, &directory, None).await;
+    let (collector, handle, _) = owner(&issuer, &oidc).await;
+    let publish = |alert: bool, truncated: bool| {
+        let node = "fixture.node".to_owned();
+        let view = NodeView {
+            node: node.clone(),
+            status: NodeStatus::Healthy,
+            failure: None,
+            origin_hub: None,
+            history_hidden: false,
+            has_stored_history: false,
+            events: vec![],
+            latest_snapshot: Some(CachedSnapshot {
+                origin_hub: None,
+                received_at: now,
+                source_age_seconds: 0,
+                receipt_age_seconds: 0,
+                snapshot: ExportSnapshot {
+                    v: 2,
+                    node,
+                    scope: "0".repeat(64),
+                    observed_at: now,
+                    endpoints: vec![],
+                    truncated,
+                    available: SnapshotAvailability::Available,
+                    activity: crate::activity::SnapshotActivity {
+                        status: crate::activity::ActivityStatus::Disabled,
+                        complete: true,
+                    },
+                    no_listener_alerts: if alert {
+                        vec![NoListenerAlert {
+                            label: "worker".into(),
+                            message_id: "m-1".into(),
+                            sender: "lead".into(),
+                            created_at: now,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                },
+            }),
+            cursor: None,
+            gaps: vec![],
+            truncated: false,
+            backfill: false,
+            last_activity: None,
+        };
+        collector
+            .command_read_hub()
+            .accept_poll(view, Some(now), false, now)
+            .unwrap();
+    };
+    publish(true, true);
+    let mut old = Session::with_capabilities(&collector, &handle, json!(["observe", "activity"]))
+        .await
+        .unwrap();
+    let mut new = Session::with_capabilities(
+        &collector,
+        &handle,
+        json!(["observe", "activity", "attention_no_listener"]),
+    )
+    .await
+    .unwrap();
+    for session in [&mut old, &mut new] {
+        assert_eq!(
+            session
+                .subscribe("attention", json!({"kind":"attention"}))
+                .await["mode"],
+            "snapshot"
+        );
+    }
+    let legacy = old.next().await.unwrap();
+    let modern = new.next().await.unwrap();
+    let rows = modern["attention"].as_array().unwrap();
+    let alert = rows.iter().find(|r| r["kind"] == "no_listener").unwrap();
+    let gap = rows.iter().find(|r| r["kind"] == "coverage_gap").unwrap();
+    assert_eq!(legacy["attention"], json!([gap]));
+    let original: super::protocol::Attention = serde_json::from_value(gap.clone()).unwrap();
+    let bytes = serde_json::to_string(&original).unwrap();
+    for session in [&old, &new] {
+        assert!(session.seen.last().unwrap().contains(&bytes));
+    }
+    assert!(new
+        .capabilities
+        .as_array()
+        .unwrap()
+        .contains(&json!("attention_no_listener")));
+    publish(false, true);
+    assert_eq!(new.next().await.unwrap()["delta"]["id"], alert["id"]);
+    publish(true, true);
+    assert_eq!(new.next().await.unwrap()["delta"]["item"], *alert);
+    publish(true, false);
+    let cleared = new.next().await.unwrap();
+    assert_eq!(cleared["delta"]["id"], gap["id"]);
+    assert_eq!(old.next().await.unwrap()["delta"], cleared["delta"]);
+    assert_eq!(old.count("no_listener"), 0);
+    let resume = json!({"v":1,"type":"subscribe","id":4,"sub":"again",
+        "scope":{"kind":"attention"},"cursor":legacy["cursor"]});
+    for session in [&mut old, &mut new] {
+        session
+            .send(json!({"v":1,"type":"unsubscribe","id":3,"sub":"attention"}))
+            .await;
+        assert_eq!(session.next().await.unwrap()["type"], "unsubscribed");
+    }
+    old.send(resume.clone()).await;
+    assert_eq!(old.next().await.unwrap()["mode"], "resume");
+    assert_eq!(old.next().await.unwrap()["delta"], cleared["delta"]);
+    new.send(resume).await;
+    assert_eq!(new.next().await.unwrap()["mode"], "snapshot");
+    assert_eq!(new.next().await.unwrap()["type"], "gap");
+    assert_eq!(new.next().await.unwrap()["attention"], json!([alert]));
 }

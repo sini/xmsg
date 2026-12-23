@@ -40,6 +40,7 @@ pub(super) struct SessionWriter {
     pub limits: super::limits::ReadLimits,
     pub commands: Option<CommandReader>,
     pub destination_receipts: bool,
+    pub attention_capabilities: Vec<&'static str>,
     #[cfg(feature = "mc-contracts")]
     pub reads: Option<super::grpc_read::edge::Edge>,
     #[cfg(test)]
@@ -72,6 +73,7 @@ impl SessionWriter {
             limits: issuer.config.session_limits.clone(),
             commands: None,
             destination_receipts: false,
+            attention_capabilities: Vec::new(),
             #[cfg(feature = "mc-contracts")]
             reads: None,
             #[cfg(test)]
@@ -91,6 +93,12 @@ impl SessionWriter {
                 gate.release.notified().await;
             }
         }
+    }
+
+    pub(super) fn supports_attention(&self, item: &super::protocol::Attention) -> bool {
+        item.kind
+            .capability()
+            .is_none_or(|name| self.attention_capabilities.contains(&name))
     }
 
     pub(super) fn still_live(&self) -> bool {
