@@ -194,7 +194,7 @@ fn private_dir(home: &Path, path: &Path, uid: u32, create: bool) -> Result<Optio
     Ok(dir)
 }
 
-fn lock(home: &Path, coordinator: &Path, uid: u32) -> Result<File, Error> {
+fn lock(home: &Path, coordinator: &Path, uid: u32) -> Result<transaction::Lock, Error> {
     let dir = private_dir(home, coordinator, uid, true)?.ok_or(Error::Unsafe)?;
     let fd = unsafe {
         libc::openat(
@@ -212,10 +212,7 @@ fn lock(home: &Path, coordinator: &Path, uid: u32) -> Result<File, Error> {
     if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != uid || meta.nlink() != 1 {
         return Err(Error::Unsafe);
     }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::Busy);
-    }
-    Ok(file)
+    transaction::Lock::acquire(file)
 }
 
 fn checked_target(path: &Path, uid: u32) -> Result<Option<fs::Metadata>, Error> {
@@ -1066,10 +1063,19 @@ mod tests {
             snapshot(&home, &file, uid).unwrap().unwrap().fingerprint,
             fingerprint
         );
+        // A duplicate retains the same open file description as a child before exec.
+        let owner = lock(&home, &home.join(COORDINATOR), uid).unwrap();
+        let flags = unsafe { libc::fcntl(owner.file_for_test().as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags, -1);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let inherited = owner.file_for_test().try_clone().unwrap();
+        assert!(matches!(install(&home, uid, b"updated"), Err(Error::Busy)));
+        drop(owner);
         assert_eq!(
             install(&home, uid, b"updated").unwrap()["status"],
             "applied"
         );
+        drop(inherited);
         assert_eq!(
             fs::read(&file).unwrap(),
             [original.as_slice(), b"updated"].concat()
