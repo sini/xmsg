@@ -545,7 +545,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
 
   getSnapshotBeforeUpdate(): { row: string; offset: number; fallbacks: string[] } | null {
     if (this.restoring) return this.props.place.anchor ? { ...this.props.place.anchor, fallbacks: [] } : null;
-    const anchor = this.box && this.box.scrollTop === this.previousTop && this.props.place.anchor
+    const anchor = this.box && this.box.scrollTop === this.previousTop
       ? this.props.place.anchor
       : this.anchorNow();
     if (!anchor || !this.box) return null;
@@ -639,6 +639,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
     if (!box) return false;
     if (!anchor) {
       box.scrollTop = this.followTop(box);
+      this.previousTop = box.scrollTop;
       return true;
     }
     const el = this.rowForKey(anchor.row);
@@ -727,6 +728,8 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private recordAnchor(): void {
     if (this.restoring || (this.adjusting && this.box?.scrollTop === this.adjustingTop)) return;
     const top = this.box?.scrollTop ?? 0;
+    // Layout can grow between a follow write and its queued scroll event.
+    if (top === this.previousTop && !this.props.place.anchor) return;
     const up = top < this.previousTop;
     this.previousTop = top;
     this.props.place.anchor = this.anchorNow();
