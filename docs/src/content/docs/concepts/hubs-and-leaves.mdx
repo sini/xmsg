@@ -75,14 +75,16 @@ Matrix bridge sidecar. For them, `xmsg serve --leaf` runs as an outbound-only si
   server's UID (`SO_PEERCRED`). Containers in a pod can have separate PID namespaces. Thus the
   leaf does not do `/proc/<pid>/exe` attestation, and xmsg refuses `--svc-exe` with `--leaf` at
   startup.
-- **Planned multi-service admission.** Repeat `--leaf-principal` for distinct
-  `svc:` names. A trusted process under the leaf UID can hold separate registrations
-  for all of them. A [bound agent connection](/reference/service-client/#planned-multi-service-leaves)
-  acts for one registration only. The gateway selects it from the verified
-  caller. Separate deployments remain appropriate for mutually untrusted callers.
-  Keep the original name when adding services so its receipts, inbox and reply
-  cursors stay attached to that service. Removing the extra names restores
-  single-principal operation without renaming or importing history.
+- **Multi-service admission.** <Status id="xmsg.multi-service-leaf" />
+  Repeat `--leaf-principal` with distinct `svc:` names. A trusted process under
+  the leaf UID can register all of them. The gateway must map each authenticated
+  caller to the right [registration](/reference/service-client/#multi-service-leaves).
+  Use separate UIDs and deployments for mutually untrusted clients.
+- **Returning to one service.** Keep the original name and database when
+  adding or removing services. For example, removing `svc:review` leaves
+  `svc:bridge` with its own inbox, replies, receipts and cursors. It cannot
+  read the history of `review`. This is a configuration rollback on the same
+  daemon version.
 - **Hub-side durable mailbox (`"leaf": true`):** On the hub, the leaf peer's entry sets
   `"leaf": true`. A sender can address `<target>@<leaf-peer>`. Then the hub checks the peer's
   `targets` filter and stores the message in its durable SQLite

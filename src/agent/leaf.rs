@@ -3,12 +3,16 @@ use super::{AgentFrame, AppError, AppState};
 #[derive(serde::Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Opening {
-    BindService { name: String },
+    BindService {
+        name: String,
+        registration_id: String,
+    },
 }
 
 pub(super) struct Binding {
     name: String,
     token: u64,
+    pub(super) generation: std::sync::Arc<crate::svc::RegistrationGeneration>,
 }
 
 fn denied() -> AppError {
@@ -17,7 +21,10 @@ fn denied() -> AppError {
 
 impl Binding {
     fn open(state: &AppState, line: &str) -> Result<Self, AppError> {
-        let Opening::BindService { name } = crate::surface::parse_frame(line)?;
+        let Opening::BindService {
+            name,
+            registration_id,
+        } = crate::surface::parse_frame(line)?;
         let admission = state
             .fed_state
             .as_ref()
@@ -26,21 +33,36 @@ impl Binding {
         if !admission.admits(&name) {
             return Err(denied());
         }
-        let token = Self::active_token(state, &name)?;
-        Ok(Self { name, token })
+        let (token, generation) = Self::active(state, &name)?;
+        if generation.id != registration_id {
+            return Err(denied());
+        }
+        Ok(Self {
+            name,
+            token,
+            generation,
+        })
     }
 
-    fn active_token(state: &AppState, name: &str) -> Result<u64, AppError> {
+    fn active(
+        state: &AppState,
+        name: &str,
+    ) -> Result<(u64, std::sync::Arc<crate::svc::RegistrationGeneration>), AppError> {
         let store = state.svc_store.read().map_err(|_| denied())?;
         let service = store.get(name).ok_or_else(denied)?;
         if !crate::svc::is_svc_session_alive(&state.agy_config.proc_root, service) {
             return Err(denied());
         }
-        Ok(service.token)
+        let generation = service
+            .liveness
+            .as_ref()
+            .and_then(|live| live.generation.clone())
+            .ok_or_else(denied)?;
+        Ok((service.token, generation))
     }
 
     fn check(&self, state: &AppState) -> Result<(), AppError> {
-        if Self::active_token(state, &self.name)? != self.token {
+        if Self::active(state, &self.name)?.0 != self.token {
             return Err(denied());
         }
         Ok(())
@@ -73,14 +95,17 @@ pub(super) async fn dispatch(
             codex_turn: None,
             ..
         } => {
-            let rows = crate::surface::replies_for_caller(
+            let read = crate::surface::replies_for_caller(
                 state,
                 &caller,
                 &message_id,
                 after.unwrap_or(0),
                 wait.unwrap_or(0),
-            )
-            .await?;
+            );
+            let rows = tokio::select! {
+                _ = bound.generation.retired() => return Err(denied()),
+                result = read => result?,
+            };
             serde_json::json!({"status":"ok","replies":rows})
         }
         AgentFrame::SendService { .. }

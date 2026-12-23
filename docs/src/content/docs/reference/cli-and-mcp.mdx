@@ -377,14 +377,14 @@ for the Matrix destination, defaults, retention, and receipt behavior.
 
 Starts the local IPC and optional mTLS federation daemon.
 
-**Planned multi-service leaves.** A single `--leaf-principal svc:bridge`
-keeps the existing behavior. On a standalone leaf with a peers file, repeat
-the option to admit several distinct services. For example, add
-`--leaf-principal svc:bridge --leaf-principal svc:review` to the leaf's
-existing arguments. Each entry must use `svc:` and a valid service name.
+**Multi-service leaves.** <Status id="xmsg.multi-service-leaf" />
+On a standalone leaf with a peers file, repeat `--leaf-principal` to admit
+several services. For example, use `--leaf-principal svc:bridge --leaf-principal svc:review`.
+Each entry must have a distinct, valid service name prefixed with `svc:`.
 With multiple entries, TCP serves only `/healthz`. Use the
-[service client](/reference/service-client/#planned-multi-service-leaves)
-for messages. Adding a service grants no federation rights.
+[service client](/reference/service-client/#multi-service-leaves) for messages.
+Adding a service grants no federation rights. Removing `svc:review` does
+not transfer its history to `svc:bridge`.
 
 `--observe-per-minute` (`XMSG_OBSERVE_PER_MINUTE`, default `240`) sets the
 projection request budget per authenticated federation peer. With 2-second

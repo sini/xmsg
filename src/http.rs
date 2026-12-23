@@ -1546,8 +1546,7 @@ async fn get_message_handler(
             .db
             .lock()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let msg = storage::get_message(&db, &id)
-            .map_err(|e| AppError::Internal(e.to_string()))?
+        let msg = surface::history_message(&state, &db, &id, None)?
             .ok_or_else(|| AppError::NotFound(format!("message '{id}'")))?;
         let replies =
             storage::get_all_replies(&db, &id).map_err(|e| AppError::Internal(e.to_string()))?;

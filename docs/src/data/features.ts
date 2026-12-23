@@ -557,6 +557,17 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'charts/xmsg/templates/leaf.yaml', anchor: '- --leaf-register-sock' }],
 		plannedSince: '2026-11-23',
 	},
+	'xmsg.multi-service-leaf': {
+		id: 'xmsg.multi-service-leaf',
+		title: 'Multiple services on one leaf',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/svc.rs', anchor: 'pub struct LeafAdmission' },
+			{ path: 'src/client/mod.rs', anchor: 'pub const CAP_LEAF_BINDING' },
+			{ path: 'src/agent/leaf.rs', anchor: 'registration_id' },
+		],
+		plannedSince: '2026-12-23',
+	},
 	'xmsg.leaf-stalled-ack': {
 		id: 'xmsg.leaf-stalled-ack',
 		title: 'Leaf inbox stalled service ACK diagnostics',

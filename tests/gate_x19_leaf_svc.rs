@@ -4487,7 +4487,26 @@ async fn multi_leaf_binds_each_connection_to_one_live_service() {
     }
     let unbound = send_via_agent_sock(&leaf.agent_sock, "alice@hub", "must not send").await;
     assert_eq!(unbound["status"], "error");
-    let bind = |name: &str| json!({"action":"bind_service","name":name});
+    let alpha_id = alpha
+        .registration()
+        .unwrap()
+        .registration_id
+        .clone()
+        .unwrap();
+    let beta_id = beta
+        .registration()
+        .unwrap()
+        .registration_id
+        .clone()
+        .unwrap();
+    let bind = |name: &str| json!({"action":"bind_service","name":name,"registration_id": if name == "beta" { &beta_id } else { &alpha_id }});
+    for invalid in [
+        json!({"action":"bind_service","name":"alpha"}),
+        json!({"action":"bind_service","name":"alpha","registration_id":beta_id}),
+    ] {
+        let mut socket = connect_svc(&leaf.agent_sock).await;
+        assert_eq!(exchange(&mut socket, invalid).await["status"], "error");
+    }
     let mut unknown = connect_svc(&leaf.agent_sock).await;
     assert_eq!(
         exchange(&mut unknown, bind("other")).await["status"],
@@ -4574,12 +4593,232 @@ async fn multi_leaf_binds_each_connection_to_one_live_service() {
         xmsg::storage::get_all_replies(&leaf.db.lock().unwrap(), &sent.message_id).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].replier_session_id, "beta");
-    let _new_alpha = RegisteredService::register(make_opts("alpha"))
+    let new_alpha = RegisteredService::register(make_opts("alpha"))
         .await
         .unwrap();
+    let mut stale = connect_svc(&leaf.agent_sock).await;
+    assert_eq!(exchange(&mut stale, bind("alpha")).await["status"], "error");
+    send["to"] = json!("beta@leaf");
+    let live = new_alpha
+        .send("beta@leaf", "live destination", None)
+        .await
+        .unwrap();
+    let delivered = beta.poll(0).await.unwrap().unwrap();
+    assert_eq!(delivered.message_id(), live.message_id);
+    beta.ack(delivered.message_id()).await.unwrap();
+    connection
+        .1
+        .write_all(format!("{send}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(Duration::from_secs(5), connection.0.read_line(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        beta.poll(0).await.unwrap().is_none(),
+        "retired generation sent to live beta"
+    );
     assert_eq!(
-        exchange(&mut connection, send).await["status"],
+        serde_json::from_str::<Value>(&answer).unwrap()["status"],
         "error",
         "retired generation"
     );
+}
+
+async fn registration_pair() -> LeafTestNode {
+    create_leaf_test_node_opts(
+        "leaf",
+        vec![],
+        generate_self_signed_ed25519("leaf").unwrap(),
+        xmsg::svc::LeafAdmission::new(vec!["svc:alpha".into(), "svc:beta".into()]).unwrap(),
+        false,
+    )
+    .await
+}
+fn registration_options(f: &LeafTestNode, s: &str) -> xmsg::client::ClientOptions {
+    xmsg::client::ClientOptions {
+        register_socket: f.reg_sock.clone(),
+        agent_socket: f.agent_sock.clone(),
+        max_frame_bytes: 2 * 1024 * 1024,
+        operation_timeout: Duration::from_secs(5),
+        service: s.into(),
+        expected_node: Some("leaf".into()),
+        daemon_uid: current_uid(),
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_handle_cannot_bind_to_a_replacement() {
+    use xmsg::client::RegisteredService as R;
+    let f = registration_pair().await;
+    let alpha = R::register(registration_options(&f, "alpha"))
+        .await
+        .unwrap();
+    let mut beta = R::register(registration_options(&f, "beta")).await.unwrap();
+    let stale = alpha.agent_client();
+    let before = stale
+        .send_service("beta@leaf", "before", Some("k"))
+        .await
+        .unwrap();
+    let first = beta.poll(0).await.unwrap().unwrap();
+    assert_eq!(first.message_id(), before.message_id);
+    beta.ack(first.message_id()).await.unwrap();
+    let original = f.fed_state.svc_store.read().unwrap()["alpha"].token;
+    let replacement = R::register(registration_options(&f, "alpha"))
+        .await
+        .unwrap();
+    let current = f.fed_state.svc_store.read().unwrap()["alpha"].token;
+    assert_ne!(original, current);
+    let replay = replacement
+        .send_service("beta@leaf", "before", Some("k"))
+        .await
+        .unwrap();
+    assert_eq!(before.message_id, replay.message_id);
+    assert!(beta.poll(0).await.unwrap().is_none());
+    let late = stale.send_service("beta@leaf", "after", Some("late")).await;
+    let second = beta.poll(0).await.unwrap();
+    eprintln!(
+        "different generations={} same receipt=true fresh effect accepted={} beta_received={}",
+        original != current,
+        late.is_ok(),
+        second.is_some()
+    );
+    assert!(
+        late.is_err() && second.is_none(),
+        "retired handle admitted new work"
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_cuts_off_buffered_delivery_and_replays_once() {
+    use std::os::fd::AsRawFd;
+    use xmsg::client::RegisteredService as R;
+    let f = registration_pair().await;
+    let (mut rx, mut tx) = connect_svc(&f.reg_sock).await;
+    tx.write_all(b"{\"harness\":\"svc\",\"name\":\"alpha\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(read_json_line(&mut rx).await["status"], "ok");
+    let original = f.fed_state.svc_store.read().unwrap()["alpha"].token;
+    let beta = R::register(registration_options(&f, "beta")).await.unwrap();
+    let payload = "\u{1}".repeat(60000);
+    let sent = beta
+        .send_service("alpha@leaf", &payload, Some("buffered"))
+        .await
+        .unwrap();
+    tx.write_all(b"{\"action\":\"poll\",\"waitSecs\":0}\n")
+        .await
+        .unwrap();
+    let queued = || {
+        let mut n: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::ioctl(rx.get_ref().as_ref().as_raw_fd(), libc::FIONREAD, &mut n) },
+            0
+        );
+        n as usize
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while queued() == 0 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    let mut replacement = R::register(registration_options(&f, "alpha"))
+        .await
+        .unwrap();
+    let current = f.fed_state.svc_store.read().unwrap()["alpha"].token;
+    assert_ne!(original, current);
+    let prefix = queued();
+    assert!(
+        prefix > 0 && prefix < 360000,
+        "need a partial response, observed {prefix}"
+    );
+    let mut row = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), rx.read_line(&mut row))
+        .await
+        .unwrap()
+        .unwrap();
+    let full = serde_json::from_str::<Value>(&row)
+        .is_ok_and(|v| v["messageId"] == sent.message_id && v["text"] == payload);
+    let replay = replacement.poll(0).await.unwrap().unwrap();
+    assert_eq!(replay.message_id(), sent.message_id);
+    eprintln!("retired with {prefix} bytes queued; final {n} bytes; complete old row={full}; same ID replayed to live owner=true");
+    assert!(
+        !full,
+        "retired poll completed a buffered delivery with the same durable ID"
+    );
+    assert_eq!(n, prefix, "old poll released more bytes after replacement");
+    assert!(!row.ends_with('\n'));
+    replacement.ack(replay.message_id()).await.unwrap();
+    assert!(replacement.poll(0).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_cuts_off_buffered_replies() {
+    use std::os::fd::AsRawFd;
+    use xmsg::client::RegisteredService as R;
+    let f = registration_pair().await;
+    let alpha = R::register(registration_options(&f, "alpha"))
+        .await
+        .unwrap();
+    let mut beta = R::register(registration_options(&f, "beta")).await.unwrap();
+    let sent = alpha
+        .send_service("beta@leaf", "request", Some("original"))
+        .await
+        .unwrap();
+    let required = beta.poll(0).await.unwrap().unwrap();
+    assert_eq!(required.message_id(), sent.message_id);
+    let payload = "\u{1}".repeat(60000);
+    beta.reply(required.message_id(), &payload, Some("answer"))
+        .await
+        .unwrap();
+    let (mut rx, mut tx) = connect_svc(&f.agent_sock).await;
+    let bind = serde_json::json!({"action":"bind_service","name":"alpha","registration_id":alpha.registration().unwrap().registration_id});
+    tx.write_all(format!("{bind}\n").as_bytes()).await.unwrap();
+    assert_eq!(read_json_line(&mut rx).await["address"], "alpha@leaf");
+    let frame = serde_json::json!({"action":"replies","message_id":sent.message_id,"wait":0});
+    tx.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+    let queued = || {
+        let mut n: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::ioctl(rx.get_ref().as_ref().as_raw_fd(), libc::FIONREAD, &mut n) },
+            0
+        );
+        n as usize
+    };
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while queued() == 0 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    let original = f.fed_state.svc_store.read().unwrap()["alpha"].token;
+    let _replacement = R::register(registration_options(&f, "alpha"))
+        .await
+        .unwrap();
+    assert_ne!(
+        original,
+        f.fed_state.svc_store.read().unwrap()["alpha"].token
+    );
+    let prefix = queued();
+    assert!(
+        prefix > 0 && prefix < 360000,
+        "need a partial response, observed {prefix}"
+    );
+    let mut row = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), rx.read_line(&mut row))
+        .await
+        .unwrap()
+        .unwrap();
+    let full =
+        serde_json::from_str::<Value>(&row).is_ok_and(|v| v["replies"][0]["text"] == payload);
+    eprintln!("bound replies retired at {prefix} bytes; final {n} bytes; complete old row={full}");
+    assert!(!full, "retired agent read completed a buffered reply");
+    assert_eq!(
+        n, prefix,
+        "old replies released more bytes after replacement"
+    );
+    assert!(!row.ends_with('\n'));
 }

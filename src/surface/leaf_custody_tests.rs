@@ -66,25 +66,43 @@ async fn multi_leaf_replies_require_the_local_origin_even_with_an_outbound_route
                 .text,
             "private"
         );
-        assert_eq!(
-            replies_for_caller(&state, &beta, "original", 0, 0)
-                .await
-                .is_err(),
-            multi
-        );
+        assert!(matches!(
+            replies_for_caller(&state, &beta, "original", 0, 0).await,
+            Err(AppError::NotFound(_))
+        ));
         assert_eq!(replies(&state, "original", 0, 0).await.is_err(), multi);
-        if multi {
-            assert!(matches!(
-                replies_for_caller(&state, &alpha, "route-only", 0, 0).await,
-                Err(AppError::NotFound(_))
-            ));
+        assert!(matches!(
+            replies_for_caller(&state, &alpha, "route-only", 0, 0).await,
+            Err(AppError::NotFound(_))
+        ));
+        if !multi {
+            let mut incoming = sent(&state, "to-alpha");
+            incoming.recipient_harness = "svc".into();
+            incoming.session_id = "alpha".into();
+            incoming.return_session_id = Some("beta".into());
+            incoming.return_host = None;
+            {
+                let db = state.db.lock().unwrap();
+                storage::insert_message(&db, &incoming).unwrap();
+                storage::insert_reply(&db, "to-alpha", "alpha", "shared", None, None).unwrap();
+            }
+            assert_eq!(
+                replies(&state, "to-alpha", 0, 0).await.unwrap()[0].text,
+                "shared"
+            );
         }
     }
 }
 
 #[tokio::test]
 async fn multi_leaf_reply_wait_rechecks_the_origin_before_release() {
-    let (_dir, state) = fixture(true);
+    for multi in [true, false] {
+        check_waiting_reader(multi).await;
+    }
+}
+
+async fn check_waiting_reader(multi: bool) {
+    let (_dir, state) = fixture(multi);
     let alpha = service_session("alpha");
     let mut message = sent(&state, "original");
     storage::insert_message(&state.db.lock().unwrap(), &message).unwrap();
@@ -106,7 +124,13 @@ async fn multi_leaf_reply_wait_rechecks_the_origin_before_release() {
 
 #[tokio::test]
 async fn multi_leaf_remote_names_do_not_grant_reply_or_attachment_rights() {
-    let (_dir, state) = fixture(true);
+    for multi in [true, false] {
+        check_remote_names(multi).await;
+    }
+}
+
+async fn check_remote_names(multi: bool) {
+    let (_dir, state) = fixture(multi);
     let alpha = service_session("alpha");
     let beta = service_session("beta");
     let mut incoming = sent(&state, "incoming");
@@ -186,6 +210,13 @@ async fn multi_leaf_remote_names_do_not_grant_reply_or_attachment_rights() {
             Err(AppError::Denied(_))
         ));
         assert!(readable_attachment(&state, None, id, 0).is_err());
+    }
+
+    if !multi {
+        assert_eq!(
+            replies(&state, "incoming", 0, 0).await.unwrap()[0].text,
+            "reply"
+        );
     }
 
     // A missing upstream makes even a single attempted prefetch observable.
