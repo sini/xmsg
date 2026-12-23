@@ -1066,8 +1066,8 @@ def make_handler(fx: Fixture):
                             msg = json.loads(data)
                             if msg.get("type") == "fixture_close":
                                 closing = True
-                                if msg.get("invalid_credentials"):
-                                    ws_send_close(conn, 4401, "invalid credentials")
+                                if msg.get("auth_reason") in ("invalid credentials", "lease_expired"):
+                                    ws_send_close(conn, 4401, msg["auth_reason"])
                                 else:
                                     ws_send_close(conn, 1000, "idle")
                                 continue
@@ -5601,8 +5601,7 @@ def cell_mobile_unproven_outgoing(run):
         context.close()
 
 
-def cell_mobile_nonlease_expiry(run):
-    run.fx.harness_tail = True
+def control_close_context(run):
     context = run.browser.new_context(viewport=run.viewport)
     context.add_init_script("""(() => {
         window.WebSocket = class extends WebSocket {
@@ -5616,18 +5615,29 @@ def cell_mobile_nonlease_expiry(run):
             }
         };
     })()""")
+    return context
+
+
+def close_control_with_queued_read(page, reason):
+    # Close on the connection's writer so a queued read cannot emit data after Close.
+    page.evaluate("""reason => {
+        const socket = window.controlSocket;
+        socket.send(JSON.stringify({type: "fixture_close", auth_reason: reason}));
+        socket.send(JSON.stringify({v: 1, type: "history", id: 999, scope: {kind: "fleet"}}));
+    }""", reason)
+    page.wait_for_function("() => window.controlClose !== undefined", timeout=5000)
+    assert page.evaluate("window.controlClose") == [4401, reason]
+
+
+def cell_mobile_nonlease_expiry(run):
+    run.fx.harness_tail = True
+    context = control_close_context(run)
     context, page = run.page(conv_hash(WS1, LEAD), context=context)
     try:
         expect(page.locator('[data-harness-row="-20"]')).to_be_attached()
-        # Queue a read behind the close so the handler must suppress its response.
-        page.evaluate("""() => {
-            const socket = window.controlSocket;
-            socket.send(JSON.stringify({type: "fixture_close", invalid_credentials: true}));
-            socket.send(JSON.stringify({v: 1, type: "history", id: 999, scope: {kind: "fleet"}}));
-        }""")
+        close_control_with_queued_read(page, "invalid credentials")
         expect(page.locator('[data-harness-row="-20"]')).to_have_count(0)
         expect(page.get_by_role("link", name="Sign in again")).to_be_visible()
-        assert page.evaluate("window.controlClose") == [4401, "invalid credentials"]
         assert len(frames_of(run.fx, "hello")) == 1
     finally:
         context.close()
@@ -7554,10 +7564,10 @@ def cell_close_classification(run):
 
     # 2. 4401 invalid credentials -> sign-in state, 0 retries
     run.fx.reset()
-    context, page = open_lead(run)
+    context, page = open_lead(run, context=control_close_context(run))
     try:
         conns_before = len(run.fx.conns)
-        ws_send_close(run.fx.conns[-1], 4401, "invalid credentials")
+        close_control_with_queued_read(page, "invalid credentials")
         expect(page.get_by_role("link", name="Sign in again")).to_be_visible(timeout=5000)
         page.wait_for_timeout(1500)
         assert len(run.fx.conns) == conns_before, f"non-lease 4401 must not reconnect: {len(run.fx.conns)} != {conns_before}"
@@ -7566,11 +7576,11 @@ def cell_close_classification(run):
 
     # 3. 4401 lease_expired -> reconnects with cursor resume
     run.fx.reset()
-    context, page = open_lead(run)
+    context, page = open_lead(run, context=control_close_context(run))
     try:
         conns_before = len(run.fx.conns)
         frames_before = len(run.fx.frames)
-        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        close_control_with_queued_read(page, "lease_expired")
         with run.fx.cond:
             assert run.fx.cond.wait_for(lambda: len(run.fx.conns) > conns_before, timeout=5), "lease 4401 reconnect"
             assert run.fx.cond.wait_for(
