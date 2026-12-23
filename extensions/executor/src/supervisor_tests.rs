@@ -11676,10 +11676,56 @@ fn s11_f1_unknown_execution_settles_stopped_when_owned_exit_and_group_absence_pr
     assert_eq!(sess_state, "ended");
 }
 
-fn spawn_isolated_dummy_group(script: &str) -> std::process::Child {
+struct IsolatedDummyGroup {
+    child: std::process::Child,
+}
+
+impl IsolatedDummyGroup {
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait()
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+}
+
+impl Drop for IsolatedDummyGroup {
+    fn drop(&mut self) {
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return;
+        }
+        if let Ok(pid) = libc::pid_t::try_from(self.child.id()) {
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn dummy_group_script(ignore_term: bool) -> String {
+    let trap = if ignore_term {
+        "trap '' TERM"
+    } else {
+        "trap 'exit 0' TERM"
+    };
+    format!("{trap}; ppid=$PPID; while kill -0 \"$ppid\" 2>/dev/null; do sleep 0.1; done")
+}
+
+fn spawn_isolated_dummy_group(ignore_term: bool) -> IsolatedDummyGroup {
     use std::os::unix::process::CommandExt;
+    let script = dummy_group_script(ignore_term);
     let mut cmd = std::process::Command::new("sh");
-    cmd.args(["-c", script]);
+    cmd.args(["-c", &script]);
     unsafe {
         cmd.pre_exec(|| {
             if libc::setpgid(0, 0) != 0 {
@@ -11688,7 +11734,9 @@ fn spawn_isolated_dummy_group(script: &str) -> std::process::Child {
             Ok(())
         });
     }
-    cmd.spawn().unwrap()
+    IsolatedDummyGroup {
+        child: cmd.spawn().unwrap(),
+    }
 }
 
 fn setup_dummy_stop_execution(
@@ -11733,8 +11781,7 @@ fn setup_dummy_stop_execution(
 #[test]
 fn s11_f2_stop_escalates_sigterm_when_supervisor_unreachable_and_settles_stopped() {
     let f = fixture();
-    let mut dummy =
-        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let mut dummy = spawn_isolated_dummy_group(false);
     let pid = dummy.id();
     let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
     let boot = boot_id();
@@ -11768,7 +11815,7 @@ fn s11_f2_stop_escalates_sigterm_when_supervisor_unreachable_and_settles_stopped
 #[test]
 fn s11_f2_stop_stays_unknown_if_sigterm_ignored_and_never_replays_after_restart() {
     let f = fixture();
-    let mut dummy = spawn_isolated_dummy_group("trap '' TERM; while true; do sleep 0.1; done");
+    let mut dummy = spawn_isolated_dummy_group(true);
     let pid = dummy.id();
     let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
     let boot = boot_id();
@@ -11801,8 +11848,7 @@ fn s11_f2_stop_stays_unknown_if_sigterm_ignored_and_never_replays_after_restart(
 #[test]
 fn s11_f2_stop_never_signals_when_identity_mismatch_or_grant_revoked() {
     let f = fixture();
-    let mut dummy =
-        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let mut dummy = spawn_isolated_dummy_group(false);
     let pid = dummy.id();
     let wrong_start = process_start(pid).map(|t| i64::try_from(t + 999).unwrap());
     let boot = boot_id();
@@ -11862,8 +11908,7 @@ fn s11_f2_stop_never_signals_when_identity_mismatch_or_grant_revoked() {
 #[test]
 fn s11_f2_stop_never_signals_when_deadline_expires_during_grace() {
     let f = fixture();
-    let mut dummy =
-        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let mut dummy = spawn_isolated_dummy_group(false);
     let pid = dummy.id();
     let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
     let boot = boot_id();
@@ -11904,8 +11949,7 @@ fn s11_f2_stop_never_signals_when_deadline_expires_during_grace() {
 #[test]
 fn s11_f2_stop_never_signals_when_journal_lock_contended_past_deadline() {
     let f = fixture();
-    let mut dummy =
-        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let mut dummy = spawn_isolated_dummy_group(false);
     let pid = dummy.id();
     let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
     let boot = boot_id();
@@ -11945,4 +11989,65 @@ fn s11_f2_stop_never_signals_when_journal_lock_contended_past_deadline() {
 
     let _ = dummy.kill();
     let _ = dummy.wait();
+}
+
+#[test]
+fn s11_f2_dummy_group_exits_when_parent_dies_and_drop_kills_group() {
+    use std::io::{BufRead, BufReader};
+
+    let dummy = spawn_isolated_dummy_group(true);
+    let dropped_pid = libc::pid_t::try_from(dummy.id()).unwrap();
+    assert_eq!(unsafe { libc::kill(dropped_pid, 0) }, 0);
+    drop(dummy);
+    assert_ne!(
+        unsafe { libc::kill(dropped_pid, 0) },
+        0,
+        "Drop guard must killpg and reap the dummy group"
+    );
+
+    let dummy_script = dummy_group_script(false);
+    let quoted_script = format!("'{}'", dummy_script.replace('\'', "'\\''"));
+    let parent_script = format!("sh -c {quoted_script} </dev/null >/dev/null 2>&1 & echo $!; wait");
+    let mut parent = std::process::Command::new("sh")
+        .args(["-c", &parent_script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(parent.stdout.take().unwrap());
+    let mut pid_line = String::new();
+    stdout.read_line(&mut pid_line).unwrap();
+    let dummy_pid: libc::pid_t = pid_line.trim().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(dummy_pid, 0) }, 0);
+
+    // Ensure the dummy shell has executed `ppid=$PPID` and entered its sleep loop
+    // before killing the parent, otherwise reparenting happens before `$PPID` is read.
+    if std::path::Path::new("/proc").exists() {
+        let children_path = format!("/proc/{dummy_pid}/task/{dummy_pid}/children");
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < ready_deadline {
+            if let Ok(children) = std::fs::read_to_string(&children_path) {
+                if !children.trim().is_empty() {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        if unsafe { libc::kill(dummy_pid, 0) } != 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "orphaned dummy process {dummy_pid} survived past 1s after parent death"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
