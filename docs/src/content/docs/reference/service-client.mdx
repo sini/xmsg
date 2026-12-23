@@ -9,26 +9,35 @@ Headless daemons and service bridges, such as `matrix-xmsg`, `genie-guard` and
 `xmsg-mcp-gateway`, connect to `xmsg` as attested [services](/glossary/#service)
 (`<name>@<node>`). They use `register.sock` and `agent.sock`.
 
-## Planned multi-service leaves
+## Multi-service leaves
 
-One trusted process can register several admitted services on a multi-service
-leaf. Open a separate `RegisteredService` for each name. Each registration
-owns its own polling, acknowledgements and replies. Replacing a registration
-invalidates its earlier connections. One name still has one live owner.
+<Status id="xmsg.multi-service-leaf" />
 
-A registration advertising `leaf_bind_v1` requires the first frame on each
-new `agent.sock` connection to bind its service. For example, after registering
-`review`, send:
+Open a separate `RegisteredService` for each admitted name. Each owns its
+polls, acknowledgements and replies. The Rust client binds new `agent.sock`
+connections automatically.
+
+For a raw client, a successful registration with capability `leaf_bind_v1`
+includes an opaque `registration_id` string. Copy that value into the first
+frame on every new `agent.sock` connection. For example, if `review` received
+`reg-example`, send
 
 ```json
-{"action":"bind_service","name":"review"}
+{"action":"bind_service","name":"review","registration_id":"reg-example"}
 ```
 
-Check that the `ok` reply contains the exact `address` from registration before
-sending a command. The Rust client does this automatically. A failed bind
-never falls back to an unbound call. Do not send a second bind or identify a
-different sender in a later frame. A single-principal leaf omits the capability
-and keeps the original first frame.
+Check that the `ok` response contains the exact registered `address` before
+sending commands. Do not rebind, switch sender or retry an unsuccessful bind
+as an unbound command. A single-principal leaf omits this capability and
+keeps its original first frame.
+
+Replacing a registration retires its old handles, even if they open a new
+connection for the same name. It cancels blocked writes to the old poll and
+reply readers. Close an interrupted connection and discard any partial frame.
+The current owner can poll again for an unacknowledged delivery with the
+same message ID. Deduplicate by that ID and acknowledge only after durable
+storage. Retry an uncertain send or reply as the same service with the
+original idempotency key.
 
 The UID is the local trust boundary. A same-UID process can select any admitted
 service at registration. The gateway must map its authenticated caller to the
@@ -63,8 +72,10 @@ stale or revoked generation, even while its runtime is still connected.
    ```json
    { "harness": "svc", "name": "genie-expert", "cwd": "/optional/working/dir" }
    ```
-   `xmsg` checks the peer UID (`peer_uid == server_uid`) and the canonical executable path
-   (`/proc/<pid>/exe` on Linux, `proc_pidpath` on macOS). Then it answers with the service
+   `xmsg` checks the peer UID (`peer_uid == server_uid`). Host nodes also check
+   the canonical executable path (`/proc/<pid>/exe` on Linux, `proc_pidpath` on macOS).
+   On a leaf, the configured principals determine which names can register.
+   The daemon answers with the service
    address, the node name, the effective server limits and its capabilities:
    ```json
    {

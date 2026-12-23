@@ -373,15 +373,23 @@ Retention can remove the body before a client fetches it.
 
 ## `agent.sock` frames
 
-**Planned multi-service leaf mode.** When registration advertises
-`leaf_bind_v1`, begin each connection with
-`{"action":"bind_service","name":"review"}`. The daemon checks the peer UID
-and live registration, then returns `{"status":"ok","address":"review@leaf"}`
-for the example node `leaf`. Missing, unknown or stale bindings fail closed.
-The connection cannot switch services. The same-UID gateway is trusted to
-choose a registration. Its client grants remain the gateway's responsibility.
-Only the originating service can read its reply history, including pages after
-a cursor. The leaf TCP listener serves only `GET /healthz` in this mode.
+**Multi-service leaf mode.** <Status id="xmsg.multi-service-leaf" />
+When `register.sock` advertises `leaf_bind_v1`, copy the opaque
+`registration_id` from the successful registration. The first frame on
+each new `agent.sock` connection must carry the name and that exact ID.
+For example, if the daemon returned `reg-example` for `review`, send
+
+```json
+{"action":"bind_service","name":"review","registration_id":"reg-example"}
+```
+
+The daemon checks the UID and current registration. On node `leaf` it answers
+`{"status":"ok","address":"review@leaf"}`. Missing, mismatched and retired
+bindings are refused. The connection cannot switch services. Only the
+originating service can read its replies, including later pages. If registration
+replacement interrupts a delivery or reply frame, discard any partial line
+and close the old connection. See [registration recovery](/reference/service-client/#multi-service-leaves).
+The leaf TCP listener serves only `GET /healthz` in this mode.
 
 A line-delimited JSON protocol. `xmsg mcp`, the hook handlers, the Pi extension and the Rust
 service client's `AgentClient` use it:

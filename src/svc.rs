@@ -53,6 +53,79 @@ pub struct SvcLiveness {
     peer: crate::process::PeerCred,
     start: crate::process::StartTimeProbe,
     connected: AtomicBool,
+    pub(crate) generation: Option<Arc<RegistrationGeneration>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RegistrationGeneration {
+    pub(crate) id: String,
+    retired: tokio::sync::watch::Sender<bool>,
+}
+
+impl RegistrationGeneration {
+    fn new() -> Self {
+        Self {
+            id: ulid::Ulid::new().to_string(),
+            retired: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    pub(crate) async fn retired(&self) {
+        let mut rx = self.retired.subscribe();
+        let _ = rx.wait_for(|retired| *retired).await;
+    }
+
+    pub(crate) async fn write<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        mut bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let closed = || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "registration retired");
+        let write = async {
+            while !bytes.is_empty() {
+                let n = std::future::poll_fn(|cx| {
+                    // Retirement takes the exclusive watch lock before publishing the replacement.
+                    let retired = self.retired.borrow();
+                    if *retired {
+                        return std::task::Poll::Ready(Err(closed()));
+                    }
+                    std::pin::Pin::new(&mut *writer).poll_write(cx, bytes)
+                })
+                .await?;
+                if n == 0 {
+                    return Err(std::io::ErrorKind::WriteZero.into());
+                }
+                bytes = &bytes[n..];
+            }
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            _ = self.retired() => Err(closed()),
+            result = write => result,
+        }
+    }
+}
+
+async fn write_registered<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    generation: Option<&RegistrationGeneration>,
+    response: &serde_json::Value,
+) -> std::io::Result<()> {
+    let frame = format!("{response}\n");
+    match generation {
+        Some(generation) => generation.write(writer, frame.as_bytes()).await,
+        None => writer.write_all(frame.as_bytes()).await,
+    }
+}
+
+impl SvcLiveness {
+    fn retire(&self) {
+        if let Some(generation) = &self.generation {
+            generation.retired.send_replace(true);
+        }
+        self.connected.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +208,7 @@ struct SvcRegistrationGuard {
 
 impl Drop for SvcRegistrationGuard {
     fn drop(&mut self) {
-        self.liveness.connected.store(false, Ordering::Release);
+        self.liveness.retire();
         if let Ok(mut store) = self.store.write() {
             if store
                 .get(&self.session_id)
@@ -464,7 +537,9 @@ pub fn list_svc_sessions(
     }
 
     for d in dead {
-        store_lock.remove(&d);
+        if let Some(live) = store_lock.remove(&d).and_then(|s| s.liveness) {
+            live.retire();
+        }
     }
 
     sessions
@@ -739,7 +814,9 @@ async fn handle_svc_connection_captured<
     } else {
         crate::process::StartTimeProbe::Known(starttime.clone())
     };
+    let generation = multi.then(|| Arc::new(RegistrationGeneration::new()));
     let liveness = Arc::new(SvcLiveness {
+        generation: generation.clone(),
         peer: peer.clone(),
         start: start_probe,
         connected: AtomicBool::new(true),
@@ -779,6 +856,12 @@ async fn handle_svc_connection_captured<
                 token: token_val,
                 liveness: Some(liveness.clone()),
             };
+            if let Some(previous) = store_lock
+                .get(&session_id)
+                .and_then(|s| s.liveness.as_ref())
+            {
+                previous.retire();
+            }
             store_lock.insert(session_id.clone(), info);
         }
         (name_conflict, other_svc_for_pid, token_val)
@@ -836,8 +919,9 @@ async fn handle_svc_connection_captured<
         max_body_bytes: Some(max_body_bytes),
         max_attachment_bytes: Some(state.max_attachment_bytes),
         capabilities,
+        registration_id: generation.as_ref().map(|g| g.id.clone()),
     })?;
-    writer.write_all(format!("{ok_resp}\n").as_bytes()).await?;
+    write_registered(&mut writer, generation.as_deref(), &ok_resp).await?;
 
     // Handle commands from daemon
     let mut byte_buf = Vec::new();
@@ -862,7 +946,7 @@ async fn handle_svc_connection_captured<
         }
         if byte_buf.len() > max_frame || (n >= max_frame && !byte_buf.ends_with(b"\n")) {
             let err = serde_json::json!({ "status": "error", "detail": "frame exceeds maximum allowed size" });
-            let _ = writer.write_all(format!("{err}\n").as_bytes()).await;
+            let _ = write_registered(&mut writer, generation.as_deref(), &err).await;
             break;
         }
         if !byte_buf.ends_with(b"\n") {
@@ -873,7 +957,7 @@ async fn handle_svc_connection_captured<
             Ok(s) => s,
             Err(_) => {
                 let err = serde_json::json!({ "status": "error", "detail": "invalid utf-8" });
-                let _ = writer.write_all(format!("{err}\n").as_bytes()).await;
+                let _ = write_registered(&mut writer, generation.as_deref(), &err).await;
                 break;
             }
         };
@@ -887,7 +971,7 @@ async fn handle_svc_connection_captured<
             Ok(v) => v,
             Err(e) => {
                 let err = e.frame();
-                writer.write_all(format!("{err}\n").as_bytes()).await?;
+                write_registered(&mut writer, generation.as_deref(), &err).await?;
                 continue;
             }
         };
@@ -916,11 +1000,11 @@ async fn handle_svc_connection_captured<
 
                 if let Some(msg) = pending {
                     let resp = deliver_frame(&db.lock().unwrap(), &msg)?;
-                    writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                    write_registered(&mut writer, generation.as_deref(), &resp).await?;
                     in_flight.insert(msg.id);
                 } else if wait_secs == 0 {
                     let resp = serde_json::json!({ "action": "timeout" });
-                    writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                    write_registered(&mut writer, generation.as_deref(), &resp).await?;
                 } else {
                     let sess_clone = session_id.clone();
                     let wait_fut = async {
@@ -934,7 +1018,24 @@ async fn handle_svc_connection_captured<
                         }
                     };
 
-                    let _ = tokio::time::timeout(Duration::from_secs(wait_secs), wait_fut).await;
+                    let wait = tokio::time::timeout(Duration::from_secs(wait_secs), wait_fut);
+                    if let Some(generation) = &generation {
+                        let disconnected = async {
+                            if let Ok(bytes) = buf_reader.fill_buf().await {
+                                if !bytes.is_empty() {
+                                    // Pipelined commands belong to the next read.
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            _ = generation.retired() => return Ok(()),
+                            _ = disconnected => return Ok(()),
+                            _ = wait => (),
+                        }
+                    } else {
+                        let _ = wait.await;
+                    }
 
                     if !current() {
                         return Err(
@@ -952,11 +1053,11 @@ async fn handle_svc_connection_captured<
 
                     if let Some(msg) = pending_after {
                         let resp = deliver_frame(&db.lock().unwrap(), &msg)?;
-                        writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                        write_registered(&mut writer, generation.as_deref(), &resp).await?;
                         in_flight.insert(msg.id);
                     } else {
                         let resp = serde_json::json!({ "action": "timeout" });
-                        writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                        write_registered(&mut writer, generation.as_deref(), &resp).await?;
                     }
                 }
             }
@@ -976,7 +1077,7 @@ async fn handle_svc_connection_captured<
                 }
                 in_flight.remove(&message_id);
                 let resp = serde_json::json!({ "status": "ok" });
-                writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                write_registered(&mut writer, generation.as_deref(), &resp).await?;
             }
             SvcFrame::Reply {
                 message_id,
@@ -1001,7 +1102,7 @@ async fn handle_svc_connection_captured<
                     }),
                     Err(e) => e.frame(),
                 };
-                writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                write_registered(&mut writer, generation.as_deref(), &resp).await?;
             }
         }
     }
@@ -1363,21 +1464,21 @@ pub(crate) async fn run_leaf_inbox(
                 let rejection = admission.single().and_then(|leaf_principal| {
                     let leaf_name = crate::surface::leaf_service_name(leaf_principal);
                     if target_session_id != leaf_name {
-                    tracing::warn!(
-                        "message {} target '{target_session_id}' does not match leaf principal '{leaf_principal}'; rejecting and acking at hub",
-                        msg.id
-                    );
-                    Some(format!("{target_session_id} is not served by this leaf"))
-                } else if service_only && !leaf_principal.starts_with("svc:") {
-                    let detail = format!(
-                        "recipient {leaf_name}@{} is a bare principal, not a registered service. Strict service delivery requires --leaf-principal svc:{leaf_name}",
-                        fed_state.node_name
-                    );
-                    tracing::warn!("message {} rejected and acking at hub: {detail}", msg.id);
-                    Some(detail)
-                } else {
-                    None
-                }.map(|detail| (leaf_name, detail))
+                        tracing::warn!(
+                            "message {} target '{target_session_id}' does not match leaf principal '{leaf_principal}'; rejecting and acking at hub",
+                            msg.id
+                        );
+                        Some((leaf_name, format!("{target_session_id} is not served by this leaf")))
+                    } else if service_only && !leaf_principal.starts_with("svc:") {
+                        let detail = format!(
+                            "recipient {leaf_name}@{} is a bare principal, not a registered service. Strict service delivery requires --leaf-principal svc:{leaf_name}",
+                            fed_state.node_name
+                        );
+                        tracing::warn!("message {} rejected and acking at hub: {detail}", msg.id);
+                        Some((leaf_name, detail))
+                    } else {
+                        None
+                    }
                 });
                 if let Some((leaf_name, detail)) = rejection {
                     let replier = storage::Origin::service(leaf_name, &fed_state.node_name);
@@ -1704,6 +1805,7 @@ mod process_observation_tests {
             registered_at: 1,
             token: 1,
             liveness: Some(Arc::new(SvcLiveness {
+                generation: None,
                 peer: crate::process::PeerCred::unpinned(crate::agent::current_uid(), pid),
                 start: crate::process::StartTimeProbe::Known(start),
                 connected: AtomicBool::new(true),

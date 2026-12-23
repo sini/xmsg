@@ -504,7 +504,7 @@ pub struct RegisteredService {
 #[derive(Clone)]
 pub struct AgentClient {
     options: ClientOptions,
-    leaf_address: Option<String>,
+    leaf_binding: Option<(String, String)>,
     live: Arc<RegistrationHealth>,
 }
 
@@ -545,6 +545,15 @@ impl RegisteredService {
                 || registration.address != format!("{}@{}", options.service, registration.node)
             {
                 return Err(ClientError::Peer);
+            }
+            let binding = registration
+                .capabilities
+                .iter()
+                .any(|c| c == CAP_LEAF_BINDING);
+            if registration.registration_id.is_some() != binding
+                || registration.registration_id.as_deref() == Some("")
+            {
+                return Err(ClientError::Protocol);
             }
             Ok((connection, registration))
         })
@@ -686,9 +695,11 @@ impl RegisteredService {
     pub fn agent_client(&self) -> AgentClient {
         AgentClient {
             options: self.options.clone(),
-            leaf_address: self
-                .supports_capability(CAP_LEAF_BINDING)
-                .then(|| self.registration.address.clone()),
+            leaf_binding: self
+                .registration
+                .registration_id
+                .as_ref()
+                .map(|id| (self.registration.address.clone(), id.clone())),
             live: self.live.clone(),
         }
     }
@@ -778,10 +789,11 @@ impl AgentClient {
                 self.options.daemon_uid,
             )
             .await?;
-            if let Some(address) = &self.leaf_address {
+            if let Some((address, registration_id)) = &self.leaf_binding {
                 let binding = connection
                     .exchange(&serde_json::json!({
                         "action": "bind_service",
+                        "registration_id": registration_id,
                         "name": self.options.service,
                     }))
                     .await?;

@@ -425,6 +425,14 @@ async fn register_with_capabilities(
     let (service, connection) = tokio::join!(RegisteredService::register(options), async {
         let mut connection = BufReader::new(register.accept().await.unwrap().0);
         let mut response = registration();
+        if capabilities
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "leaf_bind_v1")
+        {
+            response["registration_id"] = json!("generation-a");
+        }
         response["capabilities"] = capabilities;
         request(&mut connection, response).await;
         connection
@@ -453,7 +461,10 @@ async fn leaf_binding_precedes_each_operation_only_when_advertised() {
                         json!({"status":"ok","address":"bridge@fixture"}),
                     )
                     .await;
-                    assert_eq!(bind, json!({"action":"bind_service","name":"bridge"}));
+                    assert_eq!(
+                        bind,
+                        json!({"action":"bind_service","name":"bridge","registration_id":"generation-a"})
+                    );
                 }
                 let list = request(
                     &mut socket,
@@ -482,7 +493,10 @@ async fn leaf_binding_fails_closed_without_sending_the_operation() {
         let (result, ()) = tokio::join!(service.send("receiver", "must not send", None), async {
             let mut socket = BufReader::new(agent.accept().await.unwrap().0);
             let bind = request(&mut socket, reply.clone()).await;
-            assert_eq!(bind, json!({"action":"bind_service","name":"bridge"}));
+            assert_eq!(
+                bind,
+                json!({"action":"bind_service","name":"bridge","registration_id":"generation-a"})
+            );
             let mut extra = String::new();
             assert_eq!(
                 socket.read_line(&mut extra).await.unwrap(),
