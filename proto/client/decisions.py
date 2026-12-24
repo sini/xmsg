@@ -2,19 +2,19 @@
 
 from hashlib import sha256
 
-from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+from google.protobuf import descriptor_pool, message_factory
 from xmsg.sessions.v1 import control_pb2 as c
 from xmsg.sessions.v1 import decision_history_pb2 as h
 from xmsg.sessions.v1 import session_pb2 as s
 from xmsg.sessions.v1 import requests_pb2 as r
 
 from controls import Owner
+from pre_compact import control_schema
 
 
 def old_command_type(before=5):
     # Reconstruct both pinned predecessors.
-    file = descriptor_pb2.FileDescriptorProto()
-    c.DESCRIPTOR.CopyToProto(file)
+    file = control_schema()
     command = next(m for m in file.message_type if m.name == "Command")
     assert command.field[-1].number == 6 and file.message_type[-1].name == "DecideRequest"
     assert file.dependency[-1] == "xmsg/sessions/v1/decision_history.proto"

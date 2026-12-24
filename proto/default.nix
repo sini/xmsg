@@ -56,6 +56,7 @@ in
         PYTHONPATH="$PWD:$PYTHONPATH" python ${./client}/labels.py
         python ${./client}/fixture.py
         python ${./client}/controls.py
+        python ${./client}/compaction.py
         python ${./client}/decisions.py
         python ${./client}/link_controls.py
         python ${./client}/transcripts.py

@@ -4443,6 +4443,7 @@ mod readonly_attribution_tests {
             Some(Output::Status(ExecutionStatus {
                 execution: Some(execution.clone()),
                 state: state.into(),
+                context: Some(ContextStatus::unsupported()),
             }))
         }
 

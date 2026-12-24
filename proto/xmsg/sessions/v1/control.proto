@@ -25,6 +25,7 @@ message Command {
     DecidePermission decide_permission = 4;
     DeclineHeldIntent decline_held_intent = 5;
     DecideRequest decide_request = 6;
+    CompactArgs compact = 7;
   }
 }
 
@@ -122,6 +123,8 @@ message CommandResult {
   // Furnished only by Prepare with a prepared result and current review authority.
   // Lookup responses omit it.
   ReviewDetail review_detail = 4;
+  // Additional evidence for Compact only. Keep the ordinary result for older readers.
+  CompactionDetail compaction = 5;
 }
 
 // The original Send authority resolves the exact held target and checks current
@@ -136,4 +139,74 @@ message DeclineHeldIntent {
 message DecideRequest {
   RequestRef request = 1;
   PermissionDecision decision = 2;
+}
+
+// In-place and execution-level. No turn, prompt, terminal bytes or successor.
+message CompactArgs {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    REASON_OPERATOR = 1;
+    REASON_CONTEXT_PRESSURE = 2;
+  }
+  ExecutionRef execution = 1;
+  uint64 expected_context_epoch = 2;
+  bytes capability_revision = 3;
+  Reason reason = 4;
+}
+
+message CompactionDetail {
+  OperationKey key = 1;
+  ExecutionRef execution = 2;
+  uint64 expected_context_epoch = 3;
+  // Absent on a pre-admission refusal.
+  optional uint64 receipt_revision = 4;
+  oneof outcome {
+    CompactPrepared prepared = 5;
+    CompactAdmitted admitted = 6;
+    CompactCompleted completed = 7;
+    CompactUnsupported unsupported = 8;
+    CompactRefused refused = 9;
+    // Reconcile only through Controls.Lookup with this original key.
+    OperationKey unknown = 10;
+  }
+}
+
+message CompactPrepared {
+  uint64 expires_unix_ms = 1;
+  optional string decision_id = 2;
+}
+
+message CompactAdmitted {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    PHASE_NOT_ATTEMPTED = 1;
+    PHASE_SUBMITTED = 2;
+  }
+  Phase phase = 1;
+}
+
+message CompactCompleted {
+  uint64 previous_context_epoch = 1;
+  uint64 context_epoch = 2;
+  ContextMarkerRef marker = 3;
+  uint64 observed_unix_ms = 4;
+}
+
+message CompactUnsupported {
+  optional string harness = 1;
+  CompactUnsupportedReason reason = 2;
+}
+
+message CompactRefused {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    REASON_BUSY = 1;
+    REASON_STALE_CONTEXT = 2;
+    REASON_POLICY_CHANGED = 3;
+    REASON_DECLINED = 4;
+    REASON_NOT_WRITTEN = 5;
+    REASON_NO_EFFECT = 6;
+  }
+  CommandFailure failure = 1;
+  Reason reason = 2;
 }

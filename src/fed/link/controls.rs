@@ -382,7 +382,9 @@ impl<'a> Opened<'a> {
                 .as_ref()
                 .and_then(|r| r.session.as_ref())
                 .map(|s| s.session_id.as_str()),
-            command::Action::DecideRequest(_) | command::Action::DeclineHeldIntent(_) => None,
+            command::Action::Compact(_)
+            | command::Action::DecideRequest(_)
+            | command::Action::DeclineHeldIntent(_) => None,
         }
     }
 
@@ -661,6 +663,7 @@ pub(in crate::fed) fn wire_command_to_sc(
             if exec_ref.generation == 0 || exec_ref.turn_id.is_some() {
                 return Ok(Err(CommandResult {
                     review_detail: None,
+                    compaction: None,
                     result: Some(Outcome::Failure(CommandFailure::Invalid.into())),
                 }));
             }
@@ -668,6 +671,7 @@ pub(in crate::fed) fn wire_command_to_sc(
             if session.node.is_empty() || session.session_id.is_empty() {
                 return Ok(Err(CommandResult {
                     review_detail: None,
+                    compaction: None,
                     result: Some(Outcome::Failure(CommandFailure::Invalid.into())),
                 }));
             }
@@ -678,12 +682,14 @@ pub(in crate::fed) fn wire_command_to_sc(
                 turn_id: None,
             })
         }
-        command::Action::Interrupt(_)
+        command::Action::Compact(_)
+        | command::Action::Interrupt(_)
         | command::Action::DecidePermission(_)
         | command::Action::DeclineHeldIntent(_)
         | command::Action::DecideRequest(_) => {
             return Ok(Err(CommandResult {
                 review_detail: None,
+                compaction: None,
                 result: Some(Outcome::Failure(CommandFailure::Unsupported.into())),
             }));
         }
@@ -753,6 +759,7 @@ pub(crate) fn command_result_from_client(res: sc::CommandResult) -> CommandResul
     };
     CommandResult {
         review_detail: None,
+        compaction: None,
         result: Some(outcome),
     }
 }
