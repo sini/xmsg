@@ -25,6 +25,18 @@ is planned for the next release. It uses the same qualified `name@node` and requ
 registered service at delivery time. Check the [registration hello](/reference/service-client/#service-wire-protocol-registersock)
 for local daemon support <Status id="service.hello-capabilities" />.
 
+## Reusable session labels
+
+<Status id="xmsg.labels-v2" /> The registering node owns each session's
+label. A name grants no permissions. If two sessions use `review`, a send
+to that label refuses delivery and returns the visible candidates. Choose
+one full address and send a new intent. Only a complete view with one live
+match can resolve a label. Existing service priority still applies.
+
+The new contract reserves self-labeling for the registered session.
+An explicit owner or launch name wins. The schema alone changes neither
+current naming behavior nor routing.
+
 ## Sender labels
 
 Each delivered message shows its sender in one canonical format:
