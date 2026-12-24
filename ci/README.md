@@ -12,7 +12,14 @@ nix develop ./ci --command ci harness module
 ```
 
 The Linux `fast` set runs formatting, lint, Clippy, the minimum Rust version,
-dependency checks and a documentation build. `tests` includes the ordinary
+dependency checks and a documentation build. The Acceptance matrix's
+`deps` group also runs `proto-rust-node`. It compiles the standalone Rust
+server with its own lockfile, then runs the generated Python reader and
+the frozen Directory reader against it. A new RPC without a fixture
+implementation fails at compile time. Run just this check with
+`nix build -L --no-link ./ci#checks.x86_64-linux.proto-rust-node`.
+
+`tests` includes the ordinary
 census, browser checks and CA health. See [the inventory](run/linux-checks.json)
 for the exact Nix targets. `ci harness` passes its remaining arguments to the
 original Nix suite runner.
