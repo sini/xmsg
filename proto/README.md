@@ -37,6 +37,45 @@ The staged native collector and the standalone fixture serve this family. Existi
    resume from that token. If retention overtook it, surface RETENTION and
    explicitly select a new starting point.
 
+## Session labels v2 (planned, disabled)
+
+The registering node owns the label. A display name can be shared and never
+establishes identity, a grant, or service ownership. A write can change only
+the whole session attested on the channel. In particular, the caller cannot
+submit a target, a label source, an owner flag or an acting service.
+
+- [Directory](xmsg/directory/v1/directory.proto) reserves
+  `OPERATION_SET_SELF_LABEL = 4`. Require it in a successful Describe before
+  calling SetSelfLabel. Omission means unsupported. A failed Describe leaves
+  support unknown. Both cases preclude a write. No server advertises the
+  operation or the local `label_v2` capability yet. Read-only replicas return
+  UNIMPLEMENTED even with Page and WatchDeltas enabled.
+- Supply a stable operation ID, a canonical label and optionally the expected
+  label revision. Omission differs from zero. The authority binds the key
+  to the caller and registration. Repeating the same input returns its
+  receipt. A changed input under that key conflicts. An owner or explicit
+  launch label takes precedence. Only the receipt arm of LabelResult with
+  a recognized source proves success. Never infer success from a missing
+  arm, unspecified error, or lost reply.
+- Existing Endpoint.label (9) remains optional. Read clients must key rows
+  by endpoint identity and tolerate identical labels. No label is inferred
+  from a missing field. SubmitRequest.label (9) still describes the sender.
+- [Messaging](xmsg/messaging/v1/messaging.proto) reserves CommitReceipt field
+  11 for resolution_failure on ACCEPTANCE_REFUSED with no commit ID. Submit,
+  SubmitAwaited and Lookup share the receipt. A complete view with multiple
+  live matches yields AMBIGUOUS. Return authorized candidates ordered by
+  full address, each with its label. An opaque continuation pages that
+  snapshot. disclosure_incomplete means policy withheld entries even after
+  the final page. Neither one visible row nor an empty page authorizes a
+  retry. A deliberate choice uses a new intent and an exact address.
+- NO_LISTENER means a known pin with no live holder. NOT_FOUND means no
+  known match. UNAVAILABLE means coverage could not establish a result.
+  Legacy readers still see a refusal. Missing detail never proves delivery.
+
+The [independent fixture](client/labels.py) checks a frozen earlier wire
+projection and current generated Python messages. The standalone Rust node
+also exercises legacy Snapshot and Watch alongside the refused write.
+
 ## Directory snapshot and watch
 
 [Directory](xmsg/directory/v1/directory.proto) is a state view. Snapshot and

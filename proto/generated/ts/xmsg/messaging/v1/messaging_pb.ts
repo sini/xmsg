@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/messaging/v1/messaging.proto.
  */
 export const file_xmsg_messaging_v1_messaging: GenFile = /*@__PURE__*/
-  fileDesc("CiF4bXNnL21lc3NhZ2luZy92MS9tZXNzYWdpbmcucHJvdG8SEXhtc2cubWVzc2FnaW5nLnYxIpIDCg1TdWJtaXRSZXF1ZXN0EhcKD2Fzc2VydGVkX29yaWdpbhgBIAEoCRIRCglpbnRlbnRfaWQYAiABKAkSDAoEYm9keRgDIAEoDBIOCgZ0YXJnZXQYBCABKAkSEQoJdGhyZWFkX2lkGAUgASgJEhUKC2luc3RhbmNlX2lkGAYgASgJSAASEQoHc2VydmljZRgHIAEoCUgAEhMKCWFub255bW91cxgIIAEoCUgAEhIKBWxhYmVsGAkgASgJSAGIAQESEgoKY3JlYXRlZF9hdBgKIAEoAxIUCgxzZXJ2aWNlX29ubHkYCyABKAgSFwoKZXhwaXJlc19hdBgMIAEoA0gCiAEBEjIKBW93bmVyGA0gASgLMiMueG1zZy5tZXNzYWdpbmcudjEuT3duZXJBdHRlc3RhdGlvbhI0CgxleGFjdF90YXJnZXQYDiABKAsyHi54bXNnLm1lc3NhZ2luZy52MS5FeGFjdFRhcmdldEILCglwcmluY2lwYWxCCAoGX2xhYmVsQg0KC19leHBpcmVzX2F0IlgKCU9pZGNBY3RvchIOCgZpc3N1ZXIYASABKAkSDwoHc3ViamVjdBgCIAEoCRIZCgxkaXNwbGF5X25hbWUYAyABKAlIAIgBAUIPCg1fZGlzcGxheV9uYW1lIlcKC0V4YWN0VGFyZ2V0EgwKBG5vZGUYASABKAkSEAoIZW5kcG9pbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQijwEKEE93bmVyQXR0ZXN0YXRpb24SKwoFYWN0b3IYASABKAsyHC54bXNnLm1lc3NhZ2luZy52MS5PaWRjQWN0b3ISEgoKbWVzc2FnZV9pZBgCIAEoCRITCgtib2R5X3NoYTI1NhgDIAEoDBIRCglpc3N1ZWRfYXQYBCABKAMSEgoKZXhwaXJlc19hdBgFIAEoAyLqAQoNTG9va3VwUmVxdWVzdBIXCg9hc3NlcnRlZF9vcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhUKC2luc3RhbmNlX2lkGAMgASgJSAASEQoHc2VydmljZRgEIAEoCUgAEhMKCWFub255bW91cxgFIAEoCUgAEisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0QgsKCXByaW5jaXBhbCLlAgoNQ29tbWl0UmVjZWlwdBIOCgZvcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhEKCWNvbW1pdF9pZBgDIAEoCRIxCgphY2NlcHRhbmNlGAQgASgOMh0ueG1zZy5tZXNzYWdpbmcudjEuQWNjZXB0YW5jZRItCghkZWxpdmVyeRgFIAEoDjIbLnhtc2cubWVzc2FnaW5nLnYxLkRlbGl2ZXJ5EisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0EhUKCHdvcmtsb2FkGAggASgJSACIAQESGQoRd2F0Y2hlZF9yZWNpcGllbnQYCSABKAkSGgoSd2F0Y2hfcmVnaXN0cmF0aW9uGAogASgJQgsKCV93b3JrbG9hZCJIChRTdWJtaXRBd2FpdGVkUmVxdWVzdBIwCgZpbnRlbnQYASABKAsyIC54bXNnLm1lc3NhZ2luZy52MS5TdWJtaXRSZXF1ZXN0IiYKEUF3YWl0ZWRDYXBhYmlsaXR5EhEKCXN1cHBvcnRlZBgBIAEoCCJUCg1Bd2FpdGVkQ3Vyc29yEhEKCXByaW5jaXBhbBgBIAEoCRINCgVlcG9jaBgCIAEoCRILCgNzZXEYAyABKAQSFAoMY29udGludWF0aW9uGAQgASgJIjcKDkF3YWl0ZWRSZWxlYXNlEhEKCXByaW5jaXBhbBgBIAEoCRISCgptZXNzYWdlX2lkGAIgASgJIh4KCkF3YWl0ZWRBY2sSEAoIdGVybWluYWwYASABKAkinQEKDEF3YWl0ZWRFdmVudBILCgNzZXEYASABKAQSEgoKbWVzc2FnZV9pZBgCIAEoCRIRCglyZWNpcGllbnQYAyABKAkSFAoMcmVnaXN0cmF0aW9uGAQgASgJEgwKBGtpbmQYBSABKAkSEgoKZ2VuZXJhdGlvbhgGIAEoBBIPCgdpZGxlX21zGAcgASgDEhAKCHJlcGx5X2lkGAggASgJIogBCgtBd2FpdGVkUGFnZRINCgVlcG9jaBgBIAEoCRINCgVyZXNldBgCIAEoCBIUCgxzbmFwc2hvdF9zZXEYAyABKAQSLwoGZXZlbnRzGAQgAygLMh8ueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZEV2ZW50EhQKDGNvbnRpbnVhdGlvbhgFIAEoCSqiAQoKQWNjZXB0YW5jZRIaChZBQ0NFUFRBTkNFX1VOU1BFQ0lGSUVEEAASGAoUQUNDRVBUQU5DRV9DT01NSVRURUQQARISCg5BQ0NFUFRBTkNFX0dBUBACEhYKEkFDQ0VQVEFOQ0VfVU5LTk9XThADEhYKEkFDQ0VQVEFOQ0VfUkVGVVNFRBAEEhoKFkFDQ0VQVEFOQ0VfVU5TVVBQT1JURUQQBSqkAQoIRGVsaXZlcnkSGAoUREVMSVZFUllfVU5TUEVDSUZJRUQQABIUChBERUxJVkVSWV9VTktOT1dOEAESEwoPREVMSVZFUllfUVVFVUVEEAISFgoSREVMSVZFUllfREVMSVZFUkVEEAMSEwoPREVMSVZFUllfRkFJTEVEEAQSEAoMREVMSVZFUllfR0FQEAUSFAoQREVMSVZFUllfUEVORElORxAGMuICCglNZXNzYWdpbmcSTAoGU3VibWl0EiAueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0UmVxdWVzdBogLnhtc2cubWVzc2FnaW5nLnYxLkNvbW1pdFJlY2VpcHQSXQoMUHJvYmVBd2FpdGVkEicueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0QXdhaXRlZFJlcXVlc3QaJC54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkQ2FwYWJpbGl0eRJaCg1TdWJtaXRBd2FpdGVkEicueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0QXdhaXRlZFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0EkwKBkxvb2t1cBIgLnhtc2cubWVzc2FnaW5nLnYxLkxvb2t1cFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0MroBCg5Bd2FpdGVkUmVwbGllcxJUChBSZWNvbmNpbGVBd2FpdGVkEiAueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZEN1cnNvchoeLnhtc2cubWVzc2FnaW5nLnYxLkF3YWl0ZWRQYWdlElIKDlJlbGVhc2VBd2FpdGVkEiEueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZFJlbGVhc2UaHS54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkQWNrYgZwcm90bzM");
+  fileDesc("CiF4bXNnL21lc3NhZ2luZy92MS9tZXNzYWdpbmcucHJvdG8SEXhtc2cubWVzc2FnaW5nLnYxIpIDCg1TdWJtaXRSZXF1ZXN0EhcKD2Fzc2VydGVkX29yaWdpbhgBIAEoCRIRCglpbnRlbnRfaWQYAiABKAkSDAoEYm9keRgDIAEoDBIOCgZ0YXJnZXQYBCABKAkSEQoJdGhyZWFkX2lkGAUgASgJEhUKC2luc3RhbmNlX2lkGAYgASgJSAASEQoHc2VydmljZRgHIAEoCUgAEhMKCWFub255bW91cxgIIAEoCUgAEhIKBWxhYmVsGAkgASgJSAGIAQESEgoKY3JlYXRlZF9hdBgKIAEoAxIUCgxzZXJ2aWNlX29ubHkYCyABKAgSFwoKZXhwaXJlc19hdBgMIAEoA0gCiAEBEjIKBW93bmVyGA0gASgLMiMueG1zZy5tZXNzYWdpbmcudjEuT3duZXJBdHRlc3RhdGlvbhI0CgxleGFjdF90YXJnZXQYDiABKAsyHi54bXNnLm1lc3NhZ2luZy52MS5FeGFjdFRhcmdldEILCglwcmluY2lwYWxCCAoGX2xhYmVsQg0KC19leHBpcmVzX2F0IlgKCU9pZGNBY3RvchIOCgZpc3N1ZXIYASABKAkSDwoHc3ViamVjdBgCIAEoCRIZCgxkaXNwbGF5X25hbWUYAyABKAlIAIgBAUIPCg1fZGlzcGxheV9uYW1lIlcKC0V4YWN0VGFyZ2V0EgwKBG5vZGUYASABKAkSEAoIZW5kcG9pbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQijwEKEE93bmVyQXR0ZXN0YXRpb24SKwoFYWN0b3IYASABKAsyHC54bXNnLm1lc3NhZ2luZy52MS5PaWRjQWN0b3ISEgoKbWVzc2FnZV9pZBgCIAEoCRITCgtib2R5X3NoYTI1NhgDIAEoDBIRCglpc3N1ZWRfYXQYBCABKAMSEgoKZXhwaXJlc19hdBgFIAEoAyLqAQoNTG9va3VwUmVxdWVzdBIXCg9hc3NlcnRlZF9vcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhUKC2luc3RhbmNlX2lkGAMgASgJSAASEQoHc2VydmljZRgEIAEoCUgAEhMKCWFub255bW91cxgFIAEoCUgAEisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0QgsKCXByaW5jaXBhbCKnAwoNQ29tbWl0UmVjZWlwdBIOCgZvcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhEKCWNvbW1pdF9pZBgDIAEoCRIxCgphY2NlcHRhbmNlGAQgASgOMh0ueG1zZy5tZXNzYWdpbmcudjEuQWNjZXB0YW5jZRItCghkZWxpdmVyeRgFIAEoDjIbLnhtc2cubWVzc2FnaW5nLnYxLkRlbGl2ZXJ5EisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0EhUKCHdvcmtsb2FkGAggASgJSACIAQESGQoRd2F0Y2hlZF9yZWNpcGllbnQYCSABKAkSGgoSd2F0Y2hfcmVnaXN0cmF0aW9uGAogASgJEkAKEnJlc29sdXRpb25fZmFpbHVyZRgLIAEoCzIkLnhtc2cubWVzc2FnaW5nLnYxLlJlc29sdXRpb25GYWlsdXJlQgsKCV93b3JrbG9hZCIwCg5MYWJlbENhbmRpZGF0ZRIPCgdhZGRyZXNzGAEgASgJEg0KBWxhYmVsGAIgASgJIssDChFSZXNvbHV0aW9uRmFpbHVyZRI3CgRjb2RlGAEgASgOMikueG1zZy5tZXNzYWdpbmcudjEuUmVzb2x1dGlvbkZhaWx1cmUuQ29kZRJICg1zZWxlY3Rvcl9raW5kGAIgASgOMjEueG1zZy5tZXNzYWdpbmcudjEuUmVzb2x1dGlvbkZhaWx1cmUuU2VsZWN0b3JLaW5kEg0KBWxhYmVsGAMgASgJEjUKCmNhbmRpZGF0ZXMYBCADKAsyIS54bXNnLm1lc3NhZ2luZy52MS5MYWJlbENhbmRpZGF0ZRIdChVkaXNjbG9zdXJlX2luY29tcGxldGUYBSABKAgSFAoMY29udGludWF0aW9uGAYgASgMInAKBENvZGUSFAoQQ09ERV9VTlNQRUNJRklFRBAAEhIKDkNPREVfQU1CSUdVT1VTEAESFAoQQ09ERV9OT19MSVNURU5FUhACEhIKDkNPREVfTk9UX0ZPVU5EEAMSFAoQQ09ERV9VTkFWQUlMQUJMRRAEIkYKDFNlbGVjdG9yS2luZBIdChlTRUxFQ1RPUl9LSU5EX1VOU1BFQ0lGSUVEEAASFwoTU0VMRUNUT1JfS0lORF9MQUJFTBABIkgKFFN1Ym1pdEF3YWl0ZWRSZXF1ZXN0EjAKBmludGVudBgBIAEoCzIgLnhtc2cubWVzc2FnaW5nLnYxLlN1Ym1pdFJlcXVlc3QiJgoRQXdhaXRlZENhcGFiaWxpdHkSEQoJc3VwcG9ydGVkGAEgASgIIlQKDUF3YWl0ZWRDdXJzb3ISEQoJcHJpbmNpcGFsGAEgASgJEg0KBWVwb2NoGAIgASgJEgsKA3NlcRgDIAEoBBIUCgxjb250aW51YXRpb24YBCABKAkiNwoOQXdhaXRlZFJlbGVhc2USEQoJcHJpbmNpcGFsGAEgASgJEhIKCm1lc3NhZ2VfaWQYAiABKAkiHgoKQXdhaXRlZEFjaxIQCgh0ZXJtaW5hbBgBIAEoCSKdAQoMQXdhaXRlZEV2ZW50EgsKA3NlcRgBIAEoBBISCgptZXNzYWdlX2lkGAIgASgJEhEKCXJlY2lwaWVudBgDIAEoCRIUCgxyZWdpc3RyYXRpb24YBCABKAkSDAoEa2luZBgFIAEoCRISCgpnZW5lcmF0aW9uGAYgASgEEg8KB2lkbGVfbXMYByABKAMSEAoIcmVwbHlfaWQYCCABKAkiiAEKC0F3YWl0ZWRQYWdlEg0KBWVwb2NoGAEgASgJEg0KBXJlc2V0GAIgASgIEhQKDHNuYXBzaG90X3NlcRgDIAEoBBIvCgZldmVudHMYBCADKAsyHy54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkRXZlbnQSFAoMY29udGludWF0aW9uGAUgASgJKqIBCgpBY2NlcHRhbmNlEhoKFkFDQ0VQVEFOQ0VfVU5TUEVDSUZJRUQQABIYChRBQ0NFUFRBTkNFX0NPTU1JVFRFRBABEhIKDkFDQ0VQVEFOQ0VfR0FQEAISFgoSQUNDRVBUQU5DRV9VTktOT1dOEAMSFgoSQUNDRVBUQU5DRV9SRUZVU0VEEAQSGgoWQUNDRVBUQU5DRV9VTlNVUFBPUlRFRBAFKqQBCghEZWxpdmVyeRIYChRERUxJVkVSWV9VTlNQRUNJRklFRBAAEhQKEERFTElWRVJZX1VOS05PV04QARITCg9ERUxJVkVSWV9RVUVVRUQQAhIWChJERUxJVkVSWV9ERUxJVkVSRUQQAxITCg9ERUxJVkVSWV9GQUlMRUQQBBIQCgxERUxJVkVSWV9HQVAQBRIUChBERUxJVkVSWV9QRU5ESU5HEAYy4gIKCU1lc3NhZ2luZxJMCgZTdWJtaXQSIC54bXNnLm1lc3NhZ2luZy52MS5TdWJtaXRSZXF1ZXN0GiAueG1zZy5tZXNzYWdpbmcudjEuQ29tbWl0UmVjZWlwdBJdCgxQcm9iZUF3YWl0ZWQSJy54bXNnLm1lc3NhZ2luZy52MS5TdWJtaXRBd2FpdGVkUmVxdWVzdBokLnhtc2cubWVzc2FnaW5nLnYxLkF3YWl0ZWRDYXBhYmlsaXR5EloKDVN1Ym1pdEF3YWl0ZWQSJy54bXNnLm1lc3NhZ2luZy52MS5TdWJtaXRBd2FpdGVkUmVxdWVzdBogLnhtc2cubWVzc2FnaW5nLnYxLkNvbW1pdFJlY2VpcHQSTAoGTG9va3VwEiAueG1zZy5tZXNzYWdpbmcudjEuTG9va3VwUmVxdWVzdBogLnhtc2cubWVzc2FnaW5nLnYxLkNvbW1pdFJlY2VpcHQyugEKDkF3YWl0ZWRSZXBsaWVzElQKEFJlY29uY2lsZUF3YWl0ZWQSIC54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkQ3Vyc29yGh4ueG1zZy5tZXNzYWdpbmcudjEuQXdhaXRlZFBhZ2USUgoOUmVsZWFzZUF3YWl0ZWQSIS54bXNnLm1lc3NhZ2luZy52MS5Bd2FpdGVkUmVsZWFzZRodLnhtc2cubWVzc2FnaW5nLnYxLkF3YWl0ZWRBY2tiBnByb3RvMw");
 
 /**
  * The destination derives the origin node from the peer, never from the assertion.
@@ -314,6 +314,13 @@ export type CommitReceipt = Message<"xmsg.messaging.v1.CommitReceipt"> & {
    * @generated from field: string watch_registration = 10;
    */
   watchRegistration: string;
+
+  /**
+   * Only on ACCEPTANCE_REFUSED, with no commit_id. Never a delivery instruction.
+   *
+   * @generated from field: xmsg.messaging.v1.ResolutionFailure resolution_failure = 11;
+   */
+  resolutionFailure?: ResolutionFailure | undefined;
 };
 
 /**
@@ -322,6 +329,129 @@ export type CommitReceipt = Message<"xmsg.messaging.v1.CommitReceipt"> & {
  */
 export const CommitReceiptSchema: GenMessage<CommitReceipt> = /*@__PURE__*/
   messageDesc(file_xmsg_messaging_v1_messaging, 5);
+
+/**
+ * @generated from message xmsg.messaging.v1.LabelCandidate
+ */
+export type LabelCandidate = Message<"xmsg.messaging.v1.LabelCandidate"> & {
+  /**
+   * @generated from field: string address = 1;
+   */
+  address: string;
+
+  /**
+   * @generated from field: string label = 2;
+   */
+  label: string;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.LabelCandidate.
+ * Use `create(LabelCandidateSchema)` to create a new message.
+ */
+export const LabelCandidateSchema: GenMessage<LabelCandidate> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 6);
+
+/**
+ * @generated from message xmsg.messaging.v1.ResolutionFailure
+ */
+export type ResolutionFailure = Message<"xmsg.messaging.v1.ResolutionFailure"> & {
+  /**
+   * @generated from field: xmsg.messaging.v1.ResolutionFailure.Code code = 1;
+   */
+  code: ResolutionFailure_Code;
+
+  /**
+   * @generated from field: xmsg.messaging.v1.ResolutionFailure.SelectorKind selector_kind = 2;
+   */
+  selectorKind: ResolutionFailure_SelectorKind;
+
+  /**
+   * @generated from field: string label = 3;
+   */
+  label: string;
+
+  /**
+   * @generated from field: repeated xmsg.messaging.v1.LabelCandidate candidates = 4;
+   */
+  candidates: LabelCandidate[];
+
+  /**
+   * True if policy withholds candidates, independently of pagination.
+   *
+   * @generated from field: bool disclosure_incomplete = 5;
+   */
+  disclosureIncomplete: boolean;
+
+  /**
+   * @generated from field: bytes continuation = 6;
+   */
+  continuation: Uint8Array;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.ResolutionFailure.
+ * Use `create(ResolutionFailureSchema)` to create a new message.
+ */
+export const ResolutionFailureSchema: GenMessage<ResolutionFailure> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 7);
+
+/**
+ * @generated from enum xmsg.messaging.v1.ResolutionFailure.Code
+ */
+export enum ResolutionFailure_Code {
+  /**
+   * @generated from enum value: CODE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: CODE_AMBIGUOUS = 1;
+   */
+  AMBIGUOUS = 1,
+
+  /**
+   * @generated from enum value: CODE_NO_LISTENER = 2;
+   */
+  NO_LISTENER = 2,
+
+  /**
+   * @generated from enum value: CODE_NOT_FOUND = 3;
+   */
+  NOT_FOUND = 3,
+
+  /**
+   * @generated from enum value: CODE_UNAVAILABLE = 4;
+   */
+  UNAVAILABLE = 4,
+}
+
+/**
+ * Describes the enum xmsg.messaging.v1.ResolutionFailure.Code.
+ */
+export const ResolutionFailure_CodeSchema: GenEnum<ResolutionFailure_Code> = /*@__PURE__*/
+  enumDesc(file_xmsg_messaging_v1_messaging, 7, 0);
+
+/**
+ * @generated from enum xmsg.messaging.v1.ResolutionFailure.SelectorKind
+ */
+export enum ResolutionFailure_SelectorKind {
+  /**
+   * @generated from enum value: SELECTOR_KIND_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: SELECTOR_KIND_LABEL = 1;
+   */
+  LABEL = 1,
+}
+
+/**
+ * Describes the enum xmsg.messaging.v1.ResolutionFailure.SelectorKind.
+ */
+export const ResolutionFailure_SelectorKindSchema: GenEnum<ResolutionFailure_SelectorKind> = /*@__PURE__*/
+  enumDesc(file_xmsg_messaging_v1_messaging, 7, 1);
 
 /**
  * Required-watch operations are never downgraded to Submit.
@@ -340,7 +470,7 @@ export type SubmitAwaitedRequest = Message<"xmsg.messaging.v1.SubmitAwaitedReque
  * Use `create(SubmitAwaitedRequestSchema)` to create a new message.
  */
 export const SubmitAwaitedRequestSchema: GenMessage<SubmitAwaitedRequest> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 6);
+  messageDesc(file_xmsg_messaging_v1_messaging, 8);
 
 /**
  * @generated from message xmsg.messaging.v1.AwaitedCapability
@@ -357,7 +487,7 @@ export type AwaitedCapability = Message<"xmsg.messaging.v1.AwaitedCapability"> &
  * Use `create(AwaitedCapabilitySchema)` to create a new message.
  */
 export const AwaitedCapabilitySchema: GenMessage<AwaitedCapability> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 7);
+  messageDesc(file_xmsg_messaging_v1_messaging, 9);
 
 /**
  * @generated from message xmsg.messaging.v1.AwaitedCursor
@@ -389,7 +519,7 @@ export type AwaitedCursor = Message<"xmsg.messaging.v1.AwaitedCursor"> & {
  * Use `create(AwaitedCursorSchema)` to create a new message.
  */
 export const AwaitedCursorSchema: GenMessage<AwaitedCursor> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 8);
+  messageDesc(file_xmsg_messaging_v1_messaging, 10);
 
 /**
  * @generated from message xmsg.messaging.v1.AwaitedRelease
@@ -411,7 +541,7 @@ export type AwaitedRelease = Message<"xmsg.messaging.v1.AwaitedRelease"> & {
  * Use `create(AwaitedReleaseSchema)` to create a new message.
  */
 export const AwaitedReleaseSchema: GenMessage<AwaitedRelease> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 9);
+  messageDesc(file_xmsg_messaging_v1_messaging, 11);
 
 /**
  * @generated from message xmsg.messaging.v1.AwaitedAck
@@ -428,7 +558,7 @@ export type AwaitedAck = Message<"xmsg.messaging.v1.AwaitedAck"> & {
  * Use `create(AwaitedAckSchema)` to create a new message.
  */
 export const AwaitedAckSchema: GenMessage<AwaitedAck> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 10);
+  messageDesc(file_xmsg_messaging_v1_messaging, 12);
 
 /**
  * @generated from message xmsg.messaging.v1.AwaitedEvent
@@ -480,7 +610,7 @@ export type AwaitedEvent = Message<"xmsg.messaging.v1.AwaitedEvent"> & {
  * Use `create(AwaitedEventSchema)` to create a new message.
  */
 export const AwaitedEventSchema: GenMessage<AwaitedEvent> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 11);
+  messageDesc(file_xmsg_messaging_v1_messaging, 13);
 
 /**
  * @generated from message xmsg.messaging.v1.AwaitedPage
@@ -517,7 +647,7 @@ export type AwaitedPage = Message<"xmsg.messaging.v1.AwaitedPage"> & {
  * Use `create(AwaitedPageSchema)` to create a new message.
  */
 export const AwaitedPageSchema: GenMessage<AwaitedPage> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 12);
+  messageDesc(file_xmsg_messaging_v1_messaging, 14);
 
 /**
  * @generated from enum xmsg.messaging.v1.Acceptance

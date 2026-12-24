@@ -1,0 +1,43 @@
+// Frozen read projection from 5bcb9d89. A separate package lets both clients run together.
+syntax = "proto3";
+package legacy;
+
+message Selection {
+  string source_id = 1;
+  string scope_id = 2;
+}
+message Resume {
+  Selection selection = 1;
+  bytes after = 2;
+}
+message Endpoint {
+  string id = 1;
+  string node = 2;
+  optional string label = 9;
+}
+message Inventory {
+  repeated Endpoint endpoints = 1;
+  bytes after = 2;
+}
+message Update {
+  oneof result {
+    Inventory replacement = 1;
+    bytes ready = 3;
+  }
+}
+message CommitReceipt {
+  string origin = 1;
+  string intent_id = 2;
+  string commit_id = 3;
+  enum Acceptance {
+    ACCEPTANCE_UNSPECIFIED = 0;
+    ACCEPTANCE_COMMITTED = 1;
+    ACCEPTANCE_GAP = 2;
+    ACCEPTANCE_UNKNOWN = 3;
+    ACCEPTANCE_REFUSED = 4;
+    ACCEPTANCE_UNSUPPORTED = 5;
+  }
+  Acceptance acceptance = 4;
+  string watched_recipient = 9;
+  string watch_registration = 10;
+}

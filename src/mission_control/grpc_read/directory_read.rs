@@ -1070,6 +1070,7 @@ mod tests {
         assert!(caps.supported.contains(&(Operation::Snapshot as i32)));
         assert!(!caps.supported.contains(&(Operation::Page as i32)));
         assert!(!caps.supported.contains(&(Operation::WatchDeltas as i32)));
+        assert!(!caps.supported.contains(&(Operation::SetSelfLabel as i32)));
 
         let page_err = DirectoryTrait::page(
             &reads,
