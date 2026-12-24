@@ -773,7 +773,9 @@ fn run_session(
             if let Ok((stream, _)) =
                 xmsg::client::caller_attribution::with_fd_inheritance_gate(|| listener.accept())
             {
-                match session.control(stream, authority_deadline) {
+                // Journal recovery and buffered frames can spend the entire pre-accept window.
+                let control_deadline = expires.min(Instant::now() + Duration::from_secs(2));
+                match session.control(stream, control_deadline) {
                     Ok(true) => return Err(SupervisorError::Unknown),
                     Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) => {
                         session.stop_for_prompt_limit()?;
