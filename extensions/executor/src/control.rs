@@ -285,6 +285,7 @@ impl OwnerConfig {
                         | crate::protocol::Verb::Choose
                         | crate::protocol::Verb::Resume
                         | crate::protocol::Verb::Stop
+                        | crate::protocol::Verb::Compact
                         | crate::protocol::Verb::Replace
                         | crate::protocol::Verb::Status
                         | crate::protocol::Verb::Result
@@ -332,7 +333,7 @@ impl OwnerConfig {
 
 #[cfg(test)]
 #[path = "control_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdminCommand {

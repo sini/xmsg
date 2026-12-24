@@ -385,6 +385,7 @@ pub enum Verb {
     Interrupt,
     Resume,
     Stop,
+    Compact,
     Replace,
     Status,
     Result,
@@ -835,6 +836,11 @@ impl<'de> Deserialize<'de> for ControlRequest {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let r = RawRequest::deserialize(d)?;
         let action = match r.verb {
+            Verb::Compact => {
+                return Err(D::Error::custom(
+                    "compact requires reviewed session controls",
+                ))
+            }
             Verb::Dispatch => {
                 Action::Dispatch(serde_json::from_str(r.args.get()).map_err(D::Error::custom)?)
             }
