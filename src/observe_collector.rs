@@ -8,7 +8,7 @@ use hyper::{Request, Response, StatusCode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -526,10 +526,11 @@ async fn serve_with_admission(
 async fn serve_starting(
     listener: &tokio::net::TcpListener,
     tls: Option<tokio_rustls::TlsAcceptor>,
+    tasks: &mut tokio::task::JoinSet<()>,
+    preview_next: bool,
 ) -> Result<(), Error> {
     let connections = connection_slots();
     let requests = request_slots();
-    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -541,10 +542,10 @@ async fn serve_starting(
                     let _lease = lease;
                     if let Some(tls) = tls {
                         if let Ok(Ok(stream)) = tokio::time::timeout(WEB_BUDGET, tls.accept(tcp)).await {
-                            serve_http(stream, requests, WEB_BUDGET, starting_response).await;
+                            serve_http(stream, requests, WEB_BUDGET, move |request| starting_response(request, preview_next)).await;
                         }
                     } else {
-                        serve_http(tcp, requests, WEB_BUDGET, starting_response).await;
+                        serve_http(tcp, requests, WEB_BUDGET, move |request| starting_response(request, preview_next)).await;
                     }
                 });
             }
@@ -559,16 +560,68 @@ fn probe(request: &Request<Incoming>, path: &str) -> bool {
         && request.uri().query().is_none()
 }
 
-async fn starting_response(request: Request<Incoming>) -> Response<Full<Bytes>> {
-    if probe(&request, "/healthz") {
+const COLLECTOR_STATE: &str = "x-xmsg-collector-state";
+
+fn ready_response() -> Response<Full<Bytes>> {
+    let mut reply = response(StatusCode::OK, Bytes::new(), false);
+    reply
+        .headers_mut()
+        .insert(COLLECTOR_STATE, "ready".parse().unwrap());
+    reply
+}
+
+async fn starting_response(
+    request: Request<Incoming>,
+    preview_next: bool,
+) -> Response<Full<Bytes>> {
+    let mut reply = if probe(&request, "/healthz") {
         response(StatusCode::OK, Bytes::new(), false)
     } else {
-        response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "collector starting\n",
-            false,
-        )
-    }
+        let shell = probe(&request, "/")
+            || (preview_next && (probe(&request, "/next/") || probe(&request, "/next")));
+        let document = shell
+            && request
+                .headers()
+                .get("sec-fetch-mode")
+                .is_some_and(|v| v == "navigate")
+            && matches!(
+                crate::mission_control::sec_fetch_site(request.headers()),
+                Some("none" | "same-origin")
+            );
+        let mut unavailable = if document {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            // Meta refresh can navigate only the fragment without contacting the collector.
+            const RETRY: &str = "setTimeout(() => location.reload(), 3000)";
+            let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(RETRY));
+            let mut page = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Collector starting</title><p>Collector starting. This page will retry in three seconds.</p><script>{RETRY}</script></html>"#
+                ),
+                true,
+            );
+            page.headers_mut().insert(hyper::header::CONTENT_SECURITY_POLICY,
+                format!("default-src 'none'; script-src 'sha256-{hash}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'").parse().unwrap());
+            page
+        } else {
+            response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "collector starting\n",
+                false,
+            )
+        };
+        if matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD) {
+            unavailable
+                .headers_mut()
+                .insert(hyper::header::RETRY_AFTER, "3".parse().unwrap());
+        }
+        unavailable
+    };
+    reply
+        .headers_mut()
+        .insert(COLLECTOR_STATE, "starting".parse().unwrap());
+    reply
 }
 
 const WEB_BUDGET: Duration = Duration::from_secs(5);
@@ -612,7 +665,7 @@ async fn serve_stream_with_socket<I>(
         pending,
         move |mut request| async move {
             if probe(&request, "/healthz") || probe(&request, "/readyz") {
-                return response(StatusCode::OK, Bytes::new(), false).map(BodyExt::boxed_unsync);
+                return ready_response().map(BodyExt::boxed_unsync);
             }
             if let Some(issuer) = &state.issuer {
                 if request.method() != hyper::Method::GET
@@ -1464,6 +1517,22 @@ pub async fn run_with_listener(
     leaf: Option<LeafStarter>,
     listener: Option<tokio::net::TcpListener>,
 ) -> Result<(), Error> {
+    run_collector(
+        args,
+        leaf,
+        listener,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_collector(
+    args: Args,
+    leaf: Option<LeafStarter>,
+    listener: Option<tokio::net::TcpListener>,
+    #[cfg(test)] mut startup: Option<tests::Startup>,
+) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(Action::Admin(action)) = args.action {
         return crate::mission_control::admin::run(action, |file| {
@@ -1548,13 +1617,24 @@ pub async fn run_with_listener(
     if args.listen.port() == 0 && args.listen.ip().is_loopback() {
         eprintln!("{}", listener.local_addr().map_err(|_| Error::Listener)?);
     }
-    let mut issuer_tasks = tokio::task::JoinSet::new();
-    let issuer = if let Some(settings) = config.mission_control.take() {
-        use crate::mission_control::{
-            admin,
-            authority::{Authority, AuthorityError},
-            Error as McError, Issuer,
-        };
+    use crate::mission_control::{
+        admin,
+        authority::{Authority, AuthorityError},
+        Error as McError, Issuer,
+    };
+    // Keep accepted startup requests alive through handoff, under their original HTTP budgets.
+    let mut startup_tasks = tokio::task::JoinSet::new();
+    let preview_next = config
+        .mission_control
+        .as_ref()
+        .is_some_and(|c| c.preview_next);
+    let mut starting = Box::pin(serve_starting(
+        &listener,
+        tls.clone(),
+        &mut startup_tasks,
+        preview_next,
+    ));
+    let prepared = if let Some(settings) = config.mission_control.take() {
         let nodes: Vec<_> = config
             .sources
             .iter()
@@ -1569,30 +1649,146 @@ pub async fn run_with_listener(
                     other => Error::Configuration(other.to_string()),
                 })?;
         let prepared = tokio::select! {
-            prepared = Issuer::prepare(settings) => prepared.map_err(|error| match error {
+            prepared = async {
+                #[cfg(test)]
+                if let Some(prepared) = startup.as_mut().and_then(|s| s.prepared.take()) {
+                    return Ok(prepared);
+                }
+                Issuer::prepare(settings).await
+            } => prepared.map_err(|error| match error {
                 McError::Configuration(reason) => Error::Configuration(reason),
                 other => Error::Configuration(other.to_string()),
             })?,
-            result = serve_starting(&listener, tls.clone()) => return result,
+            result = &mut starting => return result,
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         };
-        let authority =
-            Authority::open(&directory, authority_config).map_err(|error| match error {
-                AuthorityError::ViewerPolicy(reason) => Error::ViewerPolicy(reason),
-                AuthorityError::GrantPolicy(reason) => Error::GrantPolicy(reason),
-                _ => Error::Storage,
-            })?;
-        let listener = admin::bind(&directory, &authority).map_err(Error::Admin)?;
-        let issuer = Issuer::start(prepared, authority.clone());
-        issuer.set_remote_executor_client(client.clone());
-        issuer
-            .apply_community_providers()
-            .map_err(|_| Error::Storage)?;
-        issuer.recover_commands().map_err(|_| Error::Storage)?;
-        issuer.resume_admitted_refreshes();
+        Some((prepared, authority_config, nodes))
+    } else {
+        None
+    };
+    let init_client = client.clone();
+    let mut opening = tokio::task::spawn_blocking(move || {
+        let client = init_client;
+        let (issuer, admin_server) = if let Some((prepared, authority_config, nodes)) = prepared {
+            #[cfg(test)]
+            if let Some(gate) = &startup {
+                gate.hold("authority");
+            }
+            let authority =
+                Authority::open(&directory, authority_config).map_err(|error| match error {
+                    AuthorityError::ViewerPolicy(reason) => Error::ViewerPolicy(reason),
+                    AuthorityError::GrantPolicy(reason) => Error::GrantPolicy(reason),
+                    _ => Error::Storage,
+                })?;
+            let listener = admin::bind(&directory, &authority).map_err(Error::Admin)?;
+            let issuer = Issuer::start(prepared, authority.clone());
+            issuer.set_remote_executor_client(client.clone());
+            issuer
+                .apply_community_providers()
+                .map_err(|_| Error::Storage)?;
+            issuer.recover_commands().map_err(|_| Error::Storage)?;
+            (Some(issuer), Some((listener, authority, nodes)))
+        } else {
+            (None, None)
+        };
+        let retention_secs = config.retention_after_inactive_secs;
+        #[cfg(test)]
+        if let Some(gate) = startup {
+            gate.hold("store");
+        }
+        let store = Store::open_with_retention(&directory, policies, clock, retention_secs)?;
+        #[cfg(feature = "read-grpc")]
+        if args.read_grpc_listen.is_some() && issuer.is_some() {
+            store.enable_read_checkpoints()?;
+        }
+        let mut nodes = client
+            .sources
+            .iter()
+            .map(|source| source.node.clone())
+            .collect::<Vec<_>>();
+        nodes.sort();
+        let supported_sources = client.sources.iter().filter(|s| s.supported).count();
+        let initial_succ = initial_success(&store);
+        let requests = issuer
+            .as_ref()
+            .map_or_else(request_slots, |issuer| issuer.request_slots());
+        let store = Arc::new(store);
+        let read_hub = if let Some(issuer) = &issuer {
+            let hub =
+                crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
+                    .map_err(|_| Error::Storage)?;
+            hub.set_history_store(store.clone());
+            attach_local_leaf(&hub, issuer);
+            hub.set_transcript_fetcher(client.clone());
+            hub.set_harness_transcript_client(client.clone());
+            for view in store.view(None, 200)? {
+                hub.accept_poll(view, None, true, store.epoch_now())
+                    .map_err(|_| Error::Storage)?;
+            }
+            if let Some(exec) = issuer.config().executor.as_ref().filter(|e| e.observe) {
+                let now = store.epoch_now();
+                hub.accept_executor(
+                    crate::mission_control::executor_wire::ExecutorView::initial(
+                        exec.node.clone(),
+                        now.saturating_mul(1000),
+                    ),
+                    now,
+                )
+                .map_err(|_| Error::Storage)?;
+            }
+            let hub = Arc::new(hub);
+            issuer.set_send_view(hub.clone());
+            Some(hub)
+        } else {
+            None
+        };
+        let state = Arc::new(State {
+            verifier,
+            issuer,
+            read_hub,
+            #[cfg(test)]
+            wire_probe: None,
+            store,
+            store_slots: Arc::new(Semaphore::new(1)),
+            requests,
+            nodes,
+            denied: Mutex::new(BTreeSet::new()),
+            failures: Mutex::new(BTreeMap::new()),
+            scopes: Mutex::new(BTreeMap::new()),
+            scope_hidden: Mutex::new(BTreeSet::new()),
+            success: Mutex::new(initial_succ),
+            pollers_alive: Arc::new(AtomicUsize::new(0)),
+            supported_sources,
+            maintenance: Mutex::new(MaintenanceState::default()),
+            store_slot_refusals: Arc::new(AtomicU64::new(0)),
+        });
+        Ok::<_, Error>((state, admin_server))
+    });
+    let (state, admin_server) = tokio::select! {
+        result = &mut opening => result.map_err(|_| Error::Storage)??,
+        stopped = async {
+            tokio::select! {
+                result = &mut starting => result,
+                _ = tokio::signal::ctrl_c() => Ok(()),
+                _ = sigterm.recv() => Ok(()),
+            }
+        } => {
+            // A running blocking opener still owns the authority lock and store lease.
+            opening.abort();
+            let _ = opening.await;
+            return stopped;
+        }
+    };
+    drop(starting);
+    let mut issuer_tasks = tokio::task::JoinSet::new();
+    if let (Some(issuer), Some((listener, authority, nodes))) = (&state.issuer, admin_server) {
         let command_maintenance = issuer.clone();
         issuer_tasks.spawn(async move {
+            let refresh = command_maintenance.clone();
+            tokio::task::spawn_blocking(move || refresh.resume_admitted_refreshes())
+                .await
+                .map_err(|_| Error::Storage)?;
             command_maintenance
                 .maintain_commands()
                 .await
@@ -1615,77 +1811,7 @@ pub async fn run_with_listener(
                 .await
                 .map_err(Error::Admin)
         });
-        Some(issuer)
-    } else {
-        None
-    };
-    let retention_secs = config.retention_after_inactive_secs;
-    let store = tokio::task::spawn_blocking(move || {
-        Store::open_with_retention(Path::new(&directory), policies, clock, retention_secs)
-    })
-    .await
-    .map_err(|_| Error::Storage)?
-    .map_err(Error::from)?;
-    let mut nodes = client
-        .sources
-        .iter()
-        .map(|source| source.node.clone())
-        .collect::<Vec<_>>();
-    nodes.sort();
-    let supported_sources = client.sources.iter().filter(|s| s.supported).count();
-    let initial_succ = initial_success(&store);
-    let requests = issuer
-        .as_ref()
-        .map_or_else(request_slots, |issuer| issuer.request_slots());
-    let store = Arc::new(store);
-    let read_hub = if let Some(issuer) = &issuer {
-        let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
-            .map_err(|_| Error::Storage)?;
-        hub.set_history_store(store.clone());
-        attach_local_leaf(&hub, issuer);
-        hub.set_transcript_fetcher(client.clone());
-        hub.set_harness_transcript_client(client.clone());
-        for view in store.view(None, 200)? {
-            hub.accept_poll(view, None, true, store.epoch_now())
-                .map_err(|_| Error::Storage)?;
-        }
-        if let Some(exec) = issuer.config().executor.as_ref().filter(|e| e.observe) {
-            let now = store.epoch_now();
-            hub.accept_executor(
-                crate::mission_control::executor_wire::ExecutorView::initial(
-                    exec.node.clone(),
-                    now.saturating_mul(1000),
-                ),
-                now,
-            )
-            .map_err(|_| Error::Storage)?;
-        }
-        let hub = Arc::new(hub);
-        issuer.set_send_view(hub.clone());
-        Some(hub)
-    } else {
-        None
-    };
-    let state = Arc::new(State {
-        verifier,
-        issuer,
-        read_hub,
-        #[cfg(test)]
-        wire_probe: None,
-        store,
-        store_slots: Arc::new(Semaphore::new(1)),
-        requests,
-        nodes,
-        denied: Mutex::new(BTreeSet::new()),
-        failures: Mutex::new(BTreeMap::new()),
-        scopes: Mutex::new(BTreeMap::new()),
-        scope_hidden: Mutex::new(BTreeSet::new()),
-        success: Mutex::new(initial_succ),
-        pollers_alive: Arc::new(AtomicUsize::new(0)),
-        supported_sources,
-        maintenance: Mutex::new(MaintenanceState::default()),
-        store_slot_refusals: Arc::new(AtomicU64::new(0)),
-    });
+    }
     if let Some(hub) = &state.read_hub {
         let state = Arc::downgrade(&state);
         let client = client.clone();
@@ -1747,7 +1873,6 @@ pub async fn run_with_listener(
             .ok_or_else(|| Error::Configuration("gRPC reads require Mission Control".into()))?;
         let hub = state.read_hub.clone().ok_or(Error::Listener)?;
         let store = state.store.clone();
-        store.enable_read_checkpoints()?;
         issuer_tasks.spawn(async move {
             crate::mission_control::grpc_read::serve(listener, issuer, hub, store)
                 .await

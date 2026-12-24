@@ -74,6 +74,7 @@ pub(crate) mod transport;
 )]
 pub(crate) mod upstream;
 mod web_shell;
+pub(crate) use web_shell::sec_fetch_site;
 pub(crate) mod websocket;
 #[allow(dead_code, reason = "Mission Control transport integration")]
 mod writer;
