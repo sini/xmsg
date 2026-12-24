@@ -861,9 +861,7 @@ pub(crate) fn open_stderr_log(directory: &Path) -> std::io::Result<File> {
         .open(directory.join(STDERR_LOG))
 }
 
-/// Names why a launch got no ready report, from what `serve` saw and the runtime's own marker.
-/// How long, in 10 ms polls, a failed launch waits for its runtime to exit before the abort.
-const RUNTIME_EXIT_POLLS: u32 = 300;
+const STARTUP_EXIT_GRACE: Duration = Duration::from_secs(3);
 
 /// How much longer serve waits for the ready report: the onboarding cap, once, and only when the
 /// first wait timed out with the runtime's marker reporting an owner onboarding screen.
@@ -879,6 +877,7 @@ fn hello_extension(
     .then_some(onboarding_timeout)
 }
 
+/// Names why a launch got no ready report, from what serve saw and the runtime's own marker.
 fn startup_failure(
     startup: &Result<SupervisorHello, SupervisorError>,
     runtime: &mut Child,
@@ -890,14 +889,18 @@ fn startup_failure(
     // Let a failing runtime finish first: its marker and its last log line are written on the
     // way out, and the group abort that follows would cut them short. Bounded, since a runtime
     // still starting at the deadline need not exit.
-    let mut exited = None;
-    for _ in 0..RUNTIME_EXIT_POLLS {
+    // Background scheduling can coalesce many 10 ms wakeups into much longer sleeps.
+    let deadline = std::time::Instant::now() + STARTUP_EXIT_GRACE;
+    let exited = loop {
         if let Ok(Some(status)) = runtime.try_wait() {
-            exited = Some(status.code());
-            break;
+            break Some(status.code());
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    };
     let marker = crate::runtime_process::StartupMarker::read(directory);
     let timed_out = matches!(startup, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
         || marker.is_some_and(|m| m.timed_out);

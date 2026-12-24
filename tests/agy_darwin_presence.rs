@@ -66,23 +66,24 @@ fn presence_child() {
             .open(&path)
             .unwrap();
         flock(f.as_raw_fd(), libc::LOCK_EX);
-        let grandchild = |mode: &str| {
-            spawn::command(std::env::current_exe().unwrap())
+        if matches!(mode.as_str(), "dup" | "creds") {
+            let mut child = spawn::command(std::env::current_exe().unwrap());
+            child
                 .args(["--exact", "presence_child", "--nocapture"])
                 .env(HOLD, &path)
-                .env(MODE, mode)
+                .env(MODE, "sleep")
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        if mode == "dup" {
-            // Shared across exec: the grandchild's open file is this one, lock flag included.
-            unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, 0) };
-            kids.push(grandchild("sleep"));
-        }
-        if mode == "creds" {
-            kids.push(grandchild("sleep"));
+                .stdout(Stdio::null());
+            if mode == "dup" {
+                // Shared across exec: the grandchild's open file is this one, lock flag included.
+                unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETFD, 0) };
+            } else {
+                // The watcher scans descendants. Set only the fixture values after the spawn scrub.
+                child
+                    .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:44555")
+                    .env("ANTIGRAVITY_CSRF_TOKEN", "token-darwin-da05");
+            }
+            kids.push(child.spawn().unwrap());
         }
         file = Some(f);
     }
@@ -106,12 +107,11 @@ struct Holder {
 }
 
 impl Holder {
-    fn spawn(path: &Path, mode: &str, env: &[(&str, &str)]) -> Holder {
+    fn spawn(path: &Path, mode: &str) -> Holder {
         let mut child = spawn::command(std::env::current_exe().unwrap())
             .args(["--exact", "presence_child", "--nocapture"])
             .env(HOLD, path)
             .env(MODE, mode)
-            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -264,7 +264,7 @@ fn close_of_a_locked_fd_is_released() {
     assert_eq!(p.listed(conv), None, "closed: not listed");
 
     // A child's lock, and its exit.
-    let h = Holder::spawn(&path, "lock", &[]);
+    let h = Holder::spawn(&path, "lock");
     assert_eq!(p.listed(conv), Some(h.pid()), "a child's lock is listed");
     drop(h);
     assert_eq!(p.listed(conv), None, "the child's exit releases it");
@@ -281,7 +281,7 @@ fn an_unlocked_sibling_opener_is_not_the_holder() {
     let p = Presence::new();
     let conv = "0199cecf-da03-7000-8000-00000000da03";
     let path = p.lock(conv);
-    let h = Holder::spawn(&path, "lock", &[]);
+    let h = Holder::spawn(&path, "lock");
     let _sibling = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -339,7 +339,7 @@ fn two_flagged_processes_are_ambiguous() {
     let p = Presence::new();
     let conv = "0199cecf-da04-7000-8000-00000000da04";
     let path = p.lock(conv);
-    let h = Holder::spawn(&path, "dup", &[]);
+    let h = Holder::spawn(&path, "dup");
     assert_eq!(h.grandchildren.len(), 1);
     assert!(has_flock(h.pid(), &path), "control: the child is flagged");
     assert!(
@@ -378,7 +378,7 @@ fn attesting_one_of_two_flagged_processes_finds_no_holder() {
     let p = Presence::new();
     let conv = "0199cecf-da06-7000-8000-00000000da06";
     let path = p.lock(conv);
-    let h = Holder::spawn(&path, "dup", &[]);
+    let h = Holder::spawn(&path, "dup");
     let pids = [h.pid(), h.grandchildren[0]];
     assert!(
         pids.iter().all(|&pid| has_flock(pid, &path)),
@@ -446,14 +446,7 @@ async fn unregistered_conversation_is_listed_queued_and_delivered_before_any_hoo
         ),
     );
 
-    let h = Holder::spawn(
-        &path,
-        "creds",
-        &[
-            ("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:44555"),
-            ("ANTIGRAVITY_CSRF_TOKEN", "token-darwin-da05"),
-        ],
-    );
+    let h = Holder::spawn(&path, "creds");
     let config = p.config(agy_bin.to_str().unwrap());
     let store = new_agy_store();
     let db = new_db();
@@ -591,7 +584,7 @@ fn settle_window_rejects_new_holder_not_in_first_scan() {
     let p = Presence::new();
     let conv = "0199cecf-da07-7000-8000-00000000da07";
     let path = p.lock(conv);
-    let h1 = Holder::spawn(&path, "dup", &[]);
+    let h1 = Holder::spawn(&path, "dup");
     let meta = fs::metadata(&path).unwrap();
     let (dev, ino) = (meta.dev(), meta.ino());
 
@@ -603,7 +596,7 @@ fn settle_window_rejects_new_holder_not_in_first_scan() {
     wait_for_file(&entered_file);
     // Replace the original 2-process holder pair with a brand-new sole holder mid-window.
     drop(h1);
-    let h2 = Holder::spawn(&path, "lock", &[]);
+    let h2 = Holder::spawn(&path, "lock");
     assert!(has_flock(h2.pid(), &path), "control: newcomer holds lock");
     fs::remove_file(&hold_file).unwrap();
 
@@ -687,7 +680,7 @@ fn settle_window_zero_nominees_after_release_returns_none() {
     let p = Presence::new();
     let conv = "0199cecf-da09-7000-8000-00000000da09";
     let path = p.lock(conv);
-    let h = Holder::spawn(&path, "dup", &[]);
+    let h = Holder::spawn(&path, "dup");
     let meta = fs::metadata(&path).unwrap();
     let (dev, ino) = (meta.dev(), meta.ino());
 
