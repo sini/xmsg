@@ -76,8 +76,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1234-7000-8000-000000001234",
-            "nameSource": "user", "name": "my-worker",
-            "cwd": "/workspace/project-a",
+            "cwd": "/workspace/project-a/my-worker",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 1000,
@@ -93,8 +92,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
     let dead_json = r#"{
         "pid": 4194302,
         "sessionId": "0199cecf-9999-7000-8000-000000009999",
-        "nameSource": "user", "name": "dead-worker",
-        "cwd": "/workspace/project-b",
+        "cwd": "/workspace/project-b/dead-worker",
         "status": "busy",
         "kind": "interactive",
         "startedAt": 1000,
@@ -109,8 +107,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-d000-7000-8000-00000000d000",
-            "nameSource": "user", "name": "dead-sock-worker",
-            "cwd": "/workspace/project-c",
+            "cwd": "/workspace/project-c/dead-sock-worker",
             "status": "busy",
             "kind": "interactive",
             "startedAt": 1000,
@@ -126,8 +123,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1111-7000-8000-000000001111",
-            "nameSource": "user", "name": "twin-worker",
-            "cwd": "/workspace/twin1",
+            "cwd": "/workspace/twin1/twin-worker",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 1000,
@@ -143,8 +139,7 @@ async fn start_harness(max_body: usize) -> TestHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-2222-7000-8000-000000002222",
-            "nameSource": "user", "name": "twin-worker",
-            "cwd": "/workspace/twin2",
+            "cwd": "/workspace/twin2/twin-worker",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 1000,

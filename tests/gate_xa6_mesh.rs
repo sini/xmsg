@@ -839,7 +839,7 @@ fn claude(node: &Node, id: &str, name: &str) -> Claude {
     let pid = proc.0.id();
     let start = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
     let session = json!({
-        "pid": pid, "sessionId": id, "nameSource": "user", "name": name, "cwd": "/w", "status": "idle",
+        "pid": pid, "sessionId": id, "cwd": format!("/w/{name}"), "status": "idle",
         "kind": "interactive", "startedAt": 1, "updatedAt": 2, "procStart": start,
         "messagingSocketPath": sock.display().to_string(),
     });

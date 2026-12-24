@@ -293,14 +293,14 @@ fn local_catalog(local: &Local<'_>, user: &str, detail: bool) -> Result<LocalCat
         if !crate::registry::validate_session_file_entry(&entry) {
             continue;
         }
-        for claim in crate::claim::get_all_claims_for_id(&db, &entry.session_id).map_err(fail)? {
+        for claim in crate::claim::get_active_claims_for_id(&db, &entry.session_id).map_err(fail)? {
             if claim.pid == entry.pid && claim.proc_start == entry.proc_start {
                 if let Some(row) = rows.get_mut(&(
                     format!("{}@{}", claim.address(), local.node_name),
                     "instance".into(),
                 )) {
                     if row.harness.as_deref() == Some("claude") {
-                        row.label = crate::claim::pinned_label(&db, &claim).map_err(fail)?;
+                        row.label = crate::claim::effective_label(&db, &claim).map_err(fail)?;
                         if detail && !entry.cwd.is_empty() {
                             current_cwds
                                 .insert((row.address.clone(), "claude".into()), entry.cwd.clone());

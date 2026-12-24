@@ -125,8 +125,7 @@ async fn start_replies_harness(reply_ttl: Duration) -> RepliesHarness {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1111-7000-8000-000000001111",
-            "nameSource": "user", "name": "recipient-worker",
-            "cwd": "/workspace/recipient",
+            "cwd": "/workspace/recipient/recipient-worker",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 1000,
@@ -369,8 +368,7 @@ async fn test_reply_not_recipient_403() {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-2222-7000-8000-000000002222",
-            "nameSource": "user", "name": "other-worker",
-            "cwd": "/workspace/other",
+            "cwd": "/workspace/other/other-worker",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 1000,

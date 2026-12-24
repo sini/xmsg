@@ -135,9 +135,10 @@ pub struct SessionFileEntry {
     pub env: Option<crate::locator::Environment>,
     pub pid: u32,
     pub session_id: String,
-    #[serde(default)]
+    // Only the claiming node supplies labels. Claude can mark generated summaries as user names.
+    #[serde(skip_deserializing)]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub name_source: Option<String>,
     pub cwd: String,
     pub status: String,

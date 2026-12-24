@@ -479,6 +479,7 @@ type ObservedProcess = (u32, String);
 
 struct ClaimObservations {
     entries: Vec<(SessionFileEntry, ProcLiveness)>,
+    launch_labels: HashMap<ObservedProcess, String>,
     by_process: HashMap<ObservedProcess, HashMap<String, usize>>,
     missing: HashMap<ObservedProcess, ProcLiveness>,
     backend: ProbeBackend,
@@ -506,6 +507,14 @@ impl ClaimObservations {
                 (entry, liveness)
             })
             .collect();
+        let launch_labels = probes
+            .iter()
+            .filter(|(_, live)| **live == ProcLiveness::Live)
+            .filter_map(|((pid, start), _)| {
+                process::launch_label(proc_root, *pid, start, true)
+                    .map(|label| ((*pid, start.clone()), label))
+            })
+            .collect();
         let mut by_process = HashMap::<_, HashMap<_, _>>::new();
         for (index, (entry, _)) in entries.iter().enumerate() {
             by_process
@@ -530,6 +539,7 @@ impl ClaimObservations {
         };
         Self {
             entries,
+            launch_labels,
             by_process,
             missing,
             backend,
@@ -538,62 +548,28 @@ impl ClaimObservations {
     }
 }
 
-pub(crate) fn pin_claude_launch_label(conn: &Connection, address: &str, label: &str) -> Result<()> {
-    let Some(label) = inbox::clean_label(label) else {
-        return Ok(());
-    };
-    let changed = conn.execute(
-        "INSERT INTO claude_labels(id,label,launch_closed)
-         SELECT id,?2,1 FROM instance_claims WHERE id=?1 AND suffix=1 AND released=0
-         ON CONFLICT(id) DO UPDATE SET label=excluded.label, launch_closed=1
-         WHERE launch_closed=0",
-        params![address, label],
-    )?;
-    if changed > 0 {
-        crate::observe::inventory_changed(conn);
-    }
-    Ok(())
-}
-
-pub(crate) fn pinned_label(conn: &Connection, claim: &InstanceClaim) -> Result<Option<String>> {
-    if claim.suffix != 1 || claim.released {
+pub(crate) fn effective_label(conn: &Connection, claim: &InstanceClaim) -> Result<Option<String>> {
+    if claim.released {
         return Ok(None);
     }
-    conn.query_row(
-        "SELECT (SELECT label FROM claude_labels WHERE id=?1)",
-        [&claim.id],
-        |r| r.get(0),
-    )
+    crate::labels::effective(conn, "claude", &claim.address())
 }
 
 fn claim_entry(
     conn: &Connection,
     claim: &InstanceClaim,
     raw: &SessionFileEntry,
+    launch: Option<&str>,
 ) -> Result<SessionFileEntry> {
     let mut entry = raw.clone();
-    entry.name = None;
-    if claim.suffix != 1 {
-        return Ok(entry);
-    }
-    if let Some(name) = raw
-        .name
-        .as_deref()
-        .filter(|_| raw.name_source.as_deref() == Some("user"))
-        .and_then(inbox::clean_label)
-    {
-        // Remember the file spelling so a repeated scan cannot undo a hook override.
-        let changed = conn.execute(
-            "INSERT INTO claude_labels(id,label,user_name) VALUES (?1,?2,?2)
-             ON CONFLICT(id) DO UPDATE SET label=excluded.label,user_name=excluded.user_name,launch_closed=1
-             WHERE user_name IS NOT excluded.user_name",
-            params![claim.id, name],
-        )?;
-        if changed > 0 {
-            crate::observe::inventory_changed(conn);
-        }
-    }
-    entry.name = pinned_label(conn, claim)?;
+    entry.name = crate::labels::register(
+        conn,
+        "claude",
+        &claim.address(),
+        &claim.reg(),
+        launch,
+        Some(&entry.cwd),
+    )?;
     Ok(entry)
 }
 
@@ -611,6 +587,7 @@ fn apply_claims(
 
     let ClaimObservations {
         entries,
+        launch_labels,
         by_process,
         missing,
         backend,
@@ -767,11 +744,6 @@ fn apply_claims(
                 std::cmp::max(2, max_suffix + 1)
             };
             if suffix == 1 {
-                conn.execute(
-                    "UPDATE claude_labels SET launch_closed=1 WHERE id=?1 AND launch_closed=0",
-                    [&id],
-                )
-                .map_err(claim_db_error)?;
                 newly_plain.push(id.clone());
             }
 
@@ -828,7 +800,15 @@ fn apply_claims(
         if let Some((entry, ProcLiveness::Live)) = lookup(&claim) {
             active_pairs.push((
                 claim.clone(),
-                claim_entry(conn, &claim, entry).map_err(claim_db_error)?,
+                claim_entry(
+                    conn,
+                    &claim,
+                    entry,
+                    launch_labels
+                        .get(&(claim.pid, claim.proc_start.clone()))
+                        .map(String::as_str),
+                )
+                .map_err(claim_db_error)?,
             ));
             claims_by_id
                 .entry(claim.id.clone())
@@ -1257,7 +1237,7 @@ async fn claim_scan<T>(
             if let Some(conn) = claim_commit_lock(db)? {
                 let valid = active_claims(&conn)? == cached.active
                     && cached.pairs.iter().all(|(claim, entry)| {
-                        matches!(pinned_label(&conn, claim), Ok(label) if label == entry.name)
+                        matches!(effective_label(&conn, claim), Ok(label) if label == entry.name)
                             && matches!(is_non_claude_instance(&conn, &claim.id), Ok(false))
                     });
                 if valid {
@@ -1539,7 +1519,7 @@ pub(crate) fn claude_absence_in_snapshot(
 fn gone_entry(entries: &[SessionFileEntry], ref_str: &str) -> Option<AppError> {
     entries
         .iter()
-        .find(|entry| entry.session_id == ref_str || entry.name.as_deref() == Some(ref_str))
+        .find(|entry| entry.session_id == ref_str)
         .map(|entry| AppError::Gone {
             session_id: entry.session_id.clone(),
             pid: entry.pid,
@@ -1768,17 +1748,28 @@ mod label_tests {
             .0
     }
 
-    fn named(db: &Connection) {
-        storage::init_db(db).unwrap();
-        let pairs = scan(db, vec![entry(1, "original", "user")]);
-        assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
+    fn launch(db: &Connection, claim: &InstanceClaim, value: &str) {
+        crate::labels::register(
+            db,
+            "claude",
+            &claim.address(),
+            &claim.reg(),
+            Some(value),
+            Some("/work"),
+        )
+        .unwrap();
     }
 
     #[test]
     fn resume_keeps_pin_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
-        named(&Connection::open(&path).unwrap());
+        {
+            let db = Connection::open(&path).unwrap();
+            storage::init_db(&db).unwrap();
+            let pairs = scan(&db, vec![entry(1, "summary", "user")]);
+            launch(&db, &pairs[0].0, "original");
+        }
         let db = Connection::open(path).unwrap();
         storage::init_db(&db).unwrap();
         let pairs = scan(&db, vec![entry(2, "automatic", "auto")]);
@@ -1788,75 +1779,78 @@ mod label_tests {
             "resume lost pin"
         );
         assert!(claude_label_matches(&pairs, "automatic").is_empty());
-        pin_claude_launch_label(&db, ID, "later-env").unwrap();
+        launch(&db, &pairs[0].0, "new-launch");
         assert_eq!(
-            pinned_label(&db, &pairs[0].0).unwrap().as_deref(),
-            Some("original")
+            effective_label(&db, &pairs[0].0).unwrap().as_deref(),
+            Some("new-launch")
         );
     }
 
     #[test]
     fn live_fork_does_not_take_parent_label() {
         let db = Connection::open_in_memory().unwrap();
-        named(&db);
-        let pairs = scan(
-            &db,
-            vec![entry(2, "original", "user"), entry(1, "original", "user")],
-        );
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(
-            claude_label_matches(&pairs, "original").len(),
-            1,
-            "fork inherited label"
-        );
-        let fork = pairs.iter().find(|(claim, _)| claim.suffix == 2).unwrap();
-        assert_eq!(fork.1.name, None);
-        let mut fresh = entry(3, "original", "auto");
-        fresh.session_id = "22222222-2222-4222-8222-222222222222".into();
-        let pairs = scan(&db, vec![entry(1, "original", "user"), fresh]);
-        assert_eq!(pairs.len(), 2);
+        storage::init_db(&db).unwrap();
+        let parent = entry(1, "original", "user");
+        let fork = entry(2, "original", "user");
+        let pairs = scan(&db, vec![fork.clone(), parent.clone()]);
+        assert_eq!(claude_label_matches(&pairs, "work").len(), 2);
+        let plain = &pairs.iter().find(|(claim, _)| claim.suffix == 1).unwrap().0;
+        launch(&db, plain, "original");
+        let pairs = scan(&db, vec![fork.clone(), parent.clone()]);
         assert_eq!(claude_label_matches(&pairs, "original").len(), 1);
-        assert!(pairs
-            .iter()
-            .any(|(claim, entry)| claim.pid == 3 && entry.name.is_none()));
+        let suffixed = &pairs.iter().find(|(claim, _)| claim.suffix == 2).unwrap().0;
+        launch(&db, suffixed, "fork");
+        let pairs = scan(&db, vec![parent, fork]);
+        assert_eq!(claude_label_matches(&pairs, "original")[0].0.session_id, ID);
+        assert_eq!(
+            claude_label_matches(&pairs, "fork")[0].0.session_id,
+            format!("{ID}~2")
+        );
     }
 
     #[test]
-    fn rename_supersedes_launch_once() {
-        let db = Connection::open_in_memory().unwrap();
-        named(&db);
-        pin_claude_launch_label(&db, ID, "launch").unwrap();
-        let pairs = scan(&db, vec![entry(1, "original", "user")]);
-        assert_eq!(
-            claude_label_matches(&pairs, "launch").len(),
-            1,
-            "launch lost precedence"
-        );
-        scan(&db, vec![entry(1, "renamed", "user")]);
-        pin_claude_launch_label(&db, ID, "launch").unwrap();
-        let pairs = scan(&db, vec![entry(1, "unrelated", "derived")]);
-        assert_eq!(
-            claude_label_matches(&pairs, "renamed").len(),
-            1,
-            "rename lost"
-        );
-        assert!(claude_label_matches(&pairs, "launch").is_empty());
-    }
-
-    #[test]
-    fn no_explicit_label_requires_address() {
+    fn claude_file_names_never_override_a_launch() {
         let db = Connection::open_in_memory().unwrap();
         storage::init_db(&db).unwrap();
-        for source in ["auto", "derived", ""] {
-            let mut raw = entry(1, "generated", source);
-            if source.is_empty() {
-                raw.name_source = None;
-            }
+        let pairs = scan(&db, vec![entry(1, "first prompt", "user")]);
+        assert_eq!(pairs[0].1.name.as_deref(), Some("work"));
+        launch(&db, &pairs[0].0, "launch");
+        for source in ["user", "auto", "derived", ""] {
+            let raw = entry(1, "renamed", source);
+            assert!(raw.name.is_none());
             let pairs = scan(&db, vec![raw]);
-            assert!(
-                claude_label_matches(&pairs, "generated").is_empty(),
-                "implicit label routed"
-            );
+            assert_eq!(pairs[0].1.name.as_deref(), Some("launch"));
+            assert!(claude_label_matches(&pairs, "renamed").is_empty());
+            launch(&db, &pairs[0].0, "later-env");
+        }
+        assert_eq!(
+            effective_label(&db, &pairs[0].0).unwrap().as_deref(),
+            Some("launch")
+        );
+    }
+
+    #[test]
+    fn no_usable_cwd_requires_address() {
+        let db = Connection::open_in_memory().unwrap();
+        storage::init_db(&db).unwrap();
+        for cwd in [
+            "/private/example",
+            "",
+            "/",
+            "/bad@node",
+            "/work",
+            "/svc:worker",
+        ] {
+            let mut raw = entry(1, "generated", "user");
+            raw.cwd = cwd.into();
+            let pairs = scan(&db, vec![raw]);
+            let expected = match cwd {
+                "/private/example" => Some("example"),
+                "/work" => Some("work"),
+                _ => None,
+            };
+            assert_eq!(pairs[0].1.name.as_deref(), expected);
+            assert!(claude_label_matches(&pairs, "generated").is_empty());
             assert!(resolve_claude_id_in(&db, &pairs, "node", ID)
                 .unwrap()
                 .is_ok());

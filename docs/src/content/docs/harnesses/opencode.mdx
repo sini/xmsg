@@ -124,3 +124,7 @@ handlers remain untouched). Supports `session.status`, `session.idle`,
 <Status id="xmsg.session-tags" />
 
 OpenCode session tags are keyed by a per-registration mint (`mint:<uuid>`) in the daemon's `TEMP` session table, so **daemon restart, detach, or close drops tags**. The daemon accepts `Frame::Tag` on `register.sock`; tag tools are not yet exposed in the OpenCode plugin.
+
+## Session labels
+
+Planned. Use an exact address for repeated names. A plugin without whole-session attestation cannot write a session label.

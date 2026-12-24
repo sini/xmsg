@@ -405,7 +405,7 @@ fn resolve_caller_session_peer_inner(
                         if claim.id != entry.session_id {
                             continue;
                         }
-                        session.name = crate::claim::pinned_label(c, &claim)
+                        session.name = crate::claim::effective_label(c, &claim)
                             .map_err(|e| AppError::Internal(e.to_string()))?;
                         session.session_id = claim.address();
                         reg = Some(claim.reg());
@@ -429,14 +429,7 @@ fn resolve_caller_session_peer_inner(
                 {
                     let session = Session {
                         session_id: info.conversation_id.clone(),
-                        name: info
-                            .label
-                            .as_deref()
-                            .and_then(crate::inbox::clean_label)
-                            .or_else(|| {
-                                (!info.conversation_id.is_empty())
-                                    .then(|| info.conversation_id.clone())
-                            }),
+                        name: info.label.clone(),
                         pid: info.pid,
                         cwd: "/".to_string(),
                         status: "idle".to_string(),
@@ -464,7 +457,7 @@ fn resolve_caller_session_peer_inner(
                 if info.pid == curr_pid && info.starttime == st {
                     let session = Session {
                         session_id: info.session_id.clone(),
-                        name: info.name.clone().or_else(|| Some(info.session_id.clone())),
+                        name: info.name.clone(),
                         pid: info.pid,
                         cwd: info.cwd.clone(),
                         status: "idle".to_string(),
@@ -1515,9 +1508,7 @@ async fn run_agent_listener(
                                         continue;
                                     }
                                 };
-                                let cleaned_escrow_label = label
-                                    .as_deref()
-                                    .and_then(crate::inbox::clean_label);
+                                let evidence = crate::agy::RegistrationLabel::capture(&state_clone.agy_config.proc_root, reg.pid, &reg.starttime);
                                 let session_key = conv_id.clone();
                                 let mut restored_creds = false;
                                 let registration_changed;
@@ -1530,13 +1521,12 @@ async fn run_agent_listener(
                                     if let (true, Ok(db)) = (registration_changed, &db) {
                                         let _ = crate::locator::record(db, &session_key, "agy", &conv_id, None);
                                     }
-                                    store_lock
+                                    let registered = store_lock
                                         .entry(session_key.clone())
                                         .and_modify(|current| {
                                             if current.pid != reg.pid
                                                 || current.starttime != reg.starttime
                                             {
-                                                let prev_label = current.label.clone();
                                                 restored_creds = escrow_creds.is_some();
                                                 let mut info = crate::agy::AgySessionInfo::new(
                                                     conv_id.clone(),
@@ -1544,11 +1534,6 @@ async fn run_agent_listener(
                                                     reg.starttime.clone(),
                                                     escrow_creds.clone(),
                                                 );
-                                                if let Some(ref lbl) = cleaned_escrow_label {
-                                                    info.label = Some(lbl.clone());
-                                                } else if prev_label.is_some() {
-                                                    info.label = prev_label;
-                                                }
                                                 if let Some(reg_at) =
                                                     registered_at.filter(|&t| t > 0)
                                                 {
@@ -1561,14 +1546,6 @@ async fn run_agent_listener(
                                                 {
                                                     current.credentials = escrow_creds.clone();
                                                     restored_creds = true;
-                                                }
-                                                if let Some(ref lbl) = cleaned_escrow_label {
-                                                    if lbl != "agy"
-                                                        || current.label.is_none()
-                                                        || current.label.as_deref() == Some("agy")
-                                                    {
-                                                        current.label = Some(lbl.clone());
-                                                    }
                                                 }
                                                 if let Some(reg_at) =
                                                     registered_at.filter(|&t| t > 0)
@@ -1589,14 +1566,14 @@ async fn run_agent_listener(
                                                 reg.starttime.clone(),
                                                 escrow_creds,
                                             );
-                                            if let Some(lbl) = cleaned_escrow_label {
-                                                info.label = Some(lbl);
-                                            }
                                             if let Some(reg_at) = registered_at.filter(|&t| t > 0) {
                                                 info.registered_at = reg_at;
                                             }
                                             info
                                         });
+                                    if let Ok(db) = &db {
+                                        evidence.apply(db, registered);
+                                    }
                                 }
                                 crate::agy::notify_agy_escrow();
                                 if let Ok(db) = state_clone.db.lock() {
@@ -2087,7 +2064,6 @@ async fn handle_agent_frame_in_request(
         AgentFrame::SessionMeta {
             session_id,
             codex_session,
-            claude_launch_label,
             model,
             effort,
             terminal,
@@ -2096,16 +2072,6 @@ async fn handle_agent_frame_in_request(
             context,
             ..
         } => {
-            let launch = match (&caller_trace, claude_launch_label) {
-                (Ok(CallerTrace::SessionWithReg(caller, reg)), Some(label))
-                    if caller.harness == "claude"
-                        && session_id.as_deref() == Some(&caller.session_id)
-                        && crate::claim::is_uuid_shaped(&caller.session_id) =>
-                {
-                    crate::inbox::clean_label(&label).map(|label| (reg.clone(), label))
-                }
-                _ => None,
-            };
             let session = context_owner(
                 state,
                 caller_trace,
@@ -2125,14 +2091,6 @@ async fn handle_agent_frame_in_request(
                 last_active_at,
             };
             if let Ok(db) = state.db.lock() {
-                if let Some((registration, label)) = launch {
-                    if lookup_current_reg(state, &db, &session, None)?.as_ref()
-                        == Some(&registration)
-                    {
-                        crate::claim::pin_claude_launch_label(&db, &session.session_id, &label)
-                            .map_err(|e| AppError::Internal(e.to_string()))?;
-                    }
-                }
                 let _ = crate::session_context::record_metadata(&db, &session.session_id, &meta);
             }
             Ok(serde_json::json!({ "status": "ok" }))
@@ -4374,14 +4332,6 @@ fn send_hook_session_meta(
             frame["context"] = v;
         }
     }
-    if !is_codex {
-        if let Some(label) = std::env::var("XMSG_LABEL")
-            .ok()
-            .and_then(|raw| crate::inbox::clean_label(&raw))
-        {
-            frame["claude_launch_label"] = serde_json::Value::String(label);
-        }
-    }
     let _ = crate::mcp::call_agent_sock(sock, &frame);
 }
 
@@ -4809,7 +4759,7 @@ async fn handle_codex_hook_frame_for_owner(
     state: &AppState,
     (owner_pid, owner_starttime): (u32, String),
     event: &str,
-    label: Option<&str>,
+    _label: Option<&str>,
     raw_payload: &serde_json::Value,
 ) -> Result<CodexHookOutcome, AppError> {
     let hook_payload: crate::codex::CodexHookPayload = serde_json::from_value(raw_payload.clone())
@@ -4832,9 +4782,7 @@ async fn handle_codex_hook_frame_for_owner(
     let rt_arc = crate::codex::for_state(state);
     let mut cfg = rt_arc.lock().unwrap().config.clone();
     cfg.proc_root = state.agy_config.proc_root.clone();
-    cfg.label_fallback = raw_payload["xmsg_label_fallback"]
-        .as_str()
-        .and_then(crate::inbox::clean_label);
+    let label: Option<&str> = None;
 
     let sync_root_failure_db = |sid: &str| {
         let is_rev = rt_arc.lock().unwrap().store.is_revoked(sid);
@@ -5748,15 +5696,6 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
     if let Some(payload) = frame["payload"].as_object_mut() {
         payload.remove("xmsg_executor_launch");
         payload.remove("xmsg_label_fallback");
-        if let Some(fallback) = std::env::var("XMSG_CODEX_LABEL")
-            .ok()
-            .and_then(|label| crate::inbox::clean_label(&label))
-        {
-            payload.insert(
-                "xmsg_label_fallback".into(),
-                serde_json::Value::String(fallback),
-            );
-        }
         if let Some(nonce) = executor_launch {
             payload.insert(
                 "xmsg_executor_launch".to_owned(),

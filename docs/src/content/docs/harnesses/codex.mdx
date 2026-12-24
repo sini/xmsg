@@ -144,25 +144,18 @@ xmsg register codex --unrevoke <session-uuid>
 
 <Status id="harness.codex-launch-labels" />
 
-For a distinct label per session, start each Codex process with `--no-daemon`.
-For example, run these commands in separate terminals in the same project:
+Planned. Give a dedicated process its own environment and check `xmsg list`.
 
 ```sh
-XMSG_CODEX_LABEL=reviewer codex --no-daemon
-XMSG_CODEX_LABEL=builder codex --no-daemon
+XMSG_LABEL=reviewer codex --no-daemon
 ```
 
-The installed hook registers each session automatically. Check `xmsg list` for
-`reviewer` and `builder`. An explicit hook `--label` wins, followed by a valid
-`XMSG_CODEX_LABEL` in the hook environment, then the rollout working directory
-basename. A collision with another live local Codex label adds the first
-available numeric suffix, starting with `-2`. Existing live labels stay put.
-
-With a shared app-server, the hook sees the
-[server environment](https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/hooks/src/registry.rs#L83).
-A later client's launch variable does not reach that hook. A label inherited
-from the server can take precedence over the directory for several clients.
-Use instance addresses if the labels are ambiguous.
+The registering node prefers a verified session's `XMSG_LABEL` over
+the compatibility alias `XMSG_CODEX_LABEL`. A shared app-server's
+environment and a refreshed hook cannot supply per-client launch evidence.
+The working directory basename is the fallback. Two roots can both
+keep `reviewer` without a numeric suffix. Choose the full address to
+reach one of them.
 
 ## Home Manager switch
 

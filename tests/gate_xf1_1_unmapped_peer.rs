@@ -363,8 +363,7 @@ async fn test_xf1_1_unmapped_peer_pid_namespace_and_ancestry_oracles() {
     let victim_json = json!({
         "pid": victim_pid,
         "sessionId": "sess-victim",
-        "nameSource": "user", "name": "Victim",
-        "cwd": "/workspace",
+        "cwd": "/workspace/Victim",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
@@ -396,8 +395,7 @@ async fn test_xf1_1_unmapped_peer_pid_namespace_and_ancestry_oracles() {
     let target_json = json!({
         "pid": target_pid,
         "sessionId": "sess-target",
-        "nameSource": "user", "name": "Target",
-        "cwd": "/workspace",
+        "cwd": "/workspace/Target",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
