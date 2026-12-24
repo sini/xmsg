@@ -362,8 +362,7 @@ fn claude_file(node: &Node, tag: &str, pid: u32, id: &str, name: &str, inbox: &P
     let session = json!({
         "pid": pid,
         "sessionId": id,
-        "nameSource": "user", "name": name,
-        "cwd": "/w",
+        "cwd": format!("/w/{name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1,
@@ -913,7 +912,7 @@ async fn test_oracle_9_return_behind_a_new_holder_is_a_fork() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(
         from_name(&got[0]),
-        format!("{fork}@{}", node_name()),
+        format!("x · {fork}@{}", node_name()),
         "P acts as X~2, not as plain X"
     );
 }

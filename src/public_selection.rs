@@ -564,6 +564,7 @@ fn verdict_with_source(
         return policy(Verdict::Public(Activation::Forward));
     }
     if config.rules.contains(&Rule::Label)
+        && !generation.name.is_empty()
         && config
             .name_patterns
             .iter()
@@ -1639,7 +1640,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                     && e.proc_start == claim.proc_start
                     && std::fs::canonicalize(&e.cwd).is_ok_and(|c| c == cwd)
             });
-            let (Some(entry), None) = (matching.next(), matching.next()) else {
+            let (Some(_), None) = (matching.next(), matching.next()) else {
                 continue;
             };
             let position = transcript_cfg
@@ -1653,7 +1654,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 key: Key::new(&claim.id, claim.reg()),
                 tuple: serde_json::json!([claim.id, claim.pid, claim.proc_start, claim.created_at])
                     .to_string(),
-                name: entry.name.clone().unwrap_or_else(|| claim.id.clone()),
+                name: String::new(),
                 ancestors: ancestors(claim.pid),
                 cwd,
                 pid: Some(claim.pid),
@@ -1689,7 +1690,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                     harness: Harness::Codex,
                     key: Key::new(&root.root_id, root.generation.to_string()),
                     tuple: serde_json::json!([root.root_id, root.generation]).to_string(),
-                    name: root.label.clone(),
+                    name: String::new(),
                     ancestors: ancestors(root.owner_pid),
                     cwd,
                     pid: Some(root.owner_pid),
@@ -1720,7 +1721,7 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
                 harness: Harness::Agy,
                 key: Key::new(&info.conversation_id, &info.reg),
                 tuple: serde_json::json!([info.conversation_id, info.reg]).to_string(),
-                name: info.label.clone().unwrap_or_else(|| "agy".into()),
+                name: String::new(),
                 ancestors: ancestors(info.pid),
                 cwd,
                 pid: Some(info.pid),
@@ -1755,7 +1756,29 @@ pub fn observe(fs: &crate::fed::FedState) -> Vec<Observation> {
             });
         }
     }
+    if let Ok(db) = fs.db.lock() {
+        for observation in &mut out {
+            if observation.harness == Harness::Svc {
+                continue;
+            }
+            observation.name =
+                sharing_name(&db, observation.harness, &observation.key).unwrap_or_default();
+        }
+    }
     out
+}
+
+fn sharing_name(db: &Connection, harness: Harness, key: &Key) -> rusqlite::Result<String> {
+    let witness = match harness {
+        Harness::Codex => format!("codex:{}", key.generation),
+        _ => key.generation.clone(),
+    };
+    db.query_row(
+        "SELECT coalesce((SELECT label FROM label_pins WHERE harness=? AND id=?
+       AND witness=? AND source IN ('owner','launch')),'')",
+        [harness.as_str(), &key.session_id, &witness],
+        |r| r.get(0),
+    )
 }
 
 #[cfg(test)]

@@ -33,9 +33,24 @@ to that label refuses delivery and returns the visible candidates. Choose
 one full address and send a new intent. Only a complete view with one live
 match can resolve a label. Existing service priority still applies.
 
-The new contract reserves self-labeling for the registered session.
-An explicit owner or launch name wins. The schema alone changes neither
-current naming behavior nor routing.
+In the planned model an owner pin wins, followed by a verified launch,
+a self-label, a verified successor copy and the session's working directory
+basename. With no usable value, the address stands alone. A pin belongs
+to one exact session, even when several sessions use the same spelling.
+New labels must already match the display rules below, be nonempty and
+avoid paths, address syntax, instance IDs, reserved names and registered
+local services. Later service registration can shadow a pin.
+
+Launch variables apply to the session process. A nested session that
+inherits the same value from its parent does not acquire that pin.
+Set a distinct value for the child. If the node cannot verify both
+processes, it ignores the environment candidate. A shared Codex server
+cannot set a label for its clients.
+
+For example, if two sessions use `review`, inspect the returned addresses
+and send a new request to the intended one, such as
+`xmsg send 11111111-1111-4111-8111-111111111111@build "Please review"`.
+See [upgrade and recovery](/operations/upgrading/#planned-label-migration).
 
 ## Sender labels
 
@@ -54,8 +69,8 @@ anonymous:  from · anon@node           (an unattested HTTP sender)
   as `X~2`, never as plain `X`.
 - `node` is the node's canonical name, or the reader's local nickname for that peer.
 
-The [label](/glossary/#label) is the sender's own description, such as a Claude or Pi session
-name. xmsg shows it apart from the attested identifier. These rules apply to a label:
+The [label](/glossary/#label) is the sender's own description, such as a verified launch
+label. xmsg shows it apart from the attested identifier. These rules apply to a label:
 
 - xmsg drops a label that contains `@` or `·`, so a label cannot imitate the attested part. The
   session stays listed, and you can address it by its ID.
@@ -63,22 +78,15 @@ name. xmsg shows it apart from the attested identifier. These rules apply to a l
 - Each non-ASCII character becomes `_`.
 - The maximum length is 64 characters.
 
-For [Codex sessions](/harnesses/codex/#labels-with-a-shared-daemon), a valid
-`XMSG_CODEX_LABEL` visible to the hook takes precedence over the working
-directory name <Status id="harness.codex-launch-labels" />. Use
-`XMSG_CODEX_LABEL=reviewer codex --no-daemon` to set it for one process.
-
-xmsg always shows the attested `id@node` part whole.
+For [Codex sessions](/harnesses/codex/#labels-with-a-shared-daemon),
+use `XMSG_LABEL=reviewer codex --no-daemon` for a dedicated process.
 
 ### Claude Code labels
 
 <Status id="harness.claude-session-labels" />
 
-xmsg remembers an [explicit Claude Code label](/harnesses/claude-code/#session-labels)
-across resumes of the same session ID. An automatic title or a name derived
-from the first prompt cannot create or replace that label. Without an explicit
-label, use the instance address from `xmsg list`. A concurrent fork does not
-inherit the label from the process holding the plain ID.
+Set [a launch label](/harnesses/claude-code/#session-labels) with
+`XMSG_LABEL`. Claude's conversation title is independent of routing.
 
 ## Session tags
 

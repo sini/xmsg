@@ -1572,7 +1572,7 @@ From Home Manager, set `programs.xmsg.observePublic` to the same object.
 - `rules` is a subset of `repo` and `label`; the default is `["repo"]`. Per-generation overrides
   work in every mode, so `"rules": []` means explicit selection only.
 - `repo`: the session's attested working directory is at or below a `public_roots` entry.
-- `label`: the session's local name matches a `name_patterns` glob (`*` only), **and** the session
+- `label`: under the planned registration rules only an owner pin or verified launch label matches a `name_patterns` glob (`*` only), **and** the session
   is inside `label_boundary`: its working directory is under `label_boundary.roots`, or the
   executor launched it under a listed profile `(id, revision)`.
 - `public_read_slots` caps concurrent public observation reads on the node (default `8`, valid `1..=8`).

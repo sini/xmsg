@@ -84,8 +84,8 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		title: 'Codex launch label precedence',
 		owner: 'sini',
 		evidence: [
-			{ path: 'src/codex.rs', anchor: 'launch.and_then(crate::inbox::clean_label)' },
-			{ path: 'src/agent.rs', anchor: '"XMSG_CODEX_LABEL"' },
+			{ path: 'src/labels.rs', anchor: 'evidence.codex_alias' },
+			{ path: 'src/process.rs', anchor: 'XMSG_CODEX_LABEL=' },
 		],
 		plannedSince: '2026-12-22',
 	},
@@ -101,8 +101,8 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		title: 'Claude Code labels across resumes',
 		owner: 'sini',
 		evidence: [
-			{ path: 'src/claim.rs', anchor: 'fn pin_claude_launch_label' },
-			{ path: 'src/agent.rs', anchor: '"XMSG_LABEL"' },
+			{ path: 'src/claim.rs', anchor: 'fn effective_label' },
+			{ path: 'src/process.rs', anchor: 'XMSG_LABEL=' },
 			{ path: 'web/mc-roster/src/protocol.ts', anchor: 'custom_title?: string' },
 		],
 		plannedSince: '2026-12-22',
@@ -909,7 +909,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'proto/xmsg/directory/v1/directory.proto', anchor: 'rpc SetSelfLabel' },
 			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'ResolutionFailure resolution_failure = 11' },
 		],
-		note: 'Schema only. Discovery and writes are disabled.',
+		note: 'Registration storage is staged. Public discovery and writes are disabled.',
 	},
 
 	'xmsg.session-tags': {

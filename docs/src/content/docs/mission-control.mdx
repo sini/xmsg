@@ -918,12 +918,11 @@ The running collector still uses the WebSocket history protocol described above.
 
 ### Claude session titles
 
-Planned. Mission Control displays an explicit endpoint label when the source
-can verify it. Claude Code 2.1.347 records names set by `--name` or `/rename`
-as `nameSource: "user"` in the live session registry. Mission Control uses
-only that provenance for a native Claude title. Earlier registry entries
-without it, automatic names, and unnamed sessions display the harness and
-a short session ID. Prompt text stays in the transcript.
+Planned. Mission Control shows the registering node's effective routing
+label separately from the conversation title. Claude session-file names
+can include prompt summaries even when marked as user names. They do not
+set routing labels or grant title access. Use
+[`XMSG_LABEL`](/harnesses/claude-code/#session-labels) at launch.
 
 ### Planned live Codex and Claude transcripts
 

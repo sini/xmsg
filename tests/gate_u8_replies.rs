@@ -78,8 +78,7 @@ fn spawn_live_session(
     let json = serde_json::json!({
         "pid": pid,
         "sessionId": session_id,
-        "nameSource": "user", "name": name,
-        "cwd": "/workspace",
+        "cwd": format!("/workspace/{name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,

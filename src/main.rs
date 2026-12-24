@@ -2596,6 +2596,7 @@ async fn run_serve(
     let agy_store = xmsg::agy::new_agy_store();
     let pi_store = xmsg::pi::new_pi_store();
     let svc_store = xmsg::svc::new_svc_store();
+    xmsg::labels::bind_services(&db, &svc_store);
 
     let mut trusted_svc_exes: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();

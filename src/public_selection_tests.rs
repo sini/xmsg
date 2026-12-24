@@ -1120,3 +1120,90 @@ fn override_status_preserves_generation_and_decisive_source() {
     assert_eq!(status.verdict, Verdict::Public(Activation::Backfill));
     assert_eq!(status.source, VerdictSource::Mc);
 }
+
+#[test]
+fn sharing_ignores_mutable_routing_labels_even_under_a_wildcard() {
+    let mut fx = Fx::new();
+    use crate::labels::writes::{set, Authority, Target};
+    let mut config = fx.config();
+    config.rules = BTreeSet::from([Rule::Label]);
+    config.name_patterns.push("*".into());
+    let work = fx.dir("den-worktrees/test");
+    let fs = observed_node(
+        &fx.base,
+        &[(100, "100", 1, &work)],
+        &[(UUID_A, 100, "100", &work)],
+    );
+    let key = claude(UUID_A, 100, "100");
+    let mut state = crate::labels::tests::test_app_state();
+    state.db = fs.db.clone();
+    let caller = crate::registry::Session {
+        session_id: UUID_A.into(),
+        pid: 100,
+        harness: "claude".into(),
+        name: None,
+        cwd: work.display().to_string(),
+        status: "idle".into(),
+        kind: "interactive".into(),
+        entrypoint: None,
+        version: None,
+        started_at: 1,
+        updated_at: 1,
+        registered: Some(true),
+    };
+    let target = || Target {
+        session: &caller,
+        registration: &key.generation,
+        codex_owner: None,
+    };
+    crate::labels::register(
+        &fs.db.lock().unwrap(),
+        "claude",
+        UUID_A,
+        &key.generation,
+        None,
+        work.to_str(),
+    )
+    .unwrap();
+    let receipt = set(
+        &state,
+        target(),
+        Authority::WholeSession { expected: None },
+        "agent",
+        "den-public",
+    )
+    .unwrap();
+    let mut shared = || {
+        let observations = observe(&fs);
+        assert_eq!(observations.len(), 1);
+        reconcile(&mut fx.conn, &config, &observations, 1).unwrap();
+        fx.verdict(&config, &key) == PUBLIC
+    };
+    assert!(!shared(), "self label matched a sharing pattern");
+    set(
+        &state,
+        target(),
+        Authority::Owner {
+            principal: "human",
+            expected: receipt.revision as u64,
+        },
+        "owner",
+        "den-public",
+    )
+    .unwrap();
+    assert!(shared(), "same spelling, now explicitly selected by owner");
+    for source in ["inherited", "cwd", "legacy", "launch"] {
+        fs.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE label_pins SET source=?", [source])
+            .unwrap();
+        assert_eq!(shared(), source == "launch", "{source}");
+    }
+    fs.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE label_pins SET witness='replaced'", [])
+        .unwrap();
+    assert!(!shared());
+}

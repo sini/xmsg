@@ -53,8 +53,7 @@ async fn start(caller_name: &str) -> Node {
     let session = serde_json::json!({
         "pid": pid,
         "sessionId": "e2397278-8044-5bdd-a840-de1665aa1599",
-        "nameSource": "user", "name": caller_name,
-        "cwd": "/w",
+        "cwd": format!("/w/{caller_name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1,
@@ -168,7 +167,7 @@ async fn test_anonymous_label_keeps_long_node_name_whole() {
 /// Cell 2: an attested session sender's label keeps the whole node name.
 #[tokio::test]
 async fn test_attested_label_keeps_long_node_name_whole() {
-    let caller_name = "b".repeat(200);
+    let caller_name = "b".repeat(LABEL_MAX_CHARS);
     let node = start(&caller_name).await;
     let stream = UnixStream::connect(&node.agent_sock).await.unwrap();
     let (r, mut w) = stream.into_split();
