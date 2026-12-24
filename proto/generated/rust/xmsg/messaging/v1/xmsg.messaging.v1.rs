@@ -101,7 +101,7 @@ pub mod lookup_request {
     }
 }
 /// Only a committed acceptance has a commit_id. Delivery is a separate observation.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommitReceipt {
     #[prost(string, tag = "1")]
     pub origin: ::prost::alloc::string::String,
@@ -123,6 +123,96 @@ pub struct CommitReceipt {
     pub watched_recipient: ::prost::alloc::string::String,
     #[prost(string, tag = "10")]
     pub watch_registration: ::prost::alloc::string::String,
+    /// Only on ACCEPTANCE_REFUSED, with no commit_id. Never a delivery instruction.
+    #[prost(message, optional, tag = "11")]
+    pub resolution_failure: ::core::option::Option<ResolutionFailure>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LabelCandidate {
+    #[prost(string, tag = "1")]
+    pub address: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ResolutionFailure {
+    #[prost(enumeration = "resolution_failure::Code", tag = "1")]
+    pub code: i32,
+    #[prost(enumeration = "resolution_failure::SelectorKind", tag = "2")]
+    pub selector_kind: i32,
+    #[prost(string, tag = "3")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "4")]
+    pub candidates: ::prost::alloc::vec::Vec<LabelCandidate>,
+    /// True if policy withholds candidates, independently of pagination.
+    #[prost(bool, tag = "5")]
+    pub disclosure_incomplete: bool,
+    #[prost(bytes = "vec", tag = "6")]
+    pub continuation: ::prost::alloc::vec::Vec<u8>,
+}
+/// Nested message and enum types in `ResolutionFailure`.
+pub mod resolution_failure {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Code {
+        Unspecified = 0,
+        Ambiguous = 1,
+        NoListener = 2,
+        NotFound = 3,
+        Unavailable = 4,
+    }
+    impl Code {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "CODE_UNSPECIFIED",
+                Self::Ambiguous => "CODE_AMBIGUOUS",
+                Self::NoListener => "CODE_NO_LISTENER",
+                Self::NotFound => "CODE_NOT_FOUND",
+                Self::Unavailable => "CODE_UNAVAILABLE",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "CODE_UNSPECIFIED" => Some(Self::Unspecified),
+                "CODE_AMBIGUOUS" => Some(Self::Ambiguous),
+                "CODE_NO_LISTENER" => Some(Self::NoListener),
+                "CODE_NOT_FOUND" => Some(Self::NotFound),
+                "CODE_UNAVAILABLE" => Some(Self::Unavailable),
+                _ => None,
+            }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum SelectorKind {
+        Unspecified = 0,
+        Label = 1,
+    }
+    impl SelectorKind {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "SELECTOR_KIND_UNSPECIFIED",
+                Self::Label => "SELECTOR_KIND_LABEL",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "SELECTOR_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+                "SELECTOR_KIND_LABEL" => Some(Self::Label),
+                _ => None,
+            }
+        }
+    }
 }
 /// Required-watch operations are never downgraded to Submit.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

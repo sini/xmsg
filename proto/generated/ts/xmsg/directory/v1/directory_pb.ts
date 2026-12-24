@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/directory/v1/directory.proto.
  */
 export const file_xmsg_directory_v1_directory: GenFile = /*@__PURE__*/
-  fileDesc("CiF4bXNnL2RpcmVjdG9yeS92MS9kaXJlY3RvcnkucHJvdG8SEXhtc2cuZGlyZWN0b3J5LnYxIj8KDENhcGFiaWxpdGllcxIvCglzdXBwb3J0ZWQYASADKA4yHC54bXNnLmRpcmVjdG9yeS52MS5PcGVyYXRpb24iMAoJU2VsZWN0aW9uEhEKCXNvdXJjZV9pZBgBIAEoCRIQCghzY29wZV9pZBgCIAEoCSJICgZSZXN1bWUSLwoJc2VsZWN0aW9uGAEgASgLMhwueG1zZy5kaXJlY3RvcnkudjEuU2VsZWN0aW9uEg0KBWFmdGVyGAIgASgMIq4CCghBY3Rpdml0eRIwCgVzdGF0ZRgBIAEoDjIhLnhtc2cuZGlyZWN0b3J5LnYxLkFjdGl2aXR5LlN0YXRlEhMKC3N0YXRlX2Vwb2NoGAIgASgJEhMKC2luY2FybmF0aW9uGAMgASgEEhAKCHJldmlzaW9uGAQgASgEEhIKCmNoYW5nZWRfYXQYBSABKAMSEAoIZnJlc2hfYXQYBiABKAMSEgoFYmxvY2sYByABKAlIAIgBARITCgZyZWFzb24YCCABKAlIAYgBASJQCgVTdGF0ZRIRCg1TVEFURV9VTktOT1dOEAASDgoKU1RBVEVfSURMRRABEhEKDVNUQVRFX1dPUktJTkcQAhIRCg1TVEFURV9CTE9DS0VEEANCCAoGX2Jsb2NrQgkKB19yZWFzb24ingMKCEVuZHBvaW50EgoKAmlkGAEgASgJEgwKBG5vZGUYAiABKAkSJQoEa2luZBgDIAEoDjIXLnhtc2cuZGlyZWN0b3J5LnYxLktpbmQSDwoHaGFybmVzcxgEIAEoCRI1CgxyZWdpc3RyYXRpb24YBSABKA4yHy54bXNnLmRpcmVjdG9yeS52MS5SZWdpc3RyYXRpb24SPwoPdHJhbnNjcmlwdF9wYWdlGAYgASgOMiEueG1zZy5kaXJlY3RvcnkudjEuVHJhbnNjcmlwdFBhZ2VIAIgBARItCghhY3Rpdml0eRgHIAEoCzIbLnhtc2cuZGlyZWN0b3J5LnYxLkFjdGl2aXR5EhYKCXNvdXJjZV9hdBgIIAEoA0gBiAEBEhIKBWxhYmVsGAkgASgJSAKIAQESGwoOYWN0aXZpdHlfc3RhbGUYCiABKAhIA4gBARIRCglvdmVyc2l6ZWQYCyABKAhCEgoQX3RyYW5zY3JpcHRfcGFnZUIMCgpfc291cmNlX2F0QggKBl9sYWJlbEIRCg9fYWN0aXZpdHlfc3RhbGUiMQoJU291cmNlR2FwEg4KBnJlYXNvbhgBIAEoCRIUCgx1bmtub3duX2xvc3MYAiABKAgihgUKCUludmVudG9yeRIuCgllbmRwb2ludHMYASADKAsyGy54bXNnLmRpcmVjdG9yeS52MS5FbmRwb2ludBINCgVhZnRlchgCIAEoDBITCgtvYnNlcnZlZF9hdBgDIAEoAxI3Cghjb3ZlcmFnZRgEIAEoDjIlLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeS5Db3ZlcmFnZRIZChFhY3Rpdml0eV9jb21wbGV0ZRgFIAEoCBIRCgl0cnVuY2F0ZWQYBiABKAgSHgoRbGFzdF9zb3VyY2VfYXRfbXMYByABKANIAIgBARIfChJsYXN0X3N1Y2Nlc3NfYXRfbXMYCCABKANIAYgBARIgChNsYXN0X2FjdGl2aXR5X2F0X21zGAkgASgDSAKIAQESFAoHdmlhX2h1YhgKIAEoCUgDiAEBEg4KBnN0YXR1cxgLIAEoCRIQCghkZWxpdmVyeRgMIAEoCRIfChJhY3Rpdml0eV9hdXRob3JpdHkYDSABKAlIBIgBARIxCgtzb3VyY2VfZ2FwcxgOIAMoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLlNvdXJjZUdhcCJnCghDb3ZlcmFnZRIUChBDT1ZFUkFHRV9VTktOT1dOEAASFQoRQ09WRVJBR0VfQ09NUExFVEUQARIUChBDT1ZFUkFHRV9QQVJUSUFMEAISGAoUQ09WRVJBR0VfVU5BVkFJTEFCTEUQA0IUChJfbGFzdF9zb3VyY2VfYXRfbXNCFQoTX2xhc3Rfc3VjY2Vzc19hdF9tc0IWChRfbGFzdF9hY3Rpdml0eV9hdF9tc0IKCghfdmlhX2h1YkIVChNfYWN0aXZpdHlfYXV0aG9yaXR5IvgBCgZVcGRhdGUSMwoLcmVwbGFjZW1lbnQYASABKAsyHC54bXNnLmRpcmVjdG9yeS52MS5JbnZlbnRvcnlIABIsCgNnYXAYAiABKA4yHS54bXNnLmRpcmVjdG9yeS52MS5VcGRhdGUuR2FwSAASDwoFcmVhZHkYAyABKAxIACJwCgNHYXASEwoPR0FQX1VOU1BFQ0lGSUVEEAASFgoSR0FQX1JFU0VUX1JFUVVJUkVEEAESFQoRR0FQX0VQT0NIX0NIQU5HRUQQAhIOCgpHQVBfTEFHR0VEEAMSFQoRR0FQX1NDT1BFX0NIQU5HRUQQBEIICgZyZXN1bHQihgEKC1BhZ2VSZXF1ZXN0Ei8KCXNlbGVjdGlvbhgBIAEoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhIOCgZjdXJzb3IYAiABKAwSDQoFbGltaXQYAyABKA0SJwoFb3JkZXIYBCABKA4yGC54bXNnLmRpcmVjdG9yeS52MS5PcmRlciLjAQoMUGFnZVJlc3BvbnNlEi4KCWVuZHBvaW50cxgBIAMoCzIbLnhtc2cuZGlyZWN0b3J5LnYxLkVuZHBvaW50EhMKC25leHRfY3Vyc29yGAIgASgMEhQKDHdhdGNoX2N1cnNvchgDIAEoDBIQCghoYXNfbW9yZRgEIAEoCBItCgZzdGF0dXMYBSABKA4yHS54bXNnLmRpcmVjdG9yeS52MS5QYWdlU3RhdHVzEi8KA2dhcBgGIAEoDjIdLnhtc2cuZGlyZWN0b3J5LnYxLlVwZGF0ZS5HYXBIAIgBAUIGCgRfZ2FwIk4KDFdhdGNoUmVxdWVzdBIvCglzZWxlY3Rpb24YASABKAsyHC54bXNnLmRpcmVjdG9yeS52MS5TZWxlY3Rpb24SDQoFYWZ0ZXIYAiABKAwiPwoPRW5kcG9pbnRSZW1vdmVkEgoKAmlkGAEgASgJEgwKBG5vZGUYAiABKAkSEgoKcmVtb3ZlZF9hdBgDIAEoAyKzAgoLTm9kZVN1bW1hcnkSDAoEbm9kZRgBIAEoCRIUCgd2aWFfaHViGAIgASgJSACIAQESDgoGc3RhdHVzGAMgASgJEhAKCGRlbGl2ZXJ5GAQgASgJEh8KEmFjdGl2aXR5X2F1dGhvcml0eRgFIAEoCUgBiAEBEjEKC3NvdXJjZV9nYXBzGAYgAygLMhwueG1zZy5kaXJlY3RvcnkudjEuU291cmNlR2FwEjcKCGNvdmVyYWdlGAcgASgOMiUueG1zZy5kaXJlY3RvcnkudjEuSW52ZW50b3J5LkNvdmVyYWdlEhkKEWFjdGl2aXR5X2NvbXBsZXRlGAggASgIEhMKC29ic2VydmVkX2F0GAkgASgDQgoKCF92aWFfaHViQhUKE19hY3Rpdml0eV9hdXRob3JpdHkixgEKDkRpcmVjdG9yeURlbHRhEi0KBnVwc2VydBgBIAEoCzIbLnhtc2cuZGlyZWN0b3J5LnYxLkVuZHBvaW50SAASNAoGcmVtb3ZlGAIgASgLMiIueG1zZy5kaXJlY3RvcnkudjEuRW5kcG9pbnRSZW1vdmVkSAASLgoEbm9kZRgDIAEoCzIeLnhtc2cuZGlyZWN0b3J5LnYxLk5vZGVTdW1tYXJ5SAASFQoNcmVzdW1lX2N1cnNvchgEIAEoDEIICgZjaGFuZ2UiiQEKCldhdGNoRnJhbWUSMgoFZGVsdGEYASABKAsyIS54bXNnLmRpcmVjdG9yeS52MS5EaXJlY3RvcnlEZWx0YUgAEg8KBXJlYWR5GAIgASgMSAASLAoDZ2FwGAMgASgOMh0ueG1zZy5kaXJlY3RvcnkudjEuVXBkYXRlLkdhcEgAQggKBnJlc3VsdCpuCglPcGVyYXRpb24SGQoVT1BFUkFUSU9OX1VOU1BFQ0lGSUVEEAASFgoST1BFUkFUSU9OX1NOQVBTSE9UEAESEgoOT1BFUkFUSU9OX1BBR0UQAhIaChZPUEVSQVRJT05fV0FUQ0hfREVMVEFTEAMqTgoFT3JkZXISFQoRT1JERVJfVU5TUEVDSUZJRUQQABIWChJPUkRFUl9ORVdFU1RfRklSU1QQARIWChJPUkRFUl9PTERFU1RfRklSU1QQAipqCg5UcmFuc2NyaXB0UGFnZRIfChtUUkFOU0NSSVBUX1BBR0VfVU5TUEVDSUZJRUQQABIfChtUUkFOU0NSSVBUX1BBR0VfVU5BVkFJTEFCTEUQARIWChJUUkFOU0NSSVBUX1BBR0VfVjEQAipQCgRLaW5kEhAKDEtJTkRfVU5LTk9XThAAEhEKDUtJTkRfSU5TVEFOQ0UQARIRCg1LSU5EX1NVQkFHRU5UEAISEAoMS0lORF9TRVJWSUNFEAMqdwoMUmVnaXN0cmF0aW9uEhgKFFJFR0lTVFJBVElPTl9VTktOT1dOEAASGwoXUkVHSVNUUkFUSU9OX1JFR0lTVEVSRUQQARIZChVSRUdJU1RSQVRJT05fUkVMRUFTRUQQAhIVChFSRUdJU1RSQVRJT05fU0VFThADKpYCCgpQYWdlU3RhdHVzEhsKF1BBR0VfU1RBVFVTX1VOU1BFQ0lGSUVEEAASEgoOUEFHRV9TVEFUVVNfT0sQARIZChVQQUdFX1NUQVRVU19UUlVOQ0FURUQQAhITCg9QQUdFX1NUQVRVU19HQVAQAxIeChpQQUdFX1NUQVRVU19SRVNFVF9SRVFVSVJFRBAEEhsKF1BBR0VfU1RBVFVTX1VOQVZBSUxBQkxFEAUSFgoSUEFHRV9TVEFUVVNfREVOSUVEEAYSGwoXUEFHRV9TVEFUVVNfVU5TVVBQT1JURUQQBxIcChhQQUdFX1NUQVRVU19TVEFMRV9DVVJTT1IQCBIXChNQQUdFX1NUQVRVU19JTlZBTElEEAky+QIKCURpcmVjdG9yeRJGCghTbmFwc2hvdBIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhocLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeRI/CgVXYXRjaBIZLnhtc2cuZGlyZWN0b3J5LnYxLlJlc3VtZRoZLnhtc2cuZGlyZWN0b3J5LnYxLlVwZGF0ZTABEkkKCERlc2NyaWJlEhwueG1zZy5kaXJlY3RvcnkudjEuU2VsZWN0aW9uGh8ueG1zZy5kaXJlY3RvcnkudjEuQ2FwYWJpbGl0aWVzEkcKBFBhZ2USHi54bXNnLmRpcmVjdG9yeS52MS5QYWdlUmVxdWVzdBofLnhtc2cuZGlyZWN0b3J5LnYxLlBhZ2VSZXNwb25zZRJPCgtXYXRjaERlbHRhcxIfLnhtc2cuZGlyZWN0b3J5LnYxLldhdGNoUmVxdWVzdBodLnhtc2cuZGlyZWN0b3J5LnYxLldhdGNoRnJhbWUwAWIGcHJvdG8z");
+  fileDesc("CiF4bXNnL2RpcmVjdG9yeS92MS9kaXJlY3RvcnkucHJvdG8SEXhtc2cuZGlyZWN0b3J5LnYxIj8KDENhcGFiaWxpdGllcxIvCglzdXBwb3J0ZWQYASADKA4yHC54bXNnLmRpcmVjdG9yeS52MS5PcGVyYXRpb24icAoTU2V0U2VsZkxhYmVsUmVxdWVzdBIUCgxvcGVyYXRpb25faWQYASABKAkSDQoFbGFiZWwYAiABKAkSHgoRZXhwZWN0ZWRfcmV2aXNpb24YAyABKARIAIgBAUIUChJfZXhwZWN0ZWRfcmV2aXNpb24igQEKDExhYmVsUmVjZWlwdBIPCgdhZGRyZXNzGAEgASgJEg0KBWxhYmVsGAIgASgJEi4KBnNvdXJjZRgDIAEoDjIeLnhtc2cuZGlyZWN0b3J5LnYxLkxhYmVsU291cmNlEhAKCHJldmlzaW9uGAQgASgEEg8KB2NoYW5nZWQYBSABKAgiewoLTGFiZWxSZXN1bHQSMgoHcmVjZWlwdBgBIAEoCzIfLnhtc2cuZGlyZWN0b3J5LnYxLkxhYmVsUmVjZWlwdEgAEi4KBWVycm9yGAIgASgOMh0ueG1zZy5kaXJlY3RvcnkudjEuTGFiZWxFcnJvckgAQggKBnJlc3VsdCIwCglTZWxlY3Rpb24SEQoJc291cmNlX2lkGAEgASgJEhAKCHNjb3BlX2lkGAIgASgJIkgKBlJlc3VtZRIvCglzZWxlY3Rpb24YASABKAsyHC54bXNnLmRpcmVjdG9yeS52MS5TZWxlY3Rpb24SDQoFYWZ0ZXIYAiABKAwirgIKCEFjdGl2aXR5EjAKBXN0YXRlGAEgASgOMiEueG1zZy5kaXJlY3RvcnkudjEuQWN0aXZpdHkuU3RhdGUSEwoLc3RhdGVfZXBvY2gYAiABKAkSEwoLaW5jYXJuYXRpb24YAyABKAQSEAoIcmV2aXNpb24YBCABKAQSEgoKY2hhbmdlZF9hdBgFIAEoAxIQCghmcmVzaF9hdBgGIAEoAxISCgVibG9jaxgHIAEoCUgAiAEBEhMKBnJlYXNvbhgIIAEoCUgBiAEBIlAKBVN0YXRlEhEKDVNUQVRFX1VOS05PV04QABIOCgpTVEFURV9JRExFEAESEQoNU1RBVEVfV09SS0lORxACEhEKDVNUQVRFX0JMT0NLRUQQA0IICgZfYmxvY2tCCQoHX3JlYXNvbiKeAwoIRW5kcG9pbnQSCgoCaWQYASABKAkSDAoEbm9kZRgCIAEoCRIlCgRraW5kGAMgASgOMhcueG1zZy5kaXJlY3RvcnkudjEuS2luZBIPCgdoYXJuZXNzGAQgASgJEjUKDHJlZ2lzdHJhdGlvbhgFIAEoDjIfLnhtc2cuZGlyZWN0b3J5LnYxLlJlZ2lzdHJhdGlvbhI/Cg90cmFuc2NyaXB0X3BhZ2UYBiABKA4yIS54bXNnLmRpcmVjdG9yeS52MS5UcmFuc2NyaXB0UGFnZUgAiAEBEi0KCGFjdGl2aXR5GAcgASgLMhsueG1zZy5kaXJlY3RvcnkudjEuQWN0aXZpdHkSFgoJc291cmNlX2F0GAggASgDSAGIAQESEgoFbGFiZWwYCSABKAlIAogBARIbCg5hY3Rpdml0eV9zdGFsZRgKIAEoCEgDiAEBEhEKCW92ZXJzaXplZBgLIAEoCEISChBfdHJhbnNjcmlwdF9wYWdlQgwKCl9zb3VyY2VfYXRCCAoGX2xhYmVsQhEKD19hY3Rpdml0eV9zdGFsZSIxCglTb3VyY2VHYXASDgoGcmVhc29uGAEgASgJEhQKDHVua25vd25fbG9zcxgCIAEoCCKGBQoJSW52ZW50b3J5Ei4KCWVuZHBvaW50cxgBIAMoCzIbLnhtc2cuZGlyZWN0b3J5LnYxLkVuZHBvaW50Eg0KBWFmdGVyGAIgASgMEhMKC29ic2VydmVkX2F0GAMgASgDEjcKCGNvdmVyYWdlGAQgASgOMiUueG1zZy5kaXJlY3RvcnkudjEuSW52ZW50b3J5LkNvdmVyYWdlEhkKEWFjdGl2aXR5X2NvbXBsZXRlGAUgASgIEhEKCXRydW5jYXRlZBgGIAEoCBIeChFsYXN0X3NvdXJjZV9hdF9tcxgHIAEoA0gAiAEBEh8KEmxhc3Rfc3VjY2Vzc19hdF9tcxgIIAEoA0gBiAEBEiAKE2xhc3RfYWN0aXZpdHlfYXRfbXMYCSABKANIAogBARIUCgd2aWFfaHViGAogASgJSAOIAQESDgoGc3RhdHVzGAsgASgJEhAKCGRlbGl2ZXJ5GAwgASgJEh8KEmFjdGl2aXR5X2F1dGhvcml0eRgNIAEoCUgEiAEBEjEKC3NvdXJjZV9nYXBzGA4gAygLMhwueG1zZy5kaXJlY3RvcnkudjEuU291cmNlR2FwImcKCENvdmVyYWdlEhQKEENPVkVSQUdFX1VOS05PV04QABIVChFDT1ZFUkFHRV9DT01QTEVURRABEhQKEENPVkVSQUdFX1BBUlRJQUwQAhIYChRDT1ZFUkFHRV9VTkFWQUlMQUJMRRADQhQKEl9sYXN0X3NvdXJjZV9hdF9tc0IVChNfbGFzdF9zdWNjZXNzX2F0X21zQhYKFF9sYXN0X2FjdGl2aXR5X2F0X21zQgoKCF92aWFfaHViQhUKE19hY3Rpdml0eV9hdXRob3JpdHki+AEKBlVwZGF0ZRIzCgtyZXBsYWNlbWVudBgBIAEoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeUgAEiwKA2dhcBgCIAEoDjIdLnhtc2cuZGlyZWN0b3J5LnYxLlVwZGF0ZS5HYXBIABIPCgVyZWFkeRgDIAEoDEgAInAKA0dhcBITCg9HQVBfVU5TUEVDSUZJRUQQABIWChJHQVBfUkVTRVRfUkVRVUlSRUQQARIVChFHQVBfRVBPQ0hfQ0hBTkdFRBACEg4KCkdBUF9MQUdHRUQQAxIVChFHQVBfU0NPUEVfQ0hBTkdFRBAEQggKBnJlc3VsdCKGAQoLUGFnZVJlcXVlc3QSLwoJc2VsZWN0aW9uGAEgASgLMhwueG1zZy5kaXJlY3RvcnkudjEuU2VsZWN0aW9uEg4KBmN1cnNvchgCIAEoDBINCgVsaW1pdBgDIAEoDRInCgVvcmRlchgEIAEoDjIYLnhtc2cuZGlyZWN0b3J5LnYxLk9yZGVyIuMBCgxQYWdlUmVzcG9uc2USLgoJZW5kcG9pbnRzGAEgAygLMhsueG1zZy5kaXJlY3RvcnkudjEuRW5kcG9pbnQSEwoLbmV4dF9jdXJzb3IYAiABKAwSFAoMd2F0Y2hfY3Vyc29yGAMgASgMEhAKCGhhc19tb3JlGAQgASgIEi0KBnN0YXR1cxgFIAEoDjIdLnhtc2cuZGlyZWN0b3J5LnYxLlBhZ2VTdGF0dXMSLwoDZ2FwGAYgASgOMh0ueG1zZy5kaXJlY3RvcnkudjEuVXBkYXRlLkdhcEgAiAEBQgYKBF9nYXAiTgoMV2F0Y2hSZXF1ZXN0Ei8KCXNlbGVjdGlvbhgBIAEoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhINCgVhZnRlchgCIAEoDCI/Cg9FbmRwb2ludFJlbW92ZWQSCgoCaWQYASABKAkSDAoEbm9kZRgCIAEoCRISCgpyZW1vdmVkX2F0GAMgASgDIrMCCgtOb2RlU3VtbWFyeRIMCgRub2RlGAEgASgJEhQKB3ZpYV9odWIYAiABKAlIAIgBARIOCgZzdGF0dXMYAyABKAkSEAoIZGVsaXZlcnkYBCABKAkSHwoSYWN0aXZpdHlfYXV0aG9yaXR5GAUgASgJSAGIAQESMQoLc291cmNlX2dhcHMYBiADKAsyHC54bXNnLmRpcmVjdG9yeS52MS5Tb3VyY2VHYXASNwoIY292ZXJhZ2UYByABKA4yJS54bXNnLmRpcmVjdG9yeS52MS5JbnZlbnRvcnkuQ292ZXJhZ2USGQoRYWN0aXZpdHlfY29tcGxldGUYCCABKAgSEwoLb2JzZXJ2ZWRfYXQYCSABKANCCgoIX3ZpYV9odWJCFQoTX2FjdGl2aXR5X2F1dGhvcml0eSLGAQoORGlyZWN0b3J5RGVsdGESLQoGdXBzZXJ0GAEgASgLMhsueG1zZy5kaXJlY3RvcnkudjEuRW5kcG9pbnRIABI0CgZyZW1vdmUYAiABKAsyIi54bXNnLmRpcmVjdG9yeS52MS5FbmRwb2ludFJlbW92ZWRIABIuCgRub2RlGAMgASgLMh4ueG1zZy5kaXJlY3RvcnkudjEuTm9kZVN1bW1hcnlIABIVCg1yZXN1bWVfY3Vyc29yGAQgASgMQggKBmNoYW5nZSKJAQoKV2F0Y2hGcmFtZRIyCgVkZWx0YRgBIAEoCzIhLnhtc2cuZGlyZWN0b3J5LnYxLkRpcmVjdG9yeURlbHRhSAASDwoFcmVhZHkYAiABKAxIABIsCgNnYXAYAyABKA4yHS54bXNnLmRpcmVjdG9yeS52MS5VcGRhdGUuR2FwSABCCAoGcmVzdWx0KowBCglPcGVyYXRpb24SGQoVT1BFUkFUSU9OX1VOU1BFQ0lGSUVEEAASFgoST1BFUkFUSU9OX1NOQVBTSE9UEAESEgoOT1BFUkFUSU9OX1BBR0UQAhIaChZPUEVSQVRJT05fV0FUQ0hfREVMVEFTEAMSHAoYT1BFUkFUSU9OX1NFVF9TRUxGX0xBQkVMEAQqvgEKC0xhYmVsU291cmNlEhwKGExBQkVMX1NPVVJDRV9VTlNQRUNJRklFRBAAEhYKEkxBQkVMX1NPVVJDRV9PV05FUhABEhcKE0xBQkVMX1NPVVJDRV9MQVVOQ0gQAhIVChFMQUJFTF9TT1VSQ0VfU0VMRhADEhoKFkxBQkVMX1NPVVJDRV9JTkhFUklURUQQBBIUChBMQUJFTF9TT1VSQ0VfQ1dEEAUSFwoTTEFCRUxfU09VUkNFX0xFR0FDWRAGKt8CCgpMYWJlbEVycm9yEhsKF0xBQkVMX0VSUk9SX1VOU1BFQ0lGSUVEEAASFwoTTEFCRUxfRVJST1JfSU5WQUxJRBABEhYKEkxBQkVMX0VSUk9SX0RFTklFRBACEhoKFkxBQkVMX0VSUk9SX1VOQVRURVNURUQQAxIbChdMQUJFTF9FUlJPUl9VTlNVUFBPUlRFRBAEEiAKHExBQkVMX0VSUk9SX1JFU0VSVkVEX1NFUlZJQ0UQBRIiCh5MQUJFTF9FUlJPUl9IVU1BTl9MQUJFTF9QSU5ORUQQBhIiCh5MQUJFTF9FUlJPUl9TVEFMRV9SRUdJU1RSQVRJT04QBxIhCh1MQUJFTF9FUlJPUl9SRVZJU0lPTl9DT05GTElDVBAIEiAKHExBQkVMX0VSUk9SX1JFUVVFU1RfQ09ORkxJQ1QQCRIbChdMQUJFTF9FUlJPUl9VTkFWQUlMQUJMRRAKKk4KBU9yZGVyEhUKEU9SREVSX1VOU1BFQ0lGSUVEEAASFgoST1JERVJfTkVXRVNUX0ZJUlNUEAESFgoST1JERVJfT0xERVNUX0ZJUlNUEAIqagoOVHJhbnNjcmlwdFBhZ2USHwobVFJBTlNDUklQVF9QQUdFX1VOU1BFQ0lGSUVEEAASHwobVFJBTlNDUklQVF9QQUdFX1VOQVZBSUxBQkxFEAESFgoSVFJBTlNDUklQVF9QQUdFX1YxEAIqUAoES2luZBIQCgxLSU5EX1VOS05PV04QABIRCg1LSU5EX0lOU1RBTkNFEAESEQoNS0lORF9TVUJBR0VOVBACEhAKDEtJTkRfU0VSVklDRRADKncKDFJlZ2lzdHJhdGlvbhIYChRSRUdJU1RSQVRJT05fVU5LTk9XThAAEhsKF1JFR0lTVFJBVElPTl9SRUdJU1RFUkVEEAESGQoVUkVHSVNUUkFUSU9OX1JFTEVBU0VEEAISFQoRUkVHSVNUUkFUSU9OX1NFRU4QAyqWAgoKUGFnZVN0YXR1cxIbChdQQUdFX1NUQVRVU19VTlNQRUNJRklFRBAAEhIKDlBBR0VfU1RBVFVTX09LEAESGQoVUEFHRV9TVEFUVVNfVFJVTkNBVEVEEAISEwoPUEFHRV9TVEFUVVNfR0FQEAMSHgoaUEFHRV9TVEFUVVNfUkVTRVRfUkVRVUlSRUQQBBIbChdQQUdFX1NUQVRVU19VTkFWQUlMQUJMRRAFEhYKElBBR0VfU1RBVFVTX0RFTklFRBAGEhsKF1BBR0VfU1RBVFVTX1VOU1VQUE9SVEVEEAcSHAoYUEFHRV9TVEFUVVNfU1RBTEVfQ1VSU09SEAgSFwoTUEFHRV9TVEFUVVNfSU5WQUxJRBAJMtEDCglEaXJlY3RvcnkSRgoIU25hcHNob3QSHC54bXNnLmRpcmVjdG9yeS52MS5TZWxlY3Rpb24aHC54bXNnLmRpcmVjdG9yeS52MS5JbnZlbnRvcnkSPwoFV2F0Y2gSGS54bXNnLmRpcmVjdG9yeS52MS5SZXN1bWUaGS54bXNnLmRpcmVjdG9yeS52MS5VcGRhdGUwARJJCghEZXNjcmliZRIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhofLnhtc2cuZGlyZWN0b3J5LnYxLkNhcGFiaWxpdGllcxJHCgRQYWdlEh4ueG1zZy5kaXJlY3RvcnkudjEuUGFnZVJlcXVlc3QaHy54bXNnLmRpcmVjdG9yeS52MS5QYWdlUmVzcG9uc2USTwoLV2F0Y2hEZWx0YXMSHy54bXNnLmRpcmVjdG9yeS52MS5XYXRjaFJlcXVlc3QaHS54bXNnLmRpcmVjdG9yeS52MS5XYXRjaEZyYW1lMAESVgoMU2V0U2VsZkxhYmVsEiYueG1zZy5kaXJlY3RvcnkudjEuU2V0U2VsZkxhYmVsUmVxdWVzdBoeLnhtc2cuZGlyZWN0b3J5LnYxLkxhYmVsUmVzdWx0YgZwcm90bzM");
 
 /**
  * @generated from message xmsg.directory.v1.Capabilities
@@ -28,6 +28,101 @@ export type Capabilities = Message<"xmsg.directory.v1.Capabilities"> & {
  */
 export const CapabilitiesSchema: GenMessage<Capabilities> = /*@__PURE__*/
   messageDesc(file_xmsg_directory_v1_directory, 0);
+
+/**
+ * The authenticated channel supplies the session and registration, never the request.
+ *
+ * @generated from message xmsg.directory.v1.SetSelfLabelRequest
+ */
+export type SetSelfLabelRequest = Message<"xmsg.directory.v1.SetSelfLabelRequest"> & {
+  /**
+   * @generated from field: string operation_id = 1;
+   */
+  operationId: string;
+
+  /**
+   * @generated from field: string label = 2;
+   */
+  label: string;
+
+  /**
+   * @generated from field: optional uint64 expected_revision = 3;
+   */
+  expectedRevision?: bigint | undefined;
+};
+
+/**
+ * Describes the message xmsg.directory.v1.SetSelfLabelRequest.
+ * Use `create(SetSelfLabelRequestSchema)` to create a new message.
+ */
+export const SetSelfLabelRequestSchema: GenMessage<SetSelfLabelRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_directory_v1_directory, 1);
+
+/**
+ * @generated from message xmsg.directory.v1.LabelReceipt
+ */
+export type LabelReceipt = Message<"xmsg.directory.v1.LabelReceipt"> & {
+  /**
+   * @generated from field: string address = 1;
+   */
+  address: string;
+
+  /**
+   * @generated from field: string label = 2;
+   */
+  label: string;
+
+  /**
+   * @generated from field: xmsg.directory.v1.LabelSource source = 3;
+   */
+  source: LabelSource;
+
+  /**
+   * @generated from field: uint64 revision = 4;
+   */
+  revision: bigint;
+
+  /**
+   * @generated from field: bool changed = 5;
+   */
+  changed: boolean;
+};
+
+/**
+ * Describes the message xmsg.directory.v1.LabelReceipt.
+ * Use `create(LabelReceiptSchema)` to create a new message.
+ */
+export const LabelReceiptSchema: GenMessage<LabelReceipt> = /*@__PURE__*/
+  messageDesc(file_xmsg_directory_v1_directory, 2);
+
+/**
+ * @generated from message xmsg.directory.v1.LabelResult
+ */
+export type LabelResult = Message<"xmsg.directory.v1.LabelResult"> & {
+  /**
+   * @generated from oneof xmsg.directory.v1.LabelResult.result
+   */
+  result: {
+    /**
+     * @generated from field: xmsg.directory.v1.LabelReceipt receipt = 1;
+     */
+    value: LabelReceipt;
+    case: "receipt";
+  } | {
+    /**
+     * @generated from field: xmsg.directory.v1.LabelError error = 2;
+     */
+    value: LabelError;
+    case: "error";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message xmsg.directory.v1.LabelResult.
+ * Use `create(LabelResultSchema)` to create a new message.
+ */
+export const LabelResultSchema: GenMessage<LabelResult> = /*@__PURE__*/
+  messageDesc(file_xmsg_directory_v1_directory, 3);
 
 /**
  * @generated from message xmsg.directory.v1.Selection
@@ -49,7 +144,7 @@ export type Selection = Message<"xmsg.directory.v1.Selection"> & {
  * Use `create(SelectionSchema)` to create a new message.
  */
 export const SelectionSchema: GenMessage<Selection> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 1);
+  messageDesc(file_xmsg_directory_v1_directory, 4);
 
 /**
  * @generated from message xmsg.directory.v1.Resume
@@ -71,7 +166,7 @@ export type Resume = Message<"xmsg.directory.v1.Resume"> & {
  * Use `create(ResumeSchema)` to create a new message.
  */
 export const ResumeSchema: GenMessage<Resume> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 2);
+  messageDesc(file_xmsg_directory_v1_directory, 5);
 
 /**
  * @generated from message xmsg.directory.v1.Activity
@@ -123,7 +218,7 @@ export type Activity = Message<"xmsg.directory.v1.Activity"> & {
  * Use `create(ActivitySchema)` to create a new message.
  */
 export const ActivitySchema: GenMessage<Activity> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 3);
+  messageDesc(file_xmsg_directory_v1_directory, 6);
 
 /**
  * @generated from enum xmsg.directory.v1.Activity.State
@@ -154,7 +249,7 @@ export enum Activity_State {
  * Describes the enum xmsg.directory.v1.Activity.State.
  */
 export const Activity_StateSchema: GenEnum<Activity_State> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 3, 0);
+  enumDesc(file_xmsg_directory_v1_directory, 6, 0);
 
 /**
  * @generated from message xmsg.directory.v1.Endpoint
@@ -223,7 +318,7 @@ export type Endpoint = Message<"xmsg.directory.v1.Endpoint"> & {
  * Use `create(EndpointSchema)` to create a new message.
  */
 export const EndpointSchema: GenMessage<Endpoint> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 4);
+  messageDesc(file_xmsg_directory_v1_directory, 7);
 
 /**
  * @generated from message xmsg.directory.v1.SourceGap
@@ -245,7 +340,7 @@ export type SourceGap = Message<"xmsg.directory.v1.SourceGap"> & {
  * Use `create(SourceGapSchema)` to create a new message.
  */
 export const SourceGapSchema: GenMessage<SourceGap> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 5);
+  messageDesc(file_xmsg_directory_v1_directory, 8);
 
 /**
  * @generated from message xmsg.directory.v1.Inventory
@@ -327,7 +422,7 @@ export type Inventory = Message<"xmsg.directory.v1.Inventory"> & {
  * Use `create(InventorySchema)` to create a new message.
  */
 export const InventorySchema: GenMessage<Inventory> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 6);
+  messageDesc(file_xmsg_directory_v1_directory, 9);
 
 /**
  * @generated from enum xmsg.directory.v1.Inventory.Coverage
@@ -358,7 +453,7 @@ export enum Inventory_Coverage {
  * Describes the enum xmsg.directory.v1.Inventory.Coverage.
  */
 export const Inventory_CoverageSchema: GenEnum<Inventory_Coverage> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 6, 0);
+  enumDesc(file_xmsg_directory_v1_directory, 9, 0);
 
 /**
  * @generated from message xmsg.directory.v1.Update
@@ -393,7 +488,7 @@ export type Update = Message<"xmsg.directory.v1.Update"> & {
  * Use `create(UpdateSchema)` to create a new message.
  */
 export const UpdateSchema: GenMessage<Update> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 7);
+  messageDesc(file_xmsg_directory_v1_directory, 10);
 
 /**
  * @generated from enum xmsg.directory.v1.Update.Gap
@@ -429,7 +524,7 @@ export enum Update_Gap {
  * Describes the enum xmsg.directory.v1.Update.Gap.
  */
 export const Update_GapSchema: GenEnum<Update_Gap> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 7, 0);
+  enumDesc(file_xmsg_directory_v1_directory, 10, 0);
 
 /**
  * @generated from message xmsg.directory.v1.PageRequest
@@ -461,7 +556,7 @@ export type PageRequest = Message<"xmsg.directory.v1.PageRequest"> & {
  * Use `create(PageRequestSchema)` to create a new message.
  */
 export const PageRequestSchema: GenMessage<PageRequest> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 8);
+  messageDesc(file_xmsg_directory_v1_directory, 11);
 
 /**
  * @generated from message xmsg.directory.v1.PageResponse
@@ -503,7 +598,7 @@ export type PageResponse = Message<"xmsg.directory.v1.PageResponse"> & {
  * Use `create(PageResponseSchema)` to create a new message.
  */
 export const PageResponseSchema: GenMessage<PageResponse> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 9);
+  messageDesc(file_xmsg_directory_v1_directory, 12);
 
 /**
  * @generated from message xmsg.directory.v1.WatchRequest
@@ -525,7 +620,7 @@ export type WatchRequest = Message<"xmsg.directory.v1.WatchRequest"> & {
  * Use `create(WatchRequestSchema)` to create a new message.
  */
 export const WatchRequestSchema: GenMessage<WatchRequest> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 10);
+  messageDesc(file_xmsg_directory_v1_directory, 13);
 
 /**
  * @generated from message xmsg.directory.v1.EndpointRemoved
@@ -552,7 +647,7 @@ export type EndpointRemoved = Message<"xmsg.directory.v1.EndpointRemoved"> & {
  * Use `create(EndpointRemovedSchema)` to create a new message.
  */
 export const EndpointRemovedSchema: GenMessage<EndpointRemoved> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 11);
+  messageDesc(file_xmsg_directory_v1_directory, 14);
 
 /**
  * @generated from message xmsg.directory.v1.NodeSummary
@@ -609,7 +704,7 @@ export type NodeSummary = Message<"xmsg.directory.v1.NodeSummary"> & {
  * Use `create(NodeSummarySchema)` to create a new message.
  */
 export const NodeSummarySchema: GenMessage<NodeSummary> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 12);
+  messageDesc(file_xmsg_directory_v1_directory, 15);
 
 /**
  * @generated from message xmsg.directory.v1.DirectoryDelta
@@ -649,7 +744,7 @@ export type DirectoryDelta = Message<"xmsg.directory.v1.DirectoryDelta"> & {
  * Use `create(DirectoryDeltaSchema)` to create a new message.
  */
 export const DirectoryDeltaSchema: GenMessage<DirectoryDelta> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 13);
+  messageDesc(file_xmsg_directory_v1_directory, 16);
 
 /**
  * @generated from message xmsg.directory.v1.WatchFrame
@@ -684,7 +779,7 @@ export type WatchFrame = Message<"xmsg.directory.v1.WatchFrame"> & {
  * Use `create(WatchFrameSchema)` to create a new message.
  */
 export const WatchFrameSchema: GenMessage<WatchFrame> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 14);
+  messageDesc(file_xmsg_directory_v1_directory, 17);
 
 /**
  * @generated from enum xmsg.directory.v1.Operation
@@ -709,6 +804,11 @@ export enum Operation {
    * @generated from enum value: OPERATION_WATCH_DELTAS = 3;
    */
   WATCH_DELTAS = 3,
+
+  /**
+   * @generated from enum value: OPERATION_SET_SELF_LABEL = 4;
+   */
+  SET_SELF_LABEL = 4,
 }
 
 /**
@@ -716,6 +816,118 @@ export enum Operation {
  */
 export const OperationSchema: GenEnum<Operation> = /*@__PURE__*/
   enumDesc(file_xmsg_directory_v1_directory, 0);
+
+/**
+ * @generated from enum xmsg.directory.v1.LabelSource
+ */
+export enum LabelSource {
+  /**
+   * @generated from enum value: LABEL_SOURCE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: LABEL_SOURCE_OWNER = 1;
+   */
+  OWNER = 1,
+
+  /**
+   * @generated from enum value: LABEL_SOURCE_LAUNCH = 2;
+   */
+  LAUNCH = 2,
+
+  /**
+   * @generated from enum value: LABEL_SOURCE_SELF = 3;
+   */
+  SELF = 3,
+
+  /**
+   * @generated from enum value: LABEL_SOURCE_INHERITED = 4;
+   */
+  INHERITED = 4,
+
+  /**
+   * @generated from enum value: LABEL_SOURCE_CWD = 5;
+   */
+  CWD = 5,
+
+  /**
+   * @generated from enum value: LABEL_SOURCE_LEGACY = 6;
+   */
+  LEGACY = 6,
+}
+
+/**
+ * Describes the enum xmsg.directory.v1.LabelSource.
+ */
+export const LabelSourceSchema: GenEnum<LabelSource> = /*@__PURE__*/
+  enumDesc(file_xmsg_directory_v1_directory, 1);
+
+/**
+ * @generated from enum xmsg.directory.v1.LabelError
+ */
+export enum LabelError {
+  /**
+   * @generated from enum value: LABEL_ERROR_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_INVALID = 1;
+   */
+  INVALID = 1,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_DENIED = 2;
+   */
+  DENIED = 2,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_UNATTESTED = 3;
+   */
+  UNATTESTED = 3,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_UNSUPPORTED = 4;
+   */
+  UNSUPPORTED = 4,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_RESERVED_SERVICE = 5;
+   */
+  RESERVED_SERVICE = 5,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_HUMAN_LABEL_PINNED = 6;
+   */
+  HUMAN_LABEL_PINNED = 6,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_STALE_REGISTRATION = 7;
+   */
+  STALE_REGISTRATION = 7,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_REVISION_CONFLICT = 8;
+   */
+  REVISION_CONFLICT = 8,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_REQUEST_CONFLICT = 9;
+   */
+  REQUEST_CONFLICT = 9,
+
+  /**
+   * @generated from enum value: LABEL_ERROR_UNAVAILABLE = 10;
+   */
+  UNAVAILABLE = 10,
+}
+
+/**
+ * Describes the enum xmsg.directory.v1.LabelError.
+ */
+export const LabelErrorSchema: GenEnum<LabelError> = /*@__PURE__*/
+  enumDesc(file_xmsg_directory_v1_directory, 2);
 
 /**
  * @generated from enum xmsg.directory.v1.Order
@@ -741,7 +953,7 @@ export enum Order {
  * Describes the enum xmsg.directory.v1.Order.
  */
 export const OrderSchema: GenEnum<Order> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 1);
+  enumDesc(file_xmsg_directory_v1_directory, 3);
 
 /**
  * @generated from enum xmsg.directory.v1.TranscriptPage
@@ -767,7 +979,7 @@ export enum TranscriptPage {
  * Describes the enum xmsg.directory.v1.TranscriptPage.
  */
 export const TranscriptPageSchema: GenEnum<TranscriptPage> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 2);
+  enumDesc(file_xmsg_directory_v1_directory, 4);
 
 /**
  * @generated from enum xmsg.directory.v1.Kind
@@ -798,7 +1010,7 @@ export enum Kind {
  * Describes the enum xmsg.directory.v1.Kind.
  */
 export const KindSchema: GenEnum<Kind> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 3);
+  enumDesc(file_xmsg_directory_v1_directory, 5);
 
 /**
  * @generated from enum xmsg.directory.v1.Registration
@@ -829,7 +1041,7 @@ export enum Registration {
  * Describes the enum xmsg.directory.v1.Registration.
  */
 export const RegistrationSchema: GenEnum<Registration> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 4);
+  enumDesc(file_xmsg_directory_v1_directory, 6);
 
 /**
  * @generated from enum xmsg.directory.v1.PageStatus
@@ -890,7 +1102,7 @@ export enum PageStatus {
  * Describes the enum xmsg.directory.v1.PageStatus.
  */
 export const PageStatusSchema: GenEnum<PageStatus> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 5);
+  enumDesc(file_xmsg_directory_v1_directory, 7);
 
 /**
  * @generated from service xmsg.directory.v1.Directory
@@ -935,6 +1147,16 @@ export const Directory: GenService<{
     methodKind: "server_streaming";
     input: typeof WatchRequestSchema;
     output: typeof WatchFrameSchema;
+  },
+  /**
+   * Only the registration authority may implement this. Read replicas return UNIMPLEMENTED.
+   *
+   * @generated from rpc xmsg.directory.v1.Directory.SetSelfLabel
+   */
+  setSelfLabel: {
+    methodKind: "unary";
+    input: typeof SetSelfLabelRequestSchema;
+    output: typeof LabelResultSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_xmsg_directory_v1_directory, 0);

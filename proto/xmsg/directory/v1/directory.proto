@@ -8,6 +8,8 @@ service Directory {
   rpc Describe(Selection) returns (Capabilities);
   rpc Page(PageRequest) returns (PageResponse);
   rpc WatchDeltas(WatchRequest) returns (stream WatchFrame);
+  // Only the registration authority may implement this. Read replicas return UNIMPLEMENTED.
+  rpc SetSelfLabel(SetSelfLabelRequest) returns (LabelResult);
 }
 
 enum Operation {
@@ -15,10 +17,57 @@ enum Operation {
   OPERATION_SNAPSHOT = 1;
   OPERATION_PAGE = 2;
   OPERATION_WATCH_DELTAS = 3;
+  OPERATION_SET_SELF_LABEL = 4;
 }
 
 message Capabilities {
   repeated Operation supported = 1;
+}
+
+// The authenticated channel supplies the session and registration, never the request.
+message SetSelfLabelRequest {
+  string operation_id = 1;
+  string label = 2;
+  optional uint64 expected_revision = 3;
+}
+
+enum LabelSource {
+  LABEL_SOURCE_UNSPECIFIED = 0;
+  LABEL_SOURCE_OWNER = 1;
+  LABEL_SOURCE_LAUNCH = 2;
+  LABEL_SOURCE_SELF = 3;
+  LABEL_SOURCE_INHERITED = 4;
+  LABEL_SOURCE_CWD = 5;
+  LABEL_SOURCE_LEGACY = 6;
+}
+
+message LabelReceipt {
+  string address = 1;
+  string label = 2;
+  LabelSource source = 3;
+  uint64 revision = 4;
+  bool changed = 5;
+}
+
+enum LabelError {
+  LABEL_ERROR_UNSPECIFIED = 0;
+  LABEL_ERROR_INVALID = 1;
+  LABEL_ERROR_DENIED = 2;
+  LABEL_ERROR_UNATTESTED = 3;
+  LABEL_ERROR_UNSUPPORTED = 4;
+  LABEL_ERROR_RESERVED_SERVICE = 5;
+  LABEL_ERROR_HUMAN_LABEL_PINNED = 6;
+  LABEL_ERROR_STALE_REGISTRATION = 7;
+  LABEL_ERROR_REVISION_CONFLICT = 8;
+  LABEL_ERROR_REQUEST_CONFLICT = 9;
+  LABEL_ERROR_UNAVAILABLE = 10;
+}
+
+message LabelResult {
+  oneof result {
+    LabelReceipt receipt = 1;
+    LabelError error = 2;
+  }
 }
 
 enum Order {
