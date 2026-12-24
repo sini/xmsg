@@ -591,9 +591,15 @@ fn run_session(
             .map_err(|_| ErrorCode::ResourceLimit)?,
         ),
     };
-    retry_metadata(&mut journal, ready_by, |j| {
-        j.bind_native(&binding, unix_now()?)
+    let gap = retry_metadata(&mut journal, ready_by, |j| {
+        j.bind_native(&binding, unix_now()?, Some(&backend))
     })?;
+    if let Some(reason) = gap {
+        use std::io::Write;
+        if let Ok(mut log) = crate::supervisor::open_stderr_log(&directory) {
+            let _ = writeln!(log, "xmsg-executor: {}", reason.event());
+        }
+    }
     let harness_resolver = if let Some((nonce, bus, _)) = claude_session_mcp_launch {
         let resolver = HarnessSessionResolver::new(&bus, nonce, ready_by)?;
         journal.set_harness_address(

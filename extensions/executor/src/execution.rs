@@ -1021,19 +1021,68 @@ pub(crate) fn revalidate_dispatch(
     authorize(tx, &record, now)?;
     Ok(record.resolved)
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchGap {
+    MissingStart,
+    MissingBoot,
+}
+
+impl LaunchGap {
+    pub(crate) fn event(self) -> &'static str {
+        match self {
+            Self::MissingStart => "launch_attribution:missing_start",
+            Self::MissingBoot => "launch_attribution:missing_boot",
+        }
+    }
+}
+
+pub(crate) fn complete_headless_launch(
+    tx: &Transaction<'_>,
+    identity: &ExecutionIdentity,
+    admission: i64,
+    now: i64,
+    observe: impl FnOnce() -> (u32, Option<u64>, Option<String>),
+) -> Result<Option<LaunchGap>, ErrorCode> {
+    let recorded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM public_launch_records WHERE session_id=?1 AND generation=?2)",
+        params![identity.session_id, integer(identity.generation)?],
+        |r| r.get(0),
+    ).map_err(journal::metadata_error)?;
+    if recorded {
+        return Ok(None);
+    }
+    let (pid, start, boot) = observe();
+    let gap = record_public_launch(tx, identity, pid, start, boot)?;
+    if let Some(reason) = gap {
+        let row = dispatch(tx, admission)?;
+        journal::audit(
+            tx,
+            &row.principal,
+            &row.request.request_id,
+            reason.event(),
+            now,
+        )?;
+    }
+    Ok(gap)
+}
+
 fn record_public_launch(
     tx: &Transaction<'_>,
     id: &ExecutionIdentity,
     pid: u32,
     start: Option<u64>,
-) -> Result<(), ErrorCode> {
-    let (Some(start), Some(boot)) = (start, crate::supervisor::launch_boot_id()) else {
-        return Ok(());
-    };
+    boot: Option<String>,
+) -> Result<Option<LaunchGap>, ErrorCode> {
     let configuration = journal::config(tx)?;
     if configuration.revision != id.policy_revision {
-        return Ok(());
+        return Ok(None);
     }
+    let Some(start) = start else {
+        return Ok(Some(LaunchGap::MissingStart));
+    };
+    let Some(boot) = boot else {
+        return Ok(Some(LaunchGap::MissingBoot));
+    };
     let profile_id: String = tx
         .query_row(
             "SELECT profile_id FROM sessions WHERE id=?1 AND generation=?2",
@@ -1047,7 +1096,7 @@ fn record_public_launch(
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![id.session_id, integer(id.generation)?, profile.id, profile.revision, i64::from(pid), start.to_string(), boot],
     ).map_err(journal::metadata_error)?;
-    Ok(())
+    Ok(None)
 }
 
 impl Journal {
@@ -1097,7 +1146,13 @@ impl Journal {
         let recorded = (|| {
             if row.resolved.environment.backend == crate::protocol::EnvironmentBackend::Headless {
                 let pid = child.id();
-                record_public_launch(&tx, identity, pid, crate::supervisor::process_start(pid))?;
+                record_public_launch(
+                    &tx,
+                    identity,
+                    pid,
+                    crate::supervisor::process_start(pid),
+                    crate::supervisor::launch_boot_id(),
+                )?;
             }
             tx.commit().map_err(crate::journal::metadata_error)
         })();
@@ -1358,7 +1413,13 @@ impl Journal {
             )
             .map_err(journal::metadata_error)?;
         }
-        record_public_launch(&tx, id, attach.pid, proc_start)?;
+        record_public_launch(
+            &tx,
+            id,
+            attach.pid,
+            proc_start,
+            crate::supervisor::launch_boot_id(),
+        )?;
         tx.commit().map_err(journal::metadata_error)
     }
     pub(crate) fn set_bus_address(

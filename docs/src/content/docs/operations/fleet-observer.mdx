@@ -1580,8 +1580,14 @@ From Home Manager, set `programs.xmsg.observePublic` to the same object.
 - `launch_journal` is the executor journal the node reads launch records from, in a
   `public_launch_records(profile_id, profile_revision, pid, proc_start, boot_id)` table. Restarted
   executors record new headless and tmux launches with their selected owner profile revision
-  and process start token in the same boot. A launch without a usable identity or
-  whose policy revision changed before recording has no attribution row.
+  and process start token in the same boot. If the first observation lacks the
+  start token or boot ID, the headless executor samples the same child again
+  when it binds the initialized ACP session, before reporting readiness.
+  It never replaces an existing record or launches a second child. If identity
+  is still unavailable, the journal audit and the execution’s private `stderr.log`
+  report `launch_attribution:missing_start` or `launch_attribution:missing_boot`.
+  A launch without a usable identity or whose policy revision changed before
+  recording has no attribution row.
   A launch matches
   when its `(pid, proc_start)` is the session's harness process or any ancestor recorded at first
   attestation, so a Claude process started through tmux and `systemd-run` still joins. This is

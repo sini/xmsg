@@ -419,6 +419,7 @@ pub(crate) fn fixture_with_control(
                     expires_at: now.map_or(180, |t| t + 3600),
                 },
                 at,
+                None,
             )
             .unwrap();
         journal
