@@ -20,6 +20,7 @@ fn failure(failure: CommandFailure) -> wire::CommandResult {
     wire::CommandResult {
         result: Some(command_result::Result::Failure(failure.into())),
         review_detail: None,
+        compaction: None,
     }
 }
 
@@ -208,6 +209,9 @@ impl Controls for DirectControls {
         request: Request<wire::Command>,
     ) -> Result<Response<wire::CommandResult>, Status> {
         let Some((_, target)) = parse_command(request.get_ref()) else {
+            if let Some(result) = crate::session_reads::unsupported_compaction(request.get_ref()) {
+                return Ok(Response::new(result));
+            }
             return Ok(Response::new(failure(CommandFailure::Invalid)));
         };
         self.call(
@@ -229,6 +233,9 @@ impl Controls for DirectControls {
             return Ok(Response::new(failure(CommandFailure::Invalid)));
         };
         let Some((_, target)) = parse_command(command) else {
+            if let Some(result) = crate::session_reads::unsupported_compaction(command) {
+                return Ok(Response::new(result));
+            }
             return Ok(Response::new(failure(CommandFailure::Invalid)));
         };
         let approval = request.get_ref();

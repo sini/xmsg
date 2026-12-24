@@ -98,6 +98,7 @@ impl Source {
         Ok(Response::new(CommandResult {
             result: Some(result),
             review_detail: None,
+            compaction: None,
         }))
     }
 

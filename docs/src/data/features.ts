@@ -442,6 +442,18 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-20',
 		note: 'Optional session metadata with publication masks on the source node.',
 	},
+	'sessions.compact': {
+		id: 'sessions.compact',
+		title: 'Managed session context compaction',
+		owner: 'sini',
+		plannedSince: '2026-12-24',
+		evidence: [
+			{ path: 'proto/xmsg/sessions/v1/control.proto', anchor: 'CompactArgs compact = 7' },
+			{ path: 'proto/xmsg/sessions/v1/session.proto', anchor: 'message CompactCapability' },
+		],
+		note: 'Contract only. All current providers report unsupported.',
+	},
+
 	'teams.executor-contracts': {
 		id: 'teams.executor-contracts',
 		title: 'Optional executor CLI, contracts and fake ACP controls',

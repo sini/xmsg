@@ -4,7 +4,7 @@
 
 import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
-import type { ExecutionRef } from "./session_pb";
+import type { CompactUnsupportedReason, ContextMarkerRef, ExecutionRef } from "./session_pb";
 import { file_xmsg_sessions_v1_session } from "./session_pb";
 import type { RequestRef } from "./decision_history_pb";
 import { file_xmsg_sessions_v1_decision_history } from "./decision_history_pb";
@@ -14,7 +14,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/sessions/v1/control.proto.
  */
 export const file_xmsg_sessions_v1_control: GenFile = /*@__PURE__*/
-  fileDesc("Ch54bXNnL3Nlc3Npb25zL3YxL2NvbnRyb2wucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiJAoMT3BlcmF0aW9uS2V5EhQKDG9wZXJhdGlvbl9pZBgBIAEoCSLlAgoHQ29tbWFuZBIrCgNrZXkYASABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIuCgRzdG9wGAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZWZIABIzCglpbnRlcnJ1cHQYAyABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZkgAEj8KEWRlY2lkZV9wZXJtaXNzaW9uGAQgASgLMiIueG1zZy5zZXNzaW9ucy52MS5EZWNpZGVQZXJtaXNzaW9uSAASQgoTZGVjbGluZV9oZWxkX2ludGVudBgFIAEoCzIjLnhtc2cuc2Vzc2lvbnMudjEuRGVjbGluZUhlbGRJbnRlbnRIABI5Cg5kZWNpZGVfcmVxdWVzdBgGIAEoCzIfLnhtc2cuc2Vzc2lvbnMudjEuRGVjaWRlUmVxdWVzdEgAQggKBmFjdGlvbiKTAQoQRGVjaWRlUGVybWlzc2lvbhIxCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhIUCgxhcHByb3ZhbF9yZWYYAiABKAkSNgoIZGVjaXNpb24YAyABKA4yJC54bXNnLnNlc3Npb25zLnYxLlBlcm1pc3Npb25EZWNpc2lvbiJfCghBcHByb3ZhbBIqCgdjb21tYW5kGAEgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kEg4KBmludGVudBgCIAEoDBIXCg9leHBpcmVzX3VuaXhfbXMYAyABKAQiZgoOQ29tbWFuZFJlY2VpcHQSKgoHY29tbWFuZBgBIAEoCzIZLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZBIoCgZlZmZlY3QYAiABKA4yGC54bXNnLnNlc3Npb25zLnYxLkVmZmVjdCJ2CgpSZXZpZXdJdGVtEi4KBGtpbmQYASABKA4yIC54bXNnLnNlc3Npb25zLnYxLlJldmlld0l0ZW1LaW5kEjgKC3dpdGhob2xkaW5nGAIgASgOMiMueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdXaXRoaG9sZGluZyI6CgxSZXZpZXdDb3VudHMSEwoLdG90YWxfaXRlbXMYASABKA0SFQoNb21pdHRlZF9pdGVtcxgCIAEoDSKbAQoMUmV2aWV3RGV0YWlsEi4KBmFjdGlvbhgBIAEoDjIeLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3QWN0aW9uEisKBWl0ZW1zGAIgAygLMhwueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdJdGVtEi4KBmNvdW50cxgDIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3Q291bnRzIuoBCg1Db21tYW5kUmVzdWx0Ei4KCHByZXBhcmVkGAEgASgLMhoueG1zZy5zZXNzaW9ucy52MS5BcHByb3ZhbEgAEjMKB3JlY2VpcHQYAiABKAsyIC54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZWNlaXB0SAASMwoHZmFpbHVyZRgDIAEoDjIgLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZEZhaWx1cmVIABI1Cg1yZXZpZXdfZGV0YWlsGAQgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdEZXRhaWxCCAoGcmVzdWx0IlEKEURlY2xpbmVIZWxkSW50ZW50EhQKDGF1dGhvcml0eV9pZBgBIAEoCRIPCgdob2xkX2lkGAIgASgMEhUKDWhvbGRfcmV2aXNpb24YAyABKAwidgoNRGVjaWRlUmVxdWVzdBItCgdyZXF1ZXN0GAEgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmEjYKCGRlY2lzaW9uGAIgASgOMiQueG1zZy5zZXNzaW9ucy52MS5QZXJtaXNzaW9uRGVjaXNpb24qewoSUGVybWlzc2lvbkRlY2lzaW9uEiMKH1BFUk1JU1NJT05fREVDSVNJT05fVU5TUEVDSUZJRUQQABIiCh5QRVJNSVNTSU9OX0RFQ0lTSU9OX0FMTE9XX09OQ0UQARIcChhQRVJNSVNTSU9OX0RFQ0lTSU9OX0RFTlkQAipzCgZFZmZlY3QSFgoSRUZGRUNUX1VOU1BFQ0lGSUVEEAASEgoORUZGRUNUX1VOS05PV04QARITCg9FRkZFQ1RfQURNSVRURUQQAhIUChBFRkZFQ1RfQ09ORklSTUVEEAMSEgoORUZGRUNUX1JFRlVTRUQQBCqAAgoOQ29tbWFuZEZhaWx1cmUSHwobQ09NTUFORF9GQUlMVVJFX1VOU1BFQ0lGSUVEEAASHQoZQ09NTUFORF9GQUlMVVJFX05PVF9GT1VORBABEhwKGENPTU1BTkRfRkFJTFVSRV9DT05GTElDVBACEhkKFUNPTU1BTkRfRkFJTFVSRV9TVEFMRRADEhsKF0NPTU1BTkRfRkFJTFVSRV9FWFBJUkVEEAQSGgoWQ09NTUFORF9GQUlMVVJFX0RFTklFRBAFEh8KG0NPTU1BTkRfRkFJTFVSRV9VTlNVUFBPUlRFRBAGEhsKF0NPTU1BTkRfRkFJTFVSRV9JTlZBTElEEAcqwwEKDFJldmlld0FjdGlvbhIdChlSRVZJRVdfQUNUSU9OX1VOU1BFQ0lGSUVEEAASGQoVUkVWSUVXX0FDVElPTl9FWEVDVVRFEAESFgoSUkVWSUVXX0FDVElPTl9SRUFEEAISFgoSUkVWSUVXX0FDVElPTl9FRElUEAMSGAoUUkVWSUVXX0FDVElPTl9ERUxFVEUQBBIWChJSRVZJRVdfQUNUSU9OX01PVkUQBRIXChNSRVZJRVdfQUNUSU9OX0ZFVENIEAYqkQEKDlJldmlld0l0ZW1LaW5kEiAKHFJFVklFV19JVEVNX0tJTkRfVU5TUEVDSUZJRUQQABIcChhSRVZJRVdfSVRFTV9LSU5EX0NPTU1BTkQQARIdChlSRVZJRVdfSVRFTV9LSU5EX0xPQ0FUSU9OEAISIAocUkVWSUVXX0lURU1fS0lORF9ERVNUSU5BVElPThADKnwKEVJldmlld1dpdGhob2xkaW5nEiIKHlJFVklFV19XSVRISE9MRElOR19VTlNQRUNJRklFRBAAEh8KG1JFVklFV19XSVRISE9MRElOR19SRURBQ1RFRBABEiIKHlJFVklFV19XSVRISE9MRElOR19VTkFWQUlMQUJMRRACMuMBCghDb250cm9scxJFCgdQcmVwYXJlEhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kGh8ueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kUmVzdWx0EkUKBkNvbW1pdBIaLnhtc2cuc2Vzc2lvbnMudjEuQXBwcm92YWwaHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHQSSQoGTG9va3VwEh4ueG1zZy5zZXNzaW9ucy52MS5PcGVyYXRpb25LZXkaHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHRiBnByb3RvMw", [file_xmsg_sessions_v1_session, file_xmsg_sessions_v1_decision_history]);
+  fileDesc("Ch54bXNnL3Nlc3Npb25zL3YxL2NvbnRyb2wucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiJAoMT3BlcmF0aW9uS2V5EhQKDG9wZXJhdGlvbl9pZBgBIAEoCSKXAwoHQ29tbWFuZBIrCgNrZXkYASABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIuCgRzdG9wGAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZWZIABIzCglpbnRlcnJ1cHQYAyABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZkgAEj8KEWRlY2lkZV9wZXJtaXNzaW9uGAQgASgLMiIueG1zZy5zZXNzaW9ucy52MS5EZWNpZGVQZXJtaXNzaW9uSAASQgoTZGVjbGluZV9oZWxkX2ludGVudBgFIAEoCzIjLnhtc2cuc2Vzc2lvbnMudjEuRGVjbGluZUhlbGRJbnRlbnRIABI5Cg5kZWNpZGVfcmVxdWVzdBgGIAEoCzIfLnhtc2cuc2Vzc2lvbnMudjEuRGVjaWRlUmVxdWVzdEgAEjAKB2NvbXBhY3QYByABKAsyHS54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RBcmdzSABCCAoGYWN0aW9uIpMBChBEZWNpZGVQZXJtaXNzaW9uEjEKCWV4ZWN1dGlvbhgBIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuRXhlY3V0aW9uUmVmEhQKDGFwcHJvdmFsX3JlZhgCIAEoCRI2CghkZWNpc2lvbhgDIAEoDjIkLnhtc2cuc2Vzc2lvbnMudjEuUGVybWlzc2lvbkRlY2lzaW9uIl8KCEFwcHJvdmFsEioKB2NvbW1hbmQYASABKAsyGS54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmQSDgoGaW50ZW50GAIgASgMEhcKD2V4cGlyZXNfdW5peF9tcxgDIAEoBCJmCg5Db21tYW5kUmVjZWlwdBIqCgdjb21tYW5kGAEgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kEigKBmVmZmVjdBgCIAEoDjIYLnhtc2cuc2Vzc2lvbnMudjEuRWZmZWN0InYKClJldmlld0l0ZW0SLgoEa2luZBgBIAEoDjIgLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3SXRlbUtpbmQSOAoLd2l0aGhvbGRpbmcYAiABKA4yIy54bXNnLnNlc3Npb25zLnYxLlJldmlld1dpdGhob2xkaW5nIjoKDFJldmlld0NvdW50cxITCgt0b3RhbF9pdGVtcxgBIAEoDRIVCg1vbWl0dGVkX2l0ZW1zGAIgASgNIpsBCgxSZXZpZXdEZXRhaWwSLgoGYWN0aW9uGAEgASgOMh4ueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdBY3Rpb24SKwoFaXRlbXMYAiADKAsyHC54bXNnLnNlc3Npb25zLnYxLlJldmlld0l0ZW0SLgoGY291bnRzGAMgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdDb3VudHMiogIKDUNvbW1hbmRSZXN1bHQSLgoIcHJlcGFyZWQYASABKAsyGi54bXNnLnNlc3Npb25zLnYxLkFwcHJvdmFsSAASMwoHcmVjZWlwdBgCIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZFJlY2VpcHRIABIzCgdmYWlsdXJlGAMgASgOMiAueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kRmFpbHVyZUgAEjUKDXJldmlld19kZXRhaWwYBCABKAsyHi54bXNnLnNlc3Npb25zLnYxLlJldmlld0RldGFpbBI2Cgpjb21wYWN0aW9uGAUgASgLMiIueG1zZy5zZXNzaW9ucy52MS5Db21wYWN0aW9uRGV0YWlsQggKBnJlc3VsdCJRChFEZWNsaW5lSGVsZEludGVudBIUCgxhdXRob3JpdHlfaWQYASABKAkSDwoHaG9sZF9pZBgCIAEoDBIVCg1ob2xkX3JldmlzaW9uGAMgASgMInYKDURlY2lkZVJlcXVlc3QSLQoHcmVxdWVzdBgBIAEoCzIcLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlZhI2CghkZWNpc2lvbhgCIAEoDjIkLnhtc2cuc2Vzc2lvbnMudjEuUGVybWlzc2lvbkRlY2lzaW9uIocCCgtDb21wYWN0QXJncxIxCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhIeChZleHBlY3RlZF9jb250ZXh0X2Vwb2NoGAIgASgEEhsKE2NhcGFiaWxpdHlfcmV2aXNpb24YAyABKAwSNAoGcmVhc29uGAQgASgOMiQueG1zZy5zZXNzaW9ucy52MS5Db21wYWN0QXJncy5SZWFzb24iUgoGUmVhc29uEhYKElJFQVNPTl9VTlNQRUNJRklFRBAAEhMKD1JFQVNPTl9PUEVSQVRPUhABEhsKF1JFQVNPTl9DT05URVhUX1BSRVNTVVJFEAIinQQKEENvbXBhY3Rpb25EZXRhaWwSKwoDa2V5GAEgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5PcGVyYXRpb25LZXkSMQoJZXhlY3V0aW9uGAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZWYSHgoWZXhwZWN0ZWRfY29udGV4dF9lcG9jaBgDIAEoBBIdChByZWNlaXB0X3JldmlzaW9uGAQgASgESAGIAQESNQoIcHJlcGFyZWQYBSABKAsyIS54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RQcmVwYXJlZEgAEjUKCGFkbWl0dGVkGAYgASgLMiEueG1zZy5zZXNzaW9ucy52MS5Db21wYWN0QWRtaXR0ZWRIABI3Cgljb21wbGV0ZWQYByABKAsyIi54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RDb21wbGV0ZWRIABI7Cgt1bnN1cHBvcnRlZBgIIAEoCzIkLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdFVuc3VwcG9ydGVkSAASMwoHcmVmdXNlZBgJIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdFJlZnVzZWRIABIxCgd1bmtub3duGAogASgLMh4ueG1zZy5zZXNzaW9ucy52MS5PcGVyYXRpb25LZXlIAEIJCgdvdXRjb21lQhMKEV9yZWNlaXB0X3JldmlzaW9uIlQKD0NvbXBhY3RQcmVwYXJlZBIXCg9leHBpcmVzX3VuaXhfbXMYASABKAQSGAoLZGVjaXNpb25faWQYAiABKAlIAIgBAUIOCgxfZGVjaXNpb25faWQilwEKD0NvbXBhY3RBZG1pdHRlZBI2CgVwaGFzZRgBIAEoDjInLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdEFkbWl0dGVkLlBoYXNlIkwKBVBoYXNlEhUKEVBIQVNFX1VOU1BFQ0lGSUVEEAASFwoTUEhBU0VfTk9UX0FUVEVNUFRFRBABEhMKD1BIQVNFX1NVQk1JVFRFRBACIpcBChBDb21wYWN0Q29tcGxldGVkEh4KFnByZXZpb3VzX2NvbnRleHRfZXBvY2gYASABKAQSFQoNY29udGV4dF9lcG9jaBgCIAEoBBIyCgZtYXJrZXIYAyABKAsyIi54bXNnLnNlc3Npb25zLnYxLkNvbnRleHRNYXJrZXJSZWYSGAoQb2JzZXJ2ZWRfdW5peF9tcxgEIAEoBCJyChJDb21wYWN0VW5zdXBwb3J0ZWQSFAoHaGFybmVzcxgBIAEoCUgAiAEBEjoKBnJlYXNvbhgCIAEoDjIqLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdFVuc3VwcG9ydGVkUmVhc29uQgoKCF9oYXJuZXNzIqgCCg5Db21wYWN0UmVmdXNlZBIxCgdmYWlsdXJlGAEgASgOMiAueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kRmFpbHVyZRI3CgZyZWFzb24YAiABKA4yJy54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RSZWZ1c2VkLlJlYXNvbiKpAQoGUmVhc29uEhYKElJFQVNPTl9VTlNQRUNJRklFRBAAEg8KC1JFQVNPTl9CVVNZEAESGAoUUkVBU09OX1NUQUxFX0NPTlRFWFQQAhIZChVSRUFTT05fUE9MSUNZX0NIQU5HRUQQAxITCg9SRUFTT05fREVDTElORUQQBBIWChJSRUFTT05fTk9UX1dSSVRURU4QBRIUChBSRUFTT05fTk9fRUZGRUNUEAYqewoSUGVybWlzc2lvbkRlY2lzaW9uEiMKH1BFUk1JU1NJT05fREVDSVNJT05fVU5TUEVDSUZJRUQQABIiCh5QRVJNSVNTSU9OX0RFQ0lTSU9OX0FMTE9XX09OQ0UQARIcChhQRVJNSVNTSU9OX0RFQ0lTSU9OX0RFTlkQAipzCgZFZmZlY3QSFgoSRUZGRUNUX1VOU1BFQ0lGSUVEEAASEgoORUZGRUNUX1VOS05PV04QARITCg9FRkZFQ1RfQURNSVRURUQQAhIUChBFRkZFQ1RfQ09ORklSTUVEEAMSEgoORUZGRUNUX1JFRlVTRUQQBCqAAgoOQ29tbWFuZEZhaWx1cmUSHwobQ09NTUFORF9GQUlMVVJFX1VOU1BFQ0lGSUVEEAASHQoZQ09NTUFORF9GQUlMVVJFX05PVF9GT1VORBABEhwKGENPTU1BTkRfRkFJTFVSRV9DT05GTElDVBACEhkKFUNPTU1BTkRfRkFJTFVSRV9TVEFMRRADEhsKF0NPTU1BTkRfRkFJTFVSRV9FWFBJUkVEEAQSGgoWQ09NTUFORF9GQUlMVVJFX0RFTklFRBAFEh8KG0NPTU1BTkRfRkFJTFVSRV9VTlNVUFBPUlRFRBAGEhsKF0NPTU1BTkRfRkFJTFVSRV9JTlZBTElEEAcqwwEKDFJldmlld0FjdGlvbhIdChlSRVZJRVdfQUNUSU9OX1VOU1BFQ0lGSUVEEAASGQoVUkVWSUVXX0FDVElPTl9FWEVDVVRFEAESFgoSUkVWSUVXX0FDVElPTl9SRUFEEAISFgoSUkVWSUVXX0FDVElPTl9FRElUEAMSGAoUUkVWSUVXX0FDVElPTl9ERUxFVEUQBBIWChJSRVZJRVdfQUNUSU9OX01PVkUQBRIXChNSRVZJRVdfQUNUSU9OX0ZFVENIEAYqkQEKDlJldmlld0l0ZW1LaW5kEiAKHFJFVklFV19JVEVNX0tJTkRfVU5TUEVDSUZJRUQQABIcChhSRVZJRVdfSVRFTV9LSU5EX0NPTU1BTkQQARIdChlSRVZJRVdfSVRFTV9LSU5EX0xPQ0FUSU9OEAISIAocUkVWSUVXX0lURU1fS0lORF9ERVNUSU5BVElPThADKnwKEVJldmlld1dpdGhob2xkaW5nEiIKHlJFVklFV19XSVRISE9MRElOR19VTlNQRUNJRklFRBAAEh8KG1JFVklFV19XSVRISE9MRElOR19SRURBQ1RFRBABEiIKHlJFVklFV19XSVRISE9MRElOR19VTkFWQUlMQUJMRRACMuMBCghDb250cm9scxJFCgdQcmVwYXJlEhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kGh8ueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kUmVzdWx0EkUKBkNvbW1pdBIaLnhtc2cuc2Vzc2lvbnMudjEuQXBwcm92YWwaHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHQSSQoGTG9va3VwEh4ueG1zZy5zZXNzaW9ucy52MS5PcGVyYXRpb25LZXkaHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHRiBnByb3RvMw", [file_xmsg_sessions_v1_session, file_xmsg_sessions_v1_decision_history]);
 
 /**
  * Scoped by the authenticated actor at the operation authority.
@@ -77,6 +77,12 @@ export type Command = Message<"xmsg.sessions.v1.Command"> & {
      */
     value: DecideRequest;
     case: "decideRequest";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.CompactArgs compact = 7;
+     */
+    value: CompactArgs;
+    case: "compact";
   } | { case: undefined; value?: undefined };
 };
 
@@ -276,6 +282,13 @@ export type CommandResult = Message<"xmsg.sessions.v1.CommandResult"> & {
    * @generated from field: xmsg.sessions.v1.ReviewDetail review_detail = 4;
    */
   reviewDetail?: ReviewDetail | undefined;
+
+  /**
+   * Additional evidence for Compact only. Keep the ordinary result for older readers.
+   *
+   * @generated from field: xmsg.sessions.v1.CompactionDetail compaction = 5;
+   */
+  compaction?: CompactionDetail | undefined;
 };
 
 /**
@@ -344,6 +357,330 @@ export type DecideRequest = Message<"xmsg.sessions.v1.DecideRequest"> & {
  */
 export const DecideRequestSchema: GenMessage<DecideRequest> = /*@__PURE__*/
   messageDesc(file_xmsg_sessions_v1_control, 10);
+
+/**
+ * In-place and execution-level. No turn, prompt, terminal bytes or successor.
+ *
+ * @generated from message xmsg.sessions.v1.CompactArgs
+ */
+export type CompactArgs = Message<"xmsg.sessions.v1.CompactArgs"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.ExecutionRef execution = 1;
+   */
+  execution?: ExecutionRef | undefined;
+
+  /**
+   * @generated from field: uint64 expected_context_epoch = 2;
+   */
+  expectedContextEpoch: bigint;
+
+  /**
+   * @generated from field: bytes capability_revision = 3;
+   */
+  capabilityRevision: Uint8Array;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.CompactArgs.Reason reason = 4;
+   */
+  reason: CompactArgs_Reason;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactArgs.
+ * Use `create(CompactArgsSchema)` to create a new message.
+ */
+export const CompactArgsSchema: GenMessage<CompactArgs> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 11);
+
+/**
+ * @generated from enum xmsg.sessions.v1.CompactArgs.Reason
+ */
+export enum CompactArgs_Reason {
+  /**
+   * @generated from enum value: REASON_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: REASON_OPERATOR = 1;
+   */
+  OPERATOR = 1,
+
+  /**
+   * @generated from enum value: REASON_CONTEXT_PRESSURE = 2;
+   */
+  CONTEXT_PRESSURE = 2,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.CompactArgs.Reason.
+ */
+export const CompactArgs_ReasonSchema: GenEnum<CompactArgs_Reason> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 11, 0);
+
+/**
+ * @generated from message xmsg.sessions.v1.CompactionDetail
+ */
+export type CompactionDetail = Message<"xmsg.sessions.v1.CompactionDetail"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.OperationKey key = 1;
+   */
+  key?: OperationKey | undefined;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.ExecutionRef execution = 2;
+   */
+  execution?: ExecutionRef | undefined;
+
+  /**
+   * @generated from field: uint64 expected_context_epoch = 3;
+   */
+  expectedContextEpoch: bigint;
+
+  /**
+   * Absent on a pre-admission refusal.
+   *
+   * @generated from field: optional uint64 receipt_revision = 4;
+   */
+  receiptRevision?: bigint | undefined;
+
+  /**
+   * @generated from oneof xmsg.sessions.v1.CompactionDetail.outcome
+   */
+  outcome: {
+    /**
+     * @generated from field: xmsg.sessions.v1.CompactPrepared prepared = 5;
+     */
+    value: CompactPrepared;
+    case: "prepared";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.CompactAdmitted admitted = 6;
+     */
+    value: CompactAdmitted;
+    case: "admitted";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.CompactCompleted completed = 7;
+     */
+    value: CompactCompleted;
+    case: "completed";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.CompactUnsupported unsupported = 8;
+     */
+    value: CompactUnsupported;
+    case: "unsupported";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.CompactRefused refused = 9;
+     */
+    value: CompactRefused;
+    case: "refused";
+  } | {
+    /**
+     * Reconcile only through Controls.Lookup with this original key.
+     *
+     * @generated from field: xmsg.sessions.v1.OperationKey unknown = 10;
+     */
+    value: OperationKey;
+    case: "unknown";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactionDetail.
+ * Use `create(CompactionDetailSchema)` to create a new message.
+ */
+export const CompactionDetailSchema: GenMessage<CompactionDetail> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 12);
+
+/**
+ * @generated from message xmsg.sessions.v1.CompactPrepared
+ */
+export type CompactPrepared = Message<"xmsg.sessions.v1.CompactPrepared"> & {
+  /**
+   * @generated from field: uint64 expires_unix_ms = 1;
+   */
+  expiresUnixMs: bigint;
+
+  /**
+   * @generated from field: optional string decision_id = 2;
+   */
+  decisionId?: string | undefined;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactPrepared.
+ * Use `create(CompactPreparedSchema)` to create a new message.
+ */
+export const CompactPreparedSchema: GenMessage<CompactPrepared> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 13);
+
+/**
+ * @generated from message xmsg.sessions.v1.CompactAdmitted
+ */
+export type CompactAdmitted = Message<"xmsg.sessions.v1.CompactAdmitted"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.CompactAdmitted.Phase phase = 1;
+   */
+  phase: CompactAdmitted_Phase;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactAdmitted.
+ * Use `create(CompactAdmittedSchema)` to create a new message.
+ */
+export const CompactAdmittedSchema: GenMessage<CompactAdmitted> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 14);
+
+/**
+ * @generated from enum xmsg.sessions.v1.CompactAdmitted.Phase
+ */
+export enum CompactAdmitted_Phase {
+  /**
+   * @generated from enum value: PHASE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: PHASE_NOT_ATTEMPTED = 1;
+   */
+  NOT_ATTEMPTED = 1,
+
+  /**
+   * @generated from enum value: PHASE_SUBMITTED = 2;
+   */
+  SUBMITTED = 2,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.CompactAdmitted.Phase.
+ */
+export const CompactAdmitted_PhaseSchema: GenEnum<CompactAdmitted_Phase> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 14, 0);
+
+/**
+ * @generated from message xmsg.sessions.v1.CompactCompleted
+ */
+export type CompactCompleted = Message<"xmsg.sessions.v1.CompactCompleted"> & {
+  /**
+   * @generated from field: uint64 previous_context_epoch = 1;
+   */
+  previousContextEpoch: bigint;
+
+  /**
+   * @generated from field: uint64 context_epoch = 2;
+   */
+  contextEpoch: bigint;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.ContextMarkerRef marker = 3;
+   */
+  marker?: ContextMarkerRef | undefined;
+
+  /**
+   * @generated from field: uint64 observed_unix_ms = 4;
+   */
+  observedUnixMs: bigint;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactCompleted.
+ * Use `create(CompactCompletedSchema)` to create a new message.
+ */
+export const CompactCompletedSchema: GenMessage<CompactCompleted> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 15);
+
+/**
+ * @generated from message xmsg.sessions.v1.CompactUnsupported
+ */
+export type CompactUnsupported = Message<"xmsg.sessions.v1.CompactUnsupported"> & {
+  /**
+   * @generated from field: optional string harness = 1;
+   */
+  harness?: string | undefined;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.CompactUnsupportedReason reason = 2;
+   */
+  reason: CompactUnsupportedReason;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactUnsupported.
+ * Use `create(CompactUnsupportedSchema)` to create a new message.
+ */
+export const CompactUnsupportedSchema: GenMessage<CompactUnsupported> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 16);
+
+/**
+ * @generated from message xmsg.sessions.v1.CompactRefused
+ */
+export type CompactRefused = Message<"xmsg.sessions.v1.CompactRefused"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.CommandFailure failure = 1;
+   */
+  failure: CommandFailure;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.CompactRefused.Reason reason = 2;
+   */
+  reason: CompactRefused_Reason;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.CompactRefused.
+ * Use `create(CompactRefusedSchema)` to create a new message.
+ */
+export const CompactRefusedSchema: GenMessage<CompactRefused> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 17);
+
+/**
+ * @generated from enum xmsg.sessions.v1.CompactRefused.Reason
+ */
+export enum CompactRefused_Reason {
+  /**
+   * @generated from enum value: REASON_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: REASON_BUSY = 1;
+   */
+  BUSY = 1,
+
+  /**
+   * @generated from enum value: REASON_STALE_CONTEXT = 2;
+   */
+  STALE_CONTEXT = 2,
+
+  /**
+   * @generated from enum value: REASON_POLICY_CHANGED = 3;
+   */
+  POLICY_CHANGED = 3,
+
+  /**
+   * @generated from enum value: REASON_DECLINED = 4;
+   */
+  DECLINED = 4,
+
+  /**
+   * @generated from enum value: REASON_NOT_WRITTEN = 5;
+   */
+  NOT_WRITTEN = 5,
+
+  /**
+   * @generated from enum value: REASON_NO_EFFECT = 6;
+   */
+  NO_EFFECT = 6,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.CompactRefused.Reason.
+ */
+export const CompactRefused_ReasonSchema: GenEnum<CompactRefused_Reason> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 17, 0);
 
 /**
  * @generated from enum xmsg.sessions.v1.PermissionDecision

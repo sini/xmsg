@@ -17,6 +17,11 @@ A provider can offer a transcript or activity feed without offering terminal inp
 
 Moving production traffic between nodes onto the published contract for managed session providers and retiring the Classic Mission Control interface remain planned.
 
+A [context compaction](/reference/executor-contracts/#context-compaction)
+would summarize the working context in place while preserving the execution
+generation. The contract is staged and every current provider reports
+unsupported. Clients must leave the session untouched.
+
 ## Planned control compatibility
 
 Generated Controls clients must recognize the command variant before

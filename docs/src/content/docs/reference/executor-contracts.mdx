@@ -388,6 +388,23 @@ to session stop/kill. A failed or synthetic cancelled response leaves the turn
 uncertain until independently qualified quiescence is observed. Silence and
 background work without a structured ask do not become `awaiting_approval`.
 
+### Context compaction
+
+<Status id="sessions.compact" /> The Session Manager reserves a typed
+Compact action. All current providers report unsupported. There is no
+executor verb, terminal shortcut or adapter for this operation.
+
+A successful future compaction would keep the same session, running
+generation, workspace, mailbox, grants and history. Only the context
+epoch would advance, with one explicit marker. Resume loads a checkpoint.
+Replace creates a new generation. Neither is a fallback for Compact.
+
+Clients must check [the exact execution's capability](/reference/http-and-sockets/#context-compaction-discovery)
+before preparing a command. A future implementation requires an explicit
+grant and human approval where policy requires it. Submission alone
+cannot prove completion. If the outcome is uncertain, look up the original
+operation ID without resubmitting the effect.
+
 ### Planned typed session controls
 
 The staged in-process Controls adapter prepares execution-scoped Stop and

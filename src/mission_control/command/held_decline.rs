@@ -26,6 +26,7 @@ fn result(output: Output) -> CommandResult {
     CommandResult {
         result: Some(output),
         review_detail: None,
+        compaction: None,
     }
 }
 

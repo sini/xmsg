@@ -487,6 +487,7 @@ async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier
             effect: Effect::Admitted.into(),
         })),
         review_detail: None,
+        compaction: None,
     };
     let input = |operation| ControlInput {
         actor: Some(actor.clone()),
@@ -578,6 +579,7 @@ async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier
             CommandResult {
                 result: Some(Outcome::Prepared(approval)),
                 review_detail: None,
+                compaction: None,
             },
         ),
         (Operation::Lookup(key), receipt.clone()),

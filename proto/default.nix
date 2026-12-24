@@ -54,6 +54,7 @@ in
         export PYTHONPATH=${generated}/python
         python ${./client}/fixture.py
         python ${./client}/controls.py
+        python ${./client}/compaction.py
         python ${./client}/decisions.py
         python ${./client}/link_controls.py
         python ${./client}/transcripts.py
