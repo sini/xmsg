@@ -100,6 +100,8 @@ pub mod observe_effects;
 mod observe_event_stream;
 #[cfg(feature = "daemon")]
 pub mod observe_export;
+#[cfg(feature = "daemon")]
+pub mod resolution_failure;
 #[cfg(test)]
 #[path = "../tests/support/socket_teardown.rs"]
 #[allow(dead_code)]

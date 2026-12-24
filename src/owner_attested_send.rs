@@ -444,6 +444,7 @@ mod tests {
             id: "message-1".into(),
             origin: crate::storage::Origin::service("mission-control", "collector"),
             to: FedTarget {
+                selection: None,
                 r#ref: ENDPOINT.into(),
                 expires_at: None,
             },

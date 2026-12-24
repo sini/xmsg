@@ -404,6 +404,7 @@ async fn admitted_leaf_queues_pulls_acks_and_recovers_after_hub_restart() {
         id: id.clone(),
         origin: storage::Origin::service("test", "fleet.hub"),
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "worker".into(),
         },
@@ -585,6 +586,7 @@ async fn cross_bundle_restart_takeover_cannot_be_configured() {
             id: ulid::Ulid::new().to_string(),
             origin: storage::Origin::service("test", "fleet.hub"),
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "worker".into(),
             },
@@ -668,6 +670,7 @@ async fn queue_classifies_admitted_and_concrete_leaves_for_global_budget() {
         id: ulid::Ulid::new().to_string(),
         origin: storage::Origin::service("test", "fleet.hub"),
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "worker".into(),
         },

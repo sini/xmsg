@@ -370,7 +370,7 @@ async fn c1_bus_restart_preserves_stage2_credentials_and_delivers_immediately() 
     let proc_locks = tmp.path().join("locks");
     let (fake_agy, argv_log, env_log, _fail_file) = create_fake_agy_bin(tmp.path());
 
-    let conv_id = "conv-xf4-cell1";
+    let conv_id = "0199cecf-da04-7000-8000-00000000da01";
     let lock_file = presence_dir.join(format!("{conv_id}.lock"));
     fs::write(&lock_file, "lock").unwrap();
     let meta = fs::metadata(&lock_file).unwrap();
@@ -538,7 +538,7 @@ async fn c2_custom_label_and_registered_at_survive_bus_restart() {
     let proc_locks = tmp.path().join("locks");
     let (fake_agy, _argv_log, _env_log, _fail_file) = create_fake_agy_bin(tmp.path());
 
-    let conv_id = "conv-xf4-cell2";
+    let conv_id = "0199cecf-da04-7000-8000-00000000da02";
     let lock_file = presence_dir.join(format!("{conv_id}.lock"));
     fs::write(&lock_file, "lock").unwrap();
     let meta = fs::metadata(&lock_file).unwrap();
@@ -872,7 +872,7 @@ async fn c4_stale_credentials_clear_escrow_on_both_ends() {
     let proc_locks = tmp.path().join("locks");
     let (fake_agy, _argv_log, _env_log, fail_file) = create_fake_agy_bin(tmp.path());
 
-    let conv_id = "conv-xf4-cell4";
+    let conv_id = "0199cecf-da04-7000-8000-00000000da04";
     let lock_file = presence_dir.join(format!("{conv_id}.lock"));
     fs::write(&lock_file, "lock").unwrap();
     let meta = fs::metadata(&lock_file).unwrap();
@@ -1031,7 +1031,7 @@ async fn c5_restarted_agy_process_never_receives_prior_process_credentials() {
     let proc_locks = tmp.path().join("locks");
     let (fake_agy, _argv_log, _env_log, _fail_file) = create_fake_agy_bin(tmp.path());
 
-    let conv_id = "conv-xf4-cell5";
+    let conv_id = "0199cecf-da04-7000-8000-00000000da05";
     let lock_file = presence_dir.join(format!("{conv_id}.lock"));
     fs::write(&lock_file, "lock").unwrap();
     let meta = fs::metadata(&lock_file).unwrap();

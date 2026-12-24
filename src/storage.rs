@@ -138,6 +138,7 @@ const MESSAGE_STATE_TABLES: &[&str] = &[
     "executor_launch_tags",
     "managed_codex_relay",
     "session_tag",
+    "mail_resolution_failures",
 ];
 
 pub(crate) const SCHEMA_N: &str = r#"
@@ -201,6 +202,17 @@ pub(crate) const SCHEMA_N: &str = r#"
             from_name TEXT NOT NULL,
             bytes INTEGER NOT NULL,
             expires_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS mail_resolution_failures (
+            intent_id TEXT PRIMARY KEY NOT NULL,
+            origin TEXT NOT NULL,
+            digest BLOB NOT NULL,
+            holder BLOB NOT NULL,
+            target_key TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            expires_at INTEGER,
+            failure BLOB NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS awaited_replies (
@@ -518,6 +530,12 @@ pub(crate) const SCHEMA_N: &str = r#"
         );
         CREATE INDEX IF NOT EXISTS idx_no_listener_alerts_expires
             ON no_listener_alerts(expires_at);
+        CREATE TABLE IF NOT EXISTS no_listener_remote_pins (label TEXT PRIMARY KEY NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS forget_remote_pin AFTER DELETE ON no_listener_alerts
+        WHEN NOT EXISTS (SELECT 1 FROM no_listener_alerts WHERE label=OLD.label)
+        BEGIN
+            DELETE FROM no_listener_remote_pins WHERE label=OLD.label;
+        END;
         "#;
 
 /// Opens a database at schema N without dropping existing data.
@@ -1206,6 +1224,12 @@ pub fn purge_mail_acceptance(conn: &Connection, grace_secs: u64) -> Result<usize
                AND expires_at <= ?1
                AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id = mail_acceptance.intent_id)
          )",
+        params![cutoff],
+    )?;
+    tx.execute(
+        "DELETE FROM mail_resolution_failures
+         WHERE expires_at <= ?1
+           AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id = mail_resolution_failures.intent_id)",
         params![cutoff],
     )?;
     let removed = tx.execute(
@@ -4358,8 +4382,7 @@ pub fn has_pinned_label(conn: &Connection, label: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM label_pins WHERE label = ?1 AND label != ''
-            UNION ALL
-            SELECT 1 FROM codex_roots WHERE label = ?1
+            AND source IN ('owner','launch','self','inherited','legacy')
         )",
         params![label],
         |r| r.get::<_, i64>(0).map(|v| v != 0),
@@ -4367,6 +4390,41 @@ pub fn has_pinned_label(conn: &Connection, label: &str) -> Result<bool> {
 }
 
 pub fn record_no_listener_alert(
+    conn: &Connection,
+    label: &str,
+    message_id: &str,
+    sender: &str,
+    now: i64,
+) -> Result<()> {
+    if !has_pinned_label(conn, label)? {
+        return Ok(());
+    }
+    insert_no_listener_alert(conn, label, message_id, sender, now)?;
+    crate::observe::inventory_changed(conn);
+    Ok(())
+}
+
+pub fn record_federated_no_listener_alert(
+    conn: &Connection,
+    label: &str,
+    message_id: &str,
+    sender: &str,
+    now: i64,
+) -> Result<()> {
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    insert_no_listener_alert(conn, label, message_id, sender, now)?;
+    reconcile_federated_no_listener_alert(conn, label, true, false)?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    crate::observe::inventory_changed(conn);
+    Ok(())
+}
+
+fn insert_no_listener_alert(
     conn: &Connection,
     label: &str,
     message_id: &str,
@@ -4411,6 +4469,89 @@ pub fn clear_no_listener_alerts_for_label(conn: &Connection, label: &str) -> Res
         params![label],
     )?;
     Ok(())
+}
+
+fn clear_if_unpinned(conn: &Connection, label: &str) -> Result<bool> {
+    if has_pinned_label(conn, label)? {
+        return Ok(false);
+    }
+    Ok(conn.execute(
+        "DELETE FROM no_listener_alerts WHERE label=?1
+         AND NOT EXISTS (SELECT 1 FROM no_listener_remote_pins WHERE label=?1)",
+        [label],
+    )? != 0)
+}
+
+pub(crate) fn reconcile_registered_label(
+    conn: &Connection,
+    previous: Option<&str>,
+    current: &str,
+) -> Result<bool> {
+    let mut changed = false;
+    if let Some(old) = previous.filter(|s| !s.is_empty() && *s != current) {
+        changed = clear_if_unpinned(conn, old)?;
+    }
+    if !current.is_empty()
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM no_listener_alerts WHERE label=?)",
+            [current],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        clear_no_listener_alerts_for_label(conn, current)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Only a complete view of the requested label can withdraw remote pin evidence.
+pub fn reconcile_federated_no_listener_alert(
+    conn: &Connection,
+    label: &str,
+    remote_pinned: bool,
+    live: bool,
+) -> Result<bool> {
+    let changed = if live {
+        reconcile_registered_label(conn, None, label)?
+    } else if remote_pinned {
+        conn.execute(
+            "INSERT OR IGNORE INTO no_listener_remote_pins(label)
+             SELECT label FROM no_listener_alerts WHERE label=? LIMIT 1",
+            [label],
+        )?;
+        false
+    } else {
+        conn.execute("DELETE FROM no_listener_remote_pins WHERE label=?", [label])?;
+        clear_if_unpinned(conn, label)?
+    };
+    if changed {
+        crate::observe::inventory_changed(conn);
+    }
+    Ok(changed)
+}
+
+pub fn reconcile_no_listener_alerts<'a>(
+    conn: &Connection,
+    live_labels: impl IntoIterator<Item = &'a str>,
+) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT DISTINCT label FROM no_listener_alerts")?;
+    let mut alerts = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<std::collections::HashSet<_>>>()?;
+    if alerts.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for label in live_labels {
+        if alerts.remove(label) {
+            clear_no_listener_alerts_for_label(conn, label)?;
+            changed = true;
+        }
+    }
+    for label in alerts {
+        changed |= clear_if_unpinned(conn, &label)?;
+    }
+    Ok(changed)
 }
 
 pub fn active_no_listener_alerts(
@@ -5040,6 +5181,28 @@ mod queue_tests {
             )
             .unwrap();
         assert_eq!(revoked_after_rebind, 1);
+    }
+
+    #[test]
+    fn resolution_failure_purge_respects_custody_and_bound_deadlines() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        init_db(&db)?;
+        db.execute_batch(
+            "INSERT INTO mail_resolution_failures VALUES
+            ('expired','o',X'01',X'01','t',1,1,X'01'),
+            ('pending','o',X'01',X'01','t',1,1,X'01'),
+            ('future','o',X'01',X'01','t',1,9223372036854775807,X'01'),
+            ('unbounded','o',X'01',X'01','t',1,NULL,X'01');
+            INSERT INTO mail_pending VALUES('pending','commit',X'01');",
+        )?;
+        assert_eq!(purge_mail_acceptance(&db, 60)?, 0);
+        let mut stmt =
+            db.prepare("SELECT intent_id FROM mail_resolution_failures ORDER BY intent_id")?;
+        let retained = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(retained, ["future", "pending", "unbounded"]);
+        Ok(())
     }
 
     #[test]
