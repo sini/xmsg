@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 pub(super) const CANONICAL_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; require-trusted-types-for 'script'";
 
-pub(super) fn sec_fetch_site(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn sec_fetch_site(headers: &HeaderMap) -> Option<&str> {
     let mut found = None;
     for value in headers.get_all("sec-fetch-site") {
         let s = value.to_str().ok()?.trim();

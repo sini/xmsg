@@ -4691,3 +4691,169 @@ async fn projection_stream_reprobes_after_a_paced_authenticated_snapshot() {
     task.abort();
     let _ = task.await;
 }
+
+pub(super) struct Startup {
+    pub(super) prepared: Option<crate::mission_control::Prepared>,
+    entered: tokio::sync::mpsc::UnboundedSender<&'static str>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Startup {
+    pub(super) fn hold(&self, stage: &'static str) {
+        self.entered.send(stage).unwrap();
+        self.release.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn post_discovery_storage_init_preserves_liveness_until_ready() {
+    use std::os::unix::fs::PermissionsExt;
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let temp = tempfile::tempdir().unwrap();
+    let settings = crate::mission_control::tests::config(&oidc.issuer());
+    let (prepared, authority) = crate::mission_control::tests::prepared_fixture_for_nodes(
+        &oidc,
+        &temp,
+        false,
+        settings,
+        &["fixture.node"],
+    )
+    .await;
+    drop(authority);
+    let root = temp.path();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(root.join("cert.pem"), cert.cert.pem()).unwrap();
+    std::fs::write(root.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+    std::fs::set_permissions(root.join("key.pem"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let config = root.join("collector.json");
+    std::fs::write(
+        &config,
+        json!({
+            "client_cert":"cert.pem", "client_key":"key.pem",
+            "sources":[{"node":"fixture.node","outbound_only":true}],
+            "mission_control":{
+                "public_origin":"https://collector.example", "issuer":oidc.issuer(),
+                "client_id":"web-client", "redirect_uri":"https://collector.example/login/callback",
+                "allowlist":["alice@example.org"], "native_client_id":"tui-client"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap();
+    let args = Args {
+        config: Some(config),
+        state_dir: Some(root.to_owned()),
+        action: None,
+        listen,
+        #[cfg(feature = "read-grpc")]
+        read_grpc_listen: None,
+    };
+    let (entered, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let gate = Startup {
+        prepared: Some(prepared),
+        entered,
+        release: resume,
+    };
+    let mut task = tokio::spawn(run_collector(args, None, Some(listener), Some(gate)));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let get = |route: &str| client.get(format!("http://{listen}{route}"));
+    for phase in ["authority", "store"] {
+        tokio::select! {
+            exit = &mut task => panic!("collector exited early: {exit:?}"),
+            stage = waiting.recv() => assert_eq!(stage,Some(phase)),
+        }
+        let live = get("/healthz")
+            .send()
+            .await
+            .expect("health unanswered during database startup");
+        assert_eq!(live.status(), StatusCode::OK);
+        assert_eq!(live.headers()["x-xmsg-collector-state"], "starting");
+        assert!(live.bytes().await.unwrap().is_empty());
+        for route in ["/readyz", "/", "/api"] {
+            let response = get(route).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "3");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["x-xmsg-collector-state"], "starting");
+        }
+        if phase == "authority" {
+            release.send(()).unwrap();
+        }
+    }
+    for (route, site, retry) in [
+        ("/", "none", true),
+        ("/", "cross-site", false),
+        ("/login/callback", "same-origin", false),
+        ("/?code=x", "same-origin", false),
+        ("/next/", "same-origin", false),
+    ] {
+        let reply = get(route)
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", site)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reply.text().await.unwrap().contains("location.reload()"),
+            retry,
+            "{route} {site}"
+        );
+    }
+    let post = client
+        .post(format!("http://{listen}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!post.headers().contains_key("retry-after"));
+    let mut partial = tokio::net::TcpStream::connect(listen).await.unwrap();
+    partial
+        .write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        get("/readyz").send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(!task.is_finished());
+            let response = get("/readyz").send().await.unwrap();
+            if response.status() == StatusCode::OK {
+                assert_eq!(response.headers()["x-xmsg-collector-state"], "ready");
+                assert!(response.bytes().await.unwrap().is_empty());
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    partial
+        .write_all(b"Connection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        partial.read_to_string(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.ends_with("collector starting\n"), "{response}");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}

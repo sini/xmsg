@@ -98,6 +98,38 @@ async fn bounded(body: reqwest::Response) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+async fn wait_for_collector(http: &reqwest::Client, origin: &Url) -> Result<(), Error> {
+    let ready = origin.join("/readyz").map_err(|_| Error::Config)?;
+    let mut backoff = crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(8));
+    loop {
+        let response = http
+            .get(ready.clone())
+            .send()
+            .await
+            .map_err(|_| Error::Device)?;
+        match response.status() {
+            // Older collectors and proxies may not expose readiness.
+            StatusCode::OK | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                return Ok(())
+            }
+            StatusCode::SERVICE_UNAVAILABLE
+                if response
+                    .headers()
+                    .get("x-xmsg-collector-state")
+                    .is_some_and(|s| s == "starting") => {}
+            _ => return Err(Error::Device),
+        }
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        drop(response);
+        time::sleep(backoff.delay().max(Duration::from_secs(retry_after))).await;
+    }
+}
+
 async fn device_grant(args: &Args) -> Result<String, Error> {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -113,6 +145,12 @@ async fn device_grant(args: &Args) -> Result<String, Error> {
         .join("/oauth/token")
         .map_err(|_| Error::Config)?;
     let expected_verify = args.origin.join("/device").map_err(|_| Error::Config)?;
+    time::timeout(
+        Duration::from_secs(60),
+        wait_for_collector(&http, &args.origin),
+    )
+    .await
+    .map_err(|_| Error::Device)??;
     let reply = http
         .post(device)
         .form(&[("client_id", args.client_id.as_str())])
@@ -702,6 +740,75 @@ pub async fn run(args: Args) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn device_requests(first: StatusCode, state: &'static str) -> Vec<(String, Instant)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let app = axum::Router::new().fallback(move |method: http::Method, uri: http::Uri| {
+            let received = received.clone();
+            async move {
+                let mut calls = received.lock().unwrap();
+                calls.push((format!("{method} {}", uri.path()), Instant::now()));
+                let (status, marker) = match (calls.len(), method) {
+                    (_, http::Method::POST) => (StatusCode::SERVICE_UNAVAILABLE, "starting"),
+                    (1, _) => (first, state),
+                    _ => (StatusCode::OK, "ready"),
+                };
+                (
+                    status,
+                    [("x-xmsg-collector-state", marker), ("retry-after", "3")],
+                )
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = device_grant(&Args {
+            origin,
+            client_id: "test".into(),
+        })
+        .await;
+        server.abort();
+        assert!(matches!(result, Err(Error::Device)));
+        let calls = std::mem::take(&mut *requests.lock().unwrap());
+        calls
+    }
+
+    #[tokio::test]
+    async fn device_startup_backs_off_before_a_single_grant_attempt() {
+        let calls = device_requests(StatusCode::SERVICE_UNAVAILABLE, "starting").await;
+        assert_eq!(
+            calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            [
+                "GET /readyz",
+                "GET /readyz",
+                "POST /oauth/device_authorization"
+            ]
+        );
+        assert!(calls[1].1.duration_since(calls[0].1) >= Duration::from_secs(3));
+        for legacy in [StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED] {
+            let calls = device_requests(legacy, "").await;
+            assert_eq!(
+                calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+                ["GET /readyz", "POST /oauth/device_authorization"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn device_startup_does_not_retry_unrelated_refusals() {
+        for (status, marker) in [
+            (StatusCode::UNAUTHORIZED, "starting"),
+            (StatusCode::FORBIDDEN, "starting"),
+            (StatusCode::FOUND, "starting"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "starting"),
+            (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+        ] {
+            let calls = device_requests(status, marker).await;
+            assert_eq!(calls.len(), 1, "{status}");
+            assert_eq!(calls[0].0, "GET /readyz");
+        }
+    }
 
     #[test]
     fn tick_is_not_an_event_and_proxy_refusal_is_terminal() {

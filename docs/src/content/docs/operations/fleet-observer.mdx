@@ -583,9 +583,23 @@ responses with HTTP 408, 429, or 5xx. It logs a failure category and uses capped
 jittered backoff. A transport failure can persist, for example if the issuer's
 TLS certificate is not trusted. The collector can be stopped while discovery
 is pending. Invalid parsed provider metadata or local configuration fails
-startup. While discovery is pending, `GET /healthz` reports liveness and
-`GET /readyz` returns HTTP 503. The application starts serving once discovery
-and collector initialization finish.
+startup.
+
+**Startup probes** <Status id="fleet-observer.startup" />
+
+While discovery, authority recovery or collector database initialization is
+in progress, `GET /healthz` returns an empty 200 and `GET /readyz` returns
+503 with `Retry-After: 3`. Both responses include
+`X-Xmsg-Collector-State: starting`. Once initialization succeeds, both
+return an empty 200 with `X-Xmsg-Collector-State: ready`. Use readiness
+to decide when to route traffic. Liveness alone cannot tell you that the
+collector is ready to serve requests.
+
+Direct and same-origin browser navigation to the collector home page or
+enabled Next view retries after three seconds during startup. The native
+client waits up to one minute for a starting collector before requesting
+a device code. It retries readiness checks only, with backoff. Do not
+automatically replay authorization requests or commands.
 
 Register a web application with an upstream OIDC provider. The callback URL
 must be HTTPS on the configured `public_origin`. Supply the verified email

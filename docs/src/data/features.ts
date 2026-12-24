@@ -539,6 +539,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-20',
 		note: 'Registration-native identifiers and local display hints; resume recipes remain unproven.',
 	},
+	'fleet-observer.startup': {
+		id: 'fleet-observer.startup',
+		title: 'Collector liveness and readiness during database initialization',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/observe_collector.rs', anchor: 'x-xmsg-collector-state' },
+			{ path: 'src/mission_control_client.rs', anchor: 'async fn wait_for_collector' },
+		],
+		plannedSince: '2026-12-24',
+	},
 	'fleet-observer.collector': {
 		id: 'fleet-observer.collector',
 		title: 'Fleet observer collector and browser view',
