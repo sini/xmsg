@@ -133,6 +133,25 @@ impl Node {
 
 #[tonic::async_trait]
 impl Directory for Node {
+    type WatchDeltasStream = tokio_stream::wrappers::ReceiverStream<Result<WatchFrame, Status>>;
+    async fn set_self_label(
+        &self,
+        _: Request<SetSelfLabelRequest>,
+    ) -> Result<Response<LabelResult>, Status> {
+        Err(Status::unimplemented("read-only fixture"))
+    }
+    async fn describe(&self, _: Request<Selection>) -> Result<Response<Capabilities>, Status> {
+        Err(Status::unimplemented("legacy directory"))
+    }
+    async fn page(&self, _: Request<PageRequest>) -> Result<Response<PageResponse>, Status> {
+        Err(Status::unimplemented("legacy directory"))
+    }
+    async fn watch_deltas(
+        &self,
+        _: Request<WatchRequest>,
+    ) -> Result<Response<Self::WatchDeltasStream>, Status> {
+        Err(Status::unimplemented("legacy directory"))
+    }
     type WatchStream = tokio_stream::wrappers::ReceiverStream<Result<Update, Status>>;
     async fn snapshot(&self, request: Request<Selection>) -> Result<Response<Inventory>, Status> {
         match self.inventory(request.get_ref(), None)? {

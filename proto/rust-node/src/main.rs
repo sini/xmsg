@@ -228,6 +228,27 @@ impl Node {
 type Frames = Pin<Box<dyn Stream<Item = Result<Frame, Status>> + Send>>;
 #[tonic::async_trait]
 impl History for Node {
+    type WatchTranscriptStream =
+        tokio_stream::wrappers::ReceiverStream<Result<TranscriptFrame, Status>>;
+    async fn bodies(&self, _: Request<BodiesRequest>) -> Result<Response<BodiesResponse>, Status> {
+        Err(Status::unimplemented("Bodies requires the collector"))
+    }
+    async fn transcript_page(
+        &self,
+        _: Request<TranscriptPageRequest>,
+    ) -> Result<Response<TranscriptPageResponse>, Status> {
+        Err(Status::unimplemented(
+            "TranscriptPage requires the collector",
+        ))
+    }
+    async fn watch_transcript(
+        &self,
+        _: Request<WatchTranscriptRequest>,
+    ) -> Result<Response<Self::WatchTranscriptStream>, Status> {
+        Err(Status::unimplemented(
+            "WatchTranscript requires the collector",
+        ))
+    }
     async fn latest(&self, _: Request<LatestRequest>) -> Result<Response<Window>, Status> {
         Err(Status::unimplemented("Latest requires the collector"))
     }

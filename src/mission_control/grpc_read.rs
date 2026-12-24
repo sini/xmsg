@@ -664,6 +664,13 @@ impl attention_proto::attention_server::Attention for Reads {
 
 #[tonic::async_trait]
 impl Directory for Reads {
+    async fn set_self_label(
+        &self,
+        _: Request<directory::SetSelfLabelRequest>,
+    ) -> Result<Response<directory::LabelResult>, Status> {
+        Err(Status::unimplemented("collector directory is read-only"))
+    }
+
     type WatchStream = Output<directory::Update>;
     type WatchDeltasStream = Output<directory::WatchFrame>;
 

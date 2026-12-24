@@ -867,6 +867,18 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-22',
 		note: 'Staging template and verification procedure; exact approved workflow run, artifact ID, and commit SHA are published in a separate docs update after the approved run exists.',
 	},
+	'xmsg.labels-v2': {
+		id: 'xmsg.labels-v2',
+		title: 'Session self-labeling and structured resolution failures',
+		owner: 'sini',
+		plannedSince: '2026-12-24',
+		evidence: [
+			{ path: 'proto/xmsg/directory/v1/directory.proto', anchor: 'rpc SetSelfLabel' },
+			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'ResolutionFailure resolution_failure = 11' },
+		],
+		note: 'Schema only. Discovery and writes are disabled.',
+	},
+
 	'xmsg.session-tags': {
 		id: 'xmsg.session-tags',
 		title: 'Session capability tags',

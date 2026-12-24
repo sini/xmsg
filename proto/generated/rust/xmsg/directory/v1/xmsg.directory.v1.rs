@@ -5,6 +5,44 @@ pub struct Capabilities {
     #[prost(enumeration = "Operation", repeated, tag = "1")]
     pub supported: ::prost::alloc::vec::Vec<i32>,
 }
+/// The authenticated channel supplies the session and registration, never the request.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetSelfLabelRequest {
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(uint64, optional, tag = "3")]
+    pub expected_revision: ::core::option::Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LabelReceipt {
+    #[prost(string, tag = "1")]
+    pub address: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(enumeration = "LabelSource", tag = "3")]
+    pub source: i32,
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    #[prost(bool, tag = "5")]
+    pub changed: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LabelResult {
+    #[prost(oneof = "label_result::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<label_result::Result>,
+}
+/// Nested message and enum types in `LabelResult`.
+pub mod label_result {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Receipt(super::LabelReceipt),
+        #[prost(enumeration = "super::LabelError", tag = "2")]
+        Error(i32),
+    }
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Selection {
     #[prost(string, tag = "1")]
@@ -330,6 +368,7 @@ pub enum Operation {
     Snapshot = 1,
     Page = 2,
     WatchDeltas = 3,
+    SetSelfLabel = 4,
 }
 impl Operation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -342,6 +381,7 @@ impl Operation {
             Self::Snapshot => "OPERATION_SNAPSHOT",
             Self::Page => "OPERATION_PAGE",
             Self::WatchDeltas => "OPERATION_WATCH_DELTAS",
+            Self::SetSelfLabel => "OPERATION_SET_SELF_LABEL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -351,6 +391,101 @@ impl Operation {
             "OPERATION_SNAPSHOT" => Some(Self::Snapshot),
             "OPERATION_PAGE" => Some(Self::Page),
             "OPERATION_WATCH_DELTAS" => Some(Self::WatchDeltas),
+            "OPERATION_SET_SELF_LABEL" => Some(Self::SetSelfLabel),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LabelSource {
+    Unspecified = 0,
+    Owner = 1,
+    Launch = 2,
+    Self_ = 3,
+    Inherited = 4,
+    Cwd = 5,
+    Legacy = 6,
+}
+impl LabelSource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "LABEL_SOURCE_UNSPECIFIED",
+            Self::Owner => "LABEL_SOURCE_OWNER",
+            Self::Launch => "LABEL_SOURCE_LAUNCH",
+            Self::Self_ => "LABEL_SOURCE_SELF",
+            Self::Inherited => "LABEL_SOURCE_INHERITED",
+            Self::Cwd => "LABEL_SOURCE_CWD",
+            Self::Legacy => "LABEL_SOURCE_LEGACY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "LABEL_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "LABEL_SOURCE_OWNER" => Some(Self::Owner),
+            "LABEL_SOURCE_LAUNCH" => Some(Self::Launch),
+            "LABEL_SOURCE_SELF" => Some(Self::Self_),
+            "LABEL_SOURCE_INHERITED" => Some(Self::Inherited),
+            "LABEL_SOURCE_CWD" => Some(Self::Cwd),
+            "LABEL_SOURCE_LEGACY" => Some(Self::Legacy),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LabelError {
+    Unspecified = 0,
+    Invalid = 1,
+    Denied = 2,
+    Unattested = 3,
+    Unsupported = 4,
+    ReservedService = 5,
+    HumanLabelPinned = 6,
+    StaleRegistration = 7,
+    RevisionConflict = 8,
+    RequestConflict = 9,
+    Unavailable = 10,
+}
+impl LabelError {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "LABEL_ERROR_UNSPECIFIED",
+            Self::Invalid => "LABEL_ERROR_INVALID",
+            Self::Denied => "LABEL_ERROR_DENIED",
+            Self::Unattested => "LABEL_ERROR_UNATTESTED",
+            Self::Unsupported => "LABEL_ERROR_UNSUPPORTED",
+            Self::ReservedService => "LABEL_ERROR_RESERVED_SERVICE",
+            Self::HumanLabelPinned => "LABEL_ERROR_HUMAN_LABEL_PINNED",
+            Self::StaleRegistration => "LABEL_ERROR_STALE_REGISTRATION",
+            Self::RevisionConflict => "LABEL_ERROR_REVISION_CONFLICT",
+            Self::RequestConflict => "LABEL_ERROR_REQUEST_CONFLICT",
+            Self::Unavailable => "LABEL_ERROR_UNAVAILABLE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "LABEL_ERROR_UNSPECIFIED" => Some(Self::Unspecified),
+            "LABEL_ERROR_INVALID" => Some(Self::Invalid),
+            "LABEL_ERROR_DENIED" => Some(Self::Denied),
+            "LABEL_ERROR_UNATTESTED" => Some(Self::Unattested),
+            "LABEL_ERROR_UNSUPPORTED" => Some(Self::Unsupported),
+            "LABEL_ERROR_RESERVED_SERVICE" => Some(Self::ReservedService),
+            "LABEL_ERROR_HUMAN_LABEL_PINNED" => Some(Self::HumanLabelPinned),
+            "LABEL_ERROR_STALE_REGISTRATION" => Some(Self::StaleRegistration),
+            "LABEL_ERROR_REVISION_CONFLICT" => Some(Self::RevisionConflict),
+            "LABEL_ERROR_REQUEST_CONFLICT" => Some(Self::RequestConflict),
+            "LABEL_ERROR_UNAVAILABLE" => Some(Self::Unavailable),
             _ => None,
         }
     }

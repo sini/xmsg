@@ -706,6 +706,15 @@ Releasing the watch does not prevent a later reply from reaching you.
 Reads the stored replies to `message_id`. It can wait up to `wait` seconds (`0..=60`) for the
 first reply.
 
+### Session label contract
+
+<Status id="xmsg.labels-v2" /> The proposed MCP `label` tool and
+`xmsg label set review` act on the calling session only. Neither is
+enabled by this schema release. A caller cannot supply another session,
+a service principal or an owner override. The local capability name is
+`label_v2`. Do not infer it from support for tags. See the
+[wire contract](/reference/http-and-sockets/#session-label-contract).
+
 ### `tag(add?, remove?)`
 
 <Status id="xmsg.session-tags" />
