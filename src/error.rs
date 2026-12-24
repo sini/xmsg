@@ -1,3 +1,4 @@
+use crate::resolution_failure::ResolutionFailure;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -10,6 +11,8 @@ use thiserror::Error;
 pub struct ErrorResponse {
     pub error: &'static str,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_failure: Option<ResolutionFailure>,
 }
 
 #[derive(Debug, Error)]
@@ -39,6 +42,9 @@ pub enum AppError {
 
     #[error("ambiguous session ref: matches {0}")]
     Ambiguous(String),
+
+    #[error("{0}")]
+    LabelResolution(Box<ResolutionFailure>),
 
     /// A bare reference with a node on the path that could not be asked (A-9, D-6).
     #[error("unavailable: {0}")]
@@ -131,6 +137,21 @@ pub enum AppError {
 }
 
 impl AppError {
+    pub fn resolution_failure(&self) -> Option<&ResolutionFailure> {
+        match self {
+            Self::LabelResolution(failure) if failure.valid() => Some(failure),
+            _ => None,
+        }
+    }
+
+    fn response(&self) -> ErrorResponse {
+        ErrorResponse {
+            error: self.code().1,
+            detail: self.detail(),
+            resolution_failure: self.resolution_failure().cloned(),
+        }
+    }
+
     pub(crate) fn without_inbox_write_phase(self) -> Self {
         match self {
             Self::InboxConnectUnavailable(detail) => Self::InboxUnavailable(detail),
@@ -155,6 +176,7 @@ impl AppError {
             AppError::NoListener(_) | AppError::NoListenerDetail(_) => {
                 (StatusCode::NOT_FOUND, "no_listener")
             }
+            AppError::LabelResolution(failure) => failure.status(),
             AppError::Ambiguous(_) => (StatusCode::CONFLICT, "ambiguous"),
             AppError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             AppError::NotLive(_) => (StatusCode::CONFLICT, "not_live"),
@@ -198,7 +220,9 @@ impl AppError {
     /// The human-readable detail that goes with the code.
     pub fn detail(&self) -> String {
         match self {
-            AppError::MessageCaptureDisabled | AppError::AcceptanceGap => self.to_string(),
+            AppError::MessageCaptureDisabled
+            | AppError::AcceptanceGap
+            | AppError::LabelResolution(_) => self.to_string(),
             AppError::AcceptanceExpired(detail) => detail.clone(),
             AppError::NotFound(r) => format!("no live recipient matches '{r}'"),
             AppError::NoListener(r) => format!("no live listener matches '{r}'"),
@@ -248,25 +272,15 @@ impl AppError {
 
     /// A socket frame's error reply, `{status: error, error, detail}`.
     pub fn frame(&self) -> serde_json::Value {
-        serde_json::json!({
-            "status": "error",
-            "error": self.code().1,
-            "detail": self.detail(),
-        })
+        let mut frame = serde_json::json!(self.response());
+        frame["status"] = "error".into();
+        frame
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, error_code) = self.code();
-        let mut response = (
-            status,
-            Json(ErrorResponse {
-                error: error_code,
-                detail: self.detail(),
-            }),
-        )
-            .into_response();
+        let mut response = (self.code().0, Json(self.response())).into_response();
         if matches!(self, AppError::MessageCaptureDisabled) {
             response.headers_mut().insert(
                 crate::message_body::CAPTURE_DISABLED_HEADER,

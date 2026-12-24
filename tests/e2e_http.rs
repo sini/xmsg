@@ -592,7 +592,7 @@ async fn test_e2e_post_message_pi_queue_full_503() {
     // Register a Pi session in the pi_store using current live process
     let my_pid = std::process::id();
     let my_proc_start = get_self_proc_start();
-    let pi_session_id = format!("pi:{my_pid}:{my_proc_start}");
+    let pi_session_id = xmsg::claim::mint_uuid_v4();
     {
         let mut store = harness.app_state.pi_store.write().unwrap();
         store.insert(
@@ -604,7 +604,7 @@ async fn test_e2e_post_message_pi_queue_full_503() {
                 starttime: my_proc_start,
                 registered_at: 1000,
                 cwd: "/tmp".to_string(),
-                reg: String::new(),
+                reg: "mint:full".into(),
             },
         );
     }
@@ -612,6 +612,7 @@ async fn test_e2e_post_message_pi_queue_full_503() {
     // Fill the Pi queue with 100 pending messages
     {
         let db = harness.app_state.db.lock().unwrap();
+        db.execute("INSERT INTO label_pins(harness,id,witness,label,source,revision) VALUES('pi',?,'mint:full','pi-worker','launch',1)",[&pi_session_id]).unwrap();
         for i in 0..100 {
             let msg = xmsg::storage::PiPendingMessage {
                 id: format!("fill-{i}"),

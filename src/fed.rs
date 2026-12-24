@@ -31,10 +31,94 @@ struct WireErrorResponse {
     detail: String,
 }
 
+#[derive(Deserialize)]
+struct WireMessageError {
+    #[serde(flatten)]
+    legacy: WireErrorResponse,
+    resolution_failure: Option<crate::resolution_failure::ResolutionFailure>,
+}
+
+fn message_error(
+    status: StatusCode,
+    bytes: &[u8],
+    selector: Option<(&str, &str)>,
+) -> Result<WireErrorResponse, AppError> {
+    let error: WireMessageError = serde_json::from_slice(bytes)
+        .map_err(|_| AppError::ServiceUnavailable(format!("Remote returned status {status}")))?;
+    if let Some(page) = error.resolution_failure {
+        if page.status() != (status, error.legacy.error.as_str())
+            || !selector.is_some_and(|(label, node)| page.matches_selector(label, node))
+        {
+            return Err(AppError::Unavailable("invalid remote label refusal".into()));
+        }
+        return Err(AppError::LabelResolution(Box::new(page)));
+    }
+    Ok(error.legacy)
+}
+
+#[cfg(test)]
+#[test]
+fn remote_label_failures_are_bound_to_the_send_and_authenticated_node() {
+    let node = "alice.lab";
+    let addresses = (1..3)
+        .map(|n| format!("11111111-1111-4111-8111-{n:012}@{node}"))
+        .collect();
+    let refusal = crate::resolution_failure::ambiguous("review", addresses, "reader", false);
+    let mut payload = refusal.frame();
+    payload["detail"] = json!("unverified-remote-detail");
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let selector = Some(("review", node));
+    let received = message_error(StatusCode::CONFLICT, &bytes, selector)
+        .err()
+        .unwrap();
+    assert_eq!(received.resolution_failure(), refusal.resolution_failure());
+    assert!(!received.detail().contains("unverified-remote-detail"));
+    for (status, target) in [
+        (StatusCode::NOT_FOUND, selector),
+        (StatusCode::CONFLICT, None),
+        (StatusCode::CONFLICT, Some(("other", node))),
+        (StatusCode::CONFLICT, Some(("review", "bob.lab"))),
+    ] {
+        assert!(
+            matches!(
+                message_error(status, &bytes, target),
+                Err(AppError::Unavailable(_))
+            ),
+            "unbound remote label detail"
+        );
+    }
+    payload["error"] = json!("conflict");
+    assert!(matches!(
+        message_error(
+            StatusCode::CONFLICT,
+            &serde_json::to_vec(&payload).unwrap(),
+            selector
+        ),
+        Err(AppError::Unavailable(_))
+    ));
+    let legacy = message_error(
+        StatusCode::CONFLICT,
+        br#"{"error":"ambiguous","detail":"two addresses"}"#,
+        selector,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_federated_send_error(StatusCode::CONFLICT, legacy, 4096).detail(),
+        "two addresses"
+    );
+}
+
 /// The header marking a send routed by a cached location as live-only (gate v0 C9). It
 /// belongs to one delivery attempt, not to the message: the same message, re-resolved, is
 /// sent again without it.
 pub const LIVE_ONLY_HEADER: &str = "xmsg-live-only";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LabelSelection {
+    pub id: String,
+    pub witness: String,
+}
 
 // -----------------------------------------------------------------------------
 // Peers Configuration & File Format
@@ -3417,6 +3501,13 @@ pub fn validate_pulled_message(msg: &FedInboxMessage) -> Result<(), AppError> {
     if let Some(ref to) = msg.to {
         validate_no_control_chars("to", to)?;
     }
+    if msg.selection.is_some()
+        && (msg.v == Some(SERVICE_ONLY_WIRE_VERSION)
+            || msg.in_reply_to.is_some()
+            || !msg.to.as_deref().is_some_and(crate::mesh::is_name))
+    {
+        return Err(AppError::BadRequest("invalid label selection".into()));
+    }
     if let Some(ref in_reply_to) = msg.in_reply_to {
         if in_reply_to.is_empty()
             || in_reply_to.len() > 128
@@ -3469,7 +3560,11 @@ fn authorize_pulled_relay(
             };
             let principal = origin_filter_key(&msg.origin);
             let resource = crate::pairing::auth::Resource {
-                target: msg.to.as_deref(),
+                target: msg
+                    .selection
+                    .as_ref()
+                    .map(|s| s.id.as_str())
+                    .or(msg.to.as_deref()),
                 principal: Some(&principal),
                 body_bytes: msg.body.len() as u64,
                 attachment_bytes: msg.attachments.iter().map(|a| a.size as u64).sum(),
@@ -3539,6 +3634,8 @@ pub fn validate_handoff_transfer(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FedInboxMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<LabelSelection>,
     pub id: String,
     pub origin: storage::Origin,
     pub body: String,
@@ -3589,6 +3686,8 @@ pub enum FedInboxItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FedTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<LabelSelection>,
     pub r#ref: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
@@ -3615,6 +3714,8 @@ pub struct FedReplyEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FedListEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<String>,
     pub id: String,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3654,6 +3755,8 @@ pub enum FedListAnswer {
 /// than v4 ignores them and answers its full listing, which the asker filters itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListFilter {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolution: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3678,6 +3781,7 @@ impl ListFilter {
                 q.append_pair(k, &v);
             }
         };
+        put("resolution", self.resolution.then(|| "true".into()));
         put("status", self.status.clone());
         put("within", self.within.map(|n| n.to_string()));
         put("kind", self.kind.clone());
@@ -4654,10 +4758,23 @@ async fn fed_send_message(
             "principal not authorized for peer".to_string(),
         ));
     }
+    let authorized_target = match &envelope.to.selection {
+        Some(bound)
+            if !service_only
+                && crate::mesh::is_name(target_ref_early)
+                && crate::claim::is_instance_ref(&bound.id)
+                && bound.witness.len() == 64
+                && bound.witness.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            bound.id.as_str()
+        }
+        Some(_) => return Err(AppError::BadRequest("invalid label selection".into())),
+        None => target_ref_early,
+    };
     let sender_key = origin_filter_key(&envelope.origin);
     let send_res = crate::pairing::auth::Resource {
         target: if is_manual {
-            Some(target_ref_early)
+            Some(authorized_target)
         } else {
             None
         },
@@ -4732,7 +4849,7 @@ async fn fed_send_message(
 
         // Dest's targets must allow target_ref
         if let Some(ref allowed_targets) = dest_cfg.targets {
-            if !target_ref_could_match(target_ref, allowed_targets) {
+            if !target_ref_could_match(authorized_target, allowed_targets) {
                 return Err(AppError::OpDenied(
                     "target not allowed for peer".to_string(),
                 ));
@@ -4794,6 +4911,7 @@ async fn fed_send_message(
             id: envelope.id.clone(),
             origin: origin.clone(),
             to: FedTarget {
+                selection: envelope.to.selection.clone(),
                 expires_at: envelope.to.expires_at,
                 r#ref: target_ref.to_string(),
             },
@@ -4829,7 +4947,7 @@ async fn fed_send_message(
                 &tx,
                 &envelope.id,
                 dest,
-                target_ref,
+                authorized_target,
                 "pending",
                 envelope.created_at,
             )
@@ -4926,12 +5044,20 @@ async fn fed_send_message(
     if let (Some(intent), Some(m)) = (&mut intent, verified_mark) {
         intent.bind_actor(&origin, m)?;
     }
+    let restrict_resolution = |mut error: AppError| {
+        if let AppError::LabelResolution(failure) = &mut error {
+            mail::restrict_failure(failure, &fed_state, &peer, envelope.forwarded.is_some());
+        }
+        error
+    };
     if let Some(intent) = &intent {
         let db = fed_state.db.lock().map_err(mail::internal)?;
         if let Some(fence) = &fence {
             fence.check(&db)?;
         }
-        let existing = intent.replay(&db, peer_cfg.targets.as_deref())?;
+        let existing = intent
+            .replay(&db, peer_cfg.targets.as_deref())
+            .map_err(restrict_resolution)?;
         if let Some(job) = &recovery {
             if existing.as_ref().and_then(|r| r.commit.as_ref()) != Some(&job.commit) {
                 return Err(AppError::AcceptanceGap);
@@ -4943,15 +5069,34 @@ async fn fed_send_message(
         }
         crate::surface::validate_service_expiry(envelope.to.expires_at)?;
     }
-    let resolved = if service_only {
-        crate::http::resolve_service_target(
-            &fed_state.agy_config.proc_root,
-            &fed_state.svc_store,
-            target_ref,
-        )
-    } else {
-        resolve_target_session_fed(&fed_state, target_ref).await
-    };
+    let mut selected = None;
+    let resolved =
+        if envelope.to.selection.is_some() && (service_only || !crate::mesh::is_name(target_ref)) {
+            Err(AppError::BadRequest(
+                "selection requires an instance label".into(),
+            ))
+        } else if !service_only && crate::mesh::is_name(target_ref) {
+            let scope = format!("{}:{}:{}", fed_state.node_name, peer.name, principal_key);
+            crate::mesh::resolve_here(
+                &fed_state.local(),
+                target_ref,
+                &scope,
+                envelope.to.selection.as_ref(),
+            )
+            .await
+            .map(|(target, binding)| {
+                selected = binding;
+                target
+            })
+        } else if service_only {
+            crate::http::resolve_service_target(
+                &fed_state.agy_config.proc_root,
+                &fed_state.svc_store,
+                target_ref,
+            )
+        } else {
+            resolve_target_session_fed(&fed_state, target_ref).await
+        };
     let target = match resolved {
         Ok(t) => {
             if let Some(ref allowed_targets) = peer_cfg.targets {
@@ -5001,6 +5146,54 @@ async fn fed_send_message(
                     ));
                 }
             }
+            if (service_only || owner_mark) && matches!(err, AppError::LabelResolution(_)) {
+                return Err(AppError::OpDenied("exact target required".into()));
+            }
+            let err = if !service_only && !owner_mark && crate::labels::valid(target_ref) {
+                match err {
+                    AppError::NoListener(_) | AppError::NoListenerDetail(_) => {
+                        crate::resolution_failure::failure("no_listener", target_ref)
+                    }
+                    AppError::NotFound(_) | AppError::NotFoundDetail(_) => {
+                        crate::resolution_failure::failure("not_found", target_ref)
+                    }
+                    AppError::Unavailable(_) => {
+                        crate::resolution_failure::failure("unavailable", target_ref)
+                    }
+                    other => other,
+                }
+            } else {
+                err
+            };
+            let err = restrict_resolution(err);
+            if let AppError::LabelResolution(failure) = &err {
+                if let Some(intent) = &intent {
+                    let db = fed_state.db.lock().map_err(mail::internal)?;
+                    if let Some(fence) = &fence {
+                        fence.check(&db)?;
+                    }
+                    if let Some(replay) = intent
+                        .replay(&db, peer_cfg.targets.as_deref())
+                        .map_err(restrict_resolution)?
+                    {
+                        return Ok(replay);
+                    }
+                    if !fed_state
+                        .rate_limiter
+                        .check_and_consume(&peer.name, Some(&principal_key))
+                    {
+                        return Err(AppError::RateLimited("Rate limit exceeded".into()));
+                    }
+                    if storage::get_message(&db, &envelope.id)
+                        .map_err(mail::internal)?
+                        .is_some()
+                    {
+                        return Err(AppError::AcceptanceGap);
+                    }
+                    intent.record_resolution(&db, target_ref, envelope.body.len(), failure)?;
+                }
+                return Err(err);
+            }
             if watched {
                 return Err(err);
             }
@@ -5035,7 +5228,10 @@ async fn fed_send_message(
             };
             if let Ok(db) = fed_state.db.lock() {
                 if let Some(intent) = &intent {
-                    if let Some(replay) = intent.replay(&db, peer_cfg.targets.as_deref())? {
+                    if let Some(replay) = intent
+                        .replay(&db, peer_cfg.targets.as_deref())
+                        .map_err(restrict_resolution)?
+                    {
                         return Ok(replay);
                     }
                 }
@@ -5169,7 +5365,10 @@ async fn fed_send_message(
             .lock()
             .map_err(|e| AppError::Internal(e.to_string()))?;
         if let Some(intent) = &intent {
-            if let Some(replay) = intent.replay(&db, peer_cfg.targets.as_deref())? {
+            if let Some(replay) = intent
+                .replay(&db, peer_cfg.targets.as_deref())
+                .map_err(restrict_resolution)?
+            {
                 return Ok(replay);
             }
         }
@@ -5200,6 +5399,24 @@ async fn fed_send_message(
         }
         let tx = crate::observe_effects::transaction(&fed_state.db, &db)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(bound) = &selected {
+            if let Err(err) =
+                crate::mesh::check(&fed_state.local(), &tx, target_ref, &target, bound)
+            {
+                if !matches!(err, AppError::Unavailable(_)) {
+                    return Err(err);
+                }
+                let refusal = crate::resolution_failure::failure("unavailable", target_ref);
+                if let (Some(intent), Some(failure)) = (&intent, refusal.resolution_failure()) {
+                    if let Some(fence) = &fence {
+                        fence.check(&tx)?;
+                    }
+                    intent.record_resolution(&tx, target_ref, envelope.body.len(), failure)?;
+                    tx.commit().map_err(mail::internal)?;
+                }
+                return Err(refusal);
+            }
+        }
         let watch = if watched {
             if !first_admission {
                 return Err(AppError::AcceptanceGap);
@@ -5282,11 +5499,13 @@ async fn fed_send_message(
                 .as_ref()
                 .and_then(|m| m.as_ref().ok())
                 .filter(|_| marked);
+            let mut admitted = envelope.clone();
+            admitted.to.selection = selected;
             custody::enqueue(
                 &tx,
                 id,
                 &peer,
-                &envelope,
+                &admitted,
                 custody::Binding::of(&target, watch),
                 (owner_mark, verified),
                 live_only,
@@ -5972,6 +6191,7 @@ async fn fed_reply_handler(
                         id: reply.id.clone(),
                         origin: replier.clone(),
                         to: FedTarget {
+                            selection: None,
                             expires_at: None,
                             r#ref: origin_target_ref,
                         },
@@ -6503,6 +6723,7 @@ async fn listing_for_peer(
         crate::locator::local_entries(&fed_state.local(), &own_user(fed_state))?
             .into_iter()
             .map(|r| FedListEntry {
+                witness: None,
                 id: r
                     .address
                     .rsplit_once('@')
@@ -6540,7 +6761,43 @@ async fn listing_for_peer(
             }
         }
     };
+    let resolution = filter
+        .filter(|f| f.resolution && !read_only)
+        .and_then(|f| f.name.as_deref());
+    let mut incomplete = false;
+    let mut known_pin = false;
+    if let Some(name) = resolution {
+        let db = fed_state.db.lock().map_err(mail::internal)?;
+        incomplete = crate::claim::has_uncertain_claims(&db).map_err(mail::internal)?;
+        // A dormant pin proves only that the label is known. Never export its offline address.
+        let mut pins=db.prepare("SELECT id FROM label_pins WHERE label=? AND source IN ('owner','launch','self','inherited','legacy')").map_err(mail::internal)?;
+        for row in pins
+            .query_map([name], |r| r.get::<_, String>(0))
+            .map_err(mail::internal)?
+        {
+            let id = row.map_err(mail::internal)?;
+            if peer_cfg
+                .targets
+                .as_ref()
+                .is_none_or(|targets| targets.contains(&id))
+            {
+                known_pin = true;
+                break;
+            }
+        }
+    } else {
+        for entry in &mut entries {
+            entry.witness = None;
+        }
+    }
     if let Some(ref allowed_targets) = peer_cfg.targets {
+        if let Some(name) = resolution {
+            incomplete |= entries.iter().any(|e| {
+                !allowed_targets.contains(&e.id)
+                    && ((e.kind == "service" && e.id == name)
+                        || (e.kind == "instance" && e.label.as_deref() == Some(name)))
+            });
+        }
         entries.retain(|e| allowed_targets.contains(&e.id));
     }
     if let Some(f) = filter {
@@ -6556,6 +6813,13 @@ async fn listing_for_peer(
         .lock()
         .map_err(|e| AppError::Internal(e.to_string()))?;
     for entry in &mut entries {
+        if resolution.is_some()
+            && entry.kind == "instance"
+            && entry.status == "live"
+            && entry.witness.is_none()
+        {
+            incomplete = true;
+        }
         if matches!(entry.status.as_str(), "live" | "registered") && entry.kind != "service" {
             entry.context = crate::session_context::project(
                 &db,
@@ -6577,6 +6841,26 @@ async fn listing_for_peer(
             e.tags.clear();
         }
     }
+    if let Some(name) = resolution.filter(|_| known_pin) {
+        if !entries
+            .iter()
+            .any(|e| e.kind == "instance" && e.status == "live" && e.label.as_deref() == Some(name))
+        {
+            entries.push(FedListEntry {
+                id: String::new(),
+                harness: None,
+                kind: "instance".into(),
+                label: Some(name.into()),
+                status: "pinned".into(),
+                user: own_user(fed_state),
+                registered_at: None,
+                last_seen: None,
+                witness: None,
+                context: None,
+                tags: Vec::new(),
+            });
+        }
+    }
     let max_bytes = filter
         .and_then(|f| f.max_bytes)
         .unwrap_or(usize::MAX)
@@ -6584,7 +6868,7 @@ async fn listing_for_peer(
     // A read-only answer cannot say it was cut, so it is never cut: whole, or over the cap.
     let truncated =
         !read_only && cap_listing(&mut entries, filter.and_then(|f| f.limit), max_bytes);
-    Ok((entries, truncated))
+    Ok((entries, truncated || incomplete))
 }
 
 /// Cuts `entries` to at most `limit` entries and `max_bytes` of serialized entries, keeping
@@ -6793,6 +7077,7 @@ pub struct FedInboxQuery {
     pub routed_list: Option<u8>,
     /// `1` when the client preserves strict `service_only` (`v: 3`, `expires_at`) semantics.
     pub strict_service: Option<u8>,
+    pub label_selection: Option<u8>,
 }
 
 async fn fed_get_inbox_handler(
@@ -6930,7 +7215,15 @@ async fn fed_get_inbox_handler(
             let is_strict = service_only || expires_at.is_some();
             let expired =
                 is_strict && expires_at.is_some_and(|exp| exp <= storage::now_epoch_secs());
-            let unsupported = is_strict && query.strict_service != Some(1);
+            let selection: Option<LabelSelection> = wire
+                .get("to")
+                .and_then(|t| t.get("selection"))
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| AppError::Internal("invalid label selection".into()))?;
+            let unsupported = (is_strict && query.strict_service != Some(1))
+                || (selection.is_some() && query.label_selection != Some(1));
             if expired || unsupported {
                 storage::delete_peer_mailbox_message(&db, &peer.name, &msg.id)
                     .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -6944,6 +7237,11 @@ async fn fed_get_inbox_handler(
                             "service delivery deadline expired before delivery to {}",
                             msg.target_ref
                         ),
+                    )
+                } else if selection.is_some() {
+                    (
+                        "denied",
+                        "leaf cannot verify the selected registration".into(),
                     )
                 } else {
                     (
@@ -6970,12 +7268,22 @@ async fn fed_get_inbox_handler(
                 });
                 continue;
             }
+            let selector = if selection.is_some() {
+                wire.get("to")
+                    .and_then(|t| t.get("ref"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AppError::Internal("missing label selector".into()))?
+                    .to_string()
+            } else {
+                msg.target_ref
+            };
             return Ok(Some(FedInboxItem::Message(FedInboxMessage {
+                selection,
                 id: msg.id,
                 origin: msg.origin,
                 body: msg.body,
                 attachments: refs,
-                to: Some(msg.target_ref),
+                to: Some(selector),
                 in_reply_to,
                 v: service_only.then_some(SERVICE_ONLY_WIRE_VERSION),
                 expires_at,
@@ -7141,6 +7449,12 @@ fn queue_leaf_mailbox_message_in(
     from_name: &str,
     in_reply_to: Option<&str>,
 ) -> Result<DeliveryResponse, AppError> {
+    // Custody and reply matching use the selected identity, never its mutable label.
+    let target_ref = envelope
+        .to
+        .selection
+        .as_ref()
+        .map_or(target_ref, |s| s.id.as_str());
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
     if service_only {
         crate::surface::validate_service_expiry(envelope.to.expires_at)?;
@@ -7237,6 +7551,10 @@ fn queue_leaf_mailbox_message_in(
         "queued",
         envelope.created_at,
     );
+    if envelope.to.selection.is_some() {
+        storage::update_outbound_target(db, &envelope.id, target_ref).map_err(mail::internal)?;
+        storage::mark_outbound_resolved(db, &envelope.id).map_err(mail::internal)?;
+    }
     // Marked whether this insert or a forwarder's earlier one wrote the record: only a
     // mailbox send takes its client's typed rejection (`replier_is_recipient`).
     if let Err(e) = storage::mark_outbound_via_mailbox(db, &envelope.id) {
@@ -7775,14 +8093,14 @@ async fn send_federated_message_request(
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             Ok(delivery_resp)
         } else {
-            let err_resp: Result<WireErrorResponse, _> = serde_json::from_slice(&body_bytes);
-            if let Ok(err) = err_resp {
-                Err(decode_federated_send_error(status, err, max_limit))
-            } else {
-                Err(AppError::ServiceUnavailable(format!(
-                    "Remote returned status {status}"
-                )))
-            }
+            let selector = (envelope.v == WIRE_VERSION).then(|| {
+                split_peer_ref(&envelope.to.r#ref).unwrap_or((
+                    &envelope.to.r#ref,
+                    peers.canonical_name(peer_name).unwrap_or(peer_name),
+                ))
+            });
+            let err = message_error(status, &body_bytes, selector)?;
+            Err(decode_federated_send_error(status, err, max_limit))
         }
     };
 
@@ -7894,32 +8212,24 @@ pub async fn send_federated_reply(
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             Ok(val)
         } else {
-            let err_resp: Result<WireErrorResponse, _> = serde_json::from_slice(&body_bytes);
-            if let Ok(err) = err_resp {
-                match status {
-                    _ if err.error == "peer_mailbox_full" => {
-                        Err(AppError::PeerMailboxFull(err.detail))
-                    }
-                    StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
-                    StatusCode::CONFLICT => Err(AppError::Ambiguous(err.detail)),
-                    StatusCode::GONE => Err(AppError::Gone {
-                        session_id: err.detail,
-                        pid: 0,
-                    }),
-                    StatusCode::FORBIDDEN => Err(AppError::OpDenied(err.detail)),
-                    StatusCode::BAD_REQUEST => Err(AppError::BadRequest(err.detail)),
-                    StatusCode::TOO_MANY_REQUESTS => Err(AppError::RateLimited(err.detail)),
-                    StatusCode::PAYLOAD_TOO_LARGE => Err(AppError::PayloadTooLarge {
-                        size: 0,
-                        limit: max_limit,
-                    }),
-                    StatusCode::GATEWAY_TIMEOUT => Err(AppError::PeerUnreachable(err.detail)),
-                    _ => Err(AppError::ServiceUnavailable(err.detail)),
-                }
-            } else {
-                Err(AppError::ServiceUnavailable(format!(
-                    "Remote returned status {status}"
-                )))
+            let err = message_error(status, &body_bytes, None)?;
+            match status {
+                _ if err.error == "peer_mailbox_full" => Err(AppError::PeerMailboxFull(err.detail)),
+                StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
+                StatusCode::CONFLICT => Err(AppError::Ambiguous(err.detail)),
+                StatusCode::GONE => Err(AppError::Gone {
+                    session_id: err.detail,
+                    pid: 0,
+                }),
+                StatusCode::FORBIDDEN => Err(AppError::OpDenied(err.detail)),
+                StatusCode::BAD_REQUEST => Err(AppError::BadRequest(err.detail)),
+                StatusCode::TOO_MANY_REQUESTS => Err(AppError::RateLimited(err.detail)),
+                StatusCode::PAYLOAD_TOO_LARGE => Err(AppError::PayloadTooLarge {
+                    size: 0,
+                    limit: max_limit,
+                }),
+                StatusCode::GATEWAY_TIMEOUT => Err(AppError::PeerUnreachable(err.detail)),
+                _ => Err(AppError::ServiceUnavailable(err.detail)),
             }
         }
     };
@@ -8222,7 +8532,7 @@ async fn get_federated_inbox_witnessed_with_strict(
             ""
         };
         let strict = if strict_service {
-            "&strict_service=1"
+            "&strict_service=1&label_selection=1"
         } else {
             ""
         };
@@ -8651,7 +8961,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
     let wait_secs = 30u64;
     let control_worker = spawn_control_worker(fed_state.clone(), peer_name.clone());
 
-    loop {
+    'inbox: loop {
         // Relay permission must use the same peer identity that authenticates this pull.
         let pull_peers = fed_state.current_peers();
         if !pull_peers
@@ -8795,137 +9105,251 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 }
 
                 let service_only = msg.v == Some(SERVICE_ONLY_WIRE_VERSION);
+                let mut pulled_selection = None;
                 let resolved = match authorization {
                     Ok(()) if service_only => crate::http::resolve_service_target(
                         &fed_state.agy_config.proc_root,
                         &fed_state.svc_store,
                         target_ref,
                     ),
+                    Ok(()) if crate::mesh::is_name(target_ref) => crate::mesh::resolve_here(
+                        &fed_state.local(),
+                        target_ref,
+                        &peer_name,
+                        msg.selection.as_ref(),
+                    )
+                    .await
+                    .map(|(t, bound)| {
+                        pulled_selection = bound;
+                        t
+                    }),
+                    Ok(()) if msg.selection.is_some() => {
+                        Err(AppError::BadRequest("selection requires label".into()))
+                    }
                     Ok(()) => resolve_target_session_fed(&fed_state, target_ref).await,
                     Err(error) => Err(error),
                 };
 
-                match resolved {
-                    Ok(target) => {
-                        // A sender with an inbox gets its reply pushed back through the
-                        // hub; an anonymous one reads it with `replies` (A10).
-                        let (return_harness, return_session_id) = match msg.origin.key() {
-                            Some(key) => (
-                                Some(
-                                    if msg.origin.service.is_some() {
-                                        "svc"
-                                    } else {
-                                        "fed"
-                                    }
-                                    .to_string(),
+                let err = 'admit: {
+                    match resolved {
+                        Ok(target) => {
+                            // A sender with an inbox gets its reply pushed back through the
+                            // hub; an anonymous one reads it with `replies` (A10).
+                            let (return_harness, return_session_id) = match msg.origin.key() {
+                                Some(key) => (
+                                    Some(
+                                        if msg.origin.service.is_some() {
+                                            "svc"
+                                        } else {
+                                            "fed"
+                                        }
+                                        .to_string(),
+                                    ),
+                                    Some(key.to_string()),
                                 ),
-                                Some(key.to_string()),
-                            ),
-                            None => (None, None),
-                        };
+                                None => (None, None),
+                            };
 
-                        let thread_id = if let Some(ref irt) = msg.in_reply_to {
-                            fed_state
-                                .db
-                                .lock()
-                                .ok()
-                                .and_then(|db| storage::get_message(&db, irt).ok().flatten())
-                                .map(|m| m.thread_id)
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or_else(|| irt.clone())
-                        } else {
-                            msg.id.clone()
-                        };
-
-                        // The record is written before the message is delivered, as the
-                        // federation receive path writes it: an ack or reply that lands
-                        // before delivery returns finds it, and `queued` never replaces the
-                        // `delivered` it records. `pending` is not a reached outcome, so a
-                        // message whose delivery was interrupted is delivered again.
-                        let pre_record = storage::MessageRecord {
-                            id: msg.id.clone(),
-                            created_at: storage::now_epoch_secs(),
-                            session_id: target.session().session_id.clone(),
-                            from_name: from_name.clone(),
-                            bytes: msg.body.len(),
-                            outcome: storage::KEY_PENDING.to_string(),
-                            recipient_harness: target.recipient_harness().to_string(),
-                            return_harness,
-                            return_session_id,
-                            thread_id,
-                            return_host: Some(ret_host.clone()),
-                        };
-                        let raced_by_poller = if let Ok(db) = fed_state.db.lock() {
-                            let raced = msg.in_reply_to.is_some()
-                                && storage::get_reply_by_pushed_id(&db, &msg.id)
-                                    .unwrap_or(None)
-                                    .is_some_and(|r| {
-                                        matches!(
-                                            r.push_outcome.as_deref(),
-                                            Some("accepted" | "pushed")
-                                        )
-                                    });
-                            if raced {
-                                let _ = storage::upgrade_svc_message_origin(
-                                    &db,
-                                    &msg.id,
-                                    &from_name,
-                                    &msg.origin,
-                                    msg.in_reply_to.as_deref(),
-                                );
-                                true
+                            let thread_id = if let Some(ref irt) = msg.in_reply_to {
+                                fed_state
+                                    .db
+                                    .lock()
+                                    .ok()
+                                    .and_then(|db| storage::get_message(&db, irt).ok().flatten())
+                                    .map(|m| m.thread_id)
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or_else(|| irt.clone())
                             } else {
-                                let tx =
-                                    match crate::observe_effects::transaction(&fed_state.db, &db) {
+                                msg.id.clone()
+                            };
+
+                            // The record is written before the message is delivered, as the
+                            // federation receive path writes it: an ack or reply that lands
+                            // before delivery returns finds it, and `queued` never replaces the
+                            // `delivered` it records. `pending` is not a reached outcome, so a
+                            // message whose delivery was interrupted is delivered again.
+                            let pre_record = storage::MessageRecord {
+                                id: msg.id.clone(),
+                                created_at: storage::now_epoch_secs(),
+                                session_id: target.session().session_id.clone(),
+                                from_name: from_name.clone(),
+                                bytes: msg.body.len(),
+                                outcome: storage::KEY_PENDING.to_string(),
+                                recipient_harness: target.recipient_harness().to_string(),
+                                return_harness,
+                                return_session_id,
+                                thread_id,
+                                return_host: Some(ret_host.clone()),
+                            };
+                            let raced_by_poller = if let Ok(db) = fed_state.db.lock() {
+                                let raced = msg.in_reply_to.is_some()
+                                    && storage::get_reply_by_pushed_id(&db, &msg.id)
+                                        .unwrap_or(None)
+                                        .is_some_and(|r| {
+                                            matches!(
+                                                r.push_outcome.as_deref(),
+                                                Some("accepted" | "pushed")
+                                            )
+                                        });
+                                if raced {
+                                    let _ = storage::upgrade_svc_message_origin(
+                                        &db,
+                                        &msg.id,
+                                        &from_name,
+                                        &msg.origin,
+                                        msg.in_reply_to.as_deref(),
+                                    );
+                                    true
+                                } else {
+                                    let tx = match crate::observe_effects::transaction(
+                                        &fed_state.db,
+                                        &db,
+                                    ) {
                                         Ok(tx) => tx,
                                         Err(error) => {
                                             tracing::warn!(
                                                 "pulled item transaction failed: {error}"
                                             );
-                                            continue;
+                                            continue 'inbox;
                                         }
                                     };
-                                if let Err(error) = received_refs(
-                                    &fed_state,
-                                    &tx,
-                                    &msg.id,
-                                    &msg.attachments,
-                                    &peer_name,
-                                    "",
-                                    pre_record.created_at,
-                                ) {
-                                    tracing::warn!(peer=%peer_name,"refusing pulled attachment metadata: {error}");
-                                    continue;
-                                }
-                                let _ = storage::upsert_message(&tx, &pre_record);
-                                if let Some(ref irt) = msg.in_reply_to {
-                                    let _ = storage::insert_reply(
+                                    if let Some(bound) = &pulled_selection {
+                                        if crate::mesh::check(
+                                            &fed_state.local(),
+                                            &tx,
+                                            target_ref,
+                                            &target,
+                                            bound,
+                                        )
+                                        .is_err()
+                                        {
+                                            break 'admit AppError::Unavailable(
+                                                "label registration changed before admission"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    if let Err(error) = received_refs(
+                                        &fed_state,
                                         &tx,
-                                        irt,
-                                        &target.session().session_id,
-                                        &msg.body,
-                                        Some("accepted"),
-                                        Some(&msg.id),
-                                    );
+                                        &msg.id,
+                                        &msg.attachments,
+                                        &peer_name,
+                                        "",
+                                        pre_record.created_at,
+                                    ) {
+                                        tracing::warn!(peer=%peer_name,"refusing pulled attachment metadata: {error}");
+                                        continue 'inbox;
+                                    }
+                                    let _ = storage::upsert_message(&tx, &pre_record);
+                                    if let Some(ref irt) = msg.in_reply_to {
+                                        let _ = storage::insert_reply(
+                                            &tx,
+                                            irt,
+                                            &target.session().session_id,
+                                            &msg.body,
+                                            Some("accepted"),
+                                            Some(&msg.id),
+                                        );
+                                    }
+                                    if let Err(error) = tx.commit() {
+                                        tracing::warn!("pulled item transaction failed: {error}");
+                                        continue 'inbox;
+                                    }
+                                    false
                                 }
-                                if let Err(error) = tx.commit() {
-                                    tracing::warn!("pulled item transaction failed: {error}");
-                                    continue;
-                                }
-                                false
-                            }
-                        } else {
-                            false
-                        };
+                            } else {
+                                continue 'inbox;
+                            };
 
-                        if raced_by_poller {
+                            if raced_by_poller {
+                                let mut ack_backoff = 100u64;
+                                loop {
+                                    match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await
+                                    {
+                                        Ok(()) => break,
+                                        Err(e) => {
+                                            tracing::warn!(
+                                            "Failed to ack duplicate message {} to hub {}: {e}, retrying",
+                                            msg.id,
+                                            peer_name
+                                        );
+                                            tokio::time::sleep(Duration::from_millis(ack_backoff))
+                                                .await;
+                                            ack_backoff = (ack_backoff * 2).min(5000);
+                                        }
+                                    }
+                                }
+                                continue 'inbox;
+                            }
+
+                            let peers = fed_state.current_peers();
+                            let hub = peers.canonical_name(&peer_name).unwrap_or(&peer_name);
+                            let via = (msg.origin.node != hub).then_some(hub);
+                            let deliver_res = crate::surface::deliver_with_in_reply_to_until(
+                                &fed_state.local(),
+                                &target,
+                                &from_name,
+                                &msg.id,
+                                &msg.body,
+                                msg.origin.clone(),
+                                msg.in_reply_to.as_deref(),
+                                msg.expires_at,
+                                via,
+                            )
+                            .await;
+
+                            let outcome_str = match deliver_res {
+                                Ok((_sess_id, _harness, outcome)) => outcome,
+                                Err(e) => {
+                                    if let Ok(db) = fed_state.db.lock() {
+                                        let _ = storage::record_message_recipient(
+                                            &db, &msg.id, target_ref, "system",
+                                        );
+                                    }
+                                    match &e {
+                                        AppError::Gone { .. } => "gone",
+                                        AppError::NotFound(_) | AppError::NotFoundDetail(_) => {
+                                            "not_found"
+                                        }
+                                        AppError::Ambiguous(_) => "ambiguous",
+                                        _ => "failed",
+                                    }
+                                }
+                            };
+
+                            if let Ok(db) = fed_state.db.lock() {
+                                let observed = crate::observe_effects::Batch::registered(&db);
+                                let _ = storage::complete_message(
+                                    &db,
+                                    &msg.id,
+                                    outcome_str,
+                                    Some(&ret_host),
+                                );
+                                if let Some(ref irt) = msg.in_reply_to {
+                                    let push_outcome =
+                                        if matches!(outcome_str, "delivered" | "queued") {
+                                            "pushed"
+                                        } else {
+                                            "push_failed"
+                                        };
+                                    let _ = storage::update_reply_push_outcome(
+                                        &db,
+                                        &msg.id,
+                                        push_outcome,
+                                    );
+                                    let _ = fed_state.notify_tx.send(irt.clone());
+                                }
+                                observed.settled(&db);
+                            }
+
                             let mut ack_backoff = 100u64;
                             loop {
                                 match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
                                     Ok(()) => break,
                                     Err(e) => {
                                         tracing::warn!(
-                                            "Failed to ack duplicate message {} to hub {}: {e}, retrying",
+                                            "Failed to ack message {} to hub {}: {e}, retrying",
                                             msg.id,
                                             peer_name
                                         );
@@ -8935,167 +9359,91 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                                     }
                                 }
                             }
-                            continue;
+                            continue 'inbox;
                         }
-
-                        let peers = fed_state.current_peers();
-                        let hub = peers.canonical_name(&peer_name).unwrap_or(&peer_name);
-                        let via = (msg.origin.node != hub).then_some(hub);
-                        let deliver_res = crate::surface::deliver_with_in_reply_to_until(
-                            &fed_state.local(),
-                            &target,
-                            &from_name,
-                            &msg.id,
-                            &msg.body,
-                            msg.origin.clone(),
-                            msg.in_reply_to.as_deref(),
-                            msg.expires_at,
-                            via,
-                        )
-                        .await;
-
-                        let outcome_str = match deliver_res {
-                            Ok((_sess_id, _harness, outcome)) => outcome,
-                            Err(e) => {
-                                if let Ok(db) = fed_state.db.lock() {
-                                    let _ = storage::record_message_recipient(
-                                        &db, &msg.id, target_ref, "system",
-                                    );
-                                }
-                                match &e {
-                                    AppError::Gone { .. } => "gone",
-                                    AppError::NotFound(_) | AppError::NotFoundDetail(_) => {
-                                        "not_found"
-                                    }
-                                    AppError::Ambiguous(_) => "ambiguous",
-                                    _ => "failed",
-                                }
-                            }
-                        };
-
-                        if let Ok(db) = fed_state.db.lock() {
-                            let observed = crate::observe_effects::Batch::registered(&db);
-                            let _ = storage::complete_message(
-                                &db,
-                                &msg.id,
-                                outcome_str,
-                                Some(&ret_host),
-                            );
-                            if let Some(ref irt) = msg.in_reply_to {
-                                let push_outcome = if matches!(outcome_str, "delivered" | "queued")
-                                {
-                                    "pushed"
-                                } else {
-                                    "push_failed"
-                                };
-                                let _ =
-                                    storage::update_reply_push_outcome(&db, &msg.id, push_outcome);
-                                let _ = fed_state.notify_tx.send(irt.clone());
-                            }
-                            observed.settled(&db);
-                        }
-
-                        let mut ack_backoff = 100u64;
-                        loop {
-                            match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                                Ok(()) => break,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to ack message {} to hub {}: {e}, retrying",
-                                        msg.id,
-                                        peer_name
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                    ack_backoff = (ack_backoff * 2).min(5000);
-                                }
-                            }
-                        }
+                        Err(err) => err,
                     }
-                    Err(err) => {
-                        tracing::warn!(
+                };
+                tracing::warn!(
                             "message {} target '{target_ref}' rejected ({err}); sending error reply and acking at hub",
                             msg.id
                         );
 
-                        let detail = match &err {
-                            AppError::NotFound(r) => format!("no live session matches '{r}'"),
-                            AppError::Gone { session_id, pid } => {
-                                format!("session {session_id} process {pid} exited")
-                            }
-                            AppError::Ambiguous(d) => d.clone(),
-                            AppError::OpDenied(detail) => detail.clone(),
-                            _ => format!("no live session matches '{target_ref}'"),
-                        };
+                let detail = match &err {
+                    AppError::NotFound(r) => format!("no live session matches '{r}'"),
+                    AppError::Gone { session_id, pid } => {
+                        format!("session {session_id} process {pid} exited")
+                    }
+                    AppError::Ambiguous(d) => d.clone(),
+                    AppError::OpDenied(detail) => detail.clone(),
+                    _ => format!("no live session matches '{target_ref}'"),
+                };
 
-                        let error_code = if matches!(&err, AppError::OpDenied(_)) {
-                            "denied"
-                        } else {
-                            "not_found"
-                        };
-                        let reply_text = serde_json::json!({
-                            "error": error_code,
-                            "detail": detail,
-                        })
-                        .to_string();
+                let error_code = if matches!(&err, AppError::OpDenied(_)) {
+                    "denied"
+                } else {
+                    "not_found"
+                };
+                let reply_text = serde_json::json!({
+                    "error": error_code,
+                    "detail": detail,
+                })
+                .to_string();
 
-                        let replier = storage::Origin::service("system", &fed_state.node_name);
+                let replier = storage::Origin::service("system", &fed_state.node_name);
 
-                        let reply_envelope = FedReplyEnvelope {
-                            attachments: Vec::new(),
-                            v: WIRE_VERSION,
-                            id: ulid::Ulid::new().to_string(),
-                            in_reply_to: msg.id.clone(),
-                            replier,
-                            text: reply_text,
-                            created_at: storage::now_epoch_secs(),
-                        };
+                let reply_envelope = FedReplyEnvelope {
+                    attachments: Vec::new(),
+                    v: WIRE_VERSION,
+                    id: ulid::Ulid::new().to_string(),
+                    in_reply_to: msg.id.clone(),
+                    replier,
+                    text: reply_text,
+                    created_at: storage::now_epoch_secs(),
+                };
 
-                        if let Err(error) =
-                            send_federated_reply(&fed_state, &ret_host, &reply_envelope).await
-                        {
+                if let Err(error) =
+                    send_federated_reply(&fed_state, &ret_host, &reply_envelope).await
+                {
+                    tracing::warn!(
+                        code = error.code().1,
+                        "mailbox rejection notice could not be sent"
+                    );
+                }
+
+                let msg_record = storage::MessageRecord {
+                    id: msg.id.clone(),
+                    created_at: storage::now_epoch_secs(),
+                    session_id: target_ref.to_string(),
+                    from_name: from_name.clone(),
+                    bytes: msg.body.len(),
+                    outcome: error_code.to_string(),
+                    recipient_harness: "system".to_string(),
+                    return_harness: None,
+                    return_session_id: None,
+                    thread_id: msg.id.clone(),
+                    return_host: Some(ret_host.clone()),
+                };
+
+                if let Ok(db) = fed_state.db.lock() {
+                    let _ =
+                        crate::observe_effects::autocommit_registered(&db, |observed_connection| {
+                            crate::storage::upsert_message(observed_connection, &msg_record)
+                        });
+                }
+
+                let mut ack_backoff = 100u64;
+                loop {
+                    match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
+                        Ok(()) => break,
+                        Err(e) => {
                             tracing::warn!(
-                                code = error.code().1,
-                                "mailbox rejection notice could not be sent"
+                                "Failed to ack unresolvable message {} to hub {}: {e}, retrying",
+                                msg.id,
+                                peer_name
                             );
-                        }
-
-                        let msg_record = storage::MessageRecord {
-                            id: msg.id.clone(),
-                            created_at: storage::now_epoch_secs(),
-                            session_id: target_ref.to_string(),
-                            from_name: from_name.clone(),
-                            bytes: msg.body.len(),
-                            outcome: error_code.to_string(),
-                            recipient_harness: "system".to_string(),
-                            return_harness: None,
-                            return_session_id: None,
-                            thread_id: msg.id.clone(),
-                            return_host: Some(ret_host.clone()),
-                        };
-
-                        if let Ok(db) = fed_state.db.lock() {
-                            let _ = crate::observe_effects::autocommit_registered(
-                                &db,
-                                |observed_connection| {
-                                    crate::storage::upsert_message(observed_connection, &msg_record)
-                                },
-                            );
-                        }
-
-                        let mut ack_backoff = 100u64;
-                        loop {
-                            match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                                Ok(()) => break,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to ack unresolvable message {} to hub {}: {e}, retrying",
-                                        msg.id,
-                                        peer_name
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                    ack_backoff = (ack_backoff * 2).min(5000);
-                                }
-                            }
+                            tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
+                            ack_backoff = (ack_backoff * 2).min(5000);
                         }
                     }
                 }
@@ -9293,17 +9641,23 @@ async fn list_peer_via(
                 v,
                 entries,
                 truncated,
-            } => (
-                admit_entries(
+            } => {
+                let count = entries.len();
+                let entries = admit_entries(
                     entries,
                     (!matches!(routing, Routing::Member(_))).then_some(user.as_str()),
-                ),
-                NodeStatus {
-                    detail: truncated.then(|| TRUNCATED_LIST.to_string()),
-                    ..NodeStatus::ok(&peer.name)
-                },
-                v.is_some_and(|version| version >= 3),
-            ),
+                );
+                let partial =
+                    truncated || (filter.is_some_and(|f| f.resolution) && entries.len() != count);
+                (
+                    entries,
+                    NodeStatus {
+                        detail: partial.then(|| TRUNCATED_LIST.to_string()),
+                        ..NodeStatus::ok(&peer.name)
+                    },
+                    v.is_some_and(|version| version >= 3),
+                )
+            }
             FedListAnswer::Denied => (Vec::new(), withholds_list(&peer.name), false),
         },
         Err(AppError::OpDenied(d)) if d.starts_with(WITHHOLDS_LIST) => (
@@ -11575,6 +11929,7 @@ mod attachment_query_tests {
             id: "item".into(),
             origin: storage::Origin::anonymous("cli", "origin"),
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "target".into(),
             },
@@ -11739,6 +12094,7 @@ mod locator_readonly_tests {
     #[test]
     fn a_listing_is_cut_live_first_then_newest_to_its_limit_and_bytes() {
         let entry = |id: usize, live: bool| FedListEntry {
+            witness: None,
             id: format!("e{id}"),
             kind: "instance".into(),
             harness: None,
@@ -11771,6 +12127,7 @@ mod locator_readonly_tests {
     fn a_cut_entries_array_stays_within_max_bytes_plus_one() {
         let all: Vec<FedListEntry> = (0..100)
             .map(|i| FedListEntry {
+                witness: None,
                 id: format!("e{}", "x".repeat(i % 7)),
                 kind: "instance".into(),
                 harness: None,
@@ -11944,6 +12301,7 @@ mod locator_readonly_tests {
             FedListAnswer::Ok {
                 v: None,
                 entries: vec![FedListEntry {
+                    witness: None,
                     id: "remote-session".into(),
                     kind: "instance".into(),
                     harness: Some("codex".into()),

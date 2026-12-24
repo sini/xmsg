@@ -287,6 +287,7 @@
       {"tests": 3, "desc": "retired service handles and buffered delivery and replies cutoffs"},
       {"tests": 1, "desc": "outbound-only leaves never enter the diagnostic probe pool"},
       {"tests": 11, "desc": "label precedence, exact writes, rollback, sharing policy and isolated Codex launches"},
+      {"tests": 13, "desc": "label resolution, scoped pages, admission, mixed peers and durable alert transitions"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

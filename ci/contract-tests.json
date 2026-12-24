@@ -18,6 +18,7 @@
       "direct::cutover_rollback::post_claim_unknown_lookup_reconciles_without_second_invocation_across_rollback",
       "direct::killed_after_commit_recovers_only_original_job",
       "direct::killed_after_provider_call_does_not_reinvoke",
+      "direct::label_refusal_is_bound_to_the_original_intent_and_visible_holder",
       "direct::link_tests::hub_membership_does_not_replace_endpoint_enrollment",
       "direct::link_tests::capable_peer_negotiates_without_effect_and_bounded_ops",
       "direct::link_tests::expired_probe_challenge_or_route_is_refused_without_effect",

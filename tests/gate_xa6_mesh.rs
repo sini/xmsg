@@ -336,6 +336,8 @@ struct Listing {
     entries: Vec<Value>,
     delay: Duration,
     denied: bool,
+    truncated: bool,
+    refuse_label: bool,
 }
 
 fn listing(entries: Vec<Value>) -> Listing {
@@ -343,6 +345,8 @@ fn listing(entries: Vec<Value>) -> Listing {
         entries,
         delay: Duration::ZERO,
         denied: false,
+        truncated: false,
+        refuse_label: false,
     }
 }
 
@@ -411,24 +415,37 @@ async fn stub(
                                 ),
                                 ("GET", "/fed/v2/sessions") => {
                                     tokio::time::sleep(l.delay).await;
-                                    (200, Value::Array(l.entries.clone()))
+                                    if l.truncated {
+                                        (200, json!({"v":4,"entries":l.entries,"truncated":true}))
+                                    } else {
+                                        (200, Value::Array(l.entries.clone()))
+                                    }
                                 }
                                 ("POST", "/fed/v2/messages") => {
                                     let env: Value = serde_json::from_slice(&body).unwrap();
                                     let r = env["to"]["ref"].as_str().unwrap().to_string();
-                                    let parked = r == H
-                                        || l.entries
-                                            .iter()
-                                            .any(|e| e["id"] == r && e["status"] == "parked");
-                                    sent.lock().unwrap().push(r.clone());
-                                    (
-                                        202,
-                                        json!({
-                                            "sessionId": r, "fromName": "ci", "bytes": 1,
-                                            "messageId": env["id"],
-                                            "outcome": if parked { "queued" } else { "delivered" },
-                                        }),
-                                    )
+                                    if l.refuse_label && r == "review" {
+                                        assert!(env["to"].get("selection").is_none());
+                                        sent.lock().unwrap().push(r);
+                                        (
+                                            409,
+                                            json!({"error":"ambiguous","detail":"two registrations now match review"}),
+                                        )
+                                    } else {
+                                        let parked = r == H
+                                            || l.entries
+                                                .iter()
+                                                .any(|e| e["id"] == r && e["status"] == "parked");
+                                        sent.lock().unwrap().push(r.clone());
+                                        (
+                                            202,
+                                            json!({
+                                                "sessionId": r, "fromName": "ci", "bytes": 1,
+                                                "messageId": env["id"],
+                                                "outcome": if parked { "queued" } else { "delivered" },
+                                            }),
+                                        )
+                                    }
                                 }
                                 _ => (404, Value::Null),
                             };
@@ -1329,4 +1346,192 @@ async fn test_oracle_21_a_peer_resolved_queued_send_takes_no_label() {
     assert_eq!(fed_reply(&w, pin, port, &id, impostor, "forged").await, 403);
     let h = json!({ "id": H, "node": "x" });
     assert_eq!(fed_reply(&w, pin, port, &id, h, "from h").await, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bare_label_is_forwarded_to_a_legacy_peer_for_final_resolution() {
+    let mut legacy = listing(vec![labelled(X, "review", "eve")]);
+    legacy.refuse_label = true;
+    let v = view("sini.c", vec![("eve.a", legacy)], &[]).await;
+    let (status, body) = http_send(&v.sender, "review", "reject at destination").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "ambiguous");
+    assert_eq!(v.sent_to("eve.a"), vec!["review"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_node_labels_are_sorted_and_truncation_never_selects_a_winner() {
+    let a = listing(vec![labelled(X, "review", "eve")]);
+    let b = listing(vec![labelled(X, "review", "bob")]);
+    let v = view("sini.c", vec![("eve.a", a.clone()), ("bob.b", b)], &[]).await;
+    let (status, body) = http_send(&v.sender, "review", "ambiguous").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body["resolution_failure"]["candidates"],
+        json!([{"address":format!("{X}@bob.b"),"label":"review"},{"address":format!("{X}@eve.a"),"label":"review"}])
+    );
+    assert!(v.nothing_sent());
+    let mut hidden = listing(vec![]);
+    hidden.truncated = true;
+    let v = view("sini.c", vec![("eve.a", a), ("bob.b", hidden)], &[]).await;
+    let (status, body) = http_send(&v.sender, "review", "incomplete").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.get("candidates").is_none());
+    assert!(v.nothing_sent());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_sender_and_strict_sender_reach_the_same_admission_fence() {
+    let ca = Ca::new();
+    let (here, there) = (ca.issue("bob.c"), ca.issue("sini.a"));
+    let (p, q) = (prepare(&ca), prepare(&ca));
+    let (pc, qc) = (p.ca_file(), q.ca_file());
+    let a = start(
+        q,
+        &there,
+        json!({"bob.c":ca_entry(9,&qc,"bob.c",ALL)}),
+        None,
+    )
+    .await;
+    let c = start(
+        p,
+        &here,
+        json!({"sini.a":ca_entry(a.fed_port,&pc,"sini.a",ALL)}),
+        None,
+    )
+    .await;
+    let first = claude(&a, X, "review");
+    let (status, body) = http_send(&c, "review", "strict").await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["address"], format!("{X}@sini.a"));
+    assert!(first.got("strict").await);
+    let legacy = Origin {
+        cert_der: &here.cert_der,
+        key_der: &here.key_der,
+    };
+    let mut stale = hop_client::envelope("alice", "Alice", "review", "stale");
+    stale["to"]["selection"] = json!({"id":X,"witness":"0".repeat(64)});
+    let (status, body) = hop_client::send_envelope(&legacy, &there.pin, a.fed_port, stale).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["resolution_failure"]["code"], "unavailable");
+    let other = claude(&a, "11111111-1111-4111-8111-111111111111", "review");
+    let (status, body) =
+        hop_client::hop_send(&legacy, &there.pin, a.fed_port, "review", "legacy").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body["resolution_failure"]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(!first.got("stale").await);
+    assert!(!other.got("legacy").await);
+    let mut restricted = ca_entry(9, &qc, "bob.c", ALL);
+    restricted["targets"] = json!([X]);
+    a.reload_peers(json!({"bob.c":restricted}));
+    let (status, body) = http_send(&c, "review", "hidden").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(!body
+        .to_string()
+        .contains("11111111-1111-4111-8111-111111111111"));
+    assert!(!first.got("hidden").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn witnessed_leaf_label_queues_only_the_selected_registration() {
+    let ca = Ca::new();
+    let (hub, leaf) = (ca.issue("sini.a"), ca.issue("sini.w"));
+    let p = prepare(&ca);
+    let mut entry = ca_entry(
+        9,
+        &p.ca_file(),
+        "sini.w",
+        &["send", "reply", "inbox", "list"],
+    );
+    entry["leaf"] = json!(true);
+    let a = Arc::new(start(p, &hub, json!({"sini.w":entry}), None).await);
+    let w = Origin {
+        cert_der: &leaf.cert_der,
+        key_der: &leaf.key_der,
+    };
+    let (pin, port) = (hub.pin.as_str(), a.fed_port);
+    let (status, _) = hop_client::request(
+        &w,
+        pin,
+        port,
+        "GET",
+        "/fed/v2/inbox?wait=0&label_selection=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let sender = a.clone();
+    let sent = tokio::spawn(async move { http_send(&sender, "review", "bound").await });
+    let (_, query) = hop_client::request(
+        &w,
+        pin,
+        port,
+        "GET",
+        "/fed/v2/inbox?wait=5&label_selection=1",
+        None,
+    )
+    .await;
+    assert_eq!(query["filter"]["resolution"], true, "{query}");
+    let uri = format!("/fed/v2/list/{}", query["query"].as_str().unwrap());
+    let mut holder = labelled(X, "review", "sini");
+    holder["witness"] = json!("a".repeat(64));
+    let (status, result) = hop_client::request(
+        &w,
+        pin,
+        port,
+        "POST",
+        &uri,
+        Some(json!({"status":"ok","v":4,"entries":[holder]})),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    let (status, result) = sent.await.unwrap();
+    assert_eq!(status, 202, "{result}");
+    assert_eq!(result["address"], format!("{X}@sini.w"));
+    let (_, msg) = hop_client::request(
+        &w,
+        pin,
+        port,
+        "GET",
+        "/fed/v2/inbox?wait=5&label_selection=1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        msg["selection"],
+        json!({"id":X,"witness":"a".repeat(64)}),
+        "{msg}"
+    );
+    assert_eq!(msg["to"], "review");
+    let id = msg["id"].as_str().unwrap();
+    assert_eq!(
+        fed_reply(
+            &w,
+            pin,
+            port,
+            id,
+            json!({"id":"other","node":"x","label":"review"}),
+            "wrong holder"
+        )
+        .await,
+        403
+    );
+    assert_eq!(
+        fed_reply(
+            &w,
+            pin,
+            port,
+            id,
+            json!({"id":X,"node":"x"}),
+            "right holder"
+        )
+        .await,
+        200
+    );
 }

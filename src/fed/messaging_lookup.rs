@@ -65,6 +65,44 @@ pub(super) fn lookup(
             .authorize_peer_op(&peers, peer, Operation::Send, &resource)
             .is_ok()
     };
+    if req.exact_target.is_none() {
+        let refusal = state
+            .db
+            .lock()
+            .map_err(|_| Status::unavailable("receipt storage"))?
+            .query_row(
+                "SELECT target_key,bytes,failure FROM mail_resolution_failures
+              WHERE intent_id=? AND origin=? AND holder=?",
+                params![receipt.intent_id, node, holder.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| Status::unavailable("receipt storage"))?;
+        if let Some((target, bytes, body)) = refusal {
+            if !grant(Some(&target), bytes as u64)
+                || cfg
+                    .targets
+                    .as_ref()
+                    .is_some_and(|targets| !targets.contains(&target))
+            {
+                return Ok(receipt);
+            }
+            let mut failure = mail::decode_failure(&body, &target)
+                .map_err(|_| Status::internal("invalid stored resolution failure"))?;
+            mail::restrict_failure(&mut failure, state, peer, false);
+            if !Arc::ptr_eq(&peers, &state.current_peers()) {
+                return Err(Status::permission_denied("receipt policy changed"));
+            }
+            receipt.resolution_failure = Some(wire_failure(failure)?);
+            return Ok(receipt);
+        }
+    }
     // Refuse an unauthorized selection before looking for the intent.
     // Bind a restricted watched lookup to its recorded target before testing the grant.
     let watch_target: Option<String> = if req.exact_target.is_none() && cfg.targets.is_some() {

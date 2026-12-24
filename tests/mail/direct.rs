@@ -97,6 +97,7 @@ async fn http(node: &TestNode, creds: &Credentials, msg: &SubmitRequest) -> Stri
         id: msg.intent_id.clone(),
         origin: storage::Origin::instance("sender", "node-a", None),
         to: FedTarget {
+            selection: None,
             r#ref: msg.target.clone(),
             expires_at: None,
         },
@@ -922,6 +923,30 @@ async fn watched_call(node: &TestNode, name: &str, arguments: Value) -> Value {
     serde_json::from_slice::<Value>(&output).unwrap()["result"].clone()
 }
 
+fn enable_watched_claude(b: &TestNode) -> xmsg::activity::DbOwnerResolver {
+    let resolver = xmsg::activity::DbOwnerResolver {
+        sessions_dirs: b.state.sessions_dirs.clone(),
+    };
+    let (engine, _, _) = xmsg::activity::ActivityEngine::load_or_init(
+        &mut b.db.lock().unwrap(),
+        true,
+        xmsg::activity::ProofFlags::default(),
+        &resolver,
+        storage::now_epoch_secs(),
+        tokio::time::Instant::now(),
+    )
+    .unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    xmsg::activity::register_runtime(
+        &b.db,
+        xmsg::activity::ActivityRuntime {
+            engine: Arc::new(Mutex::new(engine)),
+            tx,
+        },
+    );
+    resolver
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watched_direct_requires_capability_and_replays_only_to_original_sender() {
     use xmsg::fed::messaging::wire::{
@@ -1004,26 +1029,7 @@ async fn watched_direct_requires_capability_and_replays_only_to_original_sender(
     let refused = watched_call(&a, "send", send.clone()).await;
     assert!(refused.to_string().contains("unsupported"), "{refused}");
     assert_eq!(counts(&b), (0, 0));
-    let resolver = xmsg::activity::DbOwnerResolver {
-        sessions_dirs: b.state.sessions_dirs.clone(),
-    };
-    let (engine, _, _) = xmsg::activity::ActivityEngine::load_or_init(
-        &mut b.db.lock().unwrap(),
-        true,
-        xmsg::activity::ProofFlags::default(),
-        &resolver,
-        storage::now_epoch_secs(),
-        tokio::time::Instant::now(),
-    )
-    .unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::channel(16);
-    xmsg::activity::register_runtime(
-        &b.db,
-        xmsg::activity::ActivityRuntime {
-            engine: Arc::new(Mutex::new(engine)),
-            tx,
-        },
-    );
+    let resolver = enable_watched_claude(&b);
     // Cut the return path after the mailbox transaction and forward the fresh Lookup.
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     install(Some(proxy.local_addr().unwrap()));
@@ -1282,4 +1288,225 @@ async fn watched_direct_requires_capability_and_replays_only_to_original_sender(
  }).await.expect("completion and real reply both arrived");
     recovery.abort();
     xmsg::activity::unregister_runtime(&b.db);
+}
+
+#[tokio::test]
+async fn label_refusal_is_bound_to_the_original_intent_and_visible_holder() {
+    use xmsg::fed::messaging::wire::{
+        lookup_request,
+        resolution_failure::{Code, SelectorKind},
+        LookupRequest, SubmitAwaitedRequest,
+    };
+    const OTHER: &str = "11111111-1111-4111-8111-111111111111";
+    let (node, addr, creds) = setup().await;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let configure = |list| {
+        let mut cfg = config(&creds.2);
+        if list {
+            cfg.allow.push("list".into());
+        }
+        node.state
+            .fed_state
+            .as_ref()
+            .unwrap()
+            .fixture_replace_initial_peers(Arc::new(PeersMap::new(HashMap::from([(
+                "node-a".into(),
+                cfg,
+            )]))));
+    };
+    let pid = std::process::id();
+    let other = xmsg::pi::PiSessionInfo {
+        session_id: OTHER.into(),
+        name: Some("worker-b".into()),
+        pid,
+        starttime: xmsg::process::starttime(&node.state.agy_config.proc_root, pid).unwrap(),
+        cwd: "/workspace/worker-b".into(),
+        registered_at: storage::now_epoch_secs(),
+        reg: "fixture".into(),
+    };
+    for watched in [false, true] {
+        configure(true);
+        node.state
+            .pi_store
+            .write()
+            .unwrap()
+            .insert(OTHER.into(), other.clone());
+        let mut msg = request(
+            &creds,
+            if watched {
+                "label-watch"
+            } else {
+                "label-plain"
+            },
+        );
+        msg.target = "worker-b".into();
+        msg.label = Some("sender-presentation".into());
+        let submit = async |client: &mut MessagingClient<Channel>, msg: SubmitRequest| {
+            if watched {
+                client
+                    .submit_awaited(SubmitAwaitedRequest { intent: Some(msg) })
+                    .await
+            } else {
+                client.submit(msg).await
+            }
+        };
+        let receipt = submit(&mut client, msg.clone()).await.unwrap().into_inner();
+        assert_eq!(receipt.acceptance(), Acceptance::Refused);
+        assert_eq!(receipt.intent_id, msg.intent_id);
+        assert_eq!(receipt.origin, msg.asserted_origin);
+        assert!(
+            receipt.commit_id.is_empty()
+                && receipt.watched_recipient.is_empty()
+                && receipt.watch_registration.is_empty()
+        );
+        let detail = receipt.resolution_failure.as_ref().expect("typed refusal");
+        assert_eq!(detail.code(), Code::Ambiguous);
+        assert_eq!(detail.selector_kind(), SelectorKind::Label);
+        assert_eq!(detail.label, msg.target);
+        assert!(!detail.disclosure_incomplete);
+        assert_eq!(
+            detail
+                .candidates
+                .iter()
+                .map(|c| (&c.address, &c.label))
+                .collect::<Vec<_>>(),
+            [
+                (&format!("{OTHER}@peer-b"), &msg.target),
+                (&format!("{TARGET}@peer-b"), &msg.target)
+            ]
+        );
+        node.state.pi_store.write().unwrap().remove(OTHER);
+        let query = LookupRequest {
+            asserted_origin: msg.asserted_origin.clone(),
+            intent_id: msg.intent_id.clone(),
+            principal: Some(lookup_request::Principal::InstanceId("sender".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            client.lookup(query.clone()).await.unwrap().into_inner(),
+            receipt
+        );
+        assert_eq!(
+            submit(&mut client, msg.clone()).await.unwrap().into_inner(),
+            receipt
+        );
+        let mut altered = msg.clone();
+        altered.body.push(b'!');
+        assert_eq!(
+            submit(&mut client, altered).await.unwrap_err().code(),
+            tonic::Code::AlreadyExists
+        );
+        let mut wrong = query.clone();
+        wrong.principal = Some(lookup_request::Principal::InstanceId("other".into()));
+        assert!(client
+            .lookup(wrong)
+            .await
+            .unwrap()
+            .into_inner()
+            .resolution_failure
+            .is_none());
+        configure(false);
+        for redacted in [
+            client.lookup(query).await.unwrap().into_inner(),
+            submit(&mut client, msg).await.unwrap().into_inner(),
+        ] {
+            assert_eq!(redacted.acceptance(), Acceptance::Refused);
+            let hidden = redacted.resolution_failure.unwrap();
+            assert!(
+                hidden.disclosure_incomplete
+                    && hidden.candidates.is_empty()
+                    && hidden.continuation.is_empty()
+            );
+        }
+    }
+    let mut absent = request(&creds, "no-such-label");
+    absent.target = "no-such-worker".into();
+    let missing = client.submit(absent.clone()).await.unwrap().into_inner();
+    assert_eq!(missing.acceptance(), Acceptance::Refused);
+    assert!(missing.commit_id.is_empty());
+    assert_eq!(missing.resolution_failure.unwrap().code(), Code::NotFound);
+    absent.service_only = true;
+    assert_eq!(
+        client.submit(absent).await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+    let mut malformed = tonic::Request::new(SubmitAwaitedRequest {
+        intent: Some(request(&creds, "bad-selection")),
+    });
+    malformed.metadata_mut().insert_bin(
+        "x-xmsg-label-selection-bin",
+        tonic::metadata::MetadataValue::from_bytes(b"{"),
+    );
+    assert_eq!(
+        client.submit_awaited(malformed).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(counts(&node), (0, 0));
+    assert!(node.inbox_rx.lock().unwrap().is_empty());
+    assert_eq!(
+        node.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM awaited_bindings", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    enable_watched_claude(&node);
+    let capability = client
+        .probe_awaited(SubmitAwaitedRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        capability.metadata().get("x-xmsg-label-selection").unwrap(),
+        "1"
+    );
+    let registration =
+        xmsg::claim::get_active_claims_for_id(&node.db.lock().unwrap(), TARGET).unwrap()[0].reg();
+    use sha2::{Digest, Sha256};
+    let witness = hex::encode(Sha256::digest(format!("claude\0{TARGET}\0{registration}")));
+    let selected = |id: &str, token: &str| {
+        let mut msg = request(&creds, id);
+        msg.target = "worker-b".into();
+        let mut req = tonic::Request::new(SubmitAwaitedRequest { intent: Some(msg) });
+        let data = serde_json::to_vec(&json!({"id":TARGET,"witness":token})).unwrap();
+        req.metadata_mut().insert_bin(
+            "x-xmsg-label-selection-bin",
+            tonic::metadata::MetadataValue::from_bytes(&data),
+        );
+        req
+    };
+    let stale = client
+        .submit_awaited(selected("stale-label", &"0".repeat(64)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        stale.acceptance(),
+        Acceptance::Refused,
+        "stale witness reached a replacement"
+    );
+    assert_eq!(
+        stale.resolution_failure.as_ref().unwrap().code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        client
+            .submit_awaited(selected("stale-label", &witness))
+            .await
+            .unwrap()
+            .into_inner(),
+        stale
+    );
+    assert_eq!(counts(&node), (0, 0));
+    let fresh = client
+        .submit_awaited(selected("fresh-label", &witness))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fresh.acceptance(), Acceptance::Committed, "{fresh:?}");
+    assert_eq!(fresh.watched_recipient, TARGET);
+    assert!(!fresh.watch_registration.is_empty());
+    assert_eq!(counts(&node), (1, 1));
+    xmsg::activity::unregister_runtime(&node.db);
 }

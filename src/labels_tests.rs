@@ -413,3 +413,95 @@ fn nested_launch_needs_its_own_environment_evidence() {
     process(50, 99, both);
     assert_eq!(launch(50), "fallback");
 }
+
+#[test]
+fn no_listener_uses_durable_pins_and_clears_once_on_two_returns() -> Result<()> {
+    use crate::storage::*;
+    let db = Connection::open_in_memory()?;
+    init_db(&db)?;
+    register(&db, "codex", "a", "g1", None, Some("/work/review"))?;
+    db.execute("INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,registered_at)
+        VALUES('a','/',42,'start',1,'review',10)", [])?;
+    assert!(!has_pinned_label(&db, "review")?);
+    record_no_listener_alert(&db, "review", "ignored", "sender", 10)?;
+    assert!(active_no_listener_alerts(&db, 11)?.is_empty());
+    for (harness, source) in [
+        ("claude", "owner"),
+        ("agy", "launch"),
+        ("pi", "self"),
+        ("codex", "legacy"),
+        ("claude", "inherited"),
+    ] {
+        db.execute(
+            "INSERT INTO label_pins(harness,id,source,label,revision) VALUES(?1,?2,?2,?2,1)",
+            [harness, source],
+        )?;
+        assert!(has_pinned_label(&db, source)?);
+    }
+    for _ in 0..2 {
+        record_no_listener_alert(&db, "owner", "m", "sender", 12)?;
+    }
+    assert_eq!(active_no_listener_alerts(&db, 13)?.len(), 1);
+    db.execute_batch(
+        "CREATE TEMP TABLE cleared(label TEXT);
+        CREATE TEMP TRIGGER count_clear AFTER DELETE ON no_listener_alerts
+        BEGIN INSERT INTO cleared VALUES(OLD.label); END;",
+    )?;
+    let tx = db.unchecked_transaction()?;
+    register(&tx, "pi", "b", "p1", None, Some("/project/owner"))?;
+    register(&tx, "agy", "c", "a1", Some("owner"), None)?;
+    tx.commit()?;
+    assert!(active_no_listener_alerts(&db, 14)?.is_empty());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM cleared", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn no_listener_rename_and_inventory_preserve_remote_evidence() -> Result<()> {
+    use crate::storage::*;
+    let (s, c) = fixture();
+    let edit = |operation, value| {
+        set(
+            &s,
+            target(&c),
+            WholeSession { expected: None },
+            operation,
+            value,
+        )
+        .unwrap()
+    };
+    edit("first", "review");
+    {
+        let db = s.db.lock().unwrap();
+        record_no_listener_alert(&db, "review", "left", "sender", 10)?;
+        record_federated_no_listener_alert(&db, "next", "right", "sender", 10)?;
+    }
+    edit("second", "next");
+    let db = s.db.lock().unwrap();
+    assert!(!has_pinned_label(&db, "review")?);
+    assert!(active_no_listener_alerts(&db, 11)?.is_empty());
+    record_federated_no_listener_alert(&db, "away", "remote", "sender", 12)?;
+    assert!(!reconcile_no_listener_alerts(&db, ["other"])?);
+    assert_eq!(active_no_listener_alerts(&db, 13)?.len(), 1);
+    assert!(reconcile_federated_no_listener_alert(
+        &db, "away", false, false
+    )?);
+    assert!(active_no_listener_alerts(&db, 14)?.is_empty());
+    record_federated_no_listener_alert(&db, "away", "later", "sender", 15)?;
+    assert!(reconcile_no_listener_alerts(&db, ["away", "away"])?);
+    assert!(!reconcile_no_listener_alerts(&db, ["away"])?);
+    assert!(active_no_listener_alerts(&db, 16)?.is_empty());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM no_listener_remote_pins", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}

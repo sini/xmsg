@@ -839,7 +839,26 @@ The optional `Messaging.CommitReceipt.resolution_failure` accompanies a
 refusal without a commit ID. For an ambiguous label, candidates carry
 `address` and `label`. A continuation means more visible entries remain.
 Incomplete disclosure means some entries are withheld by policy.
-An older reader sees the refusal alone. Never choose a recipient from
+The planned HTTP and agent socket error includes a bounded `detail` for
+older clients and a `resolution_failure` object for structured readers.
+For example, a 409 can carry the following object.
+
+```json
+{
+  "code": "ambiguous",
+  "selector_kind": "label",
+  "label": "review",
+  "candidates": [
+    {"address":"11111111-1111-4111-8111-111111111111@build","label":"review"},
+    {"address":"22222222-2222-4222-8222-222222222222@build","label":"review"}
+  ],
+  "disclosure_incomplete": false
+}
+```
+
+A candidate page holds at most six addresses. The opaque continuation belongs
+to the original reader and policy scope for 60 seconds. List again after expiry.
+Public label discovery and client pagination are still planned. Never choose a recipient from
 partial evidence. See [reusable labels](/concepts/addressing/#reusable-session-labels).
 
 ## Session capability tags
