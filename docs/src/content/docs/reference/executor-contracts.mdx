@@ -392,7 +392,20 @@ background work without a structured ask do not become `awaiting_approval`.
 
 <Status id="sessions.compact" /> The Session Manager reserves a typed
 Compact action. All current providers report unsupported. There is no
-executor verb, terminal shortcut or adapter for this operation.
+live executor command, terminal shortcut or provider adapter for this operation.
+
+The planned admission path runs only with a test adapter. The manager
+requires a scoped `compact` grant and a separate `status` grant. Stop and
+Replace grants alone cannot authorize it. The review expires after 30
+seconds. Where policy requires confirmation, only a human allow-once
+decision for that exact review can be consumed at admission. A summary
+may lose detail and cost provider quota.
+
+For example, if the manager restarts before the durable submission barrier,
+Lookup returns `not_written`. At or beyond the barrier, the result stays
+`unknown` until correlated completion evidence arrives. An acknowledgement
+alone leaves it unknown. The manager refuses a competing turn or Replace
+while the outcome is unresolved. An authorized Stop remains available.
 
 A successful future compaction would keep the same session, running
 generation, workspace, mailbox, grants and history. Only the context

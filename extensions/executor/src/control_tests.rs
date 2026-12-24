@@ -70,7 +70,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     service: ControlService,
 }
-fn grant(verb: Verb, session: &str, generation: u64) -> Grant {
+pub(crate) fn grant(verb: Verb, session: &str, generation: u64) -> Grant {
     Grant {
         principal: "worker".into(),
         verb,
@@ -80,7 +80,7 @@ fn grant(verb: Verb, session: &str, generation: u64) -> Grant {
         },
     }
 }
-fn config(grants: Vec<Grant>) -> OwnerConfig {
+pub(crate) fn config(grants: Vec<Grant>) -> OwnerConfig {
     OwnerConfig {
         stall_leads: Default::default(),
         stall_notice_limits: Default::default(),

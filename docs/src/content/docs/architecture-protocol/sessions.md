@@ -20,7 +20,8 @@ Moving production traffic between nodes onto the published contract for managed 
 A [context compaction](/reference/executor-contracts/#context-compaction)
 would summarize the working context in place while preserving the execution
 generation. The contract is staged and every current provider reports
-unsupported. Clients must leave the session untouched.
+unsupported. Clients must leave the session untouched. The Session Manager
+exercises admission, confirmation and restart recovery with a fake adapter only.
 
 ## Planned control compatibility
 

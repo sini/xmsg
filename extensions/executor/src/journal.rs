@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+#[path = "compaction.rs"]
+#[allow(dead_code)]
+pub(crate) mod compaction;
 #[path = "session_controls.rs"]
 #[allow(dead_code)]
 pub(crate) mod session_controls;
@@ -189,6 +192,8 @@ impl Journal {
              );",
         )
         .map_err(metadata_error)?;
+        db.execute_batch(compaction::SCHEMA)
+            .map_err(metadata_error)?;
         db.execute_batch(session_controls::SCHEMA)
             .map_err(metadata_error)?;
         let mut db = db;
@@ -246,6 +251,7 @@ impl Journal {
         crate::approval::initialize(&db)?;
         crate::choice::initialize(&db)?;
         crate::teammate_stall::initialize(&db)?;
+        compaction::recover(&db)?;
         Ok(Self {
             db,
             runtime_policy: None,
@@ -413,6 +419,7 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(metadata_error)?;
+        compaction::require_free_key(&tx, principal, &request.request_id)?;
         let (now, now_ms) = read_clock()?;
         let clock = &|| read_clock().map(|(seconds, _)| seconds);
         let remote_effect = attested_principal
@@ -2231,6 +2238,16 @@ pub(crate) fn admit_new(
     ) && runtime_disabled(tx)?
     {
         return Err(ErrorCode::ProfileDenied);
+    }
+    if matches!(
+        request.action,
+        Action::Send(_)
+            | Action::Steer(_)
+            | Action::Interrupt(_)
+            | Action::Resume(_)
+            | Action::Replace(_)
+    ) {
+        compaction::require_available(tx, &target)?;
     }
     if let (
         Action::Replace(_),
