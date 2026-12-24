@@ -515,8 +515,9 @@ Run `proto/rust-node/check.sh` from the repository root with Nix, Cargo and
 a C toolchain. The standalone locked crate builds a tonic node against the
 local xmsg library. Nix supplies protoc and the generated Python environment.
 Cargo may fetch locked crates on first use. Set `CARGO_NET_OFFLINE=true` to
-require a populated cache. This heavier cross-language test runs separately
-from the fast generation check.
+require a populated cache. The Linux fast lane runs this same cross-language
+test as `proto-rust-node` in the dependency group. The separate generation
+check verifies the checked-in bindings without compiling the server.
 
 The driver creates disposable storage, kills the Rust process after the first
 commit and restarts it with the same collector and a newer simulated clock.

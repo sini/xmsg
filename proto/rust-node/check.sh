@@ -9,9 +9,4 @@ protoc=$(build protobuf)
 bindings=$(build generated)
 python=$(build python)
 export PROTOC="$protoc/bin/protoc"
-cargo test --locked -j 4
-cargo build --locked -j 4
-legacy=$(mktemp -d)
-trap 'rm -rf -- "$legacy"' EXIT
-"$python/bin/python" -m grpc_tools.protoc -I../client --python_out="$legacy" labels_v1.proto
-PYTHONPATH="$legacy:$bindings/python" "$python/bin/python" interop.py "$CARGO_TARGET_DIR/debug/history-node"
+exec bash run.sh "$python/bin/python" "$bindings/python"

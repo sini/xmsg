@@ -1,3 +1,6 @@
+{
+  system ? builtins.currentSystem,
+}:
 let
   pin = (builtins.fromJSON (builtins.readFile ../flake.lock)).nodes.nixpkgs.locked;
   pkgs =
@@ -7,6 +10,7 @@ let
         sha256 = pin.narHash;
       })
       {
+        inherit system;
         config = { };
         overlays = [ ];
       };
