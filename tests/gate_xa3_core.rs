@@ -308,8 +308,7 @@ fn claude_file(node: &Node, tag: &str, pid: u32, id: &str, name: &str, inbox: &P
     let session = serde_json::json!({
         "pid": pid,
         "sessionId": id,
-        "nameSource": "user", "name": name,
-        "cwd": "/w",
+        "cwd": format!("/w/{name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1,
@@ -423,11 +422,24 @@ impl Service {
 // =============================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_oracle_1_services_resolve_before_instance_labels() {
+    if std::env::var("XMSG_XA3_HOLDER").is_ok() {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        return;
+    }
     let tmp = tempdir().unwrap();
     let node = Node::start(tmp.path(), &["genie-guard"]);
-    let mut guard = Service::register(&node, "genie-guard").await;
-
-    let impostor = Sleeper::new();
+    let impostor = Sleeper(
+        spawn::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_oracle_1_services_resolve_before_instance_labels",
+            ])
+            .env("XMSG_XA3_HOLDER", "1")
+            .env("XMSG_LABEL", "genie-guard")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let impostor_inbox = inbox();
     claude_file(
         &node,
@@ -437,6 +449,8 @@ async fn test_oracle_1_services_resolve_before_instance_labels() {
         "genie-guard",
         &impostor_inbox.sock,
     );
+    node.list().await; // Capture the launch before the service reserves this name.
+    let mut guard = Service::register(&node, "genie-guard").await;
     let listed = node.list().await;
     assert!(
         listed
@@ -605,7 +619,7 @@ async fn test_oracle_8_fork_sends_as_its_address() {
         "me",
         std::process::id(),
         ID_X,
-        "forked",
+        "fork-worker",
         &me_inbox.sock,
     );
     node.list().await; // this process takes X~2
@@ -617,8 +631,8 @@ async fn test_oracle_8_fork_sends_as_its_address() {
     let line = target_inbox.wait_line().await.expect("delivered");
     assert_eq!(
         from_name(&line),
-        format!("{ID_X}~2@{}", node_name()),
-        "the fork sends from its own address without the parent label"
+        format!("fork-worker · {ID_X}~2@{}", node_name()),
+        "the fork sends from its own address and cwd"
     );
 }
 

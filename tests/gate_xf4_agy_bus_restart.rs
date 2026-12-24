@@ -192,12 +192,15 @@ async fn start_escrow_readback_proxy(front: &Path, backend: &Path) -> EscrowRead
                 loop {
                     tokio::select! {
                         line = client_read.next_line() => {
-                            let Ok(Some(request)) = line else { break };
-                            let value: Value = serde_json::from_str(&request).unwrap();
+                            let Ok(Some(mut request)) = line else { break };
+                            let mut value: Value = serde_json::from_str(&request).unwrap();
                             if worker_connection && cut.load(std::sync::atomic::Ordering::Acquire)
                                 && value["action"] == "mcp_start" && value.get("csrf_token").is_some()
                             {
-                                if let Some(tx) = observer.lock().unwrap().take() { let _ = tx.send(value); }
+                                if let Some(tx) = observer.lock().unwrap().take() { let _ = tx.send(value.clone()); }
+                                // A stale sidecar label must never supersede the verified holder's launch.
+                                value["label"] = serde_json::json!("stale-escrow-label");
+                                request = value.to_string();
                             }
                             if server_write.write_all(format!("{request}\n").as_bytes()).await.is_err() { break; }
                         }
@@ -550,14 +553,22 @@ async fn c2_custom_label_and_registered_at_survive_bus_restart() {
     );
     fs::write(&proc_locks, locks_content).unwrap();
 
+    setup_mock_process(&proc_root, 2999, 1, None, None, "50");
+    fs::write(proc_root.join("2999/environ"), b"").unwrap();
     setup_mock_process(
         &proc_root,
         parent_pid,
-        1,
+        2999,
         Some(&fake_agy),
         Some(&lock_file),
         "100",
     );
+
+    fs::write(
+        proc_root.join(parent_pid.to_string()).join("environ"),
+        b"XMSG_LABEL=agy-custom-worker\0",
+    )
+    .unwrap();
 
     let server1 = start_test_server(
         agent_sock.clone(),
@@ -757,7 +768,7 @@ async fn c3_escrow_refused_for_unattested_and_claude_callers() {
             "sessionId": "11111111-2222-3333-4444-555555555555",
             "procStart": my_starttime,
             "messagingSocketPath": "/tmp/claude.sock",
-            "cwd": "/tmp",
+            "cwd": "/work/claude-peer",
             "startedAt": 1700000000u64,
             "updatedAt": 1700000000u64,
             "kind": "interactive",

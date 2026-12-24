@@ -103,7 +103,7 @@ async fn independent_peer_history() {
     fs::write(
         b.dir.join(format!("sessions/{pid}.json")),
         json!({
-            "pid":pid,"sessionId":TARGET,"nameSource": "user", "name":"receiver","cwd":b.dir,
+            "pid":pid,"sessionId":TARGET,"cwd": "b.dir/receiver",
             "status":"idle","kind":"interactive","startedAt":1000,"updatedAt":2000,
             "procStart":start,"messagingSocketPath":socket
         })

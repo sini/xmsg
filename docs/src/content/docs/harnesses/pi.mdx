@@ -13,8 +13,7 @@ import Status from '../../../components/Status.astro';
 - **Registration & long-poll:** At startup, the extension connects to the daemon's
   `register.sock` (see [Finding the daemon](#finding-the-daemon)). `xmsg serve` checks the peer UID (`SO_PEERCRED` /
   `getpeereid`). It records the process start time and makes a new UUID v4 for the session. The
-  session's display label is its Pi session name. If it has no name, the label is the basename of
-  its working directory.
+  planned [label model](/concepts/addressing/#reusable-session-labels) uses verified launch evidence or the working directory basename. A Pi session name cannot replace a pin.
 - **Safe prompt injection:** Incoming messages arrive over the `register.sock` long-poll loop
   (`poll` $\rightarrow$ `ack`). xmsg delivers them into Pi with `expandPromptTemplates: false`.
   This prevents remote command expansion and prompt-template expansion.

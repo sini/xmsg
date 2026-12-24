@@ -188,8 +188,7 @@ async fn create_full_test_node(
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": session_uuid,
-        "nameSource": "user", "name": target_session_name,
-        "cwd": "/workspace",
+        "cwd": format!("/workspace/{target_session_name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,

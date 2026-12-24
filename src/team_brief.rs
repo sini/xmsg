@@ -1325,6 +1325,7 @@ mod tests {
             owner_pid: 42,
             owner_starttime: "1".into(),
             generation: 2,
+            launch_label: Default::default(),
             label: String::new(),
             cwd: None,
             registered_at: now,

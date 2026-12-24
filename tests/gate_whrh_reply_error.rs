@@ -149,8 +149,7 @@ async fn mcp_reply_to_agy_and_claude_delivery_failures_surface_classified_errors
     let sess_json = serde_json::json!({
         "pid": target_pid,
         "sessionId": claude_sess_id,
-        "nameSource": "user", "name": "claude-recipient",
-        "cwd": "/workspace/test",
+        "cwd": "/workspace/test/claude-recipient",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,

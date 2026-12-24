@@ -66,6 +66,7 @@ On each node that hosts public sessions, pass `xmsg serve --public-selection-con
 ```
 
 - `rules` accepts any subset of `repo` and `label` (default `["repo"]`, or `[]` for explicit overrides only). `private_roots` always win over `public_roots` and `label`.
+- Planned label rules accept only owner pins and verified launch labels. Self-labels, inherited copies, working directory names and unverified legacy labels cannot make a session public. Explicit sharing decisions stay in force.
 - `public_read_slots` caps concurrent public observation reads on the node (default `8`, valid `1..=8`).
 - `public_reads_per_minute` caps public observation read admissions per minute on the node (default `60`, must be `> 0`).
 - See [Fleet Observer selection config](/operations/fleet-observer/#selection-config) for full rule and override precedence.

@@ -86,7 +86,6 @@ pub struct CodexConfig {
     pub codex_exe_strict: bool,
     /// Configured Codex home directories (`--codex-home`).
     pub codex_homes: Vec<PathBuf>,
-    pub label_fallback: Option<String>,
     /// `/proc` root (overridable in unit tests).
     pub proc_root: PathBuf,
     /// Last observed executable path drift for `xmsg doctor`.
@@ -99,7 +98,6 @@ impl Default for CodexConfig {
             trusted_codex_exes: Vec::new(),
             codex_exe_strict: false,
             codex_homes: Vec::new(),
-            label_fallback: None,
             proc_root: PathBuf::from(crate::process::LIVE_PROC_ROOT),
             exe_drift: crate::process::new_exe_drift_slot(),
         }
@@ -261,7 +259,6 @@ impl CodexConfig {
             trusted_codex_exes,
             codex_exe_strict: false,
             codex_homes,
-            label_fallback: None,
             proc_root: PathBuf::from(crate::process::LIVE_PROC_ROOT),
             exe_drift: crate::process::new_exe_drift_slot(),
         })
@@ -1594,6 +1591,7 @@ pub struct CodexRootEntry {
     pub owner_boot_id: Option<String>,
     pub owner_uid: Option<u32>,
     pub generation: u64,
+    pub launch_label: [Option<String>; 2],
     pub label: String,
     pub cwd: Option<String>,
     pub registered_at: i64,
@@ -1613,6 +1611,7 @@ impl CodexRootEntry {
             owner_boot_id: self.owner_boot_id.clone(),
             owner_uid: self.owner_uid,
             generation: self.generation,
+            launch_label: self.launch_label.clone(),
             label: self.label.clone(),
             cwd: self.cwd.clone(),
             registered_at: self.registered_at,
@@ -1656,8 +1655,7 @@ pub struct CodexRetryCandidate {
     pub codex_home: PathBuf,
     pub owner_pid: u32,
     pub owner_starttime: String,
-    pub label: Option<String>,
-    pub label_fallback: Option<String>,
+    pub label: [Option<String>; 2],
     pub cwd_hint: Option<String>,
     pub watch: LockLeaseWatch,
 }
@@ -1687,6 +1685,7 @@ pub struct CodexRootSnapshot {
     pub owner_boot_id: Option<String>,
     pub owner_uid: Option<u32>,
     pub generation: u64,
+    pub launch_label: [Option<String>; 2],
     pub label: String,
     pub cwd: Option<String>,
     pub registered_at: i64,
@@ -1745,45 +1744,36 @@ impl From<String> for ValidateRootError {
 }
 
 impl CodexStore {
-    fn registration_label(
-        &self,
-        root_id: &str,
-        cwd: Option<&str>,
+    fn launch_labels(
+        config: &CodexConfig,
+        pid: u32,
+        starttime: &str,
         explicit: Option<&str>,
-        launch: Option<&str>,
-        prior: Option<&str>,
-    ) -> String {
-        let base = explicit
-            .and_then(crate::inbox::clean_label)
-            .or_else(|| launch.and_then(crate::inbox::clean_label))
+    ) -> [Option<String>; 2] {
+        if let Some(value) = explicit.filter(|value| crate::labels::valid(value)) {
+            return [Some(value.to_owned()), None];
+        }
+        // A shared app-server's environment belongs to none of its clients, even its first.
+        if !crate::process::cmdline(&config.proc_root, pid).is_ok_and(|argv| {
+            matches!(
+                argv.get(1).map(String::as_str),
+                Some("--no-daemon" | "exec")
+            ) && !argv.iter().skip(1).any(|arg| arg == "app-server")
+        }) {
+            return Default::default();
+        }
+        crate::process::launch_labels(&config.proc_root, pid, starttime).unwrap_or_default()
+    }
+
+    fn registration_label(cwd: Option<&str>, launch: Option<&str>) -> String {
+        launch
+            .filter(|label| crate::labels::valid(label))
             .or_else(|| {
-                cwd.and_then(|p| Path::new(p).file_name())
-                    .and_then(|p| p.to_str())
-                    .and_then(crate::inbox::clean_label)
+                cwd.and_then(|p| Path::new(p).file_name()?.to_str())
+                    .filter(|label| crate::labels::valid(label))
             })
-            .or_else(|| prior.and_then(crate::inbox::clean_label))
-            .unwrap_or_else(|| "codex".into());
-        let taken: HashSet<_> = self
-            .roots
-            .values()
-            .filter(|root| root.root_id != root_id)
-            .map(|root| root.label.as_str())
-            .collect();
-        if !taken.contains(base.as_str()) {
-            return base;
-        }
-        for number in 2.. {
-            let suffix = format!("-{number}");
-            let head: String = base
-                .chars()
-                .take(crate::inbox::LABEL_MAX_CHARS - suffix.len())
-                .collect();
-            let label = format!("{}{suffix}", head.trim_end());
-            if !taken.contains(label.as_str()) {
-                return label;
-            }
-        }
-        unreachable!("the set of live codex labels is finite")
+            .unwrap_or_default()
+            .to_owned()
     }
 
     pub(crate) fn transcript_generation(&self, root_id: &str) -> Option<u64> {
@@ -2026,7 +2016,7 @@ impl CodexStore {
             }
         }
 
-        let (canon_home, watch, label, fallback, candidate_cwd) =
+        let (canon_home, watch, label, candidate_cwd) =
             if let Some(cand) = self.candidates.remove(root_id) {
                 if cand.owner_pid != owner_pid || cand.owner_starttime != owner_starttime {
                     return Err(format!(
@@ -2039,19 +2029,13 @@ impl CodexStore {
                 {
                     return Err(format!("codex candidate {root_id} lease lost: {e}"));
                 }
-                (
-                    cand.codex_home,
-                    cand.watch,
-                    label_override.map(String::from).or(cand.label),
-                    config.label_fallback.clone().or(cand.label_fallback),
-                    cwd_hint.map(String::from).or(cand.cwd_hint),
-                )
+                (cand.codex_home, cand.watch, cand.label, cand.cwd_hint)
             } else {
                 let (canon_home, watch) =
                     Self::locate_lock_home_and_watch(config, owner_pid, owner_starttime, root_id)?;
-                let label = label_override.and_then(crate::inbox::clean_label);
+                let label = Self::launch_labels(config, owner_pid, owner_starttime, label_override);
                 let cwd = cwd_hint.map(String::from);
-                (canon_home, watch, label, config.label_fallback.clone(), cwd)
+                (canon_home, watch, label, cwd)
             };
 
         match verify_codex_rollout(&canon_home, root_id, root_id, None) {
@@ -2066,12 +2050,9 @@ impl CodexStore {
                 let generation = self.next_generation;
                 self.next_generation = self.next_generation.saturating_add(1);
                 let final_cwd = rollout_meta.cwd.or(candidate_cwd);
-                let final_label = self.registration_label(
-                    root_id,
+                let final_label = Self::registration_label(
                     final_cwd.as_deref(),
-                    label.as_deref(),
-                    fallback.as_deref(),
-                    None,
+                    label.iter().flatten().next().map(String::as_str),
                 );
                 self.noted_unavailable_roots.remove(root_id);
                 let owner_boot_id =
@@ -2086,6 +2067,7 @@ impl CodexStore {
                     owner_boot_id,
                     owner_uid,
                     generation,
+                    launch_label: label,
                     label: final_label,
                     cwd: final_cwd,
                     registered_at: crate::storage::now_epoch_secs(),
@@ -2112,7 +2094,6 @@ impl CodexStore {
                         owner_pid,
                         owner_starttime: owner_starttime.to_string(),
                         label,
-                        label_fallback: fallback,
                         cwd_hint: candidate_cwd,
                         watch,
                     },
@@ -2225,12 +2206,10 @@ impl CodexStore {
             .cwd
             .or_else(|| cwd_hint.map(String::from))
             .or_else(|| prior.as_ref().and_then(|p| p.cwd.clone()));
-        let final_label = self.registration_label(
-            root_id,
+        let label = Self::launch_labels(config, owner_pid, owner_starttime, label_override);
+        let final_label = Self::registration_label(
             final_cwd.as_deref(),
-            label_override,
-            config.label_fallback.as_deref(),
-            prior.as_ref().map(|record| record.label.as_str()),
+            label.iter().flatten().next().map(String::as_str),
         );
 
         self.stale_roots.remove(root_id);
@@ -2249,6 +2228,7 @@ impl CodexStore {
             owner_boot_id,
             owner_uid,
             generation,
+            launch_label: label,
             label: final_label,
             cwd: final_cwd,
             registered_at: crate::storage::now_epoch_secs(),
@@ -3323,7 +3303,7 @@ pub fn select_and_format_codex_drain_batch(
 pub fn codex_root_to_session(snap: &CodexRootSnapshot) -> crate::registry::Session {
     crate::registry::Session {
         session_id: snap.root_id.clone(),
-        name: Some(snap.label.clone()),
+        name: (!snap.label.is_empty()).then(|| snap.label.clone()),
         pid: snap.owner_pid,
         cwd: snap.cwd.clone().unwrap_or_else(|| "/".to_string()),
         status: "idle".to_string(),
@@ -3342,7 +3322,7 @@ pub fn codex_root_to_session(snap: &CodexRootSnapshot) -> crate::registry::Sessi
 /// roots, and returning the currently valid roots.
 pub fn sweep_codex_roots(db: &Arc<Mutex<rusqlite::Connection>>) -> Vec<CodexRootSnapshot> {
     let rt_arc = for_db(db);
-    let (parked, live) = {
+    let (parked, mut live) = {
         let mut rt = rt_arc.lock().unwrap();
         let cfg = rt.config.clone();
         let lost = rt.store.sweep_live_roots(&cfg);
@@ -3371,7 +3351,11 @@ pub fn sweep_codex_roots(db: &Arc<Mutex<rusqlite::Connection>>) -> Vec<CodexRoot
                     let _ = crate::storage::park_codex_root_preserving_startup(&conn, rev_id);
                 }
             }
-            for snap in &live {
+            for snap in &mut live {
+                snap.label = crate::labels::effective(&conn, "codex", &snap.root_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 let _ = crate::storage::mark_live(&conn, &snap.root_id, "codex", now);
             }
         }
@@ -3499,8 +3483,12 @@ pub fn resolve_codex_root(
         (had, res, is_rev)
     };
     match res {
-        Ok(snap) => {
+        Ok(mut snap) => {
             if let Ok(conn) = db.lock() {
+                snap.label = crate::labels::effective(&conn, "codex", &snap.root_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 let _ = crate::storage::mark_live(
                     &conn,
                     &snap.root_id,
@@ -4193,6 +4181,7 @@ mod readonly_attribution_tests {
                 owner_boot_id: None,
                 owner_uid: None,
                 generation,
+                launch_label: Default::default(),
                 label: "fixture".into(),
                 cwd: None,
                 registered_at: 1,
@@ -4680,42 +4669,18 @@ mod readonly_attribution_tests {
     }
 
     #[test]
-    fn explicit_then_launch_then_cwd_then_prior_label_with_live_collisions() {
-        let mut f = fixture();
+    fn explicit_launch_or_cwd_labels_are_reusable_and_canonical() {
         let cwd = Some("/work/fixture");
-        let launch = Some("worker");
-        let prior = Some("prior");
-        assert_eq!(
-            f.store
-                .registration_label(A, cwd, Some("explicit"), launch, prior),
-            "explicit"
-        );
-        assert_eq!(
-            f.store.registration_label(A, cwd, None, launch, prior),
-            "worker"
-        );
-        assert_eq!(
-            f.store
-                .registration_label(A, cwd, None, Some("bad@node"), prior),
-            "fixture"
-        );
-        assert_eq!(
-            f.store.registration_label(A, Some("/"), None, None, prior),
-            "prior"
-        );
+        let mut f = fixture();
         root(&mut f, A, 1);
         assert_eq!(
-            f.store.registration_label(B, cwd, None, None, None),
-            "fixture-2"
-        );
-        assert_eq!(
-            f.store.registration_label(B, cwd, None, launch, None),
+            CodexStore::registration_label(cwd, Some("worker")),
             "worker"
         );
-        assert_eq!(
-            f.store.registration_label(A, cwd, None, None, None),
-            "fixture"
-        );
+        for launch in [Some("bad@node"), Some(" fixture "), Some("fixture"), None] {
+            assert_eq!(CodexStore::registration_label(cwd, launch), "fixture");
+        }
+        assert_eq!(CodexStore::registration_label(Some("/"), None), "");
         assert_eq!(f.store.roots.get(A).unwrap().label, "fixture");
     }
 

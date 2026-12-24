@@ -87,8 +87,8 @@ impl Fixture {
         std::fs::write(
             sessions.join("4242.json"),
             json!({
-                "pid": 4242, "sessionId": CLAUDE_ID, "name": CLAUDE_LABEL_CANARY, "nameSource": "user",
-                "cwd": PATH_CANARY, "status": "idle", "kind": "interactive",
+                "pid": 4242, "sessionId": CLAUDE_ID,
+                "cwd": format!("{PATH_CANARY}/{CLAUDE_LABEL_CANARY}"), "status": "idle", "kind": "interactive",
                 "startedAt": 1_796_765_656_110_u64, "updatedAt": 1_796_765_656_110_u64,
                 "procStart": "777", "messagingSocketPath": "/synthetic/claude/4242.sock",
             })
@@ -444,7 +444,7 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
         .expect("claude endpoint missing");
     assert_eq!(
         claude["label"], CLAUDE_LABEL_CANARY,
-        "the Claude session name, which `xmsg list` shows, was not exported"
+        "the Claude label, which `xmsg list` shows, was not exported"
     );
     assert!(
         !snapshot.to_string().contains(PATH_CANARY),

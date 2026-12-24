@@ -2031,6 +2031,7 @@ mod u5b_tests {
                 owner_boot_id: None,
                 owner_uid: Some(crate::agent::current_uid()),
                 generation: 1,
+                launch_label: Default::default(),
                 label: "codex-target".to_string(),
                 cwd: Some("/w".to_string()),
                 registered_at: crate::storage::now_epoch_secs(),
@@ -2305,7 +2306,7 @@ mod u5b_tests {
             let conn = db.lock().unwrap();
             crate::storage::init_db(&conn).unwrap();
             conn.execute(
-                "INSERT INTO claude_labels (id, label, user_name, launch_closed) VALUES ('c-pin', 'genie-support', 'genie-support', 1)",
+                "INSERT INTO label_pins (harness,id,label,source,revision) VALUES ('claude','c-pin','genie-support','launch',1)",
                 [],
             )
             .unwrap();

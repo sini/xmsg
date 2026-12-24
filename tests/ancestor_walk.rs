@@ -69,7 +69,7 @@ fn test_ancestor_walk_skips_intermediate_wrappers() {
     let session = result.unwrap();
     assert_eq!(session.session_id, "0199cecf-0100-7000-8000-000000000100");
     assert_eq!(session.pid, 100);
-    assert_eq!(session.name.as_deref(), Some("worker-1"));
+    assert_eq!(session.name, None, "ancestor identity supplies no label");
 }
 
 #[test]

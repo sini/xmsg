@@ -161,8 +161,8 @@ async fn test_e2e_pi_registration_delivery_and_reply_flow() {
     let reg_req = serde_json::json!({
         "harness": "pi",
         "sessionId": "pi-worker-1",
-        "sessionName": "worker-one",
-        "cwd": "/workspace/project"
+        "sessionName": "ignored-hook",
+        "cwd": "/workspace/worker-one"
     });
     writer
         .write_all(format!("{reg_req}\n").as_bytes())
@@ -247,7 +247,7 @@ async fn test_e2e_pi_registration_delivery_and_reply_flow() {
         "Pi long-poll should have subscribed to pi_notify_tx"
     );
 
-    // 6. Post message to Pi session via HTTP (using session name worker-one)
+    // 6. Post message to Pi session via HTTP (using cwd label worker-one)
     let send_resp = client
         .post(format!("http://127.0.0.1:{http_port}/v1/messages"))
         .json(&serde_json::json!({"to": "worker-one",

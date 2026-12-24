@@ -100,7 +100,7 @@ fn test_registry_fixtures() {
         "0199cecf-1111-7000-8000-000000001111"
     );
     assert_eq!(live_list[0].pid, my_pid);
-    assert_eq!(live_list[0].name.as_deref(), Some("live-agent"));
+    assert_eq!(live_list[0].name, None, "raw session files supply no label");
     assert!(!live_list
         .iter()
         .any(|s| s.name.as_deref() == Some("KEY-LEAK")));

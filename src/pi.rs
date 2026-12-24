@@ -44,11 +44,7 @@ impl PiSessionInfo {
     fn session(&self) -> Session {
         Session {
             session_id: self.session_id.clone(),
-            name: self
-                .name
-                .as_deref()
-                .and_then(crate::inbox::clean_label)
-                .or_else(|| Some(self.session_id.clone())),
+            name: self.name.clone(),
             pid: self.pid,
             cwd: self.cwd.clone(),
             status: "idle".to_string(),
@@ -287,6 +283,8 @@ pub async fn handle_pi_connection_peer<
         return Err(err.into());
     }
 
+    let launch = crate::process::launch_label(&proc_root, peer_pid, &starttime, false);
+    let reg = format!("mint:{}", crate::claim::mint_uuid_v4());
     {
         let conn = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         crate::session_context::end(&conn, &session_id, "pi")?;
@@ -297,19 +295,25 @@ pub async fn handle_pi_connection_peer<
             req.session_id.as_deref().unwrap_or(""),
             req.env.as_ref(),
         )?;
-    }
-
-    {
+        let name = crate::labels::register(
+            &conn,
+            "pi",
+            &session_id,
+            &reg,
+            launch.as_deref(),
+            req.cwd.as_deref(),
+        )?;
         let info = PiSessionInfo {
             session_id: session_id.clone(),
-            name: req.session_name,
+            name,
             pid: peer_pid,
             starttime: starttime.clone(),
             cwd: req.cwd.unwrap_or_else(|| "/".to_string()),
             registered_at: now,
-            reg: format!("mint:{}", crate::claim::mint_uuid_v4()),
+            reg,
         };
         store.write().unwrap().insert(session_id.clone(), info);
+        drop(conn);
         if let Some(observer) = crate::observe::for_db(&db) {
             observer.signal_inventory();
         }

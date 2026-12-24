@@ -215,7 +215,7 @@ async fn create_test_node_with_map(
         "pid": my_pid,
         "sessionId": target_session_name,
         "name": target_session_name,
-        "cwd": "/workspace",
+        "cwd": format!("/workspace/{target_session_name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
@@ -443,7 +443,7 @@ async fn test_oracle_1_attested_cross_host_send() {
     }
     let inboxes = node_b.inbox_rx.lock().unwrap().clone();
     assert_eq!(inboxes.len(), 1);
-    // A12: `id@node`; a label equal to the id is not repeated.
+    // A12: `id@node`; the UUID-shaped cwd basename supplies no label.
     assert!(
         inboxes[0].contains(r#"from-name=\"0199cecf-000a-7000-8000-00000000000a@host-a\""#),
         "{}",

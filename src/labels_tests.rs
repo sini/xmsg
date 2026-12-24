@@ -1,0 +1,415 @@
+use super::*;
+use crate::{http::AppState, registry::Session};
+use writes::{set, Authority::*, Error::*, Target};
+const REG: &str = "claude:1001:st1:10";
+pub(crate) fn test_app_state() -> AppState {
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    crate::storage::init_db(&connection).unwrap();
+    AppState {
+        sessions_dirs: vec![],
+        agy_config: Default::default(),
+        agy_store: crate::agy::new_agy_store(),
+        pi_store: crate::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: crate::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "label-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: Arc::new(std::sync::Mutex::new(connection)),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: std::time::Duration::from_secs(60),
+        idempotency_ttl: std::time::Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    }
+}
+
+fn fixture() -> (AppState, Session) {
+    let state = test_app_state();
+    let claude_id = "11111111-1111-4111-8111-111111111111";
+    {
+        let db = state.db.lock().unwrap();
+        db.execute(
+                "INSERT INTO instance_claims (id, pid, proc_start, suffix, released, created_at) VALUES (?1, 1001, 'st1', 1, 0, 10)",
+                [claude_id],
+            )
+            .unwrap();
+    }
+    let caller = Session {
+        session_id: claude_id.to_string(),
+        name: Some("c1".into()),
+        pid: 1001,
+        cwd: "/".into(),
+        status: "idle".into(),
+        kind: "interactive".into(),
+        entrypoint: None,
+        version: None,
+        started_at: 10,
+        updated_at: 10,
+        harness: "claude".into(),
+        registered: Some(true),
+    };
+
+    bind_services(&state.db, &state.svc_store);
+    register(
+        &state.db.lock().unwrap(),
+        "claude",
+        claude_id,
+        REG,
+        None,
+        Some("/work/review"),
+    )
+    .unwrap();
+    (state, caller)
+}
+fn target(caller: &Session) -> Target<'_> {
+    Target {
+        session: caller,
+        registration: REG,
+        codex_owner: None,
+    }
+}
+#[test]
+fn replay_precedence_and_transaction_rollback() {
+    let (s, c) = fixture();
+    let edit = |value: &str| {
+        set(
+            &s,
+            target(&c),
+            WholeSession { expected: Some(1) },
+            "op",
+            value,
+        )
+    };
+    let r = edit("review").unwrap();
+    assert_eq!(
+        (r.revision, r.changed, r.source.as_str()),
+        (2, true, "self")
+    );
+    assert_eq!(edit("review"), Ok(r));
+    assert_eq!(edit("other"), Err(RequestConflict));
+    assert_eq!(
+        set(
+            &s,
+            target(&c),
+            WholeSession { expected: Some(1) },
+            "op2",
+            "other"
+        ),
+        Err(RevisionConflict)
+    );
+    let owner = || {
+        set(
+            &s,
+            target(&c),
+            Owner {
+                principal: "human",
+                expected: 2,
+            },
+            "set",
+            "owner",
+        )
+    };
+    s.db.lock().unwrap().execute_batch("CREATE TRIGGER fail BEFORE INSERT ON label_receipts BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+    assert_eq!(owner(), Err(Unavailable));
+    let db = s.db.lock().unwrap();
+    assert_eq!(
+        read(&db, "claude", &c.session_id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+    db.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(db);
+    assert_eq!(owner().unwrap().revision, 3);
+    assert_eq!(
+        set(
+            &s,
+            target(&c),
+            WholeSession { expected: None },
+            "op2",
+            "other"
+        ),
+        Err(HumanLabelPinned)
+    );
+    let db = s.db.lock().unwrap();
+    assert_eq!(
+        register(&db, "claude", &c.session_id, REG, Some("late"), None)
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM label_receipts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+#[test]
+fn stale_and_service_refusals_have_no_effect() {
+    let (s, mut c) = fixture();
+    s.svc_store.write().unwrap().insert(
+        "taken".into(),
+        crate::svc::SvcSessionInfo {
+            session_id: "taken".into(),
+            name: "taken".into(),
+            pid: 1,
+            starttime: "1".into(),
+            cwd: String::new(),
+            registered_at: 0,
+            token: 1,
+            liveness: None,
+        },
+    );
+    let edit = |caller: &Session| {
+        set(
+            &s,
+            target(caller),
+            WholeSession { expected: None },
+            "op",
+            "taken",
+        )
+    };
+    assert_eq!(edit(&c), Err(ReservedService));
+    {
+        let db = s.db.lock().unwrap();
+        assert_eq!(
+            register(
+                &db,
+                "claude",
+                &c.session_id,
+                REG,
+                Some("taken"),
+                Some("/src/review")
+            )
+            .unwrap()
+            .as_deref(),
+            Some("review")
+        );
+        db.execute("UPDATE instance_claims SET released=1", [])
+            .unwrap();
+    }
+    assert_eq!(edit(&c), Err(StaleRegistration));
+    c.session_id.push_str("/child");
+    assert_eq!(edit(&c), Err(Denied));
+    let db = s.db.lock().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM label_receipts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+#[test]
+fn launch_order_and_duplicate_fallbacks() {
+    let (s, c) = fixture();
+    set(
+        &s,
+        target(&c),
+        WholeSession { expected: None },
+        "op",
+        "self",
+    )
+    .unwrap();
+    let db = s.db.lock().unwrap();
+    let id = &c.session_id;
+    for (h, k) in [("codex", "two"), ("pi", "three")] {
+        assert_eq!(
+            register(&db, h, k, "reg", None, Some("/a/review"))
+                .unwrap()
+                .as_deref(),
+            Some("review")
+        );
+    }
+    for name in [
+        "",
+        "  foo",
+        "xmsg",
+        "svc:user",
+        "a/b",
+        "x@y",
+        "<html>",
+        "a·b",
+        "11111111-1111-4111-8111-111111111111~2",
+        &"x".repeat(65),
+    ] {
+        assert!(!valid(name), "{name}");
+    }
+    for launch in ["first", "refresh"] {
+        assert_eq!(
+            register(&db, "claude", id, REG, Some(launch), None)
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+    }
+    assert_eq!(
+        register_with(
+            &db,
+            "claude",
+            id,
+            REG,
+            Launch {
+                executor: Some("executor"),
+                launcher: Some("launcher"),
+                ..Default::default()
+            },
+            None
+        )
+        .unwrap()
+        .as_deref(),
+        Some("executor")
+    );
+    assert_eq!(
+        register(&db, "claude", id, "new", Some("resume"), None)
+            .unwrap()
+            .as_deref(),
+        Some("resume")
+    );
+}
+
+#[test]
+fn exact_fork_write_and_retirement_do_not_mutate_parent() {
+    let (s, mut c) = fixture();
+    let parent = c.session_id.clone();
+    c.session_id.push_str("~2");
+    c.pid = 1002;
+    let reg = "claude:1002:fork:12";
+    let fork = || Target {
+        session: &c,
+        registration: reg,
+        codex_owner: None,
+    };
+    {
+        let db = s.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO instance_claims VALUES(?,1002,'fork',2,0,12)",
+            [&parent],
+        )
+        .unwrap();
+        register(&db, "claude", &c.session_id, reg, None, Some("/")).unwrap();
+    }
+    let write = || set(&s, fork(), WholeSession { expected: None }, "op", "worker");
+    assert_eq!(
+        write().unwrap().address,
+        format!("{}@{}", c.session_id, s.node_name)
+    );
+    {
+        let db = s.db.lock().unwrap();
+        assert_eq!(
+            effective(&db, "claude", &parent).unwrap().as_deref(),
+            Some("review")
+        );
+        db.execute("UPDATE instance_claims SET released=1 WHERE suffix=2", [])
+            .unwrap();
+    }
+    assert_eq!(write(), Err(StaleRegistration));
+    let db = s.db.lock().unwrap();
+    assert_eq!(
+        register(&db, "claude", &c.session_id, "successor", None, Some("/")).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn owner_and_self_serialize_on_the_reviewed_revision() {
+    let (s, c) = fixture();
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            set(
+                &s,
+                target(&c),
+                WholeSession { expected: Some(1) },
+                "self",
+                "work",
+            )
+        });
+        let b = scope.spawn(|| {
+            set(
+                &s,
+                target(&c),
+                Owner {
+                    principal: "human",
+                    expected: 1,
+                },
+                "owner",
+                "reviewed",
+            )
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    match (a, b) {
+        (Err(HumanLabelPinned), Ok(r)) => assert_eq!(r.revision, 2),
+        (Ok(r), Err(RevisionConflict)) => {
+            assert_eq!(r.revision, 2);
+            set(
+                &s,
+                target(&c),
+                Owner {
+                    principal: "human",
+                    expected: 2,
+                },
+                "review",
+                "reviewed",
+            )
+            .unwrap();
+        }
+        outcome => panic!("unexpected concurrent result {outcome:?}"),
+    }
+    let db = s.db.lock().unwrap();
+    assert_eq!(
+        effective(&db, "claude", &c.session_id).unwrap().as_deref(),
+        Some("reviewed")
+    );
+}
+
+#[test]
+fn nested_launch_needs_its_own_environment_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let process = |pid: u32, parent: u32, environment: &str| {
+        let folder = root.join(pid.to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let stat = format!("{pid} (session) S {parent} {} {pid} 0\n", "0 ".repeat(17));
+        std::fs::write(folder.join("stat"), stat).unwrap();
+        std::fs::write(folder.join("environ"), environment).unwrap();
+    };
+    process(10, 1, "");
+    let both = "XMSG_LABEL=review\0XMSG_CODEX_LABEL=alias\0";
+    process(20, 10, both);
+    process(30, 20, both);
+    let db = Connection::open_in_memory().unwrap();
+    crate::storage::init_db(&db).unwrap();
+    let launch = |pid: u32| {
+        let [primary, alias] =
+            crate::process::launch_labels(root, pid, &pid.to_string()).unwrap_or_default();
+        register_with(
+            &db,
+            "codex",
+            &pid.to_string(),
+            "initial",
+            Launch {
+                environment: primary.as_deref(),
+                codex_alias: alias.as_deref(),
+                ..Default::default()
+            },
+            Some("/work/fallback"),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(launch(20), "review");
+    assert_eq!(
+        launch(30),
+        "fallback",
+        "nested session inherited the parent launch label"
+    );
+    process(40, 30, "XMSG_LABEL=separate\0XMSG_CODEX_LABEL=alias\0");
+    assert_eq!(launch(40), "separate");
+    process(50, 99, both);
+    assert_eq!(launch(50), "fallback");
+}

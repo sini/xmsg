@@ -131,8 +131,7 @@ async fn setup_gate_harness() -> GateHarness {
     let target_session_json = serde_json::json!({
         "pid": victim_pid,
         "sessionId": "0199cecf-b200-7000-8000-0000000000b2",
-        "nameSource": "user", "name": "victim-claude",
-        "cwd": "/workspace",
+        "cwd": "/workspace/victim-claude",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
