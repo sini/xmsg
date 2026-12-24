@@ -21,13 +21,18 @@ async fn start_reads(root: &Path, config: &Path, state: &Path) -> (Collector, So
     (collector, web, read.port())
 }
 
+// Process teardown can outlast a single collector operation under load.
+const READER_BUDGET: Duration = Duration::from_secs(65);
+
 struct Reader {
+    mode: &'static str,
+    last: &'static str,
     process: tokio::process::Child,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
 }
 
 impl Reader {
-    async fn start(mode: &str, port: u16, dir: &Path, handle: &str) -> Self {
+    async fn start(mode: &'static str, port: u16, dir: &Path, handle: &str) -> Self {
         let mut child = tokio::process::Command::new(
             std::env::var_os("XMSG_READ_PYTHON").expect("run proto/collector-test/check.sh"),
         )
@@ -49,28 +54,56 @@ impl Reader {
             .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Self {
+            mode,
+            last: "started",
             process: child,
             lines,
         }
     }
 
-    async fn expect(&mut self, prefix: &str) {
-        let line = timeout(Duration::from_secs(65), self.lines.next_line())
+    async fn expect(&mut self, prefix: &'static str) {
+        let line = timeout(READER_BUDGET, self.lines.next_line())
             .await
-            .expect("reader timeout")
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{} reader timed out awaiting {prefix} after {}",
+                    self.mode, self.last
+                )
+            })
             .unwrap();
         assert!(
             line.as_ref().is_some_and(|l| l.starts_with(prefix)),
-            "expected {prefix}, received {line:?}"
+            "{} reader expected {prefix}, received {line:?}",
+            self.mode
         );
+        self.last = prefix;
     }
 
-    async fn finish(mut self, code: i32) {
-        let status = timeout(DEADLINE, self.process.wait())
+    async fn finish(mut self, expected: &[i32]) {
+        let start = tokio::time::Instant::now();
+        let status = tokio::time::timeout_at(start + READER_BUDGET, self.process.wait())
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(status.code(), Some(code));
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{} reader exit timed out after {:?} following {} (expected {expected:?})",
+                    self.mode,
+                    start.elapsed(),
+                    self.last
+                )
+            })
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} reader wait failed after {}: {err}",
+                    self.mode, self.last
+                )
+            });
+        assert!(
+            status.code().is_some_and(|code| expected.contains(&code)),
+            "{} reader exited {status} after {} in {:?}, expected {expected:?}",
+            self.mode,
+            self.last,
+            start.elapsed()
+        );
     }
 }
 
@@ -182,25 +215,25 @@ async fn collector_grpc_reads() {
     assert_eq!(refusal["code"], "not_found_or_denied", "{refusal}");
     let mut rejected = Reader::start("denied", port, root, &denied).await;
     rejected.expect("DENIED").await;
-    rejected.finish(0).await;
+    rejected.finish(&[0]).await;
     println!("PASS admitted machine without journal grant denied by WS and both gRPC services");
     let mut page = Reader::start("page", port, root, &handle).await;
     page.expect("APPLIED ").await;
     page.expect("PAGE END").await;
-    page.finish(0).await;
+    page.finish(&[0]).await;
     let mut wrong = Reader::start("other", port, root, &alternate).await;
     wrong.expect("RESET").await;
-    wrong.finish(0).await;
+    wrong.finish(&[0]).await;
     let mut limited = Reader::start("scoped", port, root, &scoped).await;
     limited.expect("SCOPED").await;
-    limited.finish(0).await;
+    limited.finish(&[0]).await;
     let mut directory = Reader::start("directory", port, root, &handle).await;
     directory.expect("SNAPSHOT 200").await;
     println!("PASS one indexed node inventory, 200 endpoints, session grant projects one");
     directory.expect("READY").await;
     export.snapshot.lock().unwrap().endpoints[0].label = Some("live-update".into());
     directory.expect("REPLACED").await;
-    directory.finish(0).await;
+    directory.finish(&[0]).await;
     let mut watch = Reader::start("watch", port, root, &handle).await;
     watch.expect("READY").await;
     append(&export, 2);
@@ -208,7 +241,7 @@ async fn collector_grpc_reads() {
     collector.0.kill().unwrap();
     collector.0.wait().unwrap();
     watch.expect("INTERRUPTED").await;
-    watch.finish(75).await;
+    watch.finish(&[75]).await;
     println!("PASS unmodified Python Page/Watch readers plus live Directory replacement, real collector killed");
     append(&export, 3);
     let (_restarted, _, second_port) = start_reads(root, &config, &state).await;
@@ -218,17 +251,13 @@ async fn collector_grpc_reads() {
     resumed.expect("READY").await;
     let mut verify = Reader::start("verify", second_port, root, &handle).await;
     verify.expect("EXACT").await;
-    verify.finish(0).await;
+    verify.finish(&[0]).await;
     println!("PASS persisted token bound to original grant, fresh collector and channel resumed 1..3 exactly once");
     admin(&config, &state, &["revoke", "--", reader_id]);
-    let status = timeout(DEADLINE, resumed.process.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(status.code(), Some(75 | 77)), "{status}");
+    resumed.finish(&[75, 77]).await;
     let mut revoked = Reader::start("revoked", second_port, root, &handle).await;
     revoked.expect("REVOKED").await;
-    revoked.finish(0).await;
+    revoked.finish(&[0]).await;
     println!("PASS session-only filtering, live grant withdrawal, revoked bearer refused after reconnect");
 }
 
