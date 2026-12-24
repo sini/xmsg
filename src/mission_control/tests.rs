@@ -162,7 +162,7 @@ async fn prepared_fixture(
     prepared_fixture_for_nodes(oidc, directory, refresh, config, &["fixture.node"]).await
 }
 
-async fn prepared_fixture_for_nodes(
+pub(crate) async fn prepared_fixture_for_nodes(
     oidc: &Fixture,
     directory: &TempDir,
     refresh: bool,

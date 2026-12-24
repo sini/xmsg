@@ -27,8 +27,9 @@ one workstation. With `mode: collector`, the chart in `charts/xmsg` renders:
   modes (below);
 - the collector container, `xmsg observe-collector --config /etc/xmsg-collector/collector.json
   --state-dir /var/lib/xmsg/collector --listen 0.0.0.0:9428`, with readiness and liveness
-  probes on unauthenticated `GET /healthz` over HTTPS. The probe returns an empty HTTP 200
-  after the collector opens its configured stores, including when Mission Control is disabled;
+  probes over HTTPS. <Status id="fleet-observer.startup" /> Liveness uses unauthenticated
+  `GET /healthz`. Readiness uses `GET /readyz`, which returns 503 during initialization
+  and an empty 200 once the collector opens its configured stores, including when Mission Control is disabled;
 - a ClusterIP Service on port 9428;
 - a weekly restart CronJob (below).
 
@@ -247,7 +248,7 @@ Interactive actions and remote views use the signed-in owner's verified issuer a
    `runAsGroup`, and set their modes to `0600`. Set the state directory's owner and
    group likewise and its mode to `0700`. The chart defaults both IDs to `10001`.
    Finish the copy and ownership changes before starting the collector.
-4. Start the pod and wait for HTTPS `GET /healthz` on port 9428 to return an empty 200.
+4. Start the pod and wait for HTTPS `GET /readyz` on port 9428 to return an empty 200.
    Repoint the existing HTTPS hostname to the collector Service through the gateway.
    The same hostname, authority database, and compatible OIDC configuration preserve
    existing browser sessions. Keep one collector writing that authority.
