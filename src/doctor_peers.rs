@@ -294,6 +294,17 @@ async fn probe(fed: Arc<FedState>, peer: PeerConfig, progress: Arc<Mutex<Peer>>)
 }
 
 pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
+    collect_with_probe(fed, tokio::time::Instant::now() + TOTAL_TIMEOUT, probe).await
+}
+
+async fn collect_with_probe<F>(
+    fed: Option<Arc<FedState>>,
+    deadline: tokio::time::Instant,
+    mut schedule: impl FnMut(Arc<FedState>, PeerConfig, Arc<Mutex<Peer>>) -> F,
+) -> Report
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let Some(fed) = fed else {
         return Report {
             available: false,
@@ -307,7 +318,6 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
             budget_exhausted: false,
         };
     };
-    let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
     let own = fed
         .cert_chain()
         .first()
@@ -341,10 +351,8 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
         .collect::<Vec<_>>();
     let mut pending = Vec::<Probe>::new();
     let mut next = 0;
-    let mut budget_exhausted = false;
     while next < configured.len() || !pending.is_empty() {
         if tokio::time::Instant::now() >= deadline {
-            budget_exhausted = true;
             break;
         }
         while next < configured.len() && pending.len() < CONCURRENT_PEERS {
@@ -356,8 +364,9 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
             let fed = fed.clone();
             let peer = configured[index].clone();
             let progress = progress[index].clone();
+            let work = schedule(fed, peer, progress);
             pending.push(Box::pin(async move {
-                probe(fed, peer, progress).await;
+                work.await;
                 index
             }));
             next += 1;
@@ -367,13 +376,12 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
         }
         match tokio::time::timeout_at(deadline, next_probe(&mut pending)).await {
             Ok(index) => completed[index] = true,
-            Err(_) => {
-                budget_exhausted = true;
-                break;
-            }
+            Err(_) => break,
         }
     }
     drop(pending);
+    // Informational rows are already complete, even if catalogue setup used the entire budget.
+    let budget_exhausted = completed.contains(&false);
     let peers = progress
         .into_iter()
         .enumerate()
@@ -464,6 +472,79 @@ mod tests {
         )
         .is_none());
         assert!(observed_offset("bad date", timestamp, timestamp, Duration::ZERO).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_only_leaves_never_enter_the_probe_pool() {
+        let (_directory, state) = crate::locator::tests::fixture();
+        for include_direct in [false, true] {
+            let mut fed = crate::fed::test_fed(&state);
+            fed.cert_der = crate::fed::generate_self_signed_ed25519("doctor.example")
+                .unwrap()
+                .0;
+            let mut peers = crate::fed::PeersMap::empty();
+            for (name, address, leaf) in [
+                ("empty", "", true),
+                ("placeholder", "leaf.invalid:443", true),
+                ("direct", "127.0.0.1:443", false),
+            ] {
+                if !leaf && !include_direct {
+                    continue;
+                }
+                peers
+                    .insert(PeerConfig {
+                        name: name.into(),
+                        address: address.into(),
+                        leaf,
+                        allow: vec!["send".into()],
+                        pin: Some("ab".repeat(32)),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            fed.peers = Arc::new(peers).into();
+            let fed = Arc::new(fed);
+            let expired = collect_with_probe(
+                Some(fed.clone()),
+                tokio::time::Instant::now(),
+                |_, _, _| -> std::future::Ready<()> {
+                    panic!("scheduled a probe after the deadline")
+                },
+            )
+            .await;
+            assert_eq!(
+                expired.budget_exhausted, include_direct,
+                "only unfinished probes exhaust the network budget"
+            );
+            assert_eq!(expired.partial, include_direct);
+            assert_eq!(expired.peers.len(), 2 + usize::from(include_direct));
+            for row in expired.peers {
+                assert_eq!(
+                    row.reason,
+                    if row.name == "direct" {
+                        "budget_exhausted"
+                    } else {
+                        "outbound_only"
+                    }
+                );
+            }
+
+            let mut scheduled = Vec::new();
+            collect_with_probe(
+                Some(fed),
+                tokio::time::Instant::now() + TOTAL_TIMEOUT,
+                |_, peer, _| {
+                    scheduled.push(peer.name);
+                    std::future::ready(())
+                },
+            )
+            .await;
+            if include_direct {
+                assert_eq!(scheduled, ["direct"]);
+            } else {
+                assert!(scheduled.is_empty(), "{scheduled:?}");
+            }
+        }
     }
 
     #[tokio::test]

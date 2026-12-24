@@ -689,9 +689,8 @@ async fn all_outbound_only_leaves_are_not_probed_or_partial() {
         })
         .collect();
     let fixture = Fixture::new(own, peers).await;
-    let result = tokio::time::timeout(Duration::from_secs(1), fixture.diagnostics())
-        .await
-        .expect("outbound-only catalogue entered the network budget");
+    let result = fixture.diagnostics().await;
+    assert_eq!(result["peers"].as_array().unwrap().len(), 2);
     assert_eq!(result["partial"], false, "{result}");
     assert_eq!(result["budget_exhausted"], false);
     for row in result["peers"].as_array().unwrap() {
@@ -1108,10 +1107,10 @@ async fn reserved_invalid_leaf_addresses_are_outbound_only() {
     })
     .collect();
     let fixture = Fixture::new(own, peers).await;
-    let result = tokio::time::timeout(Duration::from_secs(1), fixture.diagnostics())
-        .await
-        .expect("placeholder leaves entered the network budget");
+    let result = fixture.diagnostics().await;
+    assert_eq!(result["peers"].as_array().unwrap().len(), 6);
     assert_eq!(result["partial"], false, "{result}");
+    assert_eq!(result["budget_exhausted"], false);
     for row in result["peers"].as_array().unwrap() {
         assert_eq!(row["reason"], "outbound_only");
         assert_eq!(row["reachability"], "unknown");
