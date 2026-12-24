@@ -76,7 +76,8 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 .mc-state { margin: 1rem; color: var(--muted); }
 .mc-stream { flex: 1; overflow-y: auto; overflow-anchor: none; min-height: 0; padding: 0.5rem 1rem 1rem; }
 .mc-items { list-style:none;margin:0;padding:0 }
-.mc-pending { opacity: 0.6; min-height:2.7rem; }
+.mc-pending { opacity: 0.6; }
+.mc-pending, .mc-msg:has([data-missing-body]) { min-height: 2.7rem; }
 .mc-msg-head { display: flex; gap: 0.35rem; align-items: baseline; font-size: 0.85rem; color: var(--muted); }
 .mc-who { font-weight: 600; color: var(--ink); }
 .mc-text { margin: 0.3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

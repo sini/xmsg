@@ -2742,25 +2742,63 @@ def cell_viewport_bodies(run):
         for i in range(1, 201)]
     fx.history_pages = {None: (rows, "fleet-older")}
     fx.session_history_pages = {None: (rows, "session-older")}
-    context, page = run.page(conv_hash(WS1, LEAD))
+    # Force the short transcript to occupy its space before the first body scan.
+    reply = fx.reply
+    history_requests, first_batch = [], []
+
+    def hold(conn, msg):
+        if msg["type"] in ("history", "text_batch"):
+            with fx.cond:
+                (history_requests if msg["type"] == "history" else first_batch).append((conn, msg))
+                fx.cond.notify_all()
+            return
+        reply(conn, msg)
+
+    def observe_layout():
+        region.evaluate("""el => new Promise(resolve => {
+            const observer = new IntersectionObserver(() => {
+                observer.disconnect();
+                requestAnimationFrame(() => resolve(true));
+            });
+            observer.observe(el);
+        })""")
+
+    def asked():
+        return [item["message_id"] for batch in frames_of(fx, "text_batch") for item in batch["items"]]
+
+    context = run.browser.new_context(viewport=run.viewport)
+    sockets = []
+    context.on("page", lambda page: page.on("websocket", lambda socket: sockets.append(socket)))
+    fx.reply = hold
     try:
+        _, page = run.page(conv_hash(WS1, LEAD), context=context)
         region = page.locator("[data-stream]")
-        expect(region.locator("[data-missing-body]").last).to_be_attached()
         expect(region.locator("[data-harness-row]").first).to_be_attached()
-
-        def asked():
-            return [item["message_id"] for batch in frames_of(fx, "text_batch") for item in batch["items"]]
-
-        wait_quiet(page)
+        with fx.cond:
+            assert fx.cond.wait_for(lambda: len(history_requests) == 2, timeout=5)
+        for conn, request in history_requests:
+            reply(conn, request)
+        with fx.cond:
+            assert fx.cond.wait_for(lambda: first_batch, timeout=5)
+        fx.reply = reply
         first = asked()
+        height = region.evaluate("el => el.scrollHeight")
         capacity = region.evaluate("""el => {
             const heights = [...el.querySelectorAll('.mc-msg')].map(row => row.offsetHeight);
             return Math.ceil(el.clientHeight / Math.min(...heights)) + 2;
         }""")
         assert 0 < len(first) <= capacity < 100, (len(first), capacity)
         assert "missing-200" in first and "missing-1" not in first
-        heartbeats(fx, 3, 200, page)
-        assert asked() == first, "settled rows exposed older bodies"
+        reply(*first_batch[0])
+        page.wait_for_function("""ids => ids.every(id =>
+            document.querySelector(`[data-stream] [data-item="msg:${id}:"] [data-missing-body]`))""", arg=first)
+        for _ in range(3):
+            with sockets[-1].expect_event("framereceived", predicate=lambda data:
+                    json.loads(data).get("delta", {}).get("kind") == "node_status"):
+                fx.heartbeat()
+            observe_layout()
+        assert asked() == first, ("settled rows exposed older bodies", asked()[len(first):])
+        assert region.evaluate("el => el.scrollHeight") >= height, "missing reasons collapsed the stream"
         reads = frames_of(fx, "history")
         assert sorted(r["scope"]["kind"] for r in reads) == ["fleet", "session"]
         assert all("before" not in r and "resume" not in r for r in reads)
@@ -2769,13 +2807,16 @@ def cell_viewport_bodies(run):
         click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         fold = region.locator("[data-fold] summary")
         expect(fold).to_have_count(1)
-        wait_quiet(page)
+        observe_layout()
         assert asked() == first, "closed fold requested bodies"
         fold.click()
         page.wait_for_function("() => document.querySelector('[data-fold] details').open")
-        wait_quiet(page)
+        with fx.cond:
+            assert fx.cond.wait_for(lambda: len(asked()) > len(first), timeout=5)
+        observe_layout()
         assert len(first) < len(asked()) < 200, "expanded fold must read only visible bodies"
     finally:
+        fx.reply = reply
         context.close()
 
 
@@ -4506,6 +4547,8 @@ def cell_stream_filter_live_and_divider(run):
                      "cursor": f"c{run.fx.seq}", "at": NOW_MS + 20_000,
                      "delta": {"kind": "exchange", "node": WS1, "event": event(
                          980, NOW + 20, "message_recorded", LEGACY, LEAD, "m-late-history", "not_recorded")}})
+        # A replay below the live anchor stays pending until it enters the viewport.
+        page.locator("[data-stream] [data-item$='msg:m-late-history:']").scroll_into_view_if_needed()
         expect(page.locator("[data-fold='fold:history:msg:m-late-history:']")).to_be_attached(timeout=8000)
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
         idx_late = keys.index("fold:history:msg:m-late-history:")
@@ -8105,13 +8148,15 @@ CELLS = {
     "decision-history-fanout": cell_decision_history_fanout,
     "attention-no-listener": cell_attention_no_listener_snapshot_and_delta,
 }
-WEBKIT_CELLS = ("viewport-bodies", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("viewport-bodies", "stream-filter-live-and-divider", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers", "attention-no-listener",
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("missing-body-shrinks", "viewport-bodies", "mc-next.css",
+     ".mc-pending, .mc-msg:has([data-missing-body])", ".mc-pending"),
     ("close-4400-non-terminal", "close-classification", "client.ts",
      '        if (code === 4400) {\n          this.halted = true;\n          this.stopped = "reload";\n          this.store.reconnecting = false;',
      '        if (false && code === 4400) {\n          this.halted = true;\n          this.stopped = "reload";\n          this.store.reconnecting = false;'),

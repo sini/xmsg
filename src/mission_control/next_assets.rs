@@ -3,6 +3,6 @@
 pub const JS_PATH: &str = "/assets/mc-next.3f94f939eccd.js";
 pub const GRAPH_PATH: &str = "/assets/mc-next-graph.923894606df3.js";
 pub const GRAPH_BYTES: &[u8] = include_bytes!("../../assets/mc-next/mc-next-graph.923894606df3.js");
-pub const CSS_PATH: &str = "/assets/mc-next.2be27420557a.css";
+pub const CSS_PATH: &str = "/assets/mc-next.75ae9fa3ee63.css";
 pub const JS_BYTES: &[u8] = include_bytes!("../../assets/mc-next/mc-next.3f94f939eccd.js");
-pub const CSS_BYTES: &[u8] = include_bytes!("../../assets/mc-next/mc-next.2be27420557a.css");
+pub const CSS_BYTES: &[u8] = include_bytes!("../../assets/mc-next/mc-next.75ae9fa3ee63.css");
