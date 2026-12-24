@@ -41,8 +41,20 @@ def assert_page_consistency(resp: d.PageResponse):
         assert resp.endpoints or resp.next_cursor, "empty TRUNCATED page with unchanged cursor"
 
 
-def run_default_off(stub: DirectoryStub, node: str):
+def assert_read_only(stub: DirectoryStub, node: str):
     caps = stub.Describe(d.Selection(source_id=node, scope_id="node"), timeout=5)
+    assert d.OPERATION_SET_SELF_LABEL not in caps.supported
+    try:
+        stub.SetSelfLabel(d.SetSelfLabelRequest(operation_id="disabled", label="review"), timeout=5)
+    except grpc.RpcError as exc:
+        assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
+    else:
+        raise AssertionError("read-only collector accepted SetSelfLabel")
+    return caps
+
+
+def run_default_off(stub: DirectoryStub, node: str):
+    caps = assert_read_only(stub, node)
     assert d.OPERATION_PAGE not in caps.supported
     assert d.OPERATION_WATCH_DELTAS not in caps.supported
     for call in (
@@ -66,7 +78,7 @@ def run_default_off(stub: DirectoryStub, node: str):
         except grpc.RpcError as exc:
             assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
         else:
-            raise AssertionError("expected UNIMPLEMENTED when Directory Page/WatchDeltas is default-off")
+            raise AssertionError("expected UNIMPLEMENTED from disabled Directory operation")
     print("DEFAULT_OFF_OK")
 
 
@@ -122,6 +134,8 @@ def fetch_complete_snapshot(
 
 
 def run_paging_and_fence(stub: DirectoryStub, node: str, expected_ids: list[str], oversized_id: str):
+    caps = assert_read_only(stub, node)
+    assert d.OPERATION_PAGE in caps.supported and d.OPERATION_WATCH_DELTAS in caps.supported
     roster, ordered_ids, watch_cursor, complete = fetch_complete_snapshot(stub, node, limit=2)
     assert complete, "expected complete snapshot"
     assert ordered_ids == expected_ids, f"expected {expected_ids}, got {ordered_ids}"

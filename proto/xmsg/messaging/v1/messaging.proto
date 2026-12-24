@@ -76,6 +76,34 @@ message CommitReceipt {
   optional string workload = 8;
   string watched_recipient = 9;
   string watch_registration = 10;
+  // Only on ACCEPTANCE_REFUSED, with no commit_id. Never a delivery instruction.
+  ResolutionFailure resolution_failure = 11;
+}
+
+message LabelCandidate {
+  string address = 1;
+  string label = 2;
+}
+
+message ResolutionFailure {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    CODE_AMBIGUOUS = 1;
+    CODE_NO_LISTENER = 2;
+    CODE_NOT_FOUND = 3;
+    CODE_UNAVAILABLE = 4;
+  }
+  enum SelectorKind {
+    SELECTOR_KIND_UNSPECIFIED = 0;
+    SELECTOR_KIND_LABEL = 1;
+  }
+  Code code = 1;
+  SelectorKind selector_kind = 2;
+  string label = 3;
+  repeated LabelCandidate candidates = 4;
+  // True if policy withholds candidates, independently of pagination.
+  bool disclosure_incomplete = 5;
+  bytes continuation = 6;
 }
 
 enum Acceptance {

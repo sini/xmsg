@@ -805,6 +805,25 @@ The CLI's detail configuration is a viewer preference. A same-UID HTTP caller
 can request detail independently. Reach hints belong only to the viewer's
 explicitly selected CLI configuration and never appear in this API.
 
+## Session label contract
+
+<Status id="xmsg.labels-v2" /> The local capability `label_v2` and
+Directory operation `OPERATION_SET_SELF_LABEL` are reserved and unadvertised.
+Read-only collectors return gRPC `UNIMPLEMENTED`. A future registration
+authority accepts `SetSelfLabelRequest` with `operation_id`, `label` and
+optional `expected_revision`. The authenticated registration supplies the
+target. A receipt reports address, label, source, revision and whether it
+changed. The error arm distinguishes invalid, denied, unattested,
+unsupported, reserved_service, human_label_pinned, stale_registration,
+revision_conflict, request_conflict and unavailable.
+
+The optional `Messaging.CommitReceipt.resolution_failure` accompanies a
+refusal without a commit ID. For an ambiguous label, candidates carry
+`address` and `label`. A continuation means more visible entries remain.
+Incomplete disclosure means some entries are withheld by policy.
+An older reader sees the refusal alone. Never choose a recipient from
+partial evidence. See [reusable labels](/concepts/addressing/#reusable-session-labels).
+
 ## Session capability tags
 
 <Status id="xmsg.session-tags" />

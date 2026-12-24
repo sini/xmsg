@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import grpc
+import labels_v1_pb2 as legacy
 from xmsg.directory.v1 import directory_pb2 as d
 from xmsg.directory.v1.directory_pb2_grpc import DirectoryStub
 from xmsg.history.v1 import history_pb2 as pb
@@ -148,10 +149,36 @@ with tempfile.TemporaryDirectory() as root:
             directory = DirectoryStub(channel)
             initial = directory.Snapshot(selection, timeout=5)
             check_directory(initial, 4, None)
+            v1_selection = legacy.Selection(source_id="journal", scope_id="public")
+            v1_snapshot = channel.unary_unary(
+                "/xmsg.directory.v1.Directory/Snapshot",
+                request_serializer=legacy.Selection.SerializeToString,
+                response_deserializer=legacy.Inventory.FromString,
+            )
+            v1_watch = channel.unary_stream(
+                "/xmsg.directory.v1.Directory/Watch",
+                request_serializer=legacy.Resume.SerializeToString,
+                response_deserializer=legacy.Update.FromString,
+            )
+            prior = v1_snapshot(v1_selection, timeout=5)
+            assert prior.after == initial.after
+            assert [e.id for e in prior.endpoints] == [e.id for e in initial.endpoints]
+            try:
+                directory.SetSelfLabel(d.SetSelfLabelRequest(operation_id="off", label="review"), timeout=5)
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.UNIMPLEMENTED
+            else:
+                raise AssertionError("read-only node accepted SetSelfLabel")
+            assert directory.Snapshot(selection, timeout=5) == initial
             advance(node, 5)
             updates = directory.Watch(d.Resume(selection=selection, after=initial.after), timeout=15)
             changed = next(updates).replacement
             check_directory(changed, 5, d.TRANSCRIPT_PAGE_V1)
+            stream = v1_watch(legacy.Resume(selection=v1_selection, after=prior.after), timeout=5)
+            assert next(stream).replacement.after == changed.after
+            assert next(stream).ready == changed.after
+            stream.cancel()
+            print("PASS frozen Directory Snapshot/Watch and disabled SetSelfLabel")
             assert changed.observed_at == initial.observed_at and changed.after != initial.after
             assert next(updates).ready == changed.after
             with child(*watcher, addr, db) as client:

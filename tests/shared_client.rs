@@ -980,6 +980,7 @@ async fn registration_exposes_effective_limits_and_absent_baseline_fields() {
         assert!(client.supports_capability(CAP_STRICT_ATTACHMENTS));
         assert!(client.supports_capability("future_feature"));
         assert!(!client.supports_capability("unadvertised"));
+        assert!(!client.supports_capability(xmsg::client::CAP_LABEL_V2));
         server.abort();
         let _ = server.await;
     }

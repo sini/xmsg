@@ -52,6 +52,8 @@ in
         cp -r ${generated}/{rust,ts} expected/
         diff -ru expected ${./generated}
         export PYTHONPATH=${generated}/python
+        python -m grpc_tools.protoc -I${./client} --python_out=. labels_v1.proto
+        PYTHONPATH="$PWD:$PYTHONPATH" python ${./client}/labels.py
         python ${./client}/fixture.py
         python ${./client}/controls.py
         python ${./client}/decisions.py
