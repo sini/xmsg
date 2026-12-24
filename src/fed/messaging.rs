@@ -16,6 +16,83 @@ use wire::{
 #[path = "messaging_lookup.rs"]
 mod receipts;
 
+pub(super) const SELECTION_CAPABILITY: &str = "x-xmsg-label-selection";
+pub(super) const SELECTION_METADATA: &str = "x-xmsg-label-selection-bin";
+
+fn wire_failure(
+    failure: crate::resolution_failure::ResolutionFailure,
+) -> Result<wire::ResolutionFailure, Status> {
+    use wire::resolution_failure::{Code, SelectorKind};
+    if !failure.valid() {
+        return Err(Status::internal("invalid resolution failure"));
+    }
+    let code = match failure.code.as_str() {
+        "ambiguous" => Code::Ambiguous,
+        "no_listener" => Code::NoListener,
+        "not_found" => Code::NotFound,
+        "unavailable" => Code::Unavailable,
+        _ => return Err(Status::internal("invalid resolution code")),
+    };
+    Ok(wire::ResolutionFailure {
+        code: code.into(),
+        selector_kind: SelectorKind::Label.into(),
+        label: failure.label,
+        candidates: failure
+            .candidates
+            .into_iter()
+            .map(|c| wire::LabelCandidate {
+                address: c.address,
+                label: c.label,
+            })
+            .collect(),
+        disclosure_incomplete: failure.disclosure_incomplete,
+        continuation: failure.continuation.unwrap_or_default().into_bytes(),
+    })
+}
+
+pub(super) fn refused_resolution(r: &CommitReceipt, target: &str, node: &str) -> Option<AppError> {
+    use wire::resolution_failure::{Code, SelectorKind};
+    let detail = r.resolution_failure.as_ref()?;
+    if r.acceptance() != Acceptance::Refused
+        || !r.commit_id.is_empty()
+        || !r.watch_registration.is_empty()
+        || !r.watched_recipient.is_empty()
+        || detail.selector_kind() != SelectorKind::Label
+        || detail.label != target
+    {
+        return None;
+    }
+    let code = match detail.code() {
+        Code::Ambiguous => "ambiguous",
+        Code::NoListener => "no_listener",
+        Code::NotFound => "not_found",
+        Code::Unavailable => "unavailable",
+        Code::Unspecified => return None,
+    };
+    let failure = crate::resolution_failure::ResolutionFailure {
+        code: code.into(),
+        selector_kind: "label".into(),
+        label: detail.label.clone(),
+        candidates: detail
+            .candidates
+            .iter()
+            .map(|candidate| crate::resolution_failure::LabelCandidate {
+                address: candidate.address.clone(),
+                label: candidate.label.clone(),
+            })
+            .collect(),
+        disclosure_incomplete: detail.disclosure_incomplete,
+        continuation: if detail.continuation.is_empty() {
+            None
+        } else {
+            Some(std::str::from_utf8(&detail.continuation).ok()?.to_owned())
+        },
+    };
+    failure
+        .matches_selector(target, node)
+        .then(|| AppError::LabelResolution(Box::new(failure)))
+}
+
 struct Direct(Arc<FedState>);
 
 fn denied(_: AppError) -> Status {
@@ -92,6 +169,7 @@ fn envelope(req: SubmitRequest, limit: usize) -> Result<FedEnvelope, Status> {
         id: req.intent_id,
         origin,
         to: FedTarget {
+            selection: None,
             r#ref: req.target,
             expires_at: req.expires_at,
         },
@@ -116,9 +194,14 @@ impl Messaging for Direct {
             .current_peers()
             .get_authenticated_peer_config(&source)
             .map_err(denied)?;
-        Ok(Reply::new(wire::AwaitedCapability {
+        let mut response = Reply::new(wire::AwaitedCapability {
             supported: !cfg.leaf && !cfg.is_outbound(),
-        }))
+        });
+        response.metadata_mut().insert(
+            SELECTION_CAPABILITY,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        Ok(response)
     }
     async fn submit_awaited(
         &self,
@@ -157,15 +240,16 @@ pub(super) async fn submit(
     request: SubmitRequest,
     fence: Option<mail::KeyFence<'_>>,
 ) -> Result<CommitReceipt, Status> {
-    submit_inner(state, source, request, fence, false).await
+    submit_inner(state, source, request, fence, false, None).await
 }
 
 pub(super) async fn submit_watched(
     state: Arc<FedState>,
     source: Arc<AuthenticatedPeer>,
     request: SubmitRequest,
+    selection: Option<LabelSelection>,
 ) -> Result<CommitReceipt, Status> {
-    submit_inner(state, source, request, None, true).await
+    submit_inner(state, source, request, None, true, selection).await
 }
 
 async fn submit_inner(
@@ -174,10 +258,12 @@ async fn submit_inner(
     mut request: SubmitRequest,
     fence: Option<mail::KeyFence<'_>>,
     watched: bool,
+    selection: Option<LabelSelection>,
 ) -> Result<CommitReceipt, Status> {
     let proof = request.owner.take();
     let target = request.exact_target.take();
-    let message = envelope(request, state.max_body)?;
+    let mut message = envelope(request, state.max_body)?;
+    message.to.selection = selection;
     let workload = message.origin.service.clone();
     let origin = state
         .current_peers()
@@ -247,6 +333,10 @@ async fn submit_inner(
             receipt.workload = workload;
             receipt.actor = proof.and_then(|p| p.actor);
             receipt.exact_target = target;
+        }
+        Err(AppError::LabelResolution(failure)) => {
+            receipt.acceptance = Acceptance::Refused.into();
+            receipt.resolution_failure = Some(wire_failure(*failure)?);
         }
         Err(AppError::Unsupported(_)) => receipt.acceptance = Acceptance::Unsupported.into(),
         Err(AppError::AcceptanceGap | AppError::AcceptanceExpired(_)) => {

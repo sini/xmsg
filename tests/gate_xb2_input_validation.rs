@@ -470,6 +470,7 @@ async fn f4_subagent_frame_shares_agent_id_validation() {
 async fn f5_hub_pull_and_handoff_step_enforce_check_origin_and_control_chars() {
     // 1. Valid pulled message passes `validate_pulled_message`.
     let valid_pulled = FedInboxMessage {
+        selection: None,
         attachments: vec![],
         id: "01M6DNYSJF6YTHXYEAGY6GNX06".to_string(),
         origin: Origin::instance(VALID_UUID_1, "sini.hub", Some("worker")),
@@ -1053,6 +1054,7 @@ async fn f6_run_leaf_register_server_enforces_byte_cap_and_timeout() {
 fn gate427d_probe_f2_pulled_strict_skips_ceiling() {
     let now = xmsg::storage::now_epoch_secs();
     let mk = |exp: i64| FedInboxMessage {
+        selection: None,
         attachments: vec![],
         id: "01M6DNYSJF6YTHXYEAGY6GNX07".to_string(),
         origin: Origin::instance(VALID_UUID_1, "sini.hub", Some("worker")),

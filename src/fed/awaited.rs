@@ -89,6 +89,24 @@ pub(super) async fn submit_awaited(
     req: Request<SubmitAwaitedRequest>,
 ) -> Result<Response<CommitReceipt>, Status> {
     let peer = messaging::peer(&state, &req)?;
+    let mut metadata = req
+        .metadata()
+        .get_all_bin(messaging::SELECTION_METADATA)
+        .iter();
+    let selection = metadata.next().map(|value| {
+        let raw = value.to_bytes().ok()?;
+        if raw.len() > 1024 || metadata.next().is_some() {
+            return None;
+        }
+        let selection = serde_json::from_slice::<LabelSelection>(&raw).ok()?;
+        (crate::claim::is_instance_ref(&selection.id)
+            && selection.witness.len() == 64
+            && selection
+                .witness
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(selection)
+    });
     let intent = req
         .into_inner()
         .intent
@@ -104,7 +122,12 @@ pub(super) async fn submit_awaited(
     {
         return Err(Status::invalid_argument("invalid watch intent"));
     }
-    let receipt = messaging::submit_watched(state.clone(), peer.clone(), intent).await?;
+    let selection = match selection {
+        Some(Some(selection)) if crate::labels::valid(&intent.target) => Some(selection),
+        None => None,
+        Some(_) => return Err(Status::invalid_argument("invalid label selection")),
+    };
+    let receipt = messaging::submit_watched(state.clone(), peer.clone(), intent, selection).await?;
     binding(&state, &peer, receipt).map(Response::new)
 }
 
@@ -266,6 +289,7 @@ fn confirmed(
 ) -> Result<(String, String), AppError> {
     if r.intent_id != id
         || r.origin != origin(state)?
+        || r.resolution_failure.is_some()
         || r.acceptance() != Acceptance::Committed
         || r.commit_id.is_empty()
         || r.watched_recipient.is_empty()
@@ -311,6 +335,42 @@ fn confirmed(
     Ok((address, outcome.into()))
 }
 
+fn record_refusal(
+    state: &FedState,
+    node: &str,
+    id: &str,
+    principal: &str,
+    receipt: &CommitReceipt,
+) -> Result<Option<AppError>, AppError> {
+    if receipt.intent_id != id
+        || receipt.origin != origin(state)?
+        || receipt.acceptance() != Acceptance::Refused
+        || !receipt.commit_id.is_empty()
+        || receipt.resolution_failure.is_none()
+    {
+        return Ok(None);
+    }
+    let db = state.db.lock().map_err(unavailable)?;
+    let tx = crate::observe_effects::transaction(&state.db, &db).map_err(unavailable)?;
+    let target = tx.query_row("SELECT target FROM awaited_sender_records WHERE message_id=? AND node=? AND principal=? AND registration=''",
+        params![id, node, principal], |row| row.get::<_,String>(0)).optional().map_err(unavailable)?;
+    let Some(error) = target.and_then(|key| messaging::refused_resolution(receipt, &key, node))
+    else {
+        return Ok(None);
+    };
+    tx.execute(
+        "DELETE FROM awaited_sender_records WHERE message_id=?",
+        [id],
+    )
+    .map_err(unavailable)?;
+    let code = error.code().1;
+    storage::update_outbound_outcome(&tx, id, code).map_err(unavailable)?;
+    storage::complete_message(&tx, id, code, Some(&state.node_name)).map_err(unavailable)?;
+    tx.commit().map_err(unavailable)?;
+    Ok(Some(error))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send(
     state: &FedState,
     node: &str,
@@ -319,6 +379,7 @@ pub(crate) async fn send(
     id: &str,
     text: &str,
     now: i64,
+    selection: Option<&LabelSelection>,
 ) -> Result<(String, String), AppError> {
     let peers = endpoint(state, node)?;
     let alias = node;
@@ -327,7 +388,15 @@ pub(crate) async fn send(
     let mut client = Client::new(channel);
     authority.check()?;
     match client.probe_awaited(SubmitAwaitedRequest::default()).await {
-        Ok(r) if r.get_ref().supported => (),
+        Ok(r)
+            if r.get_ref().supported
+                && (selection.is_none()
+                    || r.metadata()
+                        .get(messaging::SELECTION_CAPABILITY)
+                        .is_some_and(|v| v == "1")) =>
+        {
+            ()
+        }
         Ok(_) => return Err(unsupported()),
         Err(e) if e.code() == tonic::Code::Unimplemented => return Err(unsupported()),
         Err(e) if e.code() == tonic::Code::PermissionDenied => {
@@ -392,11 +461,17 @@ pub(crate) async fn send(
         .map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
     }
-    let response = client
-        .submit_awaited(SubmitAwaitedRequest {
-            intent: Some(request),
-        })
-        .await;
+    let mut rpc = Request::new(SubmitAwaitedRequest {
+        intent: Some(request),
+    });
+    if let Some(selection) = selection {
+        let bytes = serde_json::to_vec(selection).map_err(unavailable)?;
+        rpc.metadata_mut().insert_bin(
+            messaging::SELECTION_METADATA,
+            tonic::metadata::MetadataValue::from_bytes(&bytes),
+        );
+    }
+    let response = client.submit_awaited(rpc).await;
     if let Ok(response) = response {
         let r = response.into_inner();
         if authority.check().is_ok()
@@ -406,7 +481,10 @@ pub(crate) async fn send(
             match r.acceptance() {
                 Acceptance::Unsupported if r.commit_id.is_empty() => return Err(unsupported()),
                 Acceptance::Refused if r.commit_id.is_empty() => {
-                    return Err(AppError::OpDenied("watched mail refused".into()))
+                    if let Some(error) = record_refusal(state, node, id, &principal, &r)? {
+                        return Err(error);
+                    }
+                    return Err(AppError::OpDenied("watched mail refused".into()));
                 }
                 _ => {
                     if let Ok(done) = confirmed(state, node, id, &r) {
@@ -417,6 +495,9 @@ pub(crate) async fn send(
         }
     }
     if let Ok(r) = lookup(state, node, id, &principal).await {
+        if let Some(error) = record_refusal(state, node, id, &principal, &r)? {
+            return Err(error);
+        }
         if let Ok(done) = confirmed(state, node, id, &r) {
             return Ok(done);
         }
@@ -464,6 +545,9 @@ async fn sync(
     for (id, status, reg) in jobs {
         if reg.is_empty() {
             if let Ok(r) = lookup(state, node, &id, principal).await {
+                if record_refusal(state, node, &id, principal, &r)?.is_some() {
+                    continue;
+                }
                 let _ = confirmed(state, node, &id, &r);
             }
         }

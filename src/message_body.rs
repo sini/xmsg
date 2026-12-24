@@ -722,7 +722,16 @@ mod tests {
         let start =
             crate::process::starttime(std::path::Path::new(crate::process::LIVE_PROC_ROOT), pid)
                 .unwrap();
-        let session = format!("pi:{pid}:{start}");
+        let session = crate::claim::mint_uuid_v4();
+        crate::labels::register(
+            &state.db.lock().unwrap(),
+            "pi",
+            &session,
+            "mint:body",
+            Some("pi-msgbody"),
+            None,
+        )
+        .unwrap();
         state.pi_store.write().unwrap().insert(
             session.clone(),
             crate::pi::PiSessionInfo {
@@ -732,7 +741,7 @@ mod tests {
                 starttime: start,
                 registered_at: 1000,
                 cwd: "/tmp".into(),
-                reg: String::new(),
+                reg: "mint:body".into(),
             },
         );
         let sender = crate::surface::Sender::Anonymous("msgbody-sender".into());

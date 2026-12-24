@@ -107,6 +107,7 @@ impl Node {
                 id: id.into(),
                 origin: storage::Origin::service("source", "hub"),
                 to: fed::FedTarget {
+                    selection: None,
                     expires_at: None,
                     r#ref: "demo".into(),
                 },

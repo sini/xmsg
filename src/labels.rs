@@ -193,10 +193,15 @@ pub(crate) fn register_with(
         }
         save(db, harness, id, &pin)?;
     }
+    let cleared = crate::storage::reconcile_registered_label(
+        db,
+        old.as_ref().map(|p| p.label.as_str()),
+        &pin.label,
+    )?;
     if let Some(tx) = tx {
         tx.commit()?;
     }
-    if old.as_ref() != Some(&pin) {
+    if cleared || old.as_ref() != Some(&pin) {
         crate::observe::inventory_changed(db);
     }
     Ok((!pin.label.is_empty()).then_some(pin.label))
@@ -391,10 +396,11 @@ pub(crate) mod writes {
         }
         let changed = pin.label != label || pin.source != source;
         if changed {
-            pin.label = label.into();
+            let previous = std::mem::replace(&mut pin.label, label.into());
             pin.source = source.into();
             pin.revision += 1;
             save(&tx, harness, id, &pin)?;
+            crate::storage::reconcile_registered_label(&tx, Some(&previous), label)?;
             if harness == "codex" {
                 tx.execute(
                     "UPDATE codex_roots SET label=? WHERE root_id=?",
