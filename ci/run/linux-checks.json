@@ -17,6 +17,7 @@
     "pi-extension",
     "pi-paths",
     "pinned-plugins",
+    "proto-rust-node",
     "root-surface",
     "ordinary-counts",
     "treefmt-tree-root"
