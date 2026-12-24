@@ -410,7 +410,10 @@ replacement. These paths are fake-tested, not qualified native capabilities.
 proof; an ACP load mapping alone does not establish that proof.
 
 Transient SQLite `Busy`/`Locked` errors in runtime metadata reads wait within the
-existing two-second authority deadline and execution expiry. Waiting performs no
+existing two-second authority deadline and execution expiry. A newly accepted
+supervisor connection gets its own two-second window from acceptance, capped
+by execution expiry. Time spent recovering from an earlier journal lock or
+processing buffered output does not consume that window. Waiting performs no
 native, content or approval effects; effect admission still rechecks current
 caller, adapter, grant and policy under its write transaction. An exhausted
 metadata deadline terminates the owned process group and remains `unknown`,

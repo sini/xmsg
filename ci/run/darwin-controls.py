@@ -1,7 +1,12 @@
 """Exercise native descriptor transfer and the blocked-write cutoff in a disposable source tree."""
 
 from pathlib import Path
+import json
 import subprocess
+
+# Native rebuilds took 281–364 s before one exceeded 600 s on a throttled runner.
+BUILD_TIMEOUT = 1800
+TEST_TIMEOUT = 600
 
 controls = [
     (
@@ -106,11 +111,21 @@ controls.append((
 
 
 def run(witness):
-    args = ["cargo", "test", "--locked", "--lib", witness, "--", "--exact"]
+    build = subprocess.run(
+        ["cargo", "test", "--locked", "--lib", "--no-run", "--message-format=json-render-diagnostics"],
+        stdout=subprocess.PIPE, text=True, timeout=BUILD_TIMEOUT, check=True,
+    )
+    (binary,) = (
+        event["executable"] for line in build.stdout.splitlines()
+        if (event := json.loads(line)).get("reason") == "compiler-artifact"
+        and event.get("executable") and event["profile"]["test"]
+        and "lib" in event["target"]["kind"]
+    )
+    args = [binary, witness, "--exact"]
     if witness == cutoff:
         args.append("--nocapture")
     result = subprocess.run(
-        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
+        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=TEST_TIMEOUT,
     )
     print(result.stdout, flush=True)
     return result
