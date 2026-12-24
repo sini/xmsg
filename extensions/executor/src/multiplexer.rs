@@ -2457,19 +2457,23 @@ mod tests {
 
     fn live_session(tmux: &Tmux, name: &str, sleep: &Path) -> TerminalAttach {
         let sleep = sleep.to_str().unwrap();
+        // Cold server startup is fixture setup. The stop under test keeps its command deadline.
         let output = tmux
-            .run(&[
-                "new-session",
-                "-d",
-                "-s",
-                name,
-                "-P",
-                "-F",
-                "#{pane_id} #{pane_pid} #{socket_path}",
-                "--",
-                sleep,
-                "300",
-            ])
+            .run_before(
+                &[
+                    "new-session",
+                    "-d",
+                    "-s",
+                    name,
+                    "-P",
+                    "-F",
+                    "#{pane_id} #{pane_pid} #{socket_path}",
+                    "--",
+                    sleep,
+                    "300",
+                ],
+                Instant::now() + Duration::from_secs(30),
+            )
             .unwrap();
         tmux.launched(name, &output).unwrap()
     }

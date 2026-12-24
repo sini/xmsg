@@ -294,6 +294,16 @@ async fn probe(fed: Arc<FedState>, peer: PeerConfig, progress: Arc<Mutex<Peer>>)
 }
 
 pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
+    collect_with_probe(fed, probe).await
+}
+
+async fn collect_with_probe<F>(
+    fed: Option<Arc<FedState>>,
+    mut schedule: impl FnMut(Arc<FedState>, PeerConfig, Arc<Mutex<Peer>>) -> F,
+) -> Report
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let Some(fed) = fed else {
         return Report {
             available: false,
@@ -356,8 +366,9 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
             let fed = fed.clone();
             let peer = configured[index].clone();
             let progress = progress[index].clone();
+            let work = schedule(fed, peer, progress);
             pending.push(Box::pin(async move {
-                probe(fed, peer, progress).await;
+                work.await;
                 index
             }));
             next += 1;
@@ -464,6 +475,46 @@ mod tests {
         )
         .is_none());
         assert!(observed_offset("bad date", timestamp, timestamp, Duration::ZERO).is_none());
+    }
+
+    #[tokio::test]
+    async fn outbound_only_leaves_never_enter_the_probe_pool() {
+        let (_directory, state) = crate::locator::tests::fixture();
+        for include_direct in [false, true] {
+            let mut fed = crate::fed::test_fed(&state);
+            let mut peers = crate::fed::PeersMap::empty();
+            for (name, address, leaf) in [
+                ("empty", "", true),
+                ("placeholder", "leaf.invalid:443", true),
+                ("direct", "127.0.0.1:443", false),
+            ] {
+                if !leaf && !include_direct {
+                    continue;
+                }
+                peers
+                    .insert(PeerConfig {
+                        name: name.into(),
+                        address: address.into(),
+                        leaf,
+                        allow: vec!["send".into()],
+                        pin: Some("ab".repeat(32)),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            fed.peers = Arc::new(peers).into();
+            let mut scheduled = Vec::new();
+            collect_with_probe(Some(Arc::new(fed)), |_, peer, _| {
+                scheduled.push(peer.name);
+                std::future::ready(())
+            })
+            .await;
+            if include_direct {
+                assert_eq!(scheduled, ["direct"]);
+            } else {
+                assert!(scheduled.is_empty(), "{scheduled:?}");
+            }
+        }
     }
 
     #[tokio::test]

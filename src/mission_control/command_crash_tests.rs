@@ -26,6 +26,7 @@ const CERTIFICATE_FILE: &str = "oidc-fixture.der";
 const CASE: &str = "XMSG_TEST_COMMAND_CRASH_CASE";
 const REQUEST_ID: &str = "00000000000000000000000000000001";
 const TIMEOUT: Duration = Duration::from_secs(10);
+const CHILD_SETUP: Duration = Duration::from_secs(60);
 
 fn target() -> Value {
     json!({
@@ -106,6 +107,11 @@ async fn child(role: &str) {
     let (issuer, fixture) = open(&root, &issuer_url, client).await;
     let (_, native, _) = super::tests::transport_owner_records(&issuer, &issuer_url);
     fixture.bind(target());
+    // Finish discovery, database setup and login before timing the command exchange.
+    ipc.get_mut().write_all(b"initialized\n").await.unwrap();
+    ready.clear();
+    ipc.read_line(&mut ready).await.unwrap();
+    assert_eq!(ready, "commit\n");
     fixture.abandon.store(role == "reserved", Ordering::SeqCst);
     let at = command::now_ms();
     fixture.freeze_clock(at);
@@ -204,18 +210,41 @@ async fn crash_and_recover(
         .spawn()
         .unwrap();
     let mut stream = BufReader::new(
-        wait_for_child(&mut process, &diagnostic, ipc.accept())
-            .await
-            .0,
+        wait_for_child(
+            &mut process,
+            &diagnostic,
+            role,
+            "connect",
+            CHILD_SETUP,
+            ipc.accept(),
+        )
+        .await
+        .0,
     );
     let mut first = String::new();
-    wait_for_child(&mut process, &diagnostic, stream.read_line(&mut first)).await;
+    wait_for_child(
+        &mut process,
+        &diagnostic,
+        role,
+        "started",
+        TIMEOUT,
+        stream.read_line(&mut first),
+    )
+    .await;
     assert_eq!(first, "started\n");
 
     // Force the startup ordering: hold the child before opening authority state.
     stream.get_mut().write_all(b"hold\n").await.unwrap();
     let mut waiting = String::new();
-    wait_for_child(&mut process, &diagnostic, stream.read_line(&mut waiting)).await;
+    wait_for_child(
+        &mut process,
+        &diagnostic,
+        role,
+        "waiting",
+        TIMEOUT,
+        stream.read_line(&mut waiting),
+    )
+    .await;
     assert_eq!(waiting, "waiting\n");
     assert!(
         !directory.path().join("authority.sqlite").exists(),
@@ -223,8 +252,28 @@ async fn crash_and_recover(
     );
     stream.get_mut().write_all(b"continue\n").await.unwrap();
 
+    let mut initialized = String::new();
+    wait_for_child(
+        &mut process,
+        &diagnostic,
+        role,
+        "initialized",
+        CHILD_SETUP,
+        stream.read_line(&mut initialized),
+    )
+    .await;
+    assert_eq!(initialized, "initialized\n");
+    stream.get_mut().write_all(b"commit\n").await.unwrap();
     let mut contents = String::new();
-    wait_for_child(&mut process, &diagnostic, stream.read_line(&mut contents)).await;
+    wait_for_child(
+        &mut process,
+        &diagnostic,
+        role,
+        "crash marker",
+        TIMEOUT,
+        stream.read_line(&mut contents),
+    )
+    .await;
     let marker: Value = serde_json::from_str(&contents).unwrap();
     let _in_flight = if submitted == 1 {
         let (socket, _) = timeout(TIMEOUT, daemon.accept()).await.unwrap().unwrap();
@@ -291,9 +340,12 @@ async fn crash_and_recover(
 async fn wait_for_child<T>(
     process: &mut tokio::process::Child,
     diagnostics: &std::fs::File,
+    role: &str,
+    stage: &str,
+    budget: Duration,
     operation: impl std::future::Future<Output = std::io::Result<T>>,
 ) -> T {
-    let result = timeout(TIMEOUT, async {
+    let result = timeout(budget, async {
         tokio::select! {
             biased;
             status = process.wait() => Err(std::io::Error::other(format!("crash child exited early: {status:?}"))),
@@ -314,7 +366,7 @@ async fn wait_for_child<T>(
                 Err(error) => error.to_string(),
                 Ok(Ok(_)) => unreachable!(),
             };
-            panic!("child did not reach crash marker: {description}\n{output}");
+            panic!("{role} child did not reach {stage} within {budget:?}: {description}\n{output}");
         }
     }
 }
