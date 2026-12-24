@@ -36,7 +36,7 @@ use std::{
 const TERMINAL_EXEC: &str = "terminal-exec.json";
 /// The terminal facts the multiplexer gives the pane, kept by `terminal-exec`.
 const TERMINAL_ENV: [&str; 4] = ["TERM", "COLORTERM", "TMUX", "TMUX_PANE"];
-/// How long one multiplexer command may take.
+/// Bound for ordinary commands outside the shared startup deadline.
 const COMMAND_BOUND: Duration = Duration::from_secs(3);
 /// How long one round of supervision waits on a busy journal, for each of its checks and for
 /// recording a pane's exit. The runtime answers no supervisor call meanwhile, so a round stays
@@ -327,7 +327,6 @@ impl MultiplexerAdapter for Tmux {
             return Ok(());
         };
         systemd.verify()?;
-        let deadline = deadline.min(Instant::now() + COMMAND_BOUND);
         let default_socket =
             PathBuf::from(format!("/tmp/tmux-{}/default", xmsg::client::current_uid()));
         let socket = self.socket.as_deref().unwrap_or(&default_socket);
@@ -337,8 +336,10 @@ impl MultiplexerAdapter for Tmux {
         );
         let expected = format!("/{unit}");
         let server_in_scope = || -> Result<bool, SupervisorError> {
-            let Ok(pid) = self.run_before(&["display-message", "-p", "#{pid}"], deadline) else {
-                return Ok(false);
+            let pid = match self.run_before(&["display-message", "-p", "#{pid}"], deadline) {
+                Ok(pid) => pid,
+                Err(SupervisorError::BackendUnavailable) => return Ok(false),
+                Err(error) => return Err(error),
             };
             let pid: u32 = pid.trim().parse().map_err(|_| SupervisorError::Protocol)?;
             if std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
@@ -541,7 +542,9 @@ impl MultiplexerAdapter for Tmux {
 
     fn abandon(&self, name: &str) {
         // Exact match only; a duplicate name fails at once, so this never meets another session.
-        let _ = self.run(&["kill-session", "-t", &format!("={name}")]);
+        if let Err(error) = self.run(&["kill-session", "-t", &format!("={name}")]) {
+            eprintln!("executor: terminal launch cleanup unconfirmed: {error}");
+        }
     }
 
     fn stop_failed_startup(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
@@ -563,14 +566,28 @@ impl MultiplexerAdapter for Tmux {
 
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
         // Signal the group only while the pane still runs the recorded process.
-        let current = self
-            .run(&["display-message", "-p", "-t", &attach.pane, "#{pane_pid}"])
-            .ok();
+        let current = match self.run(&["display-message", "-p", "-t", &attach.pane, "#{pane_pid}"])
+        {
+            Ok(pid) => Some(pid),
+            Err(SupervisorError::BackendUnavailable) => None,
+            Err(error) => return Err(error),
+        };
         if current.as_deref().map(str::trim) == Some(attach.pid.to_string().as_str()) {
             end_group(attach.pid)?;
         }
         let target = format!("={}", attach.session);
-        let _ = self.run(&["kill-session", "-t", &target]);
+        match self.run(&["kill-session", "-t", &target]) {
+            Ok(_) => (),
+            Err(SupervisorError::BackendUnavailable) => {
+                // A pane can disappear between the identity check and exact-session cleanup.
+                match self.run(&["has-session", "-t", &target]) {
+                    Err(SupervisorError::BackendUnavailable) => (),
+                    Ok(_) => return Err(SupervisorError::Unknown),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
         if !gone(attach.pid, STOP_BOUND) {
             return Err(SupervisorError::Unknown);
         }
@@ -1293,7 +1310,10 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         if Instant::now() >= ready_by {
             return Err(ErrorCode::DeadlineExpired.into());
         }
-        adapter.prepare_server(directory, ready_by)?;
+        // Reserve one cleanup command, or half of what remains on a short startup budget.
+        let remaining = ready_by.saturating_duration_since(Instant::now());
+        let launch_by = ready_by - COMMAND_BOUND.min(remaining / 2);
+        adapter.prepare_server(directory, launch_by)?;
         let executable = std::env::current_exe()?;
         let mut command = adapter.launch_command(
             &name,
@@ -1305,25 +1325,25 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 handoff.clone().into_os_string(),
             ],
         );
-        retry_metadata(&mut journal, ready_by, |j| {
+        retry_metadata(&mut journal, launch_by, |j| {
             j.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)
         })?;
-        if Instant::now() >= ready_by {
+        if Instant::now() >= launch_by {
             return Err(ErrorCode::DeadlineExpired.into());
         }
         let clock = || {
-            if Instant::now() >= ready_by {
+            if Instant::now() >= launch_by {
                 return Err(ErrorCode::DeadlineExpired);
             }
             unix_now()
         };
-        let child = retry_metadata(&mut journal, ready_by, |j| {
+        let child = retry_metadata(&mut journal, launch_by, |j| {
             clock()?;
             j.spawn_native_backend(admission, identity, &clock, &mut command, &passed)
         })?;
         // A failed `new-session` (a duplicate name included) created nothing. A late or
         // unreadable one may have created our session, which nothing would supervise.
-        match finish(child, ready_by.min(Instant::now() + COMMAND_BOUND)) {
+        match finish(child, launch_by) {
             Ok((false, _)) => Err(SupervisorError::BackendUnavailable),
             Ok((true, output)) => {
                 let (terminal, launched_binding) = if config.observe_pane {
@@ -1427,7 +1447,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         )
     })();
     if !matches!(supervised, Ok(Ended::Settled | Ended::Stopped)) {
-        let _ = adapter.stop(&attach);
+        if let Err(error) = adapter.stop(&attach) {
+            eprintln!("executor: terminal cleanup unconfirmed: {error}");
+        }
     }
     supervised.and_then(|ended| match ended {
         Ended::Settled | Ended::Stopped => Ok(()),
@@ -1512,7 +1534,7 @@ fn supervise(
         }
         if exited.is_none() && !alive(attach.pid) {
             exited = Some(adapter.exit_status(attach));
-            let _ = adapter.stop(attach);
+            adapter.stop(attach)?;
         }
         if let Some(status) = exited {
             let round = expires.min(Instant::now() + JOURNAL_ROUND);
@@ -2497,6 +2519,41 @@ mod tests {
         assert!(tmux.stop(&own).is_ok());
         assert!(has_session(&tmux, "xmsg-t-session-1-g10"));
         let _ = tmux.run(&["kill-server"]);
+    }
+
+    #[test]
+    fn tmux_stop_reports_timed_out_cleanup_even_after_pane_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some((dir, mut tmux, sleep)) = live_tmux() else {
+            return;
+        };
+        let attach = live_session(&tmux, "xmsg-t-session-3-g1", &sleep);
+        tmux.run(&[
+            "set-option",
+            "-w",
+            "-t",
+            &attach.pane,
+            "remain-on-exit",
+            "on",
+        ])
+        .unwrap();
+        let real = tmux.executable.path.clone();
+        let wrapper = dir.path().join("delayed-kill");
+        std::fs::write(&wrapper, format!(
+            "#!/bin/sh\ncase \" $* \" in *' kill-session '*) exec \"{}\" 6 ;; esac\nexec \"{}\" \"$@\"\n",
+            sleep.display(), real.display()
+        )).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        tmux.executable.path = wrapper;
+        let stopped = tmux.stop(&attach);
+        tmux.executable.path = real;
+        let remains = has_session(&tmux, &attach.session);
+        let _ = tmux.run(&["kill-server"]);
+        assert!(remains, "the delayed cleanup must leave a retained pane");
+        assert!(
+            matches!(&stopped, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+            "cleanup was not confirmed: {stopped:?}"
+        );
     }
 
     #[test]

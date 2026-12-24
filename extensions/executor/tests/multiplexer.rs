@@ -1308,9 +1308,34 @@ fn startup_failure(f: &Fixture) -> Value {
 }
 
 #[test]
+fn multiplexer_cold_server_uses_the_configured_startup_budget() {
+    let Some(f) = start_with(&[], |tmux, socket, configuration| {
+        let wrapper = socket.with_file_name("cold-tmux");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *' new-session '*) \"{}\" 4 ;; esac\nexec \"{}\" \"$@\"\n",
+                find("sleep").expect("sleep on PATH").display(),
+                tmux.display(),
+            ),
+        ).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configuration.multiplexers[0].executable = pinned(wrapper);
+    }) else {
+        return;
+    };
+    let status = f.dispatch();
+    assert_eq!(status["attach"]["session"], "xmsg-team-session-1-g1");
+    f.stop(json!({}));
+    f.status_until("cold session stopped", |s| s["state"] == "stopped");
+    assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
+}
+
+#[test]
 fn multiplexer_late_launch_removes_the_session_it_could_not_supervise() {
     let session = "xmsg-team-session-1-g1";
     let Some(f) = start_with(&[], |tmux, socket, configuration| {
+        configuration.startup_timeout_ms = Some(5_000);
         // tmux that creates the session, then answers after the launch bound.
         let wrapper = socket.with_file_name("slow-tmux");
         std::fs::write(
