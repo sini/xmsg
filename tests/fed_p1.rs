@@ -664,6 +664,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -773,6 +774,7 @@ async fn test_oracle_1_from_cidr_allowlist_enforced() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -891,6 +893,7 @@ async fn test_oracle_2_from_absent_pin_only_accepted() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -1285,6 +1288,7 @@ async fn test_oracle_6_anonymous_from_with_colon_gives_400() {
             label: Some("bad:sender".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -1451,6 +1455,7 @@ async fn test_oracle_7_root_harness_rejected_and_badge_spoof_sanitized() {
             label: Some("admin".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -1477,6 +1482,7 @@ async fn test_oracle_7_root_harness_rejected_and_badge_spoof_sanitized() {
             label: Some("x · claude:y".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -1594,6 +1600,7 @@ async fn test_n4_attested_name_ascii_only_u0387() {
             label: Some("x \u{0387} claude:y".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -1703,6 +1710,7 @@ async fn test_oracle_8_no_forward_rejected() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "user@host-c".to_string(),
         },
@@ -1969,6 +1977,7 @@ async fn test_oracle_10_duplicate_id_delivered_once() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -2101,6 +2110,7 @@ async fn test_oracle_11_rate_limit_429() {
                 label: Some("flooder".to_string()),
             },
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
             },
@@ -2126,6 +2136,7 @@ async fn test_oracle_11_rate_limit_429() {
             label: Some("flooder".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -2304,6 +2315,7 @@ async fn test_amendment_a_peer_without_send_gets_403_op_denied() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -3174,6 +3186,7 @@ async fn test_f4_one_way_link() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -3263,6 +3276,7 @@ async fn test_f7_outbound_timeout_on_silent_peer() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -3340,6 +3354,7 @@ async fn test_f8_verbatim_remote_outcome_relay_and_dedup() {
             label: Some("alice".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "nobody".to_string(),
         },
@@ -3420,6 +3435,7 @@ async fn test_f9_kind_qualified_principal_filter() {
                 label: Some("other".into()),
             },
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "0199cecf-000b-7000-8000-00000000000b".into(),
             },
@@ -3447,6 +3463,7 @@ async fn test_f9_kind_qualified_principal_filter() {
                 label: Some("genie".into()),
             },
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "0199cecf-000b-7000-8000-00000000000b".into(),
             },
@@ -3478,6 +3495,7 @@ async fn test_f9_kind_qualified_principal_filter() {
                 label: Some("matrix".into()),
             },
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "0199cecf-000b-7000-8000-00000000000b".into(),
             },
@@ -3505,6 +3523,7 @@ async fn test_f9_kind_qualified_principal_filter() {
                 label: None,
             },
             to: FedTarget {
+                selection: None,
                 expires_at: None,
                 r#ref: "0199cecf-000b-7000-8000-00000000000b".into(),
             },
@@ -3731,6 +3750,7 @@ async fn test_oracle_server_pin_verified() {
             label: Some("a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -4221,6 +4241,7 @@ async fn test_n3_unauthenticated_socket_bound_leaves_slot_for_peer() {
             label: Some("agent-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -4367,6 +4388,7 @@ async fn test_n7_mf6_tcp_peer_address_source() {
             label: Some("a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "0199cecf-000b-7000-8000-00000000000b".to_string(),
         },
@@ -4988,6 +5010,7 @@ async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
         id: id.clone(),
         origin: storage::Origin::instance(ROUTE_ORIGIN_SESSION, "route-origin", None),
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node),
         },
@@ -5012,6 +5035,7 @@ async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
     // Another sender reusing that id is refused, never answered from the first's record.
     let reused = FedEnvelope {
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node),
         },

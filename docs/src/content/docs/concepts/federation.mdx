@@ -771,4 +771,17 @@ will separately gate the optional per-verb `confirm_verbs` setting.
 
 ## Session labels
 
-Planned. A peer projects the registering node’s effective label. A copy on another node grants no write authority. Use a full address when a name matches several sessions.
+<Status id="xmsg.labels-v2" />
+
+Planned. Bare names require a complete view of the participating nodes.
+Services take priority. A unique live instance on an upgraded peer is
+selected by exact address and an opaque registration witness. The destination
+checks both at admission, including for watched sends and mailbox delivery.
+A stale selection fails. The sender cannot substitute a different session.
+The view is an observation across nodes, with no fleet-wide lock.
+
+**Current transport gap during upgrades.** A legacy peer receives the original
+label and resolves it at its own admission. It can refuse an ambiguity, but
+there is no cross-node registration check until both nodes upgrade. A sender
+never uses a cached instance ID to fill that gap. Use a full address for an
+integration that requires a particular endpoint.

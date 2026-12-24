@@ -21,3 +21,7 @@ Planned label edits use a separate registration-scoped operation ID.
 An identical retry returns the original receipt while retained. Reusing
 the ID with different input conflicts. A new registration cannot replay
 a previous generation's mutation.
+
+A planned label refusal on Submit or SubmitAwaited carries the same intent
+identity on Lookup, with no commit ID. Retrying that refusal cannot deliver
+to a later survivor. Choosing a returned address starts a new intent.

@@ -908,8 +908,9 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [
 			{ path: 'proto/xmsg/directory/v1/directory.proto', anchor: 'rpc SetSelfLabel' },
 			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'ResolutionFailure resolution_failure = 11' },
+			{ path: 'src/mesh.rs', anchor: 'fn resolve_name(' },
 		],
-		note: 'Registration storage is staged. Public discovery and writes are disabled.',
+		note: 'Registration, resolution and alerts are staged. Public label discovery and writes are disabled.',
 	},
 
 	'xmsg.session-tags': {

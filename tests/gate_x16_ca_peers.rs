@@ -241,6 +241,7 @@ fn make_envelope(target: &str, body: &str) -> FedEnvelope {
             label: Some("test-sender".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: target.to_string(),
         },

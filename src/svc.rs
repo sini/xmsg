@@ -883,6 +883,11 @@ async fn handle_svc_connection_captured<
         return Err(e.into());
     }
 
+    if let Ok(db) = state.db.lock() {
+        if let Err(error) = crate::storage::reconcile_registered_label(&db, None, &session_id) {
+            tracing::warn!(%error, "service alert reconciliation failed");
+        }
+    }
     let observer = crate::observe::for_db(&state.db);
     if let Some(observer) = &observer {
         observer.signal_inventory();
@@ -1973,6 +1978,7 @@ fn multi_leaf_requires_a_named_destination_and_matching_reply_parent() {
     storage::insert_outbound(&conn, "out", "hub", "beta", "delivered", 1).unwrap();
     let db = Mutex::new(conn);
     let mut msg = crate::fed::FedInboxMessage {
+        selection: None,
         id: "reply".into(),
         origin: storage::Origin::service("beta", "hub"),
         body: "follow up".into(),

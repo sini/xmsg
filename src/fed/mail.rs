@@ -54,6 +54,49 @@ pub(super) fn internal(error: impl std::fmt::Display) -> AppError {
     AppError::Internal(error.to_string())
 }
 
+pub(super) fn decode_failure(
+    bytes: &[u8],
+    target: &str,
+) -> Result<crate::resolution_failure::ResolutionFailure, AppError> {
+    let failure: crate::resolution_failure::ResolutionFailure =
+        serde_json::from_slice(bytes).map_err(internal)?;
+    if !failure.valid() || failure.label != target {
+        return Err(internal("invalid stored resolution failure"));
+    }
+    Ok(failure)
+}
+
+pub(super) fn restrict_failure(
+    failure: &mut crate::resolution_failure::ResolutionFailure,
+    state: &FedState,
+    peer: &AuthenticatedPeer,
+    forwarded: bool,
+) {
+    use crate::pairing::auth::{Operation, Resource};
+    let peers = state.current_peers();
+    if failure.code == "ambiguous"
+        && (forwarded
+            || !peers
+                .get_authenticated_peer_config(peer)
+                .is_ok_and(|cfg| cfg.targets.is_none())
+            || state
+                .authorize_peer_op(
+                    &peers,
+                    peer,
+                    Operation::SessionList,
+                    &Resource {
+                        target: Some("*"),
+                        ..Resource::default()
+                    },
+                )
+                .is_err())
+    {
+        failure.candidates.clear();
+        failure.continuation = None;
+        failure.disclosure_incomplete = true;
+    }
+}
+
 pub(super) struct Intent<'a> {
     origin: &'a str,
     id: &'a str,
@@ -119,6 +162,23 @@ impl<'a> Intent<'a> {
         Ok(())
     }
 
+    pub fn record_resolution(
+        &self,
+        db: &Connection,
+        target: &str,
+        bytes: usize,
+        failure: &crate::resolution_failure::ResolutionFailure,
+    ) -> Result<(), AppError> {
+        let body = serde_json::to_vec(failure).map_err(internal)?;
+        db.execute(
+            "INSERT INTO mail_resolution_failures(intent_id,origin,digest,holder,target_key,bytes,expires_at,failure)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![self.id, self.origin, self.digest.as_slice(), self.holder.as_slice(),
+                target, bytes as i64, self.expires_at, body],
+        ).map_err(internal)?;
+        Ok(())
+    }
+
     pub fn replay(
         &self,
         db: &Connection,
@@ -144,7 +204,24 @@ impl<'a> Intent<'a> {
             .optional()
             .map_err(internal)?;
         let Some((origin, digest, commit, target, session_id, from_name, bytes)) = row else {
-            return Ok(None);
+            let refusal = db.query_row(
+                "SELECT origin,digest,holder,target_key,failure FROM mail_resolution_failures WHERE intent_id=?",
+                [self.id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?, row.get::<_, Vec<u8>>(4)?)),
+            ).optional().map_err(internal)?;
+            let Some((origin, digest, holder, target, bytes)) = refusal else {
+                return Ok(None);
+            };
+            if origin != self.origin || digest != self.digest || holder != self.holder {
+                return Err(AppError::Conflict("message intent already bound".into()));
+            }
+            if targets.is_some_and(|allowed| !allowed.contains(&target)) {
+                return Err(AppError::OpDenied("target not allowed for peer".into()));
+            }
+            return Err(AppError::LabelResolution(Box::new(decode_failure(
+                &bytes, &target,
+            )?)));
         };
         if origin != self.origin || digest != self.digest {
             return Err(AppError::Conflict("message intent already bound".into()));
@@ -258,6 +335,7 @@ mod tests {
             id: "i".into(),
             origin: origin.clone(),
             to: FedTarget {
+                selection: None,
                 r#ref: "worker".into(),
                 expires_at: Some(100),
             },

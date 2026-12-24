@@ -56,6 +56,7 @@ async fn hub_checks_each_sending_service() {
             id: id.clone(),
             origin: storage::Origin::service(service, "leaf"),
             to: FedTarget {
+                selection: None,
                 r#ref: "receiver".into(),
                 expires_at: None,
             },

@@ -195,7 +195,7 @@ async fn oracle_1_restart_preserves_agy_addressability_and_queues() {
     let trusted_agy = tmp.path().join("trusted_agy");
     fs::write(&trusted_agy, "binary").unwrap();
 
-    let conv_id = "conv-oracle1";
+    let conv_id = "0199cecf-da13-7000-8000-00000000da13";
     let lock_file = presence_dir.join(format!("{conv_id}.lock"));
     fs::write(&lock_file, "lock").unwrap();
     let meta = fs::metadata(&lock_file).unwrap();
@@ -295,6 +295,30 @@ async fn oracle_1_restart_preserves_agy_addressability_and_queues() {
     assert!(
         registered_s2,
         "restarted server must re-list agy session with registered: false within bound"
+    );
+
+    // A synthetic name in seen history must not be parked as an address.
+    storage::mark_live(
+        &server2.db.lock().unwrap(),
+        "conv-oracle1",
+        "agy",
+        storage::now_epoch_secs(),
+    )
+    .unwrap();
+    let absent=client.post(format!("{}/v1/messages",server2.base_url))
+        .json(&serde_json::json!({"to":"conv-oracle1","from":"test-orchestrator","text":"no name queue"}))
+        .send().await.unwrap();
+    assert_eq!(absent.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(absent.json::<Value>().await.unwrap()["error"], "not_found");
+    assert_eq!(
+        server2
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM agy_pending_messages", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
     );
 
     // 6. Send a message to the re-registered session: outcome must be 'queued', not 'sender_gone'

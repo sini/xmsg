@@ -945,6 +945,7 @@ async fn test_oracle_4_refused_target_does_not_consume_rate_limit_or_create_stor
             label: Some("sender-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "other-worker".to_string(),
         },
@@ -989,6 +990,7 @@ async fn test_oracle_4_refused_target_does_not_consume_rate_limit_or_create_stor
             label: Some("sender-a".to_string()),
         },
         to: FedTarget {
+            selection: None,
             expires_at: None,
             r#ref: "genie-expert".to_string(),
         },

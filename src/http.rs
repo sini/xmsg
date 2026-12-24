@@ -852,8 +852,7 @@ impl ResolvedTarget {
 ///    A bare X with only `X~n` forks live is `ambiguous` (D-4).
 /// 2. A name, among services first (A11): a service carrying it wins, whatever any
 ///    instance is labelled.
-/// 3. Only when no service has it, instance labels, and only a unique one (A7): two
-///    live instances labelled alike are `ambiguous`, listing each `id@node`.
+/// 3. The shared mesh resolver supplies an exact address for a selected label.
 /// 4. Otherwise (A14, D-1, AM-9, AM-10): an instance this node
 ///    observed and that is not running now, within its parked lifetime (the reply TTL
 ///    after it was last live, or as long as its queue), is queued for if it is a Claude
@@ -972,7 +971,7 @@ pub(crate) async fn resolve_target(
     let is_id = |id: &str| instance && is(id);
 
     // One claim scan answers the Claude half of every step.
-    let (claude_by_id, claude_labelled, claude_absence, seen) = crate::claim::with_claim_snapshot(
+    let (claude_by_id, claude_absence, seen) = crate::claim::with_claim_snapshot(
         db,
         proc_root,
         sessions_dirs,
@@ -980,7 +979,6 @@ pub(crate) async fn resolve_target(
         |conn, pairs, entries| {
             (
                 crate::claim::resolve_claude_id_in(conn, pairs, node_name, ref_str),
-                crate::claim::claude_label_matches(pairs, ref_str),
                 crate::claim::claude_absence_in_snapshot(conn, entries, ref_str),
                 storage::seen_instance(conn, ref_str, now, reply_ttl.as_secs() as i64),
             )
@@ -1025,42 +1023,17 @@ pub(crate) async fn resolve_target(
         return Ok(ResolvedTarget::Svc(session));
     }
 
-    // 3. Instance labels, unique only (A7).
-    let mut labelled: Vec<ResolvedTarget> = claude_labelled
-        .into_iter()
-        .map(|(session, sock)| ResolvedTarget::Claude(session, sock))
-        .collect();
-    labelled.extend(
-        agy_sessions
-            .into_iter()
-            .filter(|s| s.name.as_deref().is_some_and(is))
-            .map(ResolvedTarget::Agy),
-    );
-    labelled.extend(
-        pi_sessions
-            .into_iter()
-            .filter(|s| s.name.as_deref().is_some_and(is))
-            .map(ResolvedTarget::Pi),
-    );
-    labelled.extend(codex_roots.into_iter().filter(|r| is(&r.label)).map(|r| {
-        let s = crate::codex::codex_root_to_session(&r);
-        ResolvedTarget::Codex(r, s)
-    }));
-    match labelled.len() {
-        0 => {}
-        1 => {
-            if let Ok(conn) = db.lock() {
-                let _ = storage::clear_no_listener_alerts_for_label(&conn, ref_str);
-            }
-            return Ok(labelled.remove(0));
-        }
-        _ => {
-            let candidates: Vec<String> = labelled
-                .iter()
-                .map(|t| format!("{}@{node_name}", t.session().session_id))
-                .collect();
-            return Err(AppError::Ambiguous(candidates.join(", ")));
-        }
+    if !instance {
+        let db = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        return Err(
+            if storage::has_pinned_label(&db, ref_str)
+                .map_err(|e| AppError::Internal(e.to_string()))?
+            {
+                AppError::NoListener(ref_str.into())
+            } else {
+                AppError::NotFound(ref_str.into())
+            },
+        );
     }
 
     // 4. Nothing live carries it: an instance observed before (A14, D-1, AM-9, AM-10).
@@ -1130,25 +1103,13 @@ pub(crate) async fn resolve_target(
         };
     }
 
-    // 5. No queue here. A recorded instance whose process still runs has moved to another
-    // conversation: not this one. Otherwise, a pinned label with zero live holders is
-    // `no_listener` (separate from `gone` for exited instances and `not_found` for unknown names).
-    let no_listener = db
-        .lock()
-        .ok()
-        .and_then(|conn| storage::has_pinned_label(&conn, ref_str).ok())
-        .unwrap_or(false);
+    // A recorded instance whose process still runs has moved to another conversation.
     match claude_absence
         .unwrap_or_else(|| crate::claim::claude_absence_from_files(sessions_dirs, ref_str))
     {
         AppError::Gone { pid, .. } if crate::process::starttime(proc_root, pid).is_ok() => {
-            if no_listener {
-                Err(AppError::NoListener(ref_str.to_string()))
-            } else {
-                Err(AppError::NotFound(ref_str.to_string()))
-            }
+            Err(AppError::NotFound(ref_str.to_string()))
         }
-        AppError::NotFound(_) if no_listener => Err(AppError::NoListener(ref_str.to_string())),
         other => Err(other),
     }
 }
@@ -2311,7 +2272,7 @@ mod u5b_tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO instance_seen (id, harness, last_live, reclaim_hash) VALUES ('pi-exited', 'pi', ?1, NULL)",
+                "INSERT INTO instance_seen (id, harness, last_live, reclaim_hash) VALUES ('0199cecf-da14-7000-8000-00000000da14', 'pi', ?1, NULL)",
                 rusqlite::params![crate::storage::now_epoch_secs()],
             )
             .unwrap();
@@ -2363,7 +2324,7 @@ mod u5b_tests {
             &svc_store,
             &db,
             "local-node",
-            "pi-exited",
+            "0199cecf-da14-7000-8000-00000000da14",
             std::time::Duration::from_secs(60),
         )
         .await

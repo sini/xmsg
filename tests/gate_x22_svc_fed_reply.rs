@@ -851,6 +851,7 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
             id: ulid::Ulid::new().to_string(),
             origin: xmsg::client::Origin::service("sender-service", "sender"),
             to: xmsg::fed::FedTarget {
+                selection: None,
                 r#ref: "guard".into(),
                 expires_at: Some(deadline),
             },
@@ -901,6 +902,7 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
         id: ulid::Ulid::new().to_string(),
         origin: xmsg::client::Origin::service("sender-service", "sender"),
         to: xmsg::fed::FedTarget {
+            selection: None,
             r#ref: "guard@receiver".into(),
             expires_at: Some(expires_at),
         },

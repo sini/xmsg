@@ -346,6 +346,7 @@ fn live_entry(
     registered_at: i64,
 ) -> FedListEntry {
     FedListEntry {
+        witness: None,
         id: id.to_string(),
         kind: if service { "service" } else { "instance" }.to_string(),
         harness: Some(harness.to_string()),
@@ -374,6 +375,7 @@ fn inactive_entry(
     last_seen: i64,
 ) -> FedListEntry {
     FedListEntry {
+        witness: None,
         id: id.to_string(),
         kind: "instance".to_string(),
         harness: Some(harness.to_string()),
@@ -592,6 +594,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
         // A peer answers only what this `list` shows (v4). The limit holds per peer unless
         // a tag filter, applied here, could drop the entries that peer kept.
         let filter = Arc::new(crate::fed::ListFilter {
+            resolution: false,
             status: Some(if inactive_mode { "inactive" } else { "live" }.to_string()),
             within: inactive_mode.then_some(within_secs),
             kind: query.kind.clone(),
@@ -652,6 +655,18 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                 _ => unanswered.push(status.node.clone()),
             }
             nodes.push(status);
+        }
+    }
+
+    if !inactive_mode {
+        let db = state.db.lock().map_err(db_err)?;
+        let live = recipients.iter().filter_map(|r| match r.kind.as_str() {
+            "instance" if r.status == "live" => r.label.as_deref(),
+            "service" if r.status == "live" => r.address.rsplit_once('@').map(|(name, _)| name),
+            _ => None,
+        });
+        if storage::reconcile_no_listener_alerts(&db, live).map_err(db_err)? {
+            crate::observe::inventory_changed(&db);
         }
     }
 
@@ -755,6 +770,7 @@ pub(crate) async fn listing_live(
                 let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
                 let sub_id = format!("{}/{child_part}", sub.parent);
                 out.push(FedListEntry {
+                    witness: None,
                     id: sub_id,
                     kind: "subagent".to_string(),
                     harness: Some("claude".to_string()),
@@ -801,6 +817,7 @@ pub(crate) async fn listing_live(
                     let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
                     let sub_id = format!("{}/{child_part}", sub.parent);
                     out.push(FedListEntry {
+                        witness: None,
                         id: sub_id,
                         kind: "subagent".to_string(),
                         harness: Some("agy".to_string()),
@@ -863,6 +880,7 @@ pub(crate) async fn listing_live(
                 let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
                 let sub_id = format!("{}/{child_part}", sub.parent);
                 out.push(FedListEntry {
+                    witness: None,
                     id: sub_id,
                     kind: "subagent".to_string(),
                     harness: Some(parent_harness.clone()),
@@ -916,6 +934,7 @@ pub(crate) async fn listing_live(
                         .unwrap_or(&verified_sub.agent_id);
                     let sub_id = format!("{}/{child_part}", verified_sub.parent);
                     out.push(FedListEntry {
+                        witness: None,
                         id: sub_id,
                         kind: "subagent".to_string(),
                         harness: Some("codex".to_string()),
@@ -949,6 +968,7 @@ pub(crate) async fn listing_live(
         if entry.kind == "instance" {
             let harness = entry.harness.as_deref().unwrap_or_default().to_string();
             if let Some(reg) = current_regs.get(&(entry.id.clone(), harness.clone())) {
+                entry.witness = Some(crate::mesh::witness(&harness, &entry.id, reg));
                 if let Some(tags) = tags_by_key.get(&(entry.id.clone(), harness, reg.clone())) {
                     entry.tags = tags.clone();
                 }
@@ -994,6 +1014,7 @@ pub(crate) async fn listing_inactive(
                 continue;
             }
             out.push(FedListEntry {
+                witness: None,
                 id: sub_id,
                 kind: "subagent".to_string(),
                 harness: e.harness.clone(),
@@ -1024,6 +1045,7 @@ pub(crate) async fn listing_inactive(
                 let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
                 let sub_id = format!("{}/{child_part}", sub.parent);
                 out.push(FedListEntry {
+                    witness: None,
                     id: sub_id,
                     kind: "subagent".to_string(),
                     harness: Some(item.harness.clone()),
@@ -1074,6 +1096,7 @@ pub(crate) async fn listing(
                 continue;
             }
             out.push(FedListEntry {
+                witness: None,
                 id: sub_id,
                 kind: "subagent".to_string(),
                 harness: parent_harness.clone(),
@@ -1098,6 +1121,7 @@ pub(crate) async fn listing(
                 let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
                 let sub_id = format!("{}/{child_part}", sub.parent);
                 out.push(FedListEntry {
+                    witness: None,
                     id: sub_id,
                     kind: "subagent".to_string(),
                     harness: Some(harness.clone()),
@@ -3347,16 +3371,47 @@ async fn deliver_send(
     let expires_at = mode.expires_at();
     validate_service_expiry(expires_at)?;
     let awaits_reply = matches!(mode, SendMode::Ordinary { awaits_reply: true });
-    if !awaits_reply {
-        prepare_attachment_refs(state, sender, refs).await?;
-    }
     let (target_ref, node) = parse_to(to)?;
     let from_name = from_name.to_string();
     let (ret_harness, ret_session_id) = sender.inbox();
     let now = storage::now_epoch_secs();
 
     let resolved_node = resolve_send_node(state, node)?;
-    let mut dest = {
+    let scope = format!("{}:{}", state.node_name, sender.idempotency_principal());
+    let mut selection = None;
+    let mut selected_service = false;
+    let mut dest = if !service_only
+        && crate::mesh::is_name(target_ref)
+        && resolved_node
+            .as_deref()
+            .is_none_or(|n| n == state.node_name)
+    {
+        let view = if node.is_none() {
+            state.fed_state.as_ref()
+        } else {
+            None
+        };
+        let route = crate::mesh::resolve_name(
+            &state.local(),
+            view,
+            target_ref,
+            &scope,
+            Some((&message_id, &from_name)),
+        )
+        .await
+        .map_err(|err| match err {
+            AppError::NotFound(_) if crate::labels::valid(target_ref) => {
+                crate::resolution_failure::failure("not_found", target_ref)
+            }
+            AppError::NoListener(_) if crate::labels::valid(target_ref) => {
+                crate::resolution_failure::failure("no_listener", target_ref)
+            }
+            other => other,
+        })?;
+        selection = route.selection;
+        selected_service = route.service;
+        route.dest
+    } else {
         match (resolved_node.as_deref(), state.fed_state.as_ref()) {
             (Some(n), _) if n == state.node_name => Dest::Local,
             (Some(n), Some(fs)) => {
@@ -3425,6 +3480,9 @@ async fn deliver_send(
         }
     };
 
+    if !awaits_reply {
+        prepare_attachment_refs(state, sender, refs).await?;
+    }
     if awaits_reply {
         if matches!(dest, Dest::Local) {
             prepare_attachment_refs(state, sender, refs).await?;
@@ -3508,7 +3566,9 @@ async fn deliver_send(
                 id,
             } = dest
             else {
-                let target = if service_only {
+                let target = if let Some(bound)=selection.as_ref(){
+                    crate::mesh::resolve_here(&state.local(),target_ref,&scope,Some(bound)).await?.0
+                } else if service_only || selected_service {
                     crate::http::resolve_service_target(
                         &state.agy_config.proc_root,
                         &state.svc_store,
@@ -3544,6 +3604,7 @@ async fn deliver_send(
                 {
                     let db = state.db.lock().map_err(db_err)?;
                     let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
+                    if let Some(bound)=selection.as_ref(){crate::mesh::check(&state.local(),&tx,target_ref,&target,bound)?;}
                     let _ = storage::delete_outbound(&tx, &message_id);
                     if matches!(mode, SendMode::OwnerAttested(_)) {
                         tx.execute(
@@ -3608,7 +3669,7 @@ async fn deliver_send(
                 #[cfg(feature="mail-grpc")]
                 {
                     let session=body_sender.ok_or_else(||AppError::BadRequest("sender required".into()))?;
-                    let (address,outcome)=crate::fed::awaited::send(&fed_state,&peer_key,&key,session,&message_id,text,now).await?;
+                    let (address,outcome)=crate::fed::awaited::send(&fed_state,&peer_key,&key,session,&message_id,text,now,selection.as_ref()).await?;
                     break (address,"fed".into(),outcome,Some(state.node_name.clone()));
                 }
             }
@@ -3672,7 +3733,7 @@ async fn deliver_send(
                 id: message_id.clone(),
                 // Its node is attested by the receiver (N-2).
                 origin: sender.origin(&state.node_name),
-                to: crate::fed::FedTarget { r#ref: key.clone(), expires_at },
+                to: crate::fed::FedTarget { selection: selection.clone(), r#ref: key.clone(), expires_at },
                 body: text.to_string(),
                 thread_id: message_id.clone(),
                 created_at: now,
@@ -4701,6 +4762,7 @@ async fn deliver_reply(
                             id: reply_id.clone(),
                             origin: replier_origin,
                             to: crate::fed::FedTarget {
+                                selection: None,
                                 expires_at: None,
                                 r#ref: to.to_string(),
                             },
