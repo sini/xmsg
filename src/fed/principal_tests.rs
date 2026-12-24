@@ -65,8 +65,17 @@ async fn hub_checks_each_sending_service() {
             attachments: vec![],
             forwarded: None,
         };
-        let result =
-            fed_send_message(fs.clone(), peer.clone(), false, envelope, None, None, None).await;
+        let result = fed_send_message(
+            fs.clone(),
+            peer.clone(),
+            false,
+            envelope,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await;
         let stored = storage::get_message(&fs.db.lock().unwrap(), &id).unwrap();
         if service == "other" {
             assert!(
