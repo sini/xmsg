@@ -892,7 +892,7 @@ pub(crate) async fn listing_live(
                 &snap.root_id,
                 false,
                 "codex",
-                Some(snap.label.clone()),
+                (!snap.label.is_empty()).then(|| snap.label.clone()),
                 user,
                 snap.registered_at,
             ));

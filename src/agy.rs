@@ -54,7 +54,7 @@ impl AgySessionInfo {
             starttime,
             credentials,
             registered_at: crate::storage::now_epoch_secs(),
-            label: Some("agy".to_string()),
+            label: None,
             reg: format!("mint:{}", crate::claim::mint_uuid_v4()),
         }
     }
@@ -90,7 +90,7 @@ impl From<AgyCredentials> for AgySessionInfo {
             starttime: String::new(),
             credentials: Some(c),
             registered_at: 0,
-            label: Some("agy".to_string()),
+            label: None,
             reg: format!("mint:{}", crate::claim::mint_uuid_v4()),
         }
     }
@@ -978,17 +978,7 @@ pub fn list_agy_sessions(
                 } else {
                     info.session_key.clone()
                 },
-                name: info
-                    .label
-                    .as_deref()
-                    .and_then(crate::inbox::clean_label)
-                    .or_else(|| {
-                        if info.conversation_id.is_empty() {
-                            None
-                        } else {
-                            Some(info.conversation_id.clone())
-                        }
-                    }),
+                name: info.label.clone(),
                 pid: info.pid,
                 cwd: "/".to_string(),
                 status: match &info.credentials {
@@ -1064,7 +1054,7 @@ pub fn list_agy_sessions(
                     .unwrap_or(0);
                 let session = Session {
                     session_id: conversation_id.clone(),
-                    name: Some("agy".to_string()),
+                    name: None,
                     pid: holder_pid,
                     cwd: "/".to_string(),
                     status: "unregistered".to_string(),
@@ -2395,8 +2385,6 @@ pub fn is_conversation_proc_watched(config: &AgyConfig, conv_id: &str) -> bool {
 pub struct AgyProcWatch {
     /// Conversations whose unreadable `environ` has already been logged.
     unreadable_logged: HashSet<String>,
-    /// Labels recorded from hook `check` requests before credentials are registered.
-    labels: HashMap<String, Option<String>>,
 }
 
 type AgyPinMatch = Option<(crate::process::ExeMatch, PathBuf)>;
@@ -2566,16 +2554,36 @@ fn agy_credentials_from_environ(bytes: &[u8]) -> Option<(String, String)> {
     Some((ls_address?.to_string(), csrf_token?.to_string()))
 }
 
-fn agy_label_from_environ(bytes: &[u8]) -> Option<String> {
-    for chunk in bytes.split(|&b| b == 0) {
-        if let Some(val) = chunk.strip_prefix(b"XMSG_AGY_LABEL=") {
-            return std::str::from_utf8(val)
-                .ok()
-                .filter(|v| !v.is_empty())
-                .map(str::to_string);
+pub(crate) struct RegistrationLabel {
+    launch: Option<String>,
+    cwd: Option<PathBuf>,
+}
+
+impl RegistrationLabel {
+    pub(crate) fn capture(proc_root: &Path, pid: u32, start: &str) -> Self {
+        let cwd = crate::process::cwd(proc_root, pid)
+            .ok()
+            .filter(|_| crate::process::starttime(proc_root, pid).ok().as_deref() == Some(start));
+        Self {
+            launch: crate::process::launch_label(proc_root, pid, start, false),
+            cwd,
         }
     }
-    None
+
+    pub(crate) fn apply(&self, conn: &rusqlite::Connection, info: &mut AgySessionInfo) {
+        info.label = crate::labels::register(
+            conn,
+            "agy",
+            &info.session_key,
+            &info.reg,
+            self.launch.as_deref(),
+            self.cwd.as_deref().and_then(Path::to_str),
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "agy registration label unavailable");
+            None
+        });
+    }
 }
 
 /// Looks for the credentials in the subtree of the attested agy `holder_pid` and registers
@@ -2636,11 +2644,8 @@ async fn register_from_subtree(
             continue;
         }
 
-        let (creds, env_label) = match crate::process::environ(proc_root, p) {
-            Ok(bytes) => (
-                agy_credentials_from_environ(&bytes),
-                agy_label_from_environ(&bytes),
-            ),
+        let creds = match crate::process::environ(proc_root, p) {
+            Ok(bytes) => agy_credentials_from_environ(&bytes),
             Err(e) => {
                 // Fallback rule: an unreadable environ leaves the conversation to the hook
                 // request. Logged once per conversation, never with values.
@@ -2651,7 +2656,7 @@ async fn register_from_subtree(
                         "cannot read environ of an agy descendant ({e}); the hook request covers this conversation"
                     );
                 }
-                (None, None)
+                None
             }
         };
 
@@ -2690,13 +2695,8 @@ async fn register_from_subtree(
                                 is_stale: false,
                             },
                         );
-                        if let Some(ref raw) = env_label {
-                            session_info = session_info.with_label(Some(raw));
-                        } else if let Some(lbl) = watch.labels.get(conv_id) {
-                            session_info.label = lbl.clone();
-                        } else if let Some(existing) = store.read().unwrap().get(&reg.session_key) {
-                            session_info.label = existing.label.clone();
-                        }
+                        let evidence =
+                            RegistrationLabel::capture(proc_root, reg.pid, &session_info.starttime);
                         {
                             // Decided and recorded under the db lock, as the hook request does: a
                             // new registration clears the locator env, and so must never land
@@ -2706,6 +2706,9 @@ async fn register_from_subtree(
                             let changed = entries.get(&reg.session_key).is_none_or(|info| {
                                 info.pid != reg.pid || info.starttime != session_info.starttime
                             });
+                            if let Ok(conn) = &conn {
+                                evidence.apply(conn, &mut session_info);
+                            }
                             entries.insert(reg.session_key.clone(), session_info);
                             if let (true, Ok(conn)) = (changed, &conn) {
                                 let _ = crate::locator::record(
@@ -2802,14 +2805,7 @@ pub async fn run_agy_proc_watcher(
         if armed.is_empty() {
             tokio::select! {
                 maybe_arm = arm_rx.recv() => {
-                    let Some((conv_id, label)) = maybe_arm else {
-                        return;
-                    };
-                    if let Some(raw) = label {
-                        watch
-                            .labels
-                            .insert(conv_id.clone(), crate::inbox::clean_label(&raw));
-                    }
+                    let Some((conv_id, _)) = maybe_arm else { return; };
                     armed.insert(conv_id);
                 }
                 res = escrow_rx.changed() => {
@@ -2829,12 +2825,7 @@ pub async fn run_agy_proc_watcher(
             let _ = escrow_rx.borrow_and_update();
             armed.extend(stale_agy_conversations(&store));
         }
-        while let Ok((conv_id, label)) = arm_rx.try_recv() {
-            if let Some(raw) = label {
-                watch
-                    .labels
-                    .insert(conv_id.clone(), crate::inbox::clean_label(&raw));
-            }
+        while let Ok((conv_id, _)) = arm_rx.try_recv() {
             armed.insert(conv_id);
         }
         let ids: Vec<String> = armed.drain().collect();
@@ -3169,20 +3160,6 @@ pub async fn run_register_server_with_listener_and_timeout(
                             let _ = writer.write_all(format!("{err_resp}\n").as_bytes()).await;
                             return;
                         }
-                        let raw_label = v.get("label").and_then(|l| l.as_str()).map(str::to_string);
-                        if let Some(ref raw) = raw_label {
-                            {
-                                let mut store_lock = store_clone.write().unwrap();
-                                for info in store_lock.values_mut() {
-                                    if info.conversation_id == conv_id
-                                        || info.session_key == conv_id
-                                    {
-                                        info.label = crate::inbox::clean_label(raw);
-                                    }
-                                }
-                            }
-                            notify_agy_escrow();
-                        }
                         let (has_creds, needs_locator_env) = {
                             let conn = db_clone.lock();
                             let store_lock = store_clone.read().unwrap();
@@ -3216,7 +3193,7 @@ pub async fn run_register_server_with_listener_and_timeout(
                                 // Arm the watcher: managed sessions stand down until the startup
                                 // deadline expires; manual/unmanaged sessions stand down once on
                                 // invocation 1 and fall back to shell registration on invocation 2.
-                                let _ = arm_tx_clone.send((conv_id.to_string(), raw_label));
+                                let _ = arm_tx_clone.send((conv_id.to_string(), None));
                                 if managed {
                                     let now = tokio::time::Instant::now();
                                     let mut deadlines = stand_down_deadlines_clone.write().await;
@@ -3364,7 +3341,6 @@ pub async fn run_register_server_with_listener_and_timeout(
                         }
                     }
                     Ok(v) => {
-                        let raw_label = v.get("label").and_then(|l| l.as_str()).map(str::to_string);
                         let refresh_locator = v
                             .get("refresh_locator")
                             .and_then(|v| v.as_bool())
@@ -3396,9 +3372,11 @@ pub async fn run_register_server_with_listener_and_timeout(
                                                 is_stale: false,
                                             },
                                         );
-                                        if let Some(ref raw) = raw_label {
-                                            session_info = session_info.with_label(Some(raw));
-                                        }
+                                        let evidence = RegistrationLabel::capture(
+                                            &config_clone.proc_root,
+                                            reg.pid,
+                                            &reg.starttime,
+                                        );
                                         {
                                             // The env write and the store entry are one step under
                                             // the db lock. The proc watcher registers the same
@@ -3421,10 +3399,8 @@ pub async fn run_register_server_with_listener_and_timeout(
                                                         Some(credentials.clone());
                                                 }
                                             }
-                                            if raw_label.is_none() {
-                                                if let Some(existing) = existing {
-                                                    session_info.label = existing.label.clone();
-                                                }
+                                            if let Ok(conn) = &conn {
+                                                evidence.apply(conn, &mut session_info);
                                             }
                                             if let (true, Ok(conn)) = (
                                                 registration_changed || locator_env.is_some(),

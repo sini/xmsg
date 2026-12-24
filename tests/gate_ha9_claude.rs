@@ -130,7 +130,22 @@ fn setup_claude_env_with_signal(
 }
 
 #[tokio::test]
-async fn claude_launch_label_comes_from_the_attested_hook_environment() {
+async fn claude_launch_label_comes_from_the_registered_process() {
+    const TEST: &str = "claude_launch_label_comes_from_the_registered_process";
+    if std::env::var("XMSG_LABEL").as_deref() != Ok("verified-launch") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("XMSG_LABEL", "verified-launch")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
     const SID: &str = "33333333-3333-4333-8333-333333333333";
     let dir = tempfile::tempdir().unwrap();
     let (state, sock, sessions) = setup_claude_env(dir.path(), SID);
@@ -147,14 +162,10 @@ async fn claude_launch_label_comes_from_the_attested_hook_environment() {
         unsafe { libc::geteuid() },
     ));
 
-    for (id, label, expected) in [
-        (
-            "44444444-4444-4444-8444-444444444444",
-            "wrong-owner",
-            "named",
-        ),
-        (SID, "bad@node", "named"),
-        (SID, " launch-label ", "launch-label"),
+    for (id, label) in [
+        ("44444444-4444-4444-8444-444444444444", "wrong-owner"),
+        (SID, "hook-only"),
+        (SID, "bad@node"),
     ] {
         let socket = sock.clone();
         let output = tokio::task::spawn_blocking(move || {
@@ -192,12 +203,8 @@ async fn claude_launch_label_comes_from_the_attested_hook_environment() {
         )
         .await
         .unwrap();
-        let matches = xmsg::claim::claude_label_matches(&pairs, expected);
-        assert_eq!(
-            matches.len(),
-            1,
-            "expected attested Claude label {expected}"
-        );
+        let matches = xmsg::claim::claude_label_matches(&pairs, "verified-launch");
+        assert_eq!(matches.len(), 1, "expected the registered process label");
         assert_eq!(matches[0].0.session_id, SID);
     }
     server.abort();

@@ -77,8 +77,7 @@ fn setup_session_file(sess_path: &Path, sock_path: &Path) {
         r#"{{
             "pid": {my_pid},
             "sessionId": "0199cecf-1234-7000-8000-000000001234",
-            "nameSource": "user", "name": "target-worker",
-            "cwd": "/workspace/project-a",
+            "cwd": "/workspace/project-a/target-worker",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 1000,
@@ -836,8 +835,7 @@ async fn cli_send_deadline_reports_unknown_with_key_then_late_settlement_is_foun
             r#"{{
                 "pid": {target_pid},
                 "sessionId": "0199cecf-1234-7000-8000-000000009999",
-                "nameSource": "user", "name": "target-worker",
-                "cwd": "/workspace/project-a",
+                "cwd": "/workspace/project-a/target-worker",
                 "status": "idle",
                 "kind": "interactive",
                 "startedAt": 1000,

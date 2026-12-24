@@ -774,6 +774,70 @@ pub fn child_pids(proc_root: &Path, pid: u32) -> Option<Vec<u32>> {
     found.then_some(kids)
 }
 
+pub(crate) fn launch_label(
+    proc_root: &Path,
+    pid: u32,
+    expected: &str,
+    claude: bool,
+) -> Option<String> {
+    let observed = starttime(proc_root, pid).ok()?;
+    if observed != expected
+        && (!claude || !claude_start_token_matches(proc_root, &observed, expected))
+    {
+        return None;
+    }
+    let [primary, _] = launch_labels(proc_root, pid, &observed)?;
+    primary
+}
+
+pub(crate) fn launch_labels(
+    proc_root: &Path,
+    pid: u32,
+    expected: &str,
+) -> Option<[Option<String>; 2]> {
+    if starttime(proc_root, pid).ok()? != expected {
+        return None;
+    }
+    let bytes = environ(proc_root, pid).ok()?;
+    if starttime(proc_root, pid).ok()? != expected {
+        return None;
+    }
+    let candidate = |prefix: &[u8]| {
+        let mut values = bytes
+            .split(|&b| b == 0)
+            .filter_map(|entry| entry.strip_prefix(prefix));
+        let value = std::str::from_utf8(values.next()?).ok()?;
+        (values.next().is_none() && crate::labels::valid(value)).then(|| value.to_owned())
+    };
+    let mut labels = [candidate(b"XMSG_LABEL="), candidate(b"XMSG_CODEX_LABEL=")];
+    if labels.iter().all(Option::is_none) {
+        return Some(labels);
+    }
+    // Inherited environment is not evidence of an explicit launch for a nested session.
+    let parent = parent_pid(proc_root, pid).filter(|p| *p > 1)?;
+    let parent_start = starttime(proc_root, parent).ok()?;
+    let inherited = environ(proc_root, parent).ok()?;
+    if starttime(proc_root, parent).ok()? != parent_start
+        || parent_pid(proc_root, pid)? != parent
+        || starttime(proc_root, pid).ok()? != expected
+    {
+        return None;
+    }
+    for (label, key) in labels
+        .iter_mut()
+        .zip([b"XMSG_LABEL=".as_slice(), b"XMSG_CODEX_LABEL="])
+    {
+        if label.as_ref().is_some_and(|value| {
+            inherited
+                .split(|&b| b == 0)
+                .any(|item| item.strip_prefix(key) == Some(value.as_bytes()))
+        }) {
+            *label = None;
+        }
+    }
+    Some(labels)
+}
+
 /// The environment of `pid` as NUL-terminated `KEY=value` strings, the format of Linux
 /// `/proc/<pid>/environ`. On live macOS it is the environment section of `KERN_PROCARGS2`,
 /// which the kernel strips for Apple platform binaries.

@@ -323,10 +323,12 @@ impl AgyTestHarness {
         ));
         fs::write(&self.proc_locks, existing).unwrap();
 
+        setup_mock_process(&self.proc_root, 2999, 1, None, None, "50");
+        fs::write(self.proc_root.join("2999/environ"), b"").unwrap();
         setup_mock_process(
             &self.proc_root,
             pid,
-            1,
+            2999,
             Some(&self.fake_agy),
             Some(&lock_file),
             starttime,
@@ -1055,6 +1057,11 @@ async fn g4_attested_send_lazy_admission_and_d6_and_inbox_refusal() {
     let q_pid = 8202;
     let recip_pid = 8203;
     h.setup_agy_lock(P_UUID, p_pid, "1001");
+    fs::write(
+        h.proc_root.join(p_pid.to_string()).join("environ"),
+        b"XMSG_LABEL=agy-parent\0",
+    )
+    .unwrap();
     h.setup_agy_lock(Q_UUID, q_pid, "1002");
 
     // Register P
@@ -1064,7 +1071,7 @@ async fn g4_attested_send_lazy_admission_and_d6_and_inbox_refusal() {
             "conversation_id": P_UUID,
             "ls_address": "127.0.0.1:9",
             "csrf_token": "tok-p",
-            "label": "agy-parent",
+            "label": "ignored-hook",
         }))
         .await;
     assert_eq!(reg_p["status"], "ok", "{reg_p}");
@@ -1091,7 +1098,7 @@ async fn g4_attested_send_lazy_admission_and_d6_and_inbox_refusal() {
         "pid": recip_pid,
         "sessionId": RECIP_UUID,
         "name": "recip-claude",
-        "cwd": "/",
+        "cwd": "/work/recip-claude",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
@@ -1688,6 +1695,11 @@ async fn g8_child_registration_refused_and_agy_store_keeps_only_parent() {
     let h = AgyTestHarness::start().await;
     let p_pid = 8601;
     h.setup_agy_lock(P_UUID, p_pid, "1001");
+    fs::write(
+        h.proc_root.join(p_pid.to_string()).join("environ"),
+        b"XMSG_LABEL=parent-label\0",
+    )
+    .unwrap();
     h.set_caller_parent(p_pid);
 
     write_descriptor(
@@ -1707,7 +1719,7 @@ async fn g8_child_registration_refused_and_agy_store_keeps_only_parent() {
             "conversation_id": P_UUID,
             "ls_address": "127.0.0.1:9",
             "csrf_token": "tok-p",
-            "label": "parent-label",
+            "label": "ignored-hook",
         }))
         .await;
     assert_eq!(reg_p["status"], "ok", "{reg_p}");
@@ -1748,7 +1760,7 @@ async fn g8_child_registration_refused_and_agy_store_keeps_only_parent() {
         "pid": recip_pid,
         "sessionId": RECIP_UUID,
         "name": "recip-claude-g8",
-        "cwd": "/",
+        "cwd": "/work/recip-claude-g8",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,

@@ -424,20 +424,26 @@ async fn live_claude_claim_exports_registered_and_labelled() {
     let row = endpoint(&page, LIVE_CLAUDE).expect("live claim missing from snapshot");
     assert_eq!(row["state"], "registered");
     assert_eq!(row["harness"], "claude");
-    assert_eq!(row["label"], "synthetic-live");
+    assert_eq!(row["label"], "synthetic");
 }
 
 #[tokio::test]
-async fn live_claude_name_without_user_provenance_is_not_a_label() {
-    for source in [None, Some("generated"), Some("peer"), Some("")] {
+async fn live_claude_file_name_is_not_a_label() {
+    for source in [
+        None,
+        Some("generated"),
+        Some("peer"),
+        Some(""),
+        Some("user"),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let fixture = live_claude_fixture(&temp, false, true, source);
         let (status, page) = fixture.snapshot("?v=2&labels=true").await;
         assert_eq!(status, 200);
         let row = endpoint(&page, LIVE_CLAUDE).expect("live claim missing from snapshot");
         assert_eq!(row["state"], "registered");
-        assert!(
-            row.get("label").is_none(),
+        assert_eq!(
+            row["label"], "synthetic",
             "registry name from {source:?} became a label"
         );
     }
@@ -1445,14 +1451,14 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
             .unwrap()
             .label
     };
-    assert_eq!(list_label().await.as_deref(), Some("route-name"));
+    assert_eq!(list_label().await.as_deref(), Some("repo-dir"));
     let file = fixture.state.sessions_dirs[0].join("4242.json");
     let mut resumed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     resumed["nameSource"] = json!("auto");
     resumed["name"] = json!("unrelated-title");
     std::fs::write(file, resumed.to_string()).unwrap();
     let bus = list_label().await;
-    assert_eq!(bus.as_deref(), Some("route-name"));
+    assert_eq!(bus.as_deref(), Some("repo-dir"));
     let scope_no_tr = crate::observe_export::Scope::new("post-auth.node", "peer", None, true)
         .unwrap()
         .with_session_metadata(true);

@@ -239,7 +239,7 @@ fn test_resolve_caller_session_ancestor_walk() {
     )
     .unwrap();
     assert_eq!(resolved.session_id, "0199cecf-a1fa-7000-8000-00000000a1fa");
-    assert_eq!(resolved.name.as_deref(), Some("alpha-agent"));
+    assert_eq!(resolved.name, None, "no claim database to attest a label");
 
     // 2. Caller PID 9999 (not descending from any session) should fail
     let pid_9999_dir = proc_root.join("9999");
@@ -533,8 +533,7 @@ async fn test_agent_sock_reply_and_send_flow() {
     let session_json = serde_json::json!({
         "pid": my_pid,
         "sessionId": "0199cecf-0123-7000-8000-000000000123",
-        "nameSource": "user", "name": "sender-session",
-        "cwd": "/workspace",
+        "cwd": "/workspace/sender-session",
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,

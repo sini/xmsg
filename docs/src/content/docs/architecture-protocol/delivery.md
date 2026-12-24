@@ -16,3 +16,8 @@ Acceptance receipts may outlive message bodies. While a receipt is retained, `Lo
 ## Planned
 
 Native internode History (resuming from a checkpoint within retained coverage, with explicit gaps outside that coverage) and moving production traffic between nodes onto the published contract are planned.
+
+Planned label edits use a separate registration-scoped operation ID.
+An identical retry returns the original receipt while retained. Reusing
+the ID with different input conflicts. A new registration cannot replay
+a previous generation's mutation.

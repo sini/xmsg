@@ -71,7 +71,7 @@ fn label(value: &str) -> String {
 
 #[derive(Default)]
 struct ClaudeSessionMeta {
-    user_label: Option<String>,
+    effective_label: Option<String>,
     custom_title: Option<String>,
     summary_title: Option<String>,
     terminal: Option<String>,
@@ -146,7 +146,7 @@ fn read_claude_index_titles(
     out
 }
 
-/// Claude names and metadata tied to the live claim by pid and process start.
+/// Claude labels and metadata tied to the live claim by pid and process start.
 fn claude_labels(
     connection: &rusqlite::Connection,
     sessions_dirs: &[std::path::PathBuf],
@@ -206,7 +206,8 @@ fn claude_labels(
             labels.insert(
                 claim.address(),
                 ClaudeSessionMeta {
-                    user_label: crate::claim::pinned_label(connection, &claim).unwrap_or_default(),
+                    effective_label: crate::claim::effective_label(connection, &claim)
+                        .unwrap_or_default(),
                     custom_title: custom_title.clone(),
                     summary_title: summary_title.clone(),
                     terminal: terminal.clone(),
@@ -360,9 +361,9 @@ pub(crate) fn scan_at_with_alerts(
                     let claude_meta = (source == "claude")
                         .then(|| claude_labels.get(&id))
                         .flatten();
-                    let resolved_label = stored.or_else(|| {
+                    let resolved_label = stored.filter(|s| !s.is_empty()).or_else(|| {
                         claude_meta
-                            .and_then(|m| m.user_label.as_deref())
+                            .and_then(|m| m.effective_label.as_deref())
                             .map(label)
                     });
                     let summary_title = claude_meta

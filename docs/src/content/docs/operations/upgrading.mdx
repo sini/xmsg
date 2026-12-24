@@ -226,3 +226,22 @@ always pass `--output` to write a private `0600` copy and never mutate the Nix s
   matching directory qualifies and **refuse when more than one qualifies** (ambiguous) rather than
   picking arbitrarily. On hosts with multiple active state roots, pin the target socket explicitly
   with `XMSG_*_SOCK` or `--*-sock`.
+
+## Planned label migration
+
+Stop old writers and keep a consistent owner-only SQLite snapshot before upgrade.
+On an offline copy, run `cargo run --example label-migration -- preview PATH`
+from the checkout. Protect the review output as carefully as the snapshot.
+The report groups routes by source and flags uncertain origins.
+
+The first upgraded startup clears Claude file names. A proven launch survives.
+An equal launch and file spelling cannot establish provenance. A live session
+without a pin falls back to its own directory basename. Offline sessions
+gain no invented directory. Existing Codex pins keep their exact spelling,
+including numeric endings. Reconcile experimental succession records first.
+
+For rollback, stop all readers and writers. Run
+`cargo run --example label-migration -- rollback PATH` on an offline copy
+and restore the matching schema snapshot only after reconciling any later
+edits. A changed pin blocks automatic rollback. Keep the upgraded store
+if reconciliation is pending. An old daemon can import file names again.

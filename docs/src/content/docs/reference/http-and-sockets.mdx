@@ -827,7 +827,7 @@ explicitly selected CLI configuration and never appear in this API.
 
 <Status id="xmsg.labels-v2" /> The local capability `label_v2` and
 Directory operation `OPERATION_SET_SELF_LABEL` are reserved and unadvertised.
-Read-only collectors return gRPC `UNIMPLEMENTED`. A future registration
+Read-only collectors return gRPC `UNIMPLEMENTED`. The planned registration
 authority accepts `SetSelfLabelRequest` with `operation_id`, `label` and
 optional `expected_revision`. The authenticated registration supplies the
 target. A receipt reports address, label, source, revision and whether it

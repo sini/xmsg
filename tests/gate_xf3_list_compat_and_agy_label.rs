@@ -5,9 +5,9 @@
 //! - Part 2: `harness` on every recipient kind (`claude`, `agy`, `pi`, `opencode`, `hermes`,
 //!   `svc`), including inactive (`parked`, `closed`), and omitted when a pre-XL1 peer answers
 //!   without it.
-//! - Part 3: Antigravity label registration (`--label`, `XMSG_AGY_LABEL`, default `"agy"`),
-//!   step-3 label resolution (`to: "agy"`, `to: "agy@<node>"`, custom label, ambiguity on 2
-//!   live `agy` sessions sharing `"agy"`), and sender header `<label> · <id>@<node>`.
+//! - Part 3: Antigravity launch label registration and hook refresh,
+//!   step-3 label resolution (bare and qualified, ambiguity on 2
+//!   live `agy` sessions sharing `"agy-review"`), and sender header `<label> · <id>@<node>`.
 
 mod agy_env;
 mod short_sock;
@@ -116,7 +116,7 @@ fn write_claude_session(sessions_dir: &Path, pid: u32, session_id: &str, name: &
         "pid": pid,
         "sessionId": session_id,
         "nameSource": "user", "name": name,
-        "cwd": "/workspace",
+        "cwd": format!("/work/{name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
@@ -1443,18 +1443,24 @@ async fn test_oracle_2_harness_on_every_kind_live_and_inactive() {
 
 // =============================================================================
 // Oracle 3a & 3b:
-// - Oracle 3a: A single live `agy` session with default label `"agy"` resolves via
-//   `to: "agy"` and `to: "agy@<node>"`. And custom label via `--label` / `XMSG_AGY_LABEL`
-//   sets its label, resolves via `to: "<custom>"`, and formats sender header as
-//   `<label> · <id>@<node>`.
-//   Also verifies `--hook` mode passes `--label` in `injectSteps` when non-default.
-//   Mutant 3a: Omit `agy_sessions` from step 3 (`labelled`) in `http::resolve_target` -> RED.
-// - Oracle 3b: Two live `agy` sessions with default label `"agy"` on the same node:
-//   `send(to: "agy")` returns `ambiguous` listing both `id@node` candidates.
-//   Mutant 3b: Return `.find(...)` instead of collecting into `labelled` -> RED.
-// =============================================================================
+// The test process owns both presence locks and supplies one launch label to both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header() {
+    if std::env::var_os("XMSG_TEST_XF3_LABEL_HOLDER").is_none() {
+        let output = spawn::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header",
+                "--nocapture",
+            ])
+            .env("XMSG_TEST_XF3_LABEL_HOLDER", "1")
+            .env("XMSG_LABEL", "agy-review")
+            .output()
+            .unwrap();
+        assert_cmd_ok("agy label holder", &output);
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
     let ca = Ca::new();
     let creds_a = ca.issue("spiffe://xf3.test/host/nodea/user/sini");
     let my_exe = std::env::current_exe().unwrap();
@@ -1469,7 +1475,7 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
     let (node, _) = start_node_with_bin(BIN, &ca.pem, &creds_a, json!({}), &extra_args, true).await;
     let ls_addr = "127.0.0.1:9999";
 
-    // Register first agy session with default label ("agy")
+    // Register first agy session with launch label ("agy-review")
     let conv_1 = "1111aaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let lock_1 = node.presence_dir.join(format!("{conv_1}.lock"));
     fs::write(&lock_1, "lock").unwrap();
@@ -1494,33 +1500,34 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
         .unwrap();
     assert_cmd_ok("oracle 3a first agy register (out_1)", &out_1);
 
-    // Verify `list` shows `label: "agy"` and `harness: "agy"`
+    // Verify `list` shows `label: "agy-review"` and `harness: "agy"`
     let (st, listed) = node.http_get("/v1/recipients").await;
     assert_eq!(st, 200, "{listed}");
     let recs = listed["recipients"].as_array().unwrap();
     assert_eq!(recs.len(), 1, "{listed}");
     assert_eq!(recs[0]["address"], format!("{conv_1}@sini.nodea"));
-    assert_eq!(recs[0]["label"], "agy");
+    assert_eq!(recs[0]["label"], "agy-review");
     assert_eq!(recs[0]["harness"], "agy");
 
-    // Oracle 3a: `send(to: "agy")` and `send(to: "agy@sini.nodea")` resolve to `conv_1@sini.nodea`
-    let (st, send_bare) = node.http_send("agy", "hello default agy").await;
-    assert_eq!(st, 202, "send(to: \"agy\") must resolve: {send_bare}");
+    // Oracle 3a: `send(to: "agy-review")` and `send(to: "agy-review@sini.nodea")` resolve to `conv_1@sini.nodea`
+    let (st, send_bare) = node.http_send("agy-review", "hello default agy").await;
+    assert_eq!(
+        st, 202,
+        "send(to: \"agy-review\") must resolve: {send_bare}"
+    );
     assert_eq!(send_bare["address"], format!("{conv_1}@sini.nodea"));
     assert_eq!(send_bare["outcome"], "delivered");
 
     let (st, send_qual) = node
-        .http_send("agy@sini.nodea", "hello qualified agy")
+        .http_send("agy-review@sini.nodea", "hello qualified agy")
         .await;
     assert_eq!(
         st, 202,
-        "send(to: \"agy@sini.nodea\") must resolve: {send_qual}"
+        "send(to: \"agy-review@sini.nodea\") must resolve: {send_qual}"
     );
     assert_eq!(send_qual["address"], format!("{conv_1}@sini.nodea"));
 
-    // Custom label registration on `conv_1`: re-register `conv_1` with `--label agy-ops`
-    // and verify sender header when `conv_1` sends to a Claude session shows
-    // `agy-ops · 1111aaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa@sini.nodea` (NOT the raw UUID twice!).
+    // A hook refresh cannot change the holder's launch label.
     let out_1_custom = spawn::command(BIN)
         .args([
             "register",
@@ -1569,13 +1576,13 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        delivered_env.contains(&format!("agy-ops · {conv_1}@sini.nodea")),
-        "expected sender header 'agy-ops · {conv_1}@sini.nodea' in delivered envelope, got: {delivered_env}"
+        delivered_env.contains(&format!("agy-review · {conv_1}@sini.nodea")),
+        "expected sender header 'agy-review · {conv_1}@sini.nodea' in delivered envelope, got: {delivered_env}"
     );
 
-    // Re-register `conv_1` with default label `"agy"`, and register a second live agy session
-    // `conv_2` with default label `"agy"`.
-    // Oracle 3b: Now `send(to: "agy")` must fail with `ambiguous` (HTTP 409) naming both candidates!
+    // Re-register `conv_1` with launch label `"agy-review"`, and register a second live agy session
+    // `conv_2` with launch label `"agy-review"`.
+    // Oracle 3b: Now `send(to: "agy-review")` must fail with `ambiguous` (HTTP 409) naming both candidates!
     let out_1_reset = spawn::command(BIN)
         .args([
             "register",
@@ -1618,10 +1625,10 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
         .unwrap();
     assert_cmd_ok("oracle 3b second agy register (out_2)", &out_2);
 
-    let (st_amb, amb_body) = node.http_send("agy", "should be ambiguous").await;
+    let (st_amb, amb_body) = node.http_send("agy-review", "should be ambiguous").await;
     assert_eq!(
         st_amb, 409,
-        "two live agy sessions sharing label 'agy' must return 409 Conflict (ambiguous): {amb_body}"
+        "two live agy sessions sharing label 'agy-review' must return 409 Conflict (ambiguous): {amb_body}"
     );
     assert_eq!(amb_body["error"], "ambiguous", "{amb_body}");
     let detail = amb_body["detail"].as_str().unwrap_or("");
@@ -1635,7 +1642,7 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
     let agent_amb = node
         .agent_call(json!({
             "action": "send",
-            "to": "agy",
+            "to": "agy-review",
             "text": "should be ambiguous"
         }))
         .await;
@@ -1648,7 +1655,7 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
         "agent.sock ambiguous error must list both candidates: {agent_detail}"
     );
 
-    // Disambiguate by re-registering `conv_1` with `--label agy-ops` while `conv_2` keeps `"agy"`
+    // A second hook refresh cannot make the shared label unique.
     let out_1_custom_2 = spawn::command(BIN)
         .args([
             "register",
@@ -1668,14 +1675,12 @@ async fn test_oracle_3a_and_3b_agy_label_resolution_ambiguity_and_sender_header(
         &out_1_custom_2,
     );
 
-    // Now `"agy"` is unique again (resolves to `conv_2`), and `"agy-ops"` resolves to `conv_1`!
-    let (st_2, body_2) = node.http_send("agy", "now unique again").await;
-    assert_eq!(st_2, 202, "{body_2}");
-    assert_eq!(body_2["address"], format!("{conv_2}@sini.nodea"));
-
-    let (st_1, body_1) = node.http_send("agy-ops", "hello custom agy-ops").await;
-    assert_eq!(st_1, 202, "{body_1}");
-    assert_eq!(body_1["address"], format!("{conv_1}@sini.nodea"));
+    assert_eq!(node.http_send("agy-review", "still ambiguous").await.0, 409);
+    for id in [conv_1, conv_2] {
+        let (status, body) = node.http_send(id, "exact address").await;
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["address"], format!("{id}@sini.nodea"));
+    }
 
     // Also test `--hook` with `--label work`: when an unregistered conversation invokes the hook,
     // `injectSteps` includes `--label work`.

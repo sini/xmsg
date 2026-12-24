@@ -15,8 +15,8 @@
 //! - O6: Restart persistence across `xmsg serve` restart on the same `--db-path`.
 //! - O7: Name collision rebind (`n` moves from `id1` to `id2`), E5 (`meta.json` at `SubagentStart`
 //!   never displaces `id2`), and E1 (`reply` to `id1`'s message routes to `id1` and refuses `id2`).
-//! - O9: `list` returns `kind: "subagent"` entries with parent's status; session labelled `"a/b"`
-//!   still resolves via `to: "a/b"` (E3); id-shaped / `atm…` / `/` names are rejected while the
+//! - O9: `list` returns `kind: "subagent"` entries with parent's status; a file name
+//!   containing `/` cannot create a route; id-shaped / `atm…` / `/` names are rejected while the
 //!   child remains reachable by `<P>/<id>`.
 //! - O10: Purging `P`'s `instance_seen` row cascades to `subagents` (`not_found` on send, `denied`
 //!   on `as_agent`).
@@ -79,7 +79,7 @@ fn write_claude_session_file(
         "pid": pid,
         "sessionId": uuid_id,
         "nameSource": "user", "name": name,
-        "cwd": "/workspace/test",
+        "cwd": format!("/workspace/test/{name}"),
         "status": "idle",
         "kind": "interactive",
         "startedAt": 1000,
@@ -1563,7 +1563,7 @@ async fn test_ha9_o7_collision_rebind_and_identity_isolation() {
 
 // =============================================================================
 // O9 & E3: `list` with `as_agent: ""` returns `kind: "subagent"` entries with
-// parent's status; session labelled `"a/b"` is reached by `to: "a/b"` (E3);
+// parent's status; a slash in a session file name cannot create a route;
 // rejected names (`0123456789abcdef0`, `atm1-0123456789abcdef`, `x/y`) are not
 // bound and the child stays reachable by its id.
 // =============================================================================
@@ -1576,17 +1576,22 @@ async fn test_ha9_o9_list_subagents_slash_label_and_rejected_names() {
     let p_id = h
         .register_claude(4000, "claude-p", "parent-p", &p_sock.sock_path)
         .await;
-    let _slash_id = h
-        .register_claude(7000, "claude-slash", "a/b", &slash_sock.sock_path)
-        .await;
+    let slash_id = "00000000-0000-4000-8000-000000001b58";
+    write_proc_stat(&h.proc_root, 7000, 1, "1000");
+    write_claude_session_file(
+        &h.sessions_dir,
+        7000,
+        slash_id,
+        "a/b",
+        "1000",
+        &slash_sock.sock_path,
+    );
     h.set_caller_parent(4000);
 
-    // 1. E3: A session labelled `"a/b"` is still reached by `to: "a/b"` because `"a"` is not an instance ref.
-    let (status_slash, sent_slash) = h.http_send("a/b", "hello-slash-label").await;
-    assert_eq!(
-        status_slash, 202,
-        "O9/E3: session labelled 'a/b' must resolve: {sent_slash}"
-    );
+    let (status, response) = h.http_send("a/b", "invalid-file-label").await;
+    assert_eq!(status, 404, "{response}");
+    let (status_slash, sent_slash) = h.http_send(slash_id, "hello-slash-label").await;
+    assert_eq!(status_slash, 202, "{sent_slash}");
     assert_eq!(sent_slash["outcome"], "delivered");
     let slash_lines = slash_sock.wait_for_lines(1).await;
     assert_eq!(slash_lines.len(), 1);

@@ -112,8 +112,7 @@ async fn setup(max_body: usize) -> Env {
         serde_json::json!({
             "pid": target_pid(),
             "sessionId": "0199cecf-0001-7000-8000-000000000001",
-            "nameSource": "user", "name": "target",
-            "cwd": "/",
+            "cwd": "/target",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 0,
@@ -371,7 +370,7 @@ async fn gate2_identity() {
     let _ = call_on(
         &mut w,
         &mut r,
-        &serde_json::json!({"harness":"pi","sessionName":"boss"}),
+        &serde_json::json!({"harness":"pi","sessionName":"boss","cwd":"/workspace/boss"}),
     )
     .await;
     let o_pi = agent_call(
@@ -393,8 +392,7 @@ async fn gate2_identity() {
         serde_json::json!({
             "pid": me,
             "sessionId": "0199cecf-b055-7000-8000-00000000b055",
-            "nameSource": "user", "name": "boss",
-            "cwd": "/",
+            "cwd": "/boss",
             "status": "idle",
             "kind": "interactive",
             "startedAt": 0,

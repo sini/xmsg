@@ -726,7 +726,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
                 "ALTER TABLE agy_pending_messages ADD COLUMN attempt_claimed_at INTEGER",
             )?;
         }
-        return Ok(());
+        conn.execute_batch(crate::labels::SCHEMA)?;
+        return crate::label_migration::migrate(conn);
     }
     if version > 0 {
         return Err(rusqlite::Error::SqliteFailure(
@@ -761,6 +762,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(crate::plugin::SCHEMA)?;
     tx.execute_batch(SCHEMA_N)?;
+    tx.execute_batch(crate::labels::SCHEMA)?;
     crate::team_brief::init(&tx)?;
     crate::awaited_stream::init(&tx)?;
     #[cfg(feature = "mail-grpc")]
@@ -774,6 +776,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::executor_forward::SCHEMA)?;
     tx.execute_batch(crate::session_launches::SCHEMA)?;
     tx.execute_batch(crate::public_selection::SCHEMA)?;
+    crate::label_migration::migrate(&tx)?;
     tx.execute_batch(crate::activity::SCHEMA)?;
     tx.execute_batch(crate::pairing::store::SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -3530,7 +3533,7 @@ pub fn startup_invalidate_codex(
 fn record_codex_registration(
     conn: &Connection,
     snap: &crate::codex::CodexRootSnapshot,
-) -> Result<()> {
+) -> Result<String> {
     let unchanged: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM codex_roots r JOIN locator_metadata l ON l.address=r.root_id WHERE r.root_id=?1 AND r.owner_pid=?2 AND r.owner_starttime=?3 AND r.generation=?4)",
         params![snap.root_id, snap.owner_pid, snap.owner_starttime, snap.generation as i64],
@@ -3539,7 +3542,20 @@ fn record_codex_registration(
     if !unchanged {
         crate::locator::record(conn, &snap.root_id, "codex", &snap.root_id, None)?;
     }
-    Ok(())
+    let [environment, alias] = &snap.launch_label;
+    Ok(crate::labels::register_with(
+        conn,
+        "codex",
+        &snap.root_id,
+        &format!("codex:{}", snap.generation),
+        crate::labels::Launch {
+            environment: environment.as_deref(),
+            codex_alias: alias.as_deref(),
+            ..Default::default()
+        },
+        snap.cwd.as_deref(),
+    )?
+    .unwrap_or_default())
 }
 
 pub fn revoke_harness(conn: &Connection, name: &str, revoked_at: i64) -> Result<()> {
@@ -3560,7 +3576,7 @@ pub fn list_revoked_harnesses(conn: &Connection) -> Result<Vec<String>> {
 /// Persist an admitted Codex root generation in `codex_roots` and `instance_seen` (§2.1, §6.2.1).
 pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapshot) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    record_codex_registration(&tx, snap)?;
+    let label = record_codex_registration(&tx, snap)?;
     let now = now_epoch_secs();
     tx.execute(
         "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked, owner_boot_id, owner_uid) \
@@ -3586,7 +3602,7 @@ pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapsh
             snap.owner_pid,
             snap.owner_starttime,
             snap.generation as i64,
-            snap.label,
+            label,
             snap.cwd,
             snap.registered_at,
             snap.rollout_dev as i64,
@@ -3638,7 +3654,7 @@ fn rebind_codex_root_in(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    record_codex_registration(tx, snap)?;
+    let label = record_codex_registration(tx, snap)?;
     let now = now_epoch_secs();
     tx.execute(
         "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked, owner_boot_id, owner_uid) \
@@ -3664,7 +3680,7 @@ fn rebind_codex_root_in(
             snap.owner_pid,
             snap.owner_starttime,
             snap.generation as i64,
-            snap.label,
+            label,
             snap.cwd,
             snap.registered_at,
             snap.rollout_dev as i64,
@@ -4341,7 +4357,7 @@ pub struct NoListenerAlertRecord {
 pub fn has_pinned_label(conn: &Connection, label: &str) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM claude_labels WHERE label = ?1
+            SELECT 1 FROM label_pins WHERE label = ?1 AND label != ''
             UNION ALL
             SELECT 1 FROM codex_roots WHERE label = ?1
         )",
@@ -4446,6 +4462,7 @@ mod queue_tests {
             owner_boot_id: None,
             owner_uid: None,
             generation: 1,
+            launch_label: Default::default(),
             label: "worker".into(),
             cwd: Some("/work".into()),
             registered_at: 1,
@@ -4826,6 +4843,7 @@ mod queue_tests {
                 owner_boot_id: None,
                 owner_uid: None,
                 generation: 4,
+                launch_label: Default::default(),
                 label: "root".to_owned(),
                 cwd: Some("/tmp".to_owned()),
                 registered_at: now,
@@ -4987,6 +5005,7 @@ mod queue_tests {
             owner_boot_id: None,
             owner_uid: None,
             generation: 1,
+            launch_label: Default::default(),
             label: "lbl".to_string(),
             cwd: Some("/tmp".to_string()),
             registered_at: 1000,
@@ -5030,7 +5049,7 @@ mod queue_tests {
 
         assert!(!has_pinned_label(&c, "genie-support").unwrap());
         c.execute(
-            "INSERT INTO claude_labels (id, label, user_name, launch_closed) VALUES ('c1', 'genie-support', 'genie-support', 1)",
+            "INSERT INTO label_pins (harness,id,label,source,revision) VALUES ('claude','c1','genie-support','launch',1)",
             [],
         )
         .unwrap();

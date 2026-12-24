@@ -68,31 +68,21 @@ xmsg serve
 
 <Status id="harness.claude-session-labels" />
 
-Give a session a name that other agents can use to reach it. For example, run
-`claude -n reviewer`, then check `xmsg list` for the label `reviewer`.
-With the Claude hooks installed, you can also set a label just for that launch:
+Planned. Set the label for one launch and check the resulting address in `xmsg list`.
 
-```bash
+```sh
 XMSG_LABEL=reviewer claude
 ```
 
-Upgrade the daemon before setting the variable. The hook reports it on
-`UserPromptSubmit`, `Stop` or `StopFailure`. When the hook reports a valid `XMSG_LABEL`, it takes precedence over the initial
-Claude name. To change the label later, use `/rename` in Claude Code.
+The registering node checks the session process and remembers a verified
+launch label across resumes. Claude session files, prompt summaries,
+`claude -n` and changes in Claude's naming UI have no routing effect.
+A later verified launch can change a launch pin. An owner pin takes precedence.
 
-xmsg remembers the label on this node for the session ID. It recognizes an
-explicit name when Claude reports `nameSource=user`. Resuming that ID keeps
-the label even if Claude now reports `auto`. If xmsg first sees the session
-after resume and sees only an automatic name, use `/rename` to set a label.
-
-Only the process holding the plain ID keeps the label. Address a concurrent
-fork by its full address from `xmsg list`, including any `~2` suffix. A branch
-with a new ID starts without the parent's label. See
-[sender labels](/concepts/addressing/#sender-labels) for valid names.
-
-A custom conversation title in Mission Control can differ from the pinned
-label. Use the label or instance address in `xmsg list` to send a message.
-Changing the displayed title alone does not change the route.
+Without a pin, expect the session's working directory basename or the
+address alone. A concurrent fork has its own address, including the
+`~2` suffix. Two sessions can both display `reviewer`. Use the full
+address when a [label](/concepts/addressing/#reusable-session-labels) is ambiguous.
 
 ## MCP configuration
 

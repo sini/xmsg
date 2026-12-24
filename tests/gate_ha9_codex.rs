@@ -1058,11 +1058,27 @@ async fn embedded_launch_labels_distinguish_two_owners_in_one_cwd() {
     let env = CodexTestEnv::new();
     let sock = env.base_dir.join("agent.sock");
     let listener = UnixListener::bind(&sock).unwrap();
+    env.write_fake_proc(4199, 1, "1000", &env.codex_exe);
+    fs::write(env.proc_root.join("4199/environ"), b"").unwrap();
     for (pid, id, label) in [
         (4201, "019a0000-0000-7000-8000-000000000041", "worker-a"),
         (4202, "019a0000-0000-7000-8000-000000000042", "worker-b"),
     ] {
-        env.write_fake_proc(pid, 1, "2000", &env.codex_exe);
+        env.write_fake_proc(pid, 4199, "2000", &env.codex_exe);
+        fs::write(
+            env.proc_root.join(pid.to_string()).join("cmdline"),
+            if pid == 4201 {
+                "codex\0--no-daemon\0"
+            } else {
+                "codex\0exec\0"
+            },
+        )
+        .unwrap();
+        let values = match pid {
+            4201 => format!("XMSG_LABEL={label}\0XMSG_CODEX_LABEL=lower-priority\0"),
+            _ => format!("XMSG_LABEL=invalid@node\0XMSG_CODEX_LABEL={label}\0"),
+        };
+        fs::write(env.proc_root.join(pid.to_string()).join("environ"), values).unwrap();
         env.create_writer_lock(&env.codex_home, pid, id, 3);
         env.write_root_rollout(&env.codex_home, id, "/workspace");
         let mut hook = spawn::tokio_command(env!("CARGO_BIN_EXE_xmsg"))
@@ -1076,7 +1092,7 @@ async fn embedded_launch_labels_distinguish_two_owners_in_one_cwd() {
             ])
             .arg(&sock)
             .env("CODEX_HOME", &env.codex_home)
-            .env("XMSG_CODEX_LABEL", label)
+            .env("XMSG_CODEX_LABEL", "hook-only")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -1101,12 +1117,12 @@ async fn embedded_launch_labels_distinguish_two_owners_in_one_cwd() {
         })
         .await
         .unwrap();
-        assert_eq!(frame["payload"]["xmsg_label_fallback"], label);
+        assert!(frame["payload"].get("xmsg_label_fallback").is_none());
         handle_codex_hook_frame(
             &env.state,
             &env.peer(pid),
             "SessionStart",
-            None,
+            Some("untrusted-hook"),
             &frame["payload"],
         )
         .await
@@ -1136,6 +1152,46 @@ async fn embedded_launch_labels_distinguish_two_owners_in_one_cwd() {
                 }
             }
         }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shared_daemon_launch_environment_cannot_name_even_its_first_root() {
+    let env = CodexTestEnv::new();
+    let pid = 4203;
+    env.write_fake_proc(pid, 1, "2000", &env.codex_exe);
+    let owner = env.proc_root.join(pid.to_string());
+    fs::write(
+        owner.join("environ"),
+        b"XMSG_LABEL=daemon-wide\0XMSG_CODEX_LABEL=alias\0",
+    )
+    .unwrap();
+    fs::write(owner.join("cmdline"), b"codex\0app-server\0--no-daemon\0").unwrap();
+    for (fd, id) in [
+        (3, "019a0000-0000-7000-8000-000000000043"),
+        (4, "019a0000-0000-7000-8000-000000000044"),
+    ] {
+        env.create_writer_lock(&env.codex_home, pid, id, fd);
+        env.write_root_rollout(&env.codex_home, id, "/workspace/review");
+        handle_codex_hook_frame(&env.state, &env.peer(pid), "SessionStart", Some("forged"),
+            &json!({"session_id":id,"source":"startup","cwd":"/bad","xmsg_label_fallback":"forged"})).await.unwrap();
+        let snap = xmsg::codex::resolve_codex_root(&env.state.db, id).unwrap();
+        assert_eq!(
+            snap.label, "review",
+            "shared app-server leaked a launch pin"
+        );
+        let (source, label): (String, String) = env
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT source,label FROM label_pins WHERE harness='codex' AND id=?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((source.as_str(), label.as_str()), ("cwd", "review"));
     }
 }
 
@@ -7819,6 +7875,7 @@ async fn federated_parked_reply_preserves_attested_return_path_and_stages_once()
         owner_boot_id: None,
         owner_uid: None,
         generation: 1,
+        launch_label: Default::default(),
         label: "peer".into(),
         cwd: None,
         registered_at: 0,
