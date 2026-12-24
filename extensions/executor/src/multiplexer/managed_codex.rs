@@ -434,6 +434,17 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    fn write_fake_codex(path: &std::path::Path, script: &str) {
+        let python = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        assert!(python.status.success());
+        let python = String::from_utf8(python.stdout).unwrap();
+        std::fs::write(path, format!("#!{}\n{script}", python.trim())).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn managed_backends_share_home_and_stop_independently() {
         let dir = tempfile::Builder::new()
@@ -443,22 +454,10 @@ mod tests {
         let home = dir.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let fake_codex = dir.path().join("codex");
-        let python = Command::new("python3")
-            .args(["-c", "import sys; print(sys.executable)"])
-            .output()
-            .unwrap();
-        assert!(python.status.success());
-        let python = String::from_utf8(python.stdout).unwrap();
-        std::fs::write(
+        write_fake_codex(
             &fake_codex,
-            format!(
-                "#!{}\n{}",
-                python.trim(),
-                include_str!("../../tests/support/managed-codex-fixture.py")
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+            include_str!("../../tests/support/managed-codex-fixture.py"),
+        );
 
         let launch = |name: &str, mode: &str, nonce: &str| {
             let workspace = dir.path().canonicalize().unwrap().join(name);
@@ -642,8 +641,7 @@ else:
     assert args[0] == "--remote"
     assert marker.exists(), "TUI launched before xmsg MCP became ready!"
 "#;
-        std::fs::write(&fake_codex, format!("#!/usr/bin/env python3\n{script}")).unwrap();
-        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_fake_codex(&fake_codex, script);
         std::fs::write(&ready_marker, "").ok();
         let _ = std::fs::remove_file(&ready_marker);
         let _ = ready_after_polls;
