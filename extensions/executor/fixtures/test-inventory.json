@@ -692,6 +692,7 @@
   "supervisor::tests::graceful_close_waits_for_the_current_prompt_to_finish",
   "supervisor::tests::graceful_self_close_is_confirmed_by_an_outside_status_caller",
   "supervisor::tests::headless_first_prompt_hands_back_the_original_brief",
+  "supervisor::tests::headless_launch_attribution_preserves_the_first_record_and_audits_missing_identity",
   "supervisor::tests::hefl_clean_stopped_worktree_is_removed_and_restart_idempotent",
   "supervisor::tests::hefl_dirty_untracked_and_new_commit_worktrees_are_preserved_and_reported",
   "supervisor::tests::hefl_ignored_show_untracked_no_and_scan_failure_preserved",

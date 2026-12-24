@@ -9392,6 +9392,57 @@ fn a_runtime_exit_with_group_members_left_is_recorded_unknown() {
     );
 }
 
+#[test]
+fn headless_launch_attribution_preserves_the_first_record_and_audits_missing_identity() {
+    use crate::execution::{complete_headless_launch, LaunchGap};
+    for (start, boot, expected) in [
+        (None, Some("boot"), Some(LaunchGap::MissingStart)),
+        (Some(42), None, Some(LaunchGap::MissingBoot)),
+        (Some(42), Some("boot"), None),
+    ] {
+        let f = fixture();
+        let admission = admit(&f);
+        let mut journal = f.service.journal.lock().unwrap();
+        let lease = journal.reserve_launch(admission, 100).unwrap();
+        journal.commit_spawn_intent(&lease, 100).unwrap();
+        let tx = journal.db.transaction().unwrap();
+        let gap = complete_headless_launch(&tx, &lease.identity, admission, 101, || {
+            (123, start, boot.map(str::to_owned))
+        })
+        .unwrap();
+        assert_eq!(gap, expected);
+        if gap.is_none() {
+            complete_headless_launch(&tx, &lease.identity, admission, 102, || {
+                panic!("a recorded launch must not be sampled again")
+            })
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let records: i64 = journal
+            .db
+            .query_row("SELECT count(*) FROM public_launch_records", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(records, i64::from(expected.is_none()));
+        let mut query = journal.db.prepare(
+            "SELECT event FROM audit WHERE request_id='dispatch' AND event LIKE 'launch_attribution:%'",
+        ).unwrap();
+        let events = query
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        match expected {
+            Some(LaunchGap::MissingStart) => {
+                assert_eq!(events, ["launch_attribution:missing_start"])
+            }
+            Some(LaunchGap::MissingBoot) => assert_eq!(events, ["launch_attribution:missing_boot"]),
+            None => assert!(events.is_empty()),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_profile_record_uses_profile_revision_and_rejects_policy_replacement() {

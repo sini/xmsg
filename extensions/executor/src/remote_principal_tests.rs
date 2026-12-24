@@ -879,6 +879,7 @@ fn start_turn(f: &mut Fixture, service: &ControlService) {
                     expires_at: at + 3600,
                 },
                 at,
+                None,
             )
             .unwrap();
         journal

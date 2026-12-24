@@ -777,7 +777,8 @@ impl Journal {
         &mut self,
         native: &NativeBinding,
         now: i64,
-    ) -> Result<(), ErrorCode> {
+        backend: Option<&std::process::Child>,
+    ) -> Result<Option<crate::execution::LaunchGap>, ErrorCode> {
         if native.native_session_id.is_empty()
             || native.native_session_id.len() > 128
             || native.transport_epoch.len() != 32
@@ -849,7 +850,21 @@ impl Journal {
             ],
         )
         .map_err(crate::journal::metadata_error)?;
-        tx.commit().map_err(crate::journal::metadata_error)
+        // ACP has answered and the runtime still owns the unreaped child.
+        let gap = if let (None, Some(child)) = (prior, backend) {
+            crate::execution::complete_headless_launch(&tx, &native.identity, id, now, || {
+                let pid = child.id();
+                (
+                    pid,
+                    crate::supervisor::process_start(pid),
+                    crate::supervisor::launch_boot_id(),
+                )
+            })?
+        } else {
+            None
+        };
+        tx.commit().map_err(crate::journal::metadata_error)?;
+        Ok(gap)
     }
 
     pub(crate) fn queue_native(
