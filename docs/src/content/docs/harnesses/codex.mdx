@@ -127,6 +127,23 @@ Replies accepted while the root is parked or awaiting re-attestation report
 its reply TTL expires. After the root accepts it, the same reply ID reports
 `pushed`.
 
+## Troubleshooting a daemon restart
+
+If the hook says **xmsg temporarily unavailable, retrying**, keep the
+current thread open. The hook retries connection failures with backoff for
+up to half a second per invocation. A longer outage produces one notice
+on SessionStart or UserPromptSubmit. The next successful hook clears that
+thread’s notice marker. An explicit registration refusal still follows the
+normal admission and revocation rules.
+
+The MCP process stays connected to Codex over stdio. It reconnects to
+the daemon in the background and sends the same thread identity on the
+next tool call. If the daemon is still starting, a Codex tool can retry
+connecting for up to three seconds within its call deadline. A connection
+failure after submission never triggers an automatic second send. If a
+send reports `outcome_unknown`, check the message history before deciding
+what to do next.
+
 ## Operator revocation (`--revoke` / `--unrevoke`)
 
 Revocation parks a Codex root session. The session then refuses automatic re-admission until you
