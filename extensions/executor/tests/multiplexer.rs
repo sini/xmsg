@@ -3088,7 +3088,7 @@ fn remote_pane_rechecks_the_grant_and_record_before_releasing_text() {
     ] {
         // The stall test covers the production deadline. This barrier tests revocation during capture.
         let Some(f) = start_pane_capture_fixture_with(
-            Some(Duration::from_secs(3)),
+            Some(Duration::from_secs(15)),
             r#"content=$('TMUX_BIN' "$@") || exit
             : > 'SOCKET.captured'
             while [ ! -f 'SOCKET.release' ]; do :; done
@@ -3109,8 +3109,13 @@ fn remote_pane_rechecks_the_grant_and_record_before_releasing_text() {
         assert!(!captured.exists());
         let denied_result = std::thread::scope(|scope| {
             let capture = scope.spawn(|| remote_pane(&f, "session-1", 1, REMOTE_PANE_ACTOR));
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(15);
             while !captured.exists() {
+                assert!(
+                    !capture.is_finished(),
+                    "the granted capture exited before starting: {}",
+                    capture.join().unwrap()
+                );
                 assert!(
                     Instant::now() < deadline,
                     "the granted capture never started"

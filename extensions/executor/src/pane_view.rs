@@ -32,7 +32,7 @@ fn capture_budget() -> Duration {
     if let Some(millis) = std::env::var("XMSG_EXECUTOR_TEST_PANE_BUDGET_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .filter(|millis| (250..=5_000).contains(millis))
+        .filter(|millis| (250..=30_000).contains(millis))
     {
         return Duration::from_millis(millis);
     }
