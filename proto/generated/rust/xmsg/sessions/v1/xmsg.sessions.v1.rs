@@ -24,6 +24,108 @@ pub struct ExecutionStatus {
     pub execution: ::core::option::Option<ExecutionRef>,
     #[prost(enumeration = "ExecutionState", tag = "2")]
     pub state: i32,
+    /// Absent on older managers. Absence never enables compaction.
+    #[prost(message, optional, tag = "3")]
+    pub context: ::core::option::Option<ContextStatus>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ContextStatus {
+    /// Absent until a baseline is verified. Epochs are positive within one execution.
+    #[prost(uint64, optional, tag = "1")]
+    pub context_epoch: ::core::option::Option<u64>,
+    #[prost(message, optional, tag = "2")]
+    pub last_marker: ::core::option::Option<ContextMarkerRef>,
+    #[prost(message, optional, tag = "3")]
+    pub compact: ::core::option::Option<CompactCapability>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ContextMarkerRef {
+    #[prost(message, optional, tag = "1")]
+    pub execution: ::core::option::Option<ExecutionRef>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub marker_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactCapability {
+    #[prost(string, optional, tag = "1")]
+    pub harness: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "2")]
+    pub adapter_revision: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "compact_capability::Support", tag = "3")]
+    pub support: i32,
+    #[prost(enumeration = "CompactUnsupportedReason", tag = "4")]
+    pub reason: i32,
+    #[prost(enumeration = "compact_capability::Readiness", tag = "5")]
+    pub readiness: i32,
+    #[prost(bool, optional, tag = "6")]
+    pub approval_required: ::core::option::Option<bool>,
+    /// Opaque, execution-bound discovery revision. Never a grant.
+    #[prost(bytes = "vec", tag = "7")]
+    pub capability_revision: ::prost::alloc::vec::Vec<u8>,
+}
+/// Nested message and enum types in `CompactCapability`.
+pub mod compact_capability {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Support {
+        Unspecified = 0,
+        Unsupported = 1,
+        Supported = 2,
+    }
+    impl Support {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "SUPPORT_UNSPECIFIED",
+                Self::Unsupported => "SUPPORT_UNSUPPORTED",
+                Self::Supported => "SUPPORT_SUPPORTED",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "SUPPORT_UNSPECIFIED" => Some(Self::Unspecified),
+                "SUPPORT_UNSUPPORTED" => Some(Self::Unsupported),
+                "SUPPORT_SUPPORTED" => Some(Self::Supported),
+                _ => None,
+            }
+        }
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Readiness {
+        Unspecified = 0,
+        Idle = 1,
+        Busy = 2,
+        Uncertain = 3,
+    }
+    impl Readiness {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "READINESS_UNSPECIFIED",
+                Self::Idle => "READINESS_IDLE",
+                Self::Busy => "READINESS_BUSY",
+                Self::Uncertain => "READINESS_UNCERTAIN",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "READINESS_UNSPECIFIED" => Some(Self::Unspecified),
+                "READINESS_IDLE" => Some(Self::Idle),
+                "READINESS_BUSY" => Some(Self::Busy),
+                "READINESS_UNCERTAIN" => Some(Self::Uncertain),
+                _ => None,
+            }
+        }
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExecutionResult {
@@ -68,6 +170,44 @@ impl ExecutionState {
             "EXECUTION_STATE_RUNNING" => Some(Self::Running),
             "EXECUTION_STATE_EXITED" => Some(Self::Exited),
             "EXECUTION_STATE_UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CompactUnsupportedReason {
+    Unspecified = 0,
+    NoAdapter = 1,
+    NoControl = 2,
+    IncompatibleRevision = 3,
+    NoExclusiveBinding = 4,
+    NoCompletionEvidence = 5,
+}
+impl CompactUnsupportedReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "COMPACT_UNSUPPORTED_REASON_UNSPECIFIED",
+            Self::NoAdapter => "COMPACT_UNSUPPORTED_REASON_NO_ADAPTER",
+            Self::NoControl => "COMPACT_UNSUPPORTED_REASON_NO_CONTROL",
+            Self::IncompatibleRevision => "COMPACT_UNSUPPORTED_REASON_INCOMPATIBLE_REVISION",
+            Self::NoExclusiveBinding => "COMPACT_UNSUPPORTED_REASON_NO_EXCLUSIVE_BINDING",
+            Self::NoCompletionEvidence => "COMPACT_UNSUPPORTED_REASON_NO_COMPLETION_EVIDENCE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "COMPACT_UNSUPPORTED_REASON_UNSPECIFIED" => Some(Self::Unspecified),
+            "COMPACT_UNSUPPORTED_REASON_NO_ADAPTER" => Some(Self::NoAdapter),
+            "COMPACT_UNSUPPORTED_REASON_NO_CONTROL" => Some(Self::NoControl),
+            "COMPACT_UNSUPPORTED_REASON_INCOMPATIBLE_REVISION" => Some(Self::IncompatibleRevision),
+            "COMPACT_UNSUPPORTED_REASON_NO_EXCLUSIVE_BINDING" => Some(Self::NoExclusiveBinding),
+            "COMPACT_UNSUPPORTED_REASON_NO_COMPLETION_EVIDENCE" => Some(Self::NoCompletionEvidence),
             _ => None,
         }
     }
@@ -343,7 +483,7 @@ pub struct OperationKey {
 pub struct Command {
     #[prost(message, optional, tag = "1")]
     pub key: ::core::option::Option<OperationKey>,
-    #[prost(oneof = "command::Action", tags = "2, 3, 4, 5, 6")]
+    #[prost(oneof = "command::Action", tags = "2, 3, 4, 5, 6, 7")]
     pub action: ::core::option::Option<command::Action>,
 }
 /// Nested message and enum types in `Command`.
@@ -360,6 +500,8 @@ pub mod command {
         DeclineHeldIntent(super::DeclineHeldIntent),
         #[prost(message, tag = "6")]
         DecideRequest(super::DecideRequest),
+        #[prost(message, tag = "7")]
+        Compact(super::CompactArgs),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -420,6 +562,9 @@ pub struct CommandResult {
     /// Lookup responses omit it.
     #[prost(message, optional, tag = "4")]
     pub review_detail: ::core::option::Option<ReviewDetail>,
+    /// Additional evidence for Compact only. Keep the ordinary result for older readers.
+    #[prost(message, optional, tag = "5")]
+    pub compaction: ::core::option::Option<CompactionDetail>,
     #[prost(oneof = "command_result::Result", tags = "1, 2, 3")]
     pub result: ::core::option::Option<command_result::Result>,
 }
@@ -456,6 +601,196 @@ pub struct DecideRequest {
     pub request: ::core::option::Option<RequestRef>,
     #[prost(enumeration = "PermissionDecision", tag = "2")]
     pub decision: i32,
+}
+/// In-place and execution-level. No turn, prompt, terminal bytes or successor.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactArgs {
+    #[prost(message, optional, tag = "1")]
+    pub execution: ::core::option::Option<ExecutionRef>,
+    #[prost(uint64, tag = "2")]
+    pub expected_context_epoch: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub capability_revision: ::prost::alloc::vec::Vec<u8>,
+    #[prost(enumeration = "compact_args::Reason", tag = "4")]
+    pub reason: i32,
+}
+/// Nested message and enum types in `CompactArgs`.
+pub mod compact_args {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Reason {
+        Unspecified = 0,
+        Operator = 1,
+        ContextPressure = 2,
+    }
+    impl Reason {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "REASON_UNSPECIFIED",
+                Self::Operator => "REASON_OPERATOR",
+                Self::ContextPressure => "REASON_CONTEXT_PRESSURE",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "REASON_UNSPECIFIED" => Some(Self::Unspecified),
+                "REASON_OPERATOR" => Some(Self::Operator),
+                "REASON_CONTEXT_PRESSURE" => Some(Self::ContextPressure),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactionDetail {
+    #[prost(message, optional, tag = "1")]
+    pub key: ::core::option::Option<OperationKey>,
+    #[prost(message, optional, tag = "2")]
+    pub execution: ::core::option::Option<ExecutionRef>,
+    #[prost(uint64, tag = "3")]
+    pub expected_context_epoch: u64,
+    /// Absent on a pre-admission refusal.
+    #[prost(uint64, optional, tag = "4")]
+    pub receipt_revision: ::core::option::Option<u64>,
+    #[prost(oneof = "compaction_detail::Outcome", tags = "5, 6, 7, 8, 9, 10")]
+    pub outcome: ::core::option::Option<compaction_detail::Outcome>,
+}
+/// Nested message and enum types in `CompactionDetail`.
+pub mod compaction_detail {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Outcome {
+        #[prost(message, tag = "5")]
+        Prepared(super::CompactPrepared),
+        #[prost(message, tag = "6")]
+        Admitted(super::CompactAdmitted),
+        #[prost(message, tag = "7")]
+        Completed(super::CompactCompleted),
+        #[prost(message, tag = "8")]
+        Unsupported(super::CompactUnsupported),
+        #[prost(message, tag = "9")]
+        Refused(super::CompactRefused),
+        /// Reconcile only through Controls.Lookup with this original key.
+        #[prost(message, tag = "10")]
+        Unknown(super::OperationKey),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactPrepared {
+    #[prost(uint64, tag = "1")]
+    pub expires_unix_ms: u64,
+    #[prost(string, optional, tag = "2")]
+    pub decision_id: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactAdmitted {
+    #[prost(enumeration = "compact_admitted::Phase", tag = "1")]
+    pub phase: i32,
+}
+/// Nested message and enum types in `CompactAdmitted`.
+pub mod compact_admitted {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Phase {
+        Unspecified = 0,
+        NotAttempted = 1,
+        Submitted = 2,
+    }
+    impl Phase {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "PHASE_UNSPECIFIED",
+                Self::NotAttempted => "PHASE_NOT_ATTEMPTED",
+                Self::Submitted => "PHASE_SUBMITTED",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "PHASE_UNSPECIFIED" => Some(Self::Unspecified),
+                "PHASE_NOT_ATTEMPTED" => Some(Self::NotAttempted),
+                "PHASE_SUBMITTED" => Some(Self::Submitted),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactCompleted {
+    #[prost(uint64, tag = "1")]
+    pub previous_context_epoch: u64,
+    #[prost(uint64, tag = "2")]
+    pub context_epoch: u64,
+    #[prost(message, optional, tag = "3")]
+    pub marker: ::core::option::Option<ContextMarkerRef>,
+    #[prost(uint64, tag = "4")]
+    pub observed_unix_ms: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactUnsupported {
+    #[prost(string, optional, tag = "1")]
+    pub harness: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "CompactUnsupportedReason", tag = "2")]
+    pub reason: i32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompactRefused {
+    #[prost(enumeration = "CommandFailure", tag = "1")]
+    pub failure: i32,
+    #[prost(enumeration = "compact_refused::Reason", tag = "2")]
+    pub reason: i32,
+}
+/// Nested message and enum types in `CompactRefused`.
+pub mod compact_refused {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Reason {
+        Unspecified = 0,
+        Busy = 1,
+        StaleContext = 2,
+        PolicyChanged = 3,
+        Declined = 4,
+        NotWritten = 5,
+        NoEffect = 6,
+    }
+    impl Reason {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "REASON_UNSPECIFIED",
+                Self::Busy => "REASON_BUSY",
+                Self::StaleContext => "REASON_STALE_CONTEXT",
+                Self::PolicyChanged => "REASON_POLICY_CHANGED",
+                Self::Declined => "REASON_DECLINED",
+                Self::NotWritten => "REASON_NOT_WRITTEN",
+                Self::NoEffect => "REASON_NO_EFFECT",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "REASON_UNSPECIFIED" => Some(Self::Unspecified),
+                "REASON_BUSY" => Some(Self::Busy),
+                "REASON_STALE_CONTEXT" => Some(Self::StaleContext),
+                "REASON_POLICY_CHANGED" => Some(Self::PolicyChanged),
+                "REASON_DECLINED" => Some(Self::Declined),
+                "REASON_NOT_WRITTEN" => Some(Self::NotWritten),
+                "REASON_NO_EFFECT" => Some(Self::NoEffect),
+                _ => None,
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

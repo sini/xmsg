@@ -31,6 +31,51 @@ enum ExecutionState {
 message ExecutionStatus {
   ExecutionRef execution = 1;
   ExecutionState state = 2;
+  // Absent on older managers. Absence never enables compaction.
+  ContextStatus context = 3;
+}
+
+message ContextStatus {
+  // Absent until a baseline is verified. Epochs are positive within one execution.
+  optional uint64 context_epoch = 1;
+  ContextMarkerRef last_marker = 2;
+  CompactCapability compact = 3;
+}
+
+message ContextMarkerRef {
+  ExecutionRef execution = 1;
+  bytes marker_id = 2;
+}
+
+enum CompactUnsupportedReason {
+  COMPACT_UNSUPPORTED_REASON_UNSPECIFIED = 0;
+  COMPACT_UNSUPPORTED_REASON_NO_ADAPTER = 1;
+  COMPACT_UNSUPPORTED_REASON_NO_CONTROL = 2;
+  COMPACT_UNSUPPORTED_REASON_INCOMPATIBLE_REVISION = 3;
+  COMPACT_UNSUPPORTED_REASON_NO_EXCLUSIVE_BINDING = 4;
+  COMPACT_UNSUPPORTED_REASON_NO_COMPLETION_EVIDENCE = 5;
+}
+
+message CompactCapability {
+  enum Support {
+    SUPPORT_UNSPECIFIED = 0;
+    SUPPORT_UNSUPPORTED = 1;
+    SUPPORT_SUPPORTED = 2;
+  }
+  enum Readiness {
+    READINESS_UNSPECIFIED = 0;
+    READINESS_IDLE = 1;
+    READINESS_BUSY = 2;
+    READINESS_UNCERTAIN = 3;
+  }
+  optional string harness = 1;
+  optional string adapter_revision = 2;
+  Support support = 3;
+  CompactUnsupportedReason reason = 4;
+  Readiness readiness = 5;
+  optional bool approval_required = 6;
+  // Opaque, execution-bound discovery revision. Never a grant.
+  bytes capability_revision = 7;
 }
 
 enum ReadFailure {

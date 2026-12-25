@@ -117,7 +117,11 @@ impl<'a> Sessions<'a> {
     pub fn prepare(&self, command: &Command) -> Result<CommandResult, Unavailable> {
         let target = match command_execution(command) {
             Ok(target) => target,
-            Err(reason) => return Ok(control_failure(reason)),
+            Err(reason) => {
+                return Ok(
+                    unsupported_compaction(command).unwrap_or_else(|| control_failure(reason))
+                )
+            }
         };
         let Some(session) = target.session.as_ref() else {
             return Ok(control_failure(CommandFailure::Denied));
@@ -142,7 +146,11 @@ impl<'a> Sessions<'a> {
         };
         let target = match command_execution(command) {
             Ok(target) => target,
-            Err(reason) => return Ok(control_failure(reason)),
+            Err(reason) => {
+                return Ok(
+                    unsupported_compaction(command).unwrap_or_else(|| control_failure(reason))
+                )
+            }
         };
         let Some(session) = target.session.as_ref() else {
             return Ok(control_failure(CommandFailure::Denied));
@@ -230,6 +238,7 @@ impl<'a> Sessions<'a> {
                     turn_id: None,
                 }),
                 state: observed.state.into(),
+                context: Some(wire::ContextStatus::unsupported()),
             })),
         })
     }
@@ -241,18 +250,53 @@ fn failure(reason: ReadFailure) -> ExecutionResult {
     }
 }
 
+impl wire::ContextStatus {
+    pub(crate) fn unsupported() -> Self {
+        Self {
+            compact: Some(wire::CompactCapability {
+                support: wire::compact_capability::Support::Unsupported.into(),
+                reason: wire::CompactUnsupportedReason::NoAdapter.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) fn unsupported_compaction(command: &Command) -> Option<CommandResult> {
+    let wire::command::Action::Compact(args) = command.action.as_ref()? else {
+        return None;
+    };
+    Some(CommandResult {
+        compaction: Some(wire::CompactionDetail {
+            key: command.key.clone(),
+            execution: args.execution.clone(),
+            expected_context_epoch: args.expected_context_epoch,
+            receipt_revision: None,
+            outcome: Some(wire::compaction_detail::Outcome::Unsupported(
+                wire::CompactUnsupported {
+                    harness: None,
+                    reason: wire::CompactUnsupportedReason::NoAdapter.into(),
+                },
+            )),
+        }),
+        ..control_failure(CommandFailure::Unsupported)
+    })
+}
+
 fn control_failure(reason: CommandFailure) -> CommandResult {
     CommandResult {
         result: Some(ControlOutput::Failure(reason.into())),
         review_detail: None,
+        compaction: None,
     }
 }
 
 fn command_execution(command: &Command) -> Result<&ExecutionRef, CommandFailure> {
     match command.action.as_ref().ok_or(CommandFailure::Unsupported)? {
-        wire::command::Action::DeclineHeldIntent(_) | wire::command::Action::DecideRequest(_) => {
-            Err(CommandFailure::Unsupported)
-        }
+        wire::command::Action::Compact(_)
+        | wire::command::Action::DeclineHeldIntent(_)
+        | wire::command::Action::DecideRequest(_) => Err(CommandFailure::Unsupported),
         wire::command::Action::Stop(exec) | wire::command::Action::Interrupt(exec) => Ok(exec),
         wire::command::Action::DecidePermission(decide) => {
             if !matches!(
@@ -556,6 +600,7 @@ mod tests {
         Some(Output::Status(ExecutionStatus {
             execution: Some(execution.clone()),
             state: state.into(),
+            context: Some(wire::ContextStatus::unsupported()),
         }))
     }
 
@@ -619,6 +664,55 @@ mod tests {
                 .result,
             Some(Output::Failure(ReadFailure::Unsupported.into()))
         );
+        let Some(Output::Status(status)) = reader.get_execution(&exact).unwrap().result else {
+            panic!("expected execution status");
+        };
+        let context = status.context.unwrap();
+        assert!(context.context_epoch.is_none() && context.last_marker.is_none());
+        let capability = context.compact.unwrap();
+        assert_eq!(
+            capability.support(),
+            wire::compact_capability::Support::Unsupported
+        );
+        assert_eq!(
+            capability.reason(),
+            wire::CompactUnsupportedReason::NoAdapter
+        );
+        assert!(capability.capability_revision.is_empty());
+        let compact = Command {
+            key: Some(OperationKey {
+                operation_id: "compact-off".into(),
+            }),
+            action: Some(wire::command::Action::Compact(wire::CompactArgs {
+                execution: Some(exact.clone()),
+                expected_context_epoch: 1,
+                capability_revision: vec![1],
+                reason: wire::compact_args::Reason::Operator.into(),
+            })),
+        };
+        for response in [
+            reader.prepare(&compact).unwrap(),
+            reader
+                .commit(&Approval {
+                    command: Some(compact.clone()),
+                    intent: vec![1; 16],
+                    expires_unix_ms: u64::MAX,
+                })
+                .unwrap(),
+        ] {
+            assert_eq!(
+                response.result,
+                Some(ControlOutput::Failure(CommandFailure::Unsupported.into()))
+            );
+            let detail = response.compaction.unwrap();
+            assert_eq!(detail.key, compact.key);
+            assert_eq!(detail.execution.as_ref(), Some(&exact));
+            assert!(detail.receipt_revision.is_none());
+            assert!(matches!(
+                detail.outcome,
+                Some(wire::compaction_detail::Outcome::Unsupported(_))
+            ));
+        }
         for action in [
             wire::command::Action::Stop(exact.clone()),
             wire::command::Action::Interrupt(exact.clone()),

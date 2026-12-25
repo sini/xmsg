@@ -841,10 +841,28 @@ async fn oracle_1_canonicalises_dotdot_and_symlink_and_refuses_different_binary(
     fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let reg_sock = sock_dir.path().join("register.sock");
     let listener = tokio::net::UnixListener::bind(&reg_sock).unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let _ = stream.write_all(b"{\"error\":\"unregistered\"}\n").await;
-        }
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        // Reply only after the hook writes its check, as the register server does.
+        let line = xmsg::svc::read_initial_register_line(
+            &mut tokio::io::BufReader::new(reader),
+            &mut writer,
+            xmsg::svc::REGISTER_INITIAL_MAX_BYTES,
+            xmsg::svc::REGISTER_INITIAL_TIMEOUT,
+        )
+        .await
+        .expect("complete register request");
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["action"], "check");
+        assert_eq!(
+            request["conversation_id"],
+            "0199cecf-1111-7000-8000-000000001111"
+        );
+        writer
+            .write_all(b"{\"error\":\"unregistered\"}\n")
+            .await
+            .unwrap();
     });
 
     let link_dir = sock_dir.path().join("bin-link-dir");
@@ -857,6 +875,12 @@ async fn oracle_1_canonicalises_dotdot_and_symlink_and_refuses_different_binary(
         .join("xmsg-symlink");
 
     let mut child = spawn::command(&dotdot_bin)
+        .env("XMSG_URL", "http://127.0.0.1:0")
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN")
+        .env("XMSG_HTTP_SOCK", sock_dir.path().join("absent.sock"))
+        .env("HOME", sock_dir.path())
+        .env("XDG_RUNTIME_DIR", sock_dir.path())
         .args([
             "register",
             "agy",
@@ -877,6 +901,10 @@ async fn oracle_1_canonicalises_dotdot_and_symlink_and_refuses_different_binary(
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("hook did not contact register server")
+        .unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let val: Value = serde_json::from_str(stdout.trim()).expect("valid json output");
     let msg = val["injectSteps"][0]["ephemeralMessage"].as_str().unwrap();

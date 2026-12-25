@@ -488,6 +488,19 @@ address even when it reuses the native session label. Activity can confirm
 runtime evidence but cannot create a session or change its generation.
 These provider reads have no public listener in this slice.
 
+### Context compaction discovery
+
+<Status id="sessions.compact" /> Read `ExecutionStatus.context.compact`
+on the exact `Sessions.GetExecution` result. Today support is
+`SUPPORT_UNSUPPORTED` with reason `COMPACT_UNSUPPORTED_REASON_NO_ADAPTER`.
+If a manager omits the field or returns an unknown value, stop there.
+
+The [generated controls contract](https://github.com/sini/xmsg/blob/main/proto/README.md#in-place-context-compaction-planned-unsupported)
+reserves `Command.compact` for an execution without a turn, the expected
+context epoch, capability revision and typed reason. `CommandResult.compaction`
+can describe preparation, admission, completion, refusal, unsupported or
+unknown. No provider writes or new listener are enabled.
+
 ---
 
 ## Federated `/fed/v2` wire routes

@@ -122,6 +122,45 @@ current evidence. Missing or unspecified results never authorize an effect.
 An inbox without runtime evidence cannot claim RUNNING. The definitions are a
 provider contract. This repository's history fixture does not serve session reads.
 
+## In-place context compaction (planned, unsupported)
+
+The Session Manager owns this operation. Read the exact execution with
+Sessions.GetExecution. ExecutionStatus.context (3) may carry a positive
+context epoch, a last marker reference and a CompactCapability. All current
+providers report SUPPORT_UNSUPPORTED with NO_ADAPTER. An older manager
+can omit the field. Missing, unknown or unspecified support cannot authorize
+a call. An unavailable read leaves support unknown.
+
+A future eligible client needs a current idle execution, a verified epoch,
+an explicit support indication, a nonempty capability revision and a known
+approval requirement. No runtime is eligible today. The manager must
+authenticate the actor, check the scoped compaction grant and enforce any
+separate human approval before a write. Neither Stop nor Replace permission
+implies permission to compact.
+
+Controls.Command.compact (7) uses the existing actor-scoped OperationKey.
+CompactArgs carries the exact execution without a turn, expected_context_epoch,
+opaque capability_revision and an operator or context-pressure reason.
+Do not send text, keystrokes or a slash command. Never substitute Resume,
+Replace or an ordinary prompt. The existing Prepare, Commit and Lookup
+methods keep their wire paths.
+
+CommandResult.compaction (5) supplements the legacy result. Pre-admission
+unsupported is COMMAND_FAILURE_UNSUPPORTED and has no receipt revision.
+Recorded details bind the key, execution, expected epoch and receipt revision.
+Prepared may carry a pending decision. Admitted records submission phase.
+Refused carries the failure and a typed reason. Only a confirmed receipt
+with matched completion evidence can report a single epoch increment and
+an execution-bound marker. An empty acknowledgement or an unrelated
+automatic boundary cannot confirm the request. After the submission
+barrier, reconcile unknown through Lookup using the original key. Never
+replay an effect. No adapter, epoch or history publication is enabled here.
+
+The [compatibility probe](client/compaction.py) uses hash-pinned predecessor
+descriptors and synthetic loopback peers. It checks legacy Stop, an absent
+capability, unknown support, an old decoder receiving the new action and
+round trips for each detail arm.
+
 ## Session controls
 
 Execution actions in [Controls](xmsg/sessions/v1/control.proto) use the same ExecutionRef as Sessions.
