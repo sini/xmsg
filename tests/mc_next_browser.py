@@ -4850,7 +4850,11 @@ def cell_compact(run):
     try:
         expect(page.get_by_text("context compacted (epoch 2)", exact=True)).to_have_count(1)
         expect(page.get_by_text("legacy fallback")).to_have_count(0)
+        page.get_by_role("button", name="Transcript", exact=True).click()
+        expect(page.get_by_text("context compacted (epoch 2)", exact=True)).to_have_count(1)
+        page.get_by_role("button", name="All", exact=True).click()
         open_session_menu(page, "actions")
+        expect(page.get_by_role("button", name="Review stop", exact=True)).to_be_visible()
         button = page.get_by_role("button", name="Review compact")
         expect(button).to_have_count(0)
         assert not frames_of(run.fx, "prepare")
@@ -8348,6 +8352,14 @@ WEBKIT_CELLS = ("compact", "viewport-bodies", "stream-filter-live-and-divider", 
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("compact-filter", "compact", "app.tsx",
+     "const shownTx = showHarness", "const shownTx = showXmsg && showHarness"),
+    ("compact-marker", "compact", "../../mc-roster/src/harness-pages.ts",
+     "if (markers.has(ev.marker.id)) return false;", ""),
+    ("compact-capability", "compact", "reviews.tsx",
+     'if (verb === "compact" && reasons.compact && pendingVerb !== verb) return null;', ""),
+    ("compact-lookup", "compact", "client.ts",
+     'if (op.target.command.verb === "compact" &&', 'if (false &&'),
     ("missing-body-shrinks", "viewport-bodies", "mc-next.css",
      ".mc-pending, .mc-msg:has([data-missing-body])", ".mc-pending"),
     ("close-4400-non-terminal", "close-classification", "client.ts",

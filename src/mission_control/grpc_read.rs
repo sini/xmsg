@@ -30,6 +30,8 @@ use tonic::{transport::Server, Request, Response, Status};
 
 mod attention;
 mod bodies;
+#[cfg(all(test, feature = "mc-contracts", target_os = "linux"))]
+mod compact_fixture;
 mod descriptor;
 mod directory_read;
 #[cfg(feature = "mc-contracts")]

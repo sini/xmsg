@@ -1,11 +1,7 @@
 """Independent generated client and loopback bridge to the executor's test-only journal."""
 
-from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-import json
-import os
 import signal
-import subprocess
 import sys
 
 import grpc
@@ -46,71 +42,6 @@ def legacy_reader(current):
     assert fallback.content.text == "context compacted (epoch 2)"
 
 
-class Bridge(controls.ControlsServicer, sessions.SessionsServicer, history.HistoryServicer):
-    """Translate only the fixed test selection. Rust owns decisions, state and native writes."""
-
-    def __init__(self, child):
-        self.child = child
-        self.approval = None
-
-    def call(self, method, **args):
-        print(json.dumps(dict(method=method, **args)), file=self.child.stdin, flush=True)
-        for line in self.child.stdout:
-            if line.startswith("COMPACT "):
-                return json.loads(line[8:])
-        raise RuntimeError("fixture exited")
-
-    def GetExecution(self, request, context):
-        assert request == EXEC
-        state = self.call("status")
-        status = s.ContextStatus(context_epoch=state["epoch"], compact=s.CompactCapability(
-            support=s.CompactCapability.SUPPORT_SUPPORTED, readiness=s.CompactCapability.READINESS_IDLE,
-            approval_required=True, capability_revision=b"\x01"))
-        if state["marker_id"]:
-            status.last_marker.CopyFrom(s.ContextMarkerRef(execution=EXEC, marker_id=bytes(state["marker_id"])))
-        return s.ExecutionResult(status=s.ExecutionStatus(
-            execution=EXEC, state=s.EXECUTION_STATE_RUNNING, context=status))
-
-    def Prepare(self, cmd, context):
-        assert cmd.compact == c.CompactArgs(execution=EXEC, expected_context_epoch=1,
-            capability_revision=b"\x01", reason=c.CompactArgs.REASON_OPERATOR)
-        r = self.call("prepare", id=cmd.key.operation_id)
-        self.approval = c.Approval(command=cmd, intent=bytes.fromhex(r["intent"]), expires_unix_ms=r["expires"])
-        return c.CommandResult(prepared=self.approval, compaction=c.CompactionDetail(
-            key=cmd.key, execution=EXEC, expected_context_epoch=1, receipt_revision=1,
-            prepared=c.CompactPrepared(expires_unix_ms=r["expires"], decision_id=r["intent"])))
-
-    def Commit(self, approval, context):
-        if approval != self.approval:
-            return c.CommandResult(failure=c.COMMAND_FAILURE_CONFLICT)
-        result = self.call("commit", id=approval.command.key.operation_id, intent=approval.intent.hex())
-        if result == "pending":
-            return c.CommandResult(failure=c.COMMAND_FAILURE_DENIED)
-        assert result == "lost"
-        context.abort(grpc.StatusCode.UNAVAILABLE, "fixture lost reply after journal restart")
-
-    def Lookup(self, key, context):
-        assert key == self.approval.command.key
-        r = self.call("lookup", id=key.operation_id)
-        assert r["writes"] == 1
-        return c.CommandResult(receipt=c.CommandReceipt(command=self.approval.command, effect=c.EFFECT_CONFIRMED),
-            compaction=c.CompactionDetail(key=key, execution=EXEC, expected_context_epoch=1, receipt_revision=3,
-                completed=c.CompactCompleted(previous_context_epoch=r["before"], context_epoch=r["after"],
-                    marker=s.ContextMarkerRef(execution=EXEC, marker_id=bytes(r["marker_id"])),
-                    observed_unix_ms=r["time"])))
-
-    def TranscriptPage(self, req, context):
-        assert req.source == SOURCE and req.limit == 1
-        return h.TranscriptPageResponse(source_id=SOURCE.source_id, status=h.TRANSCRIPT_STATUS_OK,
-                                        events=[event(self.call("page"))], has_more=True, next_cursor=b"prior")
-
-    def WatchTranscript(self, req, context):
-        assert req.source == SOURCE and req.after == AFTER
-        row = event(self.call("watch"))
-        yield h.TranscriptFrame(row=h.TranscriptRow(event=row, checkpoint=h.TranscriptCheckpoint(
-            incarnation=AFTER.incarnation, offset=row.context_compacted.source_position)))
-
-
 def exercise(address, human):
     with grpc.insecure_channel(address) as channel:
         client = controls.ControlsStub(channel)
@@ -120,6 +51,9 @@ def exercise(address, human):
         command = c.Command(key=key, compact=c.CompactArgs(execution=EXEC,
             expected_context_epoch=status.context.context_epoch,
             capability_revision=status.context.compact.capability_revision, reason=c.CompactArgs.REASON_OPERATOR))
+        command.compact.expected_context_epoch = 99
+        assert client.Prepare(command, timeout=5).failure == c.COMMAND_FAILURE_STALE
+        command.compact.expected_context_epoch = 1
         result = client.Prepare(command, timeout=5)
         approval = result.prepared
         assert approval.command == command and approval.intent and result.compaction.key == key
@@ -130,6 +64,8 @@ def exercise(address, human):
             client.Commit(approval, timeout=5)
         except grpc.RpcError as err:
             assert err.code() == grpc.StatusCode.UNAVAILABLE
+            print("LOST", flush=True)
+            assert input() == "ok"
         else:
             raise AssertionError("expected lost Commit reply")
     with grpc.insecure_channel(address) as channel:
@@ -160,21 +96,8 @@ if __name__ == "__main__":
     else:
         signal.signal(signal.SIGALRM, lambda *_: sys.exit("compaction fixture timeout"))
         signal.alarm(45)
-        with subprocess.Popen([sys.argv[1], "--ignored", "--exact", "supervisor::tests::fixture_process_entrypoint",
-                               "--nocapture"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                               env=dict(os.environ, XMSG_EXECUTOR_FIXTURE_ROLE="compact-controls")) as child:
-            bridge = Bridge(child)
-            server = grpc.server(ThreadPoolExecutor(max_workers=1))
-            controls.add_ControlsServicer_to_server(bridge, server)
-            sessions.add_SessionsServicer_to_server(bridge, server)
-            history.add_HistoryServicer_to_server(bridge, server)
-            port = server.add_insecure_port("127.0.0.1:0")
-            server.start()
-            try:
-                exercise(f"127.0.0.1:{port}", lambda d: bridge.call("human", intent=d))
-            finally:
-                server.stop(0).wait()
-                child.stdin.close()
-                if child.wait(timeout=5):
-                    raise RuntimeError("executor fixture failed")
-        print("PASS generated client, human decision, lost reply, journal restart, one write and one marker")
+        def approve(decision):
+            print("APPROVE", decision, flush=True)
+            assert input() == "ok"
+
+        exercise(sys.argv[1], approve)

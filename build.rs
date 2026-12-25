@@ -37,6 +37,7 @@ fn main() {
     #[cfg(feature = "mc-contracts")]
     {
         let schemas = [
+            "proto/xmsg/sessions/v1/session.proto",
             "proto/xmsg/sessions/v1/control.proto",
             "proto/xmsg/sessions/v1/decision_history.proto",
             "proto/xmsg/sessions/v1/requests.proto",

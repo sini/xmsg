@@ -172,8 +172,12 @@ explicit gap if it cannot establish continuity.
 
 The independent [compaction consumer](client/compact_roundtrip.py) runs
 against a disposable executor test process. Use the generated Python
-bindings and Python environment described above. Pass the library test
-executable printed by `cargo test --manifest-path extensions/executor/Cargo.toml --lib --no-run`.
+bindings and Python environment described above. Set `XMSG_COMPACT_FIXTURE` to the library test executable printed by
+`cargo test --manifest-path extensions/executor/Cargo.toml --lib --no-run`
+and `XMSG_COMPACT_CLIENT` to `proto/client/compact_roundtrip.py`. Run
+`cargo test --locked --features mc-contracts --lib compact_generated_roundtrip -- --ignored`
+on Linux. The contract census runs this test with the generated Python client,
+a loopback Rust gRPC server and a private executor socket with a test attestor.
 The script checks the approval channel, lost reply, manager restart, scoped
 Lookup, epoch, both History paths and old-reader compatibility. Its
 `--wire-only` mode checks the predecessor descriptor without an executor.

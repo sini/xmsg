@@ -42,7 +42,7 @@ export type CommandState = {
   | { stage: "review"; prepared: PreparedCommand }
   | { stage: "committing"; correlation: number }
   | { stage: "receipt"; receipt: CommandReceipt }
-  | { stage: "status"; message: string }
+  | { stage: "status"; message: string; uncertain?: boolean }
 );
 
 export interface LaunchDraft {

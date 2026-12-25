@@ -12,7 +12,7 @@ function sessionTarget(client: Client, conv: Conversation, verb: SessionAction):
   }
   const view = client.store.executors.get(conv.node);
   if (!client.has("commands") || !view?.commands?.includes(verb)) {
-    return `${verb === "stop" ? "Stop" : "Interrupt"} is unavailable for this node or sign-in.`;
+    return `${verb === "compact" ? "Compact" : verb === "stop" ? "Stop" : "Interrupt"} is unavailable for this node or sign-in.`;
   }
   if (view.delivery !== "live" || view.truncated) return "Current executor status is unavailable.";
   const entry = node.endpoints.find((item) => item.descriptor.id === conv.id);

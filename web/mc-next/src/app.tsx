@@ -1434,8 +1434,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       ev: row.display, timestamp: row.timestamp, offset: row.offset, incarnation: live.checkpoint?.incarnation ?? "live",
     });
   }
-  const shownTx = showXmsg && showHarness
-    ? suppressInjectedHarnessDuplicates(txSource, [...shownHistory, ...shownBound])
+  const shownTx = showHarness
+    ? suppressInjectedHarnessDuplicates(txSource, showXmsg ? [...shownHistory, ...shownBound] : [])
     : txSource;
   const hasThinking = shownTx.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
   const items: Item[] = [

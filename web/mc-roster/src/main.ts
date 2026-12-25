@@ -1606,7 +1606,7 @@ class MissionControlClient {
           if (this.command?.request.verb === "compact") {
             const op = this.command;
             if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("commands")) this.command = null;
-            else if (op.stage === "status" || op.stage === "receipt") {
+            else if ((op.stage === "status" && op.uncertain) || (op.stage === "receipt" && ["effect_unknown", "admitted"].includes(op.receipt.outcome))) {
               const correlation = this.nextId++;
               this.command = {stage:"committing", request:op.request,requestId:op.requestId,correlation};
               this.sendJson({v:1,type:"lookup",id:correlation,request_id:op.requestId});
@@ -1908,7 +1908,7 @@ class MissionControlClient {
         this.store.selectedDetailSub = null;
         if (this.command?.stage === "committing") {
           this.command = {
-            ...this.command, stage: "status",
+            ...this.command, stage: "status", uncertain: true,
             message: "Connection lost before a receipt arrived. Effect unknown. Check executor status before acting again.",
           };
         } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
