@@ -23,7 +23,12 @@ class Host(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor):
 mode, address, database = sys.argv[1:]
 bearer = sys.stdin.readline().strip()
 plain = grpc.insecure_channel
-grpc.insecure_channel = lambda target: grpc.intercept_channel(plain(target), Host())
+options = []
+if mode == "directory":
+    # Avoid a stalled completion worker at channel close. If this option goes away, use grpc.aio here.
+    from grpc.experimental import ChannelOptions
+    options = [(ChannelOptions.SingleThreadedUnaryStream, 1)]
+grpc.insecure_channel = lambda target: grpc.intercept_channel(plain(target, options=options), Host())
 root = Path(__file__).resolve().parents[1]
 if mode in ("page", "watch"):
     sys.argv = [mode, address, database]
@@ -74,14 +79,18 @@ else:
             assert initial.coverage == d.Inventory.COVERAGE_PARTIAL
             print("SNAPSHOT",len(initial.endpoints),flush=True)
             stream = catalog.Watch(d.Resume(selection=selection,after=initial.after), timeout=60)
-            for frame in stream:
-                if frame.WhichOneof("result") == "ready":
-                    print("READY", flush=True)
-                if frame.WhichOneof("result") == "replacement" and any(e.label == "live-update" for e in frame.replacement.endpoints):
-                    print("REPLACED",flush=True)
-                    break
-            else:
-                raise AssertionError("missing directory update")
+            try:
+                for frame in stream:
+                    if frame.WhichOneof("result") == "ready":
+                        print("READY", flush=True)
+                    if frame.WhichOneof("result") == "replacement" and any(e.label == "live-update" for e in frame.replacement.endpoints):
+                        print("REPLACED",flush=True)
+                        break
+                else:
+                    raise AssertionError("missing directory update")
+            finally:
+                stream.cancel()
+            assert not stream.is_active()
         elif mode == "verify":
             rows = sqlite3.connect(database).execute("SELECT id,body FROM events ORDER BY rowid").fetchall()
             assert [json.loads(body)["message_id"] for _, body in rows] == ["event-1","event-2","event-3"], len(rows)
