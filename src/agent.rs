@@ -743,12 +743,31 @@ pub(crate) async fn resolve_executor_launch(
 
 async fn lookup_executor_launch(
     state: &AppState,
+    label: Option<&crate::client::ExecutorLaunchLabel>,
     nonce: &str,
     pane_pid: u32,
 ) -> Result<serde_json::Value, AppError> {
     let live = resolve_executor_launch(state, nonce, pane_pid).await?;
+    let witness = live
+        .as_ref()
+        .map(|e| crate::mesh::witness(&e.harness, &e.session, &e.registration));
+    if let Some(label) = label {
+        let endpoint = live
+            .as_ref()
+            .ok_or_else(|| AppError::NotFoundDetail("no matching executor registration".into()))?;
+        if label.node != state.node_name
+            || witness.as_ref() != Some(&label.witness)
+            || !crate::labels::record_executor(state, nonce, pane_pid, endpoint, &label.value)
+                .map_err(|e| AppError::Internal(e.to_string()))?
+        {
+            return Err(AppError::Denied(
+                "executor launch label does not match registration".into(),
+            ));
+        }
+    }
     let mut response = serde_json::json!({
         "status":"ok",
+        "registration_witness":witness,
         "address":live.as_ref().map(|endpoint| format!("{}@{}", endpoint.session, state.node_name)),
         "node":state.node_name,
     });
@@ -1435,8 +1454,8 @@ async fn run_agent_listener(
                     continue;
                 }
 
-                if let AgentFrame::ExecutorLaunchLookup { nonce, pane_pid, .. } = frame {
-                    let response = match lookup_executor_launch(&state_clone, &nonce, pane_pid).await {
+                if let AgentFrame::ExecutorLaunchLookup { nonce, pane_pid, label, .. } = frame {
+                    let response = match lookup_executor_launch(&state_clone, label.as_ref(), &nonce, pane_pid).await {
                         Ok(value) => value,
                         Err(error) => error.frame(),
                     };
@@ -6277,7 +6296,11 @@ mod tests {
         };
         let lookup = |nonce: &'static str, pid: u32| {
             let state = &state;
-            async move { lookup_executor_launch(state, nonce, pid).await.unwrap() }
+            async move {
+                lookup_executor_launch(state, None, nonce, pid)
+                    .await
+                    .unwrap()
+            }
         };
         let address = format!("{SESSION}@{}", state.node_name);
 
@@ -6289,6 +6312,32 @@ mod tests {
             found["activity"],
             serde_json::json!({"state_epoch": epoch, "incarnation": 201}),
             "{found}"
+        );
+        let mut offer = crate::client::ExecutorLaunchLabel {
+            node: state.node_name.clone(),
+            value: "worker".into(),
+            witness: "stale".into(),
+        };
+        assert!(lookup_executor_launch(&state, Some(&offer), NONCE, 5000)
+            .await
+            .is_err());
+        offer.witness = found["registration_witness"].as_str().unwrap().into();
+        assert!(lookup_executor_launch(&state, Some(&offer), NONCE, 7000)
+            .await
+            .is_err());
+        assert!(
+            lookup_executor_launch(&state, Some(&offer), FORK_NONCE, 7000)
+                .await
+                .is_err()
+        );
+        lookup_executor_launch(&state, Some(&offer), NONCE, 5000)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::labels::effective(&state.db.lock().unwrap(), "claude", SESSION)
+                .unwrap()
+                .as_deref(),
+            Some("worker")
         );
         // Boot mismatch with identical live PID + start_time: address-only fallback, no activity.
         set_row(5000, 201, Some("boot-0"), None);
@@ -6411,7 +6460,9 @@ mod tests {
             )
             .unwrap();
         }
-        let found = lookup_executor_launch(&state, NONCE, 5000).await.unwrap();
+        let found = lookup_executor_launch(&state, None, NONCE, 5000)
+            .await
+            .unwrap();
         assert_eq!(found["address"], format!("{SESSION}@{}", state.node_name));
         assert!(
             found.get("activity").is_none(),

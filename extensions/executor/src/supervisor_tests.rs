@@ -381,6 +381,7 @@ fn fixture() -> Fixture {
             profile_id: "safe".into(),
             resolved,
             lifecycle_verbs: Vec::new(),
+            launch_label: None,
             chain_tag: None,
         }],
     };

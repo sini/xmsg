@@ -449,6 +449,96 @@ pub async fn lookup_executor_launch_attested(
     nonce: &str,
     pane_pid: u32,
 ) -> Result<Option<(String, Option<ActivityBinding>)>, ClientError> {
+    Ok(executor_launch_binding(options, nonce, pane_pid)
+        .await?
+        .map(|found| (found.address, found.activity)))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorLaunchLabel {
+    pub(crate) value: String,
+    pub(crate) witness: String,
+    pub(crate) node: String,
+}
+
+/// Owner template labels must already be canonical. The daemon also checks service reservations.
+pub fn valid_launch_label(label: &str) -> bool {
+    !matches!(label, "" | "xmsg" | "system" | "." | "..")
+        && !label.starts_with("svc:")
+        && !is_instance_ref(label)
+        && label.len() <= 64
+        && label.trim() == label
+        && !label.contains("  ")
+        && !label.contains(['/', '\\', '@', '"', '<', '>'])
+        && label.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
+}
+
+pub struct ExecutorLaunchBinding {
+    pub address: String,
+    pub activity: Option<ActivityBinding>,
+    witness: Option<String>,
+    nonce: String,
+    pid: u32,
+}
+/// One supervisor publication. A lost acknowledgement can only retry the original registration.
+pub struct PendingLaunchLabel {
+    value: String,
+    bound: Option<ExecutorLaunchLabel>,
+}
+
+impl PendingLaunchLabel {
+    pub fn new(value: String) -> Self {
+        Self { value, bound: None }
+    }
+
+    pub async fn publish(
+        &mut self,
+        options: &ClientOptions,
+        binding: &ExecutorLaunchBinding,
+    ) -> Result<bool, ClientError> {
+        let Some(witness) = &binding.witness else {
+            return Ok(false);
+        };
+        if !valid_launch_label(&self.value) {
+            return Err(ClientError::Configuration);
+        }
+        let node = options
+            .expected_node
+            .as_ref()
+            .ok_or(ClientError::Configuration)?;
+        let label = self.bound.get_or_insert_with(|| ExecutorLaunchLabel {
+            value: self.value.clone(),
+            witness: witness.clone(),
+            node: node.clone(),
+        });
+        if label.witness != *witness || label.node != *node {
+            return Ok(false);
+        }
+        Ok(
+            lookup_binding(options, &binding.nonce, binding.pid, Some(label.clone()))
+                .await?
+                .is_some_and(|updated| {
+                    updated.address == binding.address && updated.witness == binding.witness
+                }),
+        )
+    }
+}
+
+pub async fn executor_launch_binding(
+    options: &ClientOptions,
+    nonce: &str,
+    pane_pid: u32,
+) -> Result<Option<ExecutorLaunchBinding>, ClientError> {
+    lookup_binding(options, nonce, pane_pid, None).await
+}
+
+async fn lookup_binding(
+    options: &ClientOptions,
+    nonce: &str,
+    pane_pid: u32,
+    label: Option<ExecutorLaunchLabel>,
+) -> Result<Option<ExecutorLaunchBinding>, ClientError> {
     let expected_node = options
         .expected_node
         .as_deref()
@@ -464,6 +554,7 @@ pub async fn lookup_executor_launch_attested(
                 schema_version: SCHEMA_VERSION,
                 nonce: nonce.to_owned(),
                 pane_pid,
+                label,
             })
             .await?;
         if response.get("status").and_then(Value::as_str) != Some("ok")
@@ -478,10 +569,16 @@ pub async fn lookup_executor_launch_attested(
                     .split_once('@')
                     .is_some_and(|(id, node)| is_instance_ref(id) && node == expected_node) =>
             {
-                Ok(Some((
-                    address.clone(),
-                    ActivityBinding::parse(response.get("activity")),
-                )))
+                Ok(Some(ExecutorLaunchBinding {
+                    address: address.clone(),
+                    activity: ActivityBinding::parse(response.get("activity")),
+                    witness: response
+                        .get("registration_witness")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    nonce: nonce.to_owned(),
+                    pid: pane_pid,
+                }))
             }
             _ => Err(ClientError::Protocol),
         }
