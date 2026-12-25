@@ -199,6 +199,7 @@ class LocalResponsesState:
         self.counter = 0
         self.hold_busy_event = threading.Event()
         self.busy_turn_entered = threading.Event()
+        self.steered_request = threading.Event()
         self.custom_handler = None
 
     def next_id(self, prefix="item"):
@@ -248,6 +249,10 @@ class LocalResponsesServer:
 
                 if hold_event is not None:
                     state.busy_turn_entered.set()
+                    if hold_event is state.steered_request:
+                        # Steering replaces this sampling request before the original stream can finish.
+                        state.steered_request.wait(timeout=TURN_TIMEOUT_SECS)
+                        return
                     hold_event.wait(timeout=10.0)
 
                 completed_output = []
@@ -317,6 +322,11 @@ class LocalResponsesServer:
 
                 inp = body.get("input", [])
                 flat_text = json.dumps(inp)
+                if "HOLD_BUSY_TURN_MARKER_1" in flat_text:
+                    if "C14_BUSY_STEER_MARKER_2" in flat_text:
+                        state.steered_request.set()
+                    elif not state.busy_turn_entered.is_set():
+                        return ([], state.steered_request)
                 # Check if the latest item is a function_call_output
                 last_item = inp[-1] if inp else {}
                 if last_item.get("type") == "function_call_output":
@@ -1008,6 +1018,20 @@ def run_oracle_c8(
 # ---------------------------------------------------------------------------
 
 
+def wait_turn_done(cli: StdioAppServerClient, thread_id: str, turn_id: str | None = None):
+    deadline = time.monotonic() + TURN_TIMEOUT_SECS
+    while time.monotonic() < deadline:
+        if any(
+            n.get("method") == "turn/completed"
+            and n.get("params", {}).get("threadId") == thread_id
+            and (turn_id is None or n.get("params", {}).get("turn", {}).get("id") == turn_id)
+            for n in cli.notifications
+        ):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Timed out waiting for turn/completed on {thread_id} ({turn_id})")
+
+
 def run_oracle_c11_with_homes(
     codex_bin: Path,
     xmsg_bin: Path,
@@ -1050,19 +1074,6 @@ def run_oracle_c11_with_homes(
         hm_final_hooks, codex_home, xmsg_bin, work_dir / "guard.sh"
     )
     write_codex_config(codex_home, work_dir, provider.port, xmsg_bin, trust)
-
-    def wait_turn_done(cli: StdioAppServerClient, thread_id: str, turn_id: str | None = None):
-        deadline = time.monotonic() + TURN_TIMEOUT_SECS
-        while time.monotonic() < deadline:
-            if any(
-                n.get("method") == "turn/completed"
-                and n.get("params", {}).get("threadId") == thread_id
-                and (turn_id is None or n.get("params", {}).get("turn", {}).get("id") == turn_id)
-                for n in cli.notifications
-            ):
-                return
-            time.sleep(0.05)
-        raise AssertionError(f"Timed out waiting for turn/completed on {thread_id} ({turn_id})")
 
     def unload_thread(cli: StdioAppServerClient, thread_id: str):
         ur = cli.request("thread/unsubscribe", {"threadId": thread_id})
@@ -2349,6 +2360,7 @@ def run_oracle_c14(
         #    then send a live push from peer -> root_p and verify same turn ID + both userMessage markers!
         provider.state.busy_turn_entered.clear()
         provider.state.hold_busy_event.clear()
+        provider.state.steered_request.clear()
         busy_start = ws.request(
             "turn/start",
             {"threadId": root_p, "input": [{"type": "text", "text": "HOLD_BUSY_TURN_MARKER_1"}]},
@@ -2368,8 +2380,9 @@ def run_oracle_c14(
             f"C14 failed: busy live push did not deliver: {st_busy} {push_busy}"
         )
 
-        # Release the held turn so Codex processes the steered input in the same turn
-        provider.state.hold_busy_event.set()
+        assert provider.state.steered_request.wait(timeout=TURN_TIMEOUT_SECS), (
+            "C14 failed: no replacement model request carrying both busy inputs"
+        )
         user_msg_items = []
         completed_turn_ids = []
         deadline = time.monotonic() + TURN_TIMEOUT_SECS
@@ -2387,6 +2400,7 @@ def run_oracle_c14(
                 tid = frame.get("params", {}).get("turn", {}).get("id")
                 completed_turn_ids.append(tid)
                 if tid == busy_turn_id:
+                    assert frame["params"]["turn"]["status"] == "completed", "C14 steered turn failed"
                     break
 
         all_notifs_str = json.dumps(ws.notifications)
@@ -2449,7 +2463,7 @@ def run_oracle_c14(
             t2_res = sib_app.request("thread/start", {"cwd": str(work_dir)})
             root_p2 = t2_res["result"]["thread"]["id"]
             sib_app.wait_mcp_ready("xmsg", timeout=MCP_READY_TIMEOUT_SECS)
-            sib_app.request(
+            sibling = sib_app.request(
                 "turn/start",
                 {
                     "threadId": root_p2,
@@ -2484,6 +2498,8 @@ def run_oracle_c14(
             assert any(a.startswith(f"{root_p2}@") for a in addrs_both), (
                 f"C19.1 failed: sibling root_p2 {root_p2} missing from recipients: {addrs_both}"
             )
+            # Registration can precede the first model response.
+            wait_turn_done(sib_app, root_p2, sibling["result"]["turn"]["id"])
         finally:
             if c19_ifd is not None:
                 try:
