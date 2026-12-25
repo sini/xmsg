@@ -271,16 +271,31 @@ pub fn list(args: ListArgs) -> Result<()> {
         return print_json(&value, true);
     }
     let text = |value: &Value| value.as_str().unwrap_or("-").to_owned();
+    let label_source = |row: &Value| -> String {
+        let Some(src) = row["label_source"].as_str() else {
+            return "-".to_owned();
+        };
+        let base = match row["label_revision"].as_u64() {
+            Some(rev) => format!("{src}:{rev}"),
+            None => src.to_owned(),
+        };
+        if row["label_shadowed"].as_bool() == Some(true) {
+            format!("{base} [shadowed]")
+        } else {
+            base
+        }
+    };
     println!(
-        "{:<36} {:<9} {:<20} {:<8} NODE",
-        "ADDRESS", "KIND", "LABEL", "STATUS"
+        "{:<36} {:<9} {:<20} {:<16} {:<8} NODE",
+        "ADDRESS", "KIND", "LABEL", "SOURCE", "STATUS"
     );
     for row in value["recipients"].as_array().ok_or("missing recipients")? {
         println!(
-            "{:<36} {:<9} {:<20} {:<8} {}",
+            "{:<36} {:<9} {:<20} {:<16} {:<8} {}",
             text(&row["address"]),
             text(&row["kind"]),
             text(&row["label"]),
+            label_source(row),
             text(&row["status"]),
             text(&row["node"])
         );

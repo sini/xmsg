@@ -3722,6 +3722,12 @@ pub struct FedListEntry {
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_shadowed: Option<bool>,
     pub status: String,
     pub user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6669,12 +6675,14 @@ async fn fed_list_sessions_handler(
 
     let version = query.v.unwrap_or(1);
     let include_tags = !query.read_only && version >= 3;
+    let include_label_details = !query.read_only && version >= 5;
     let filter = (version >= 4).then_some(filter);
     let (entries, truncated) = listing_for_peer(
         &fed_state,
         &peer_cfg,
         version >= 2,
         include_tags,
+        include_label_details,
         query.read_only,
         filter.as_ref(),
     )
@@ -6682,7 +6690,17 @@ async fn fed_list_sessions_handler(
     if include_tags {
         Ok((
             StatusCode::OK,
-            Json(list_wrapper(filter.is_some(), entries, truncated)),
+            Json(list_wrapper(
+                if include_label_details {
+                    5
+                } else if filter.is_some() {
+                    4
+                } else {
+                    3
+                },
+                entries,
+                truncated,
+            )),
         )
             .into_response())
     } else {
@@ -6690,9 +6708,9 @@ async fn fed_list_sessions_handler(
     }
 }
 
-/// A v3 or v4 `list` answer. `truncated` is sent only when set; a v3 reader ignores it.
-fn list_wrapper(v4: bool, entries: Vec<FedListEntry>, truncated: bool) -> Value {
-    let mut answer = json!({ "v": if v4 { 4 } else { 3 }, "entries": entries });
+/// A v3, v4, or v5 `list` answer. `truncated` is sent only when set; a v3 reader ignores it.
+fn list_wrapper(version: u32, entries: Vec<FedListEntry>, truncated: bool) -> Value {
+    let mut answer = json!({ "v": version, "entries": entries });
     if truncated {
         answer["truncated"] = json!(true);
     }
@@ -6716,6 +6734,7 @@ async fn listing_for_peer(
     peer_cfg: &PeerConfig,
     v2: bool,
     include_tags: bool,
+    include_label_details: bool,
     read_only: bool,
     filter: Option<&ListFilter>,
 ) -> Result<(Vec<FedListEntry>, bool), AppError> {
@@ -6738,6 +6757,9 @@ async fn listing_for_peer(
                 registered_at: r.registered_at,
                 last_seen: r.last_seen,
                 context: None,
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
                 tags: Vec::new(),
             })
             .collect()
@@ -6799,6 +6821,15 @@ async fn listing_for_peer(
             });
         }
         entries.retain(|e| allowed_targets.contains(&e.id));
+        for e in &mut entries {
+            if e.label_shadowed == Some(true)
+                && e.label
+                    .as_deref()
+                    .is_some_and(|name| !allowed_targets.iter().any(|t| t == name))
+            {
+                e.label_shadowed = None;
+            }
+        }
     }
     if let Some(f) = filter {
         entries.retain(|e| {
@@ -6841,6 +6872,13 @@ async fn listing_for_peer(
             e.tags.clear();
         }
     }
+    if !include_label_details || read_only {
+        for e in &mut entries {
+            e.label_source = None;
+            e.label_revision = None;
+            e.label_shadowed = None;
+        }
+    }
     if let Some(name) = resolution.filter(|_| known_pin) {
         if !entries
             .iter()
@@ -6857,6 +6895,9 @@ async fn listing_for_peer(
                 last_seen: None,
                 witness: None,
                 context: None,
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
                 tags: Vec::new(),
             });
         }
@@ -6937,7 +6978,9 @@ async fn fed_routed_list_handler(
     Query(filter): Query<ListFilter>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, AppError> {
-    let filter = (query.v.unwrap_or(3) >= 4).then_some(filter);
+    let version = query.v.unwrap_or(3);
+    let include_label_details = !query.read_only && version >= 5;
+    let filter = (version >= 4).then_some(filter);
     let peers = fed_state.current_peers();
     let peer_cfg = peers.get_authenticated_peer_config(&peer)?;
     check_peer_source(&peer_cfg, &peer.remote_ip)?;
@@ -6966,11 +7009,29 @@ async fn fed_routed_list_handler(
             {
                 return Err(AppError::RateLimited("Rate limit exceeded".to_string()));
             }
-            let (entries, truncated) =
-                listing_for_peer(&fed_state, &grant, true, true, false, filter.as_ref()).await?;
+            let (entries, truncated) = listing_for_peer(
+                &fed_state,
+                &grant,
+                true,
+                true,
+                include_label_details,
+                false,
+                filter.as_ref(),
+            )
+            .await?;
             Ok((
                 StatusCode::OK,
-                Json(list_wrapper(filter.is_some(), entries, truncated)),
+                Json(list_wrapper(
+                    if include_label_details {
+                        5
+                    } else if filter.is_some() {
+                        4
+                    } else {
+                        3
+                    },
+                    entries,
+                    truncated,
+                )),
             )
                 .into_response())
         }
@@ -7006,7 +7067,17 @@ async fn fed_routed_list_handler(
             match status.status.as_str() {
                 "ok" if tag_capable => Ok((
                     StatusCode::OK,
-                    Json(list_wrapper(filter.is_some(), entries, truncated)),
+                    Json(list_wrapper(
+                        if include_label_details {
+                            5
+                        } else if filter.is_some() {
+                            4
+                        } else {
+                            3
+                        },
+                        entries,
+                        truncated,
+                    )),
                 )
                     .into_response()),
                 "ok" => Ok((StatusCode::OK, Json(entries)).into_response()),
@@ -7157,7 +7228,8 @@ async fn fed_get_inbox_handler(
                             return Ok(Some(FedInboxItem::List {
                                 query: id,
                                 v: Some(match (read_only, &filter) {
-                                    (_, Some(_)) => 4,
+                                    (false, Some(_)) => 5,
+                                    (true, Some(_)) => 4,
                                     (true, None) => 2,
                                     (false, None) => 3,
                                 }),
@@ -9790,7 +9862,8 @@ async fn list_direct_peer_routed(
             ..f.clone()
         };
         let read_only = if read_only { "&read_only=true" } else { "" };
-        format!("v=4{read_only}{}", f.query())
+        let version = if read_only.is_empty() { 5 } else { 4 };
+        format!("v={version}{read_only}{}", f.query())
     });
     let crate::discovery::dial::PreparedDirect {
         stream: tls_stream,
@@ -9944,6 +10017,7 @@ pub(crate) async fn answer_list_query_mode(
         return;
     };
     let include_tags = !read_only && v >= 3;
+    let include_label_details = !read_only && v >= 5;
     let grant = match origin {
         Some(origin) => peers.routed_list_policy(&peer.name, origin).ok(),
         None => peer
@@ -9953,9 +10027,25 @@ pub(crate) async fn answer_list_query_mode(
             .then(|| peer.clone()),
     };
     let answer = if let Some(grant) = grant {
-        match listing_for_peer(fed_state, &grant, v >= 2, include_tags, read_only, filter).await {
+        match listing_for_peer(
+            fed_state,
+            &grant,
+            v >= 2,
+            include_tags,
+            include_label_details,
+            read_only,
+            filter,
+        )
+        .await
+        {
             Ok((entries, truncated)) => FedListAnswer::Ok {
-                v: include_tags.then_some(if filter.is_some() { 4 } else { 3 }),
+                v: include_tags.then_some(if include_label_details {
+                    5
+                } else if filter.is_some() {
+                    4
+                } else {
+                    3
+                }),
                 entries,
                 // A hub older than v4 refuses an answer with fields it does not know.
                 truncated: truncated && filter.is_some(),
@@ -12008,7 +12098,7 @@ mod locator_readonly_tests {
             }
         }
         let (entries, truncated) =
-            listing_for_peer(&fs, &PeerConfig::default(), true, true, false, None)
+            listing_for_peer(&fs, &PeerConfig::default(), true, true, false, false, None)
                 .await
                 .unwrap();
         assert!(!truncated);
@@ -12059,9 +12149,10 @@ mod locator_readonly_tests {
             .unwrap();
         }
         let before = fs.db.lock().unwrap().total_changes();
-        let (entries, _) = listing_for_peer(&fs, &PeerConfig::default(), true, false, true, None)
-            .await
-            .unwrap();
+        let (entries, _) =
+            listing_for_peer(&fs, &PeerConfig::default(), true, false, false, true, None)
+                .await
+                .unwrap();
         assert!(
             entries.iter().any(|r| r.id == "expired"),
             "read-only federation purged the registered history"
@@ -12104,6 +12195,9 @@ mod locator_readonly_tests {
             registered_at: live.then_some(id as i64),
             last_seen: (!live).then_some(id as i64),
             context: None,
+            label_source: None,
+            label_revision: None,
+            label_shadowed: None,
             tags: Vec::new(),
         };
         let all: Vec<FedListEntry> = (0..10).map(|i| entry(i, i < 2)).collect();
@@ -12137,6 +12231,9 @@ mod locator_readonly_tests {
                 registered_at: None,
                 last_seen: Some(i as i64),
                 context: None,
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
                 tags: Vec::new(),
             })
             .collect();
@@ -12178,6 +12275,7 @@ mod locator_readonly_tests {
             true,
             true,
             false,
+            false,
             Some(&filter),
         )
         .await
@@ -12211,6 +12309,7 @@ mod locator_readonly_tests {
             &PeerConfig::default(),
             true,
             true,
+            false,
             false,
             Some(&filter),
         )
@@ -12311,6 +12410,9 @@ mod locator_readonly_tests {
                     registered_at: Some(1),
                     last_seen: None,
                     context: None,
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
                     tags: Vec::new(),
                 }],
                 truncated: false,
@@ -12407,6 +12509,95 @@ mod locator_readonly_tests {
             1024,
         );
         assert_eq!(gone.code(), (StatusCode::GONE, "gone"));
+    }
+
+    #[tokio::test]
+    async fn listing_for_peer_respects_targets_visibility_and_version_for_label_details() {
+        let (_dir, state) = crate::locator::tests::fixture();
+        let fs = fed(&state);
+
+        let inst_id = "11111111-1111-4111-8111-111111111111";
+        let svc_name = "shadowed-svc";
+        let pid = std::process::id();
+        let starttime = match crate::process::probe_starttime(&state.agy_config.proc_root, pid) {
+            Ok(crate::process::StartTimeProbe::Known(st)) => st,
+            other => panic!("expected Known starttime for self pid, got {other:?}"),
+        };
+        state.pi_store.write().unwrap().insert(
+            inst_id.into(),
+            crate::pi::PiSessionInfo {
+                session_id: inst_id.into(),
+                name: Some(svc_name.into()),
+                pid,
+                starttime: starttime.clone(),
+                cwd: String::new(),
+                registered_at: 10,
+                reg: "reg-1".into(),
+            },
+        );
+        state.svc_store.write().unwrap().insert(
+            svc_name.into(),
+            crate::svc::SvcSessionInfo {
+                session_id: svc_name.into(),
+                name: svc_name.into(),
+                pid,
+                starttime,
+                cwd: String::new(),
+                registered_at: 10,
+                token: 1,
+                liveness: None,
+            },
+        );
+        {
+            let conn = fs.db.lock().unwrap();
+            crate::labels::register_with(
+                &conn,
+                "pi",
+                inst_id,
+                "reg-1",
+                crate::labels::Launch {
+                    launcher: Some(svc_name),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        let open_peer = PeerConfig {
+            name: "p".into(),
+            targets: None,
+            ..PeerConfig::default()
+        };
+        let (v5_entries, _) = listing_for_peer(&fs, &open_peer, true, true, true, false, None)
+            .await
+            .unwrap();
+        let inst = v5_entries.iter().find(|e| e.id == inst_id).unwrap();
+        assert_eq!(inst.label_source.as_deref(), Some("launch"));
+        assert_eq!(inst.label_revision, Some(1));
+        assert_eq!(inst.label_shadowed, Some(true));
+
+        let scoped_peer = PeerConfig {
+            name: "p".into(),
+            targets: Some([inst_id.to_string()].into_iter().collect()),
+            ..PeerConfig::default()
+        };
+        let (scoped_entries, _) =
+            listing_for_peer(&fs, &scoped_peer, true, true, true, false, None)
+                .await
+                .unwrap();
+        let inst_scoped = scoped_entries.iter().find(|e| e.id == inst_id).unwrap();
+        assert_eq!(inst_scoped.label_source.as_deref(), Some("launch"));
+        assert_eq!(inst_scoped.label_revision, Some(1));
+        assert_eq!(inst_scoped.label_shadowed, None);
+
+        let (v4_entries, _) = listing_for_peer(&fs, &open_peer, true, true, false, false, None)
+            .await
+            .unwrap();
+        let inst_v4 = v4_entries.iter().find(|e| e.id == inst_id).unwrap();
+        assert_eq!(inst_v4.label_source, None);
+        assert_eq!(inst_v4.label_revision, None);
+        assert_eq!(inst_v4.label_shadowed, None);
     }
 }
 

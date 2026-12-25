@@ -543,6 +543,12 @@ pub struct Recipient {
     pub harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_shadowed: Option<bool>,
     pub status: String,
     pub node: String,
     pub user: String,
