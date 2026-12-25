@@ -245,6 +245,7 @@ fn normalize_codex(v: &Value) -> Option<ActivityFrame> {
     let raw_event = non_empty_str(v, "hook_event_name")?;
     let session = non_empty_str(v, "session_id")?.to_owned();
     let event_id = opaque_id(v, "event_id");
+    let correlation = v.get("toolCall").and_then(|tc| opaque_id(tc, "id"));
 
     let mut block = None;
     let event = match raw_event {
@@ -270,7 +271,7 @@ fn normalize_codex(v: &Value) -> Option<ActivityFrame> {
         native_seq: None,
         event_id,
         prompt_id: None,
-        correlation: None,
+        correlation,
         block,
         background: BackgroundPresence::Absent,
         wake: WakePresence::Absent,
@@ -297,6 +298,7 @@ fn normalize_agy(v: &Value) -> Option<ActivityFrame> {
         return None;
     }
     let event_id = opaque_id(v, "event_id");
+    let correlation = v.get("toolCall").and_then(|tc| opaque_id(tc, "id"));
 
     let mut background = BackgroundPresence::Absent;
     let event = match raw_event {
@@ -327,7 +329,7 @@ fn normalize_agy(v: &Value) -> Option<ActivityFrame> {
         native_seq: None,
         event_id,
         prompt_id: None,
-        correlation: None,
+        correlation,
         block: None,
         background,
         wake: WakePresence::Absent,
