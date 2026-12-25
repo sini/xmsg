@@ -75,10 +75,10 @@ impl Target {
             return Err("executor refused status or execution changed".into());
         }
         let mut context = wire::ContextStatus::unsupported();
-        if let Ok(progress) = serde_json::from_value::<
-            crate::client::session_controls::ContextProgress,
-        >(status["context"].clone())
-        {
+        if !status["context"].is_null() {
+            let progress: crate::client::session_controls::ContextProgress =
+                serde_json::from_value(status["context"].clone())
+                    .map_err(|_| "invalid executor context")?;
             context.context_epoch = Some(progress.epoch.get());
             context.last_marker = progress.marker_id.map(|m| wire::ContextMarkerRef {
                 execution: Some(execution.clone()),
@@ -235,9 +235,12 @@ fn compact(
     };
     let marker = done
         .marker
-        .filter(|m| m.execution.as_ref() == Some(execution) && !m.marker_id.is_empty())
+        .filter(|m| m.execution.as_ref() == Some(execution) && m.marker_id.len() == 16)
         .ok_or_else(unknown)?;
-    if done.previous_context_epoch != epoch || epoch.checked_add(1) != Some(done.context_epoch) {
+    if done.observed_unix_ms == 0
+        || done.previous_context_epoch != epoch
+        || epoch.checked_add(1) != Some(done.context_epoch)
+    {
         return Err(unknown());
     }
     Ok(format!(
@@ -287,6 +290,7 @@ mod tests {
         commits: usize,
         lookups: usize,
         wrong: bool,
+        short: bool,
     }
     impl Controls for Fake {
         fn prepare(&mut self, cmd: &Command) -> Result<CommandResult, String> {
@@ -342,7 +346,7 @@ mod tests {
                         context_epoch: 2,
                         marker: Some(wire::ContextMarkerRef {
                             execution,
-                            marker_id: vec![9; 16],
+                            marker_id: vec![9; if self.short { 15 } else { 16 }],
                         }),
                         observed_unix_ms: now(),
                     })),
@@ -397,6 +401,11 @@ mod tests {
             .unwrap_err()
             .contains("unknown"));
         assert_eq!((fake.commits, fake.lookups), (2, 2));
+        fake.wrong = false;
+        fake.short = true;
+        assert!(compact(&status, &mut fake, |_| true)
+            .unwrap_err()
+            .contains("unknown"));
     }
     #[test]
     fn local_operator_status_checks_exact_target_and_uses_no_claimed_actor() {
@@ -411,20 +420,23 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&target.socket).unwrap();
         std::fs::set_permissions(&target.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
-            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(frame.as_object().unwrap().len(), 1);
-            let req = &frame["request"];
-            assert_eq!(req["verb"], "status");
-            assert_eq!(
-                req["target"],
-                json!({"kind":"execution","session_id":"s","generation":3})
-            );
-            writeln!(stream,"{}",json!({"status":"ok","result":{"request_id":req["request_id"],"receipt":{"authorization":{"state":"allowed"}},"status":{"session_id":"s","generation":3,"state":"background","context":{"epoch":4}}}})).unwrap();
+            for epoch in [4, 0] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame.as_object().unwrap().len(), 1);
+                let req = &frame["request"];
+                assert_eq!(req["verb"], "status");
+                assert_eq!(
+                    req["target"],
+                    json!({"kind":"execution","session_id":"s","generation":3})
+                );
+                writeln!(stream,"{}",json!({"status":"ok","result":{"request_id":req["request_id"],"receipt":{"authorization":{"state":"allowed"}},"status":{"session_id":"s","generation":3,"state":"background","context":{"epoch":epoch}}}})).unwrap();
+            }
         });
         let status = target.status().unwrap();
+        assert_eq!(target.status().unwrap_err(), "invalid executor context");
         server.join().unwrap();
         assert_eq!(capability(&status), "unsupported (no adapter)");
         assert_eq!(status.context.unwrap().context_epoch, Some(4));
