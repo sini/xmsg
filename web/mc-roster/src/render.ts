@@ -726,7 +726,7 @@ export class RosterRenderer {
     box.appendChild(head);
     const descriptor = agent.entry.descriptor;
     box.appendChild(el("p", "mc-muted", agent.label ? labelDescription(descriptor) : "Label unavailable from this node."));
-    box.appendChild(el("code", "mc-muted", agent.id));
+    if (descriptor.label_witness) box.appendChild(el("code", "mc-muted", agent.id));
     const activity = agent.entry.activity;
     if (!this.viewer && store.capabilities.includes("label_manage_v2") && descriptor.label_witness &&
         descriptor.label_revision !== undefined && activity && agent.live && !agent.entry.activity_stale) {
