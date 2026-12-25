@@ -312,6 +312,7 @@ impl Journal {
             Ok(request) => request,
             Err(code) => return mapped(code),
         };
+        compaction::require_free_key(&tx, principal.id(), &command.operation_id)?;
         if let Some((existing, failed)) = approval(&tx, principal.id(), &command.operation_id)? {
             if existing.command != command {
                 return mapped(ErrorCode::RequestConflict);
