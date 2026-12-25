@@ -1890,6 +1890,10 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             activity_authority: Some(protocol::ActivityAuthority::Disabled),
             endpoints: vec![protocol::Endpoint {
                 descriptor: EndpointDescriptor {
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
+                    label_witness: None,
                     transcript_page: None,
                     id: "bad<id>\"@node-a".to_owned(),
                     node: "node-a".to_owned(),
@@ -1930,6 +1934,10 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             activity_authority: Some(protocol::ActivityAuthority::Disabled),
             endpoints: vec![protocol::Endpoint {
                 descriptor: EndpointDescriptor {
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
+                    label_witness: None,
                     transcript_page: None,
                     id: "secret-agent@node-masked".to_owned(),
                     node: "fixture.node".to_owned(),
@@ -3350,6 +3358,10 @@ async fn exercise_u6_collector(canary: &str) {
                 scope: "0".repeat(64),
                 observed_at: now,
                 endpoints: vec![EndpointDescriptor {
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
+                    label_witness: None,
                     transcript_page: Some(crate::observe_export::TranscriptPageCapability::PageV1),
                     id: format!("{SESSION}@{node}"),
                     node: node.clone(),
@@ -4180,6 +4192,10 @@ async fn xmsg_5nkp_native_live_transcript_parity_and_parent_revocation() {
                     scope: "0".repeat(64),
                     observed_at: now,
                     endpoints: vec![EndpointDescriptor {
+                        label_source: None,
+                        label_revision: None,
+                        label_shadowed: None,
+                        label_witness: None,
                         transcript_page: Some(
                             crate::observe_export::TranscriptPageCapability::PageV1,
                         ),
@@ -5103,6 +5119,10 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
                 scope: "0".repeat(64),
                 observed_at: now,
                 endpoints: vec![EndpointDescriptor {
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
+                    label_witness: None,
                     transcript_page: None,
                     id: format!("{SESSION}@{node}"),
                     node: node.clone(),

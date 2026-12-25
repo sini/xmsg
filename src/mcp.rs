@@ -1,3 +1,4 @@
+pub mod label;
 mod teams;
 
 use serde_json::{json, Value};
@@ -399,9 +400,12 @@ pub fn handle_jsonrpc(
             })
         }),
         "tools/list" => id.map(|id| {
+            let can_label = !config.reply_only
+                && label::probe(&config.agent_sock, &extract_codex_meta(msg.get("params"))).is_ok();
             let tools: Vec<Value> =
                 tool_definitions()
                     .into_iter()
+                    .filter(|t| can_label || t["name"] != "label")
                     .filter(|t| {
                         !config.reply_only
                             || REPLY_ONLY_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
@@ -430,7 +434,25 @@ pub fn handle_jsonrpc(
                 .unwrap_or(json!({}));
             let codex_meta = extract_codex_meta(params);
 
-            let res = execute_tool_with_meta(config, client, name, &args, &codex_meta);
+            let operation = (name == "label").then(|| {
+                use sha2::{Digest, Sha256};
+                static NAMESPACE: std::sync::LazyLock<ulid::Ulid> =
+                    std::sync::LazyLock::new(ulid::Ulid::new);
+                hex::encode(
+                    Sha256::new()
+                        .chain_update(NAMESPACE.to_bytes())
+                        .chain_update(id.to_string())
+                        .finalize(),
+                )
+            });
+            let res = execute_call(
+                config,
+                client,
+                name,
+                &args,
+                &codex_meta,
+                operation.as_deref(),
+            );
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -485,6 +507,7 @@ fn format_agent_sock_read_err(err: io::Error, read_timeout: Duration) -> String 
 }
 
 struct AgentFailure {
+    frame: Option<Box<Value>>,
     detail: String,
     interrupted: bool,
     unconfirmed: bool,
@@ -493,6 +516,7 @@ struct AgentFailure {
 impl AgentFailure {
     fn definite(detail: String) -> Self {
         Self {
+            frame: None,
             detail,
             interrupted: false,
             unconfirmed: false,
@@ -501,6 +525,7 @@ impl AgentFailure {
 
     fn io(error: io::Error, detail: String, unconfirmed: bool) -> Self {
         Self {
+            frame: None,
             detail,
             unconfirmed,
             interrupted: matches!(
@@ -625,6 +650,7 @@ impl AgentSockConn {
             let read_failure = |error| {
                 let detail = format_agent_sock_read_err(error, read_timeout);
                 AgentFailure {
+                    frame: None,
                     detail,
                     interrupted: true,
                     unconfirmed: true,
@@ -662,6 +688,7 @@ impl AgentSockConn {
             }
         }
         let response: Value = serde_json::from_slice(&response).map_err(|e| AgentFailure {
+            frame: None,
             detail: format!("invalid response JSON from agent socket: {e}"),
             interrupted: false,
             unconfirmed: true,
@@ -676,6 +703,7 @@ impl AgentSockConn {
             ));
             failure.unconfirmed = payload["action"] == "send"
                 && (kind.is_none_or(|kind| kind.trim().is_empty()) || detail.is_none());
+            failure.frame = Some(Box::new(response));
             Err(failure)
         } else {
             Ok(response)
@@ -796,6 +824,14 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "additionalProperties": false
             }
+        }),
+        json!({
+            "name":"label",
+            "description":"Set your own session label. Labels may be shared. An owner or launch pin prevents self-labeling.",
+            "inputSchema":{"type":"object","properties":{
+                "label":{"type":"string","minLength":1,"maxLength":64},
+                "expected_revision":{"type":"integer","minimum":0}
+            },"required":["label"],"additionalProperties":false}
         }),
         json!({
             "name": "tag",
@@ -1016,7 +1052,19 @@ fn agent_tool(
         Err(failure) if action == Some("send") && failure.unconfirmed => {
             tool_err(SEND_OUTCOME_UNKNOWN.into())
         }
-        Err(failure) => tool_err(failure.detail),
+        Err(failure) => {
+            if let Some(frame) = failure.frame {
+                if let Ok(detail) = serde_json::from_value::<
+                    crate::resolution_failure::ResolutionFailure,
+                >(frame["resolution_failure"].clone())
+                {
+                    if frame["error"] == detail.code {
+                        return json!({"isError":true,"structuredContent":*frame,"content":[{"type":"text","text":detail.to_string()}]});
+                    }
+                }
+            }
+            tool_err(failure.detail)
+        }
     }
 }
 
@@ -1047,6 +1095,17 @@ pub fn execute_tool_with_meta(
     name: &str,
     args: &Value,
     codex_meta: &CodexMcpMeta,
+) -> Value {
+    execute_call(config, client, name, args, codex_meta, None)
+}
+
+fn execute_call(
+    config: &McpConfig,
+    client: &reqwest::blocking::Client,
+    name: &str,
+    args: &Value,
+    codex_meta: &CodexMcpMeta,
+    operation_id: Option<&str>,
 ) -> Value {
     if config.reply_only && !REPLY_ONLY_TOOLS.contains(&name) {
         return tool_err(format!("tool '{name}' is not available in reply-only mode"));
@@ -1405,6 +1464,7 @@ pub fn execute_tool_with_meta(
             }
             agent_tool(config, &payload, None, Duration::from_secs(wait + 5))
         }
+        "label" => label::call(&config.agent_sock, codex_meta, args, operation_id),
         "tag" => {
             if args.get("add").is_some_and(|v| !v.is_string())
                 || args.get("remove").is_some_and(|v| !v.is_string())
@@ -1965,6 +2025,7 @@ mod attachment_tests {
     #[test]
     fn tools_list_declares_exact_annotations() {
         let mut config = McpConfig::new(vec![], "http://unused".into());
+        config.agent_sock = PathBuf::from("/nonexistent/agent.sock");
         config.executor_lifecycle_socket = Some(PathBuf::from("/nonexistent/executor.sock"));
         let client = reqwest::blocking::Client::new();
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});

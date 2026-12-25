@@ -923,6 +923,10 @@ impl ReadHub {
             let endpoints = (0..200)
                 .map(|index| Endpoint {
                     descriptor: EndpointDescriptor {
+                        label_source: None,
+                        label_revision: None,
+                        label_shadowed: None,
+                        label_witness: None,
                         transcript_page: None,
                         id: format!("agent-{index:03}@{name}"),
                         node: name.clone(),

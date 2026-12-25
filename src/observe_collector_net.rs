@@ -1486,6 +1486,50 @@ impl Client {
         serde_json::from_slice(&response).map_err(|_| Error::Malformed)
     }
 
+    pub(crate) fn has_label_source(&self, node: Option<&str>) -> bool {
+        self.sources
+            .iter()
+            .any(|s| s.relay.is_none() && s.labels && node.is_none_or(|n| n == s.node))
+    }
+
+    pub(crate) async fn set_owner_label(
+        &self,
+        request: &crate::labels::management::Request,
+        pre_write: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<serde_json::Value, &'static str> {
+        let index = self
+            .sources
+            .iter()
+            .position(|s| s.node == request.edit.node && s.labels && s.relay.is_none())
+            .ok_or("unsupported")?;
+        let bytes = serde_json::to_vec(request).map_err(|_| "invalid")?;
+        let effect = Arc::new(GuardedWrite {
+            effect_slot: true,
+            phase: None,
+            pre_write: Box::new(pre_write),
+            written: AtomicBool::new(false),
+            withdrawn: AtomicBool::new(false),
+        });
+        let response = self
+            .request_bounded(
+                index,
+                "/fed/v2/observe/label".into(),
+                false,
+                Some(bytes),
+                4096,
+                Some(effect.clone()),
+            )
+            .await
+            .map_err(|_| {
+                if effect.written.load(Ordering::Relaxed) {
+                    "unknown"
+                } else {
+                    "unavailable"
+                }
+            })?;
+        serde_json::from_slice(&response).map_err(|_| "unknown")
+    }
+
     /// Sends one MC-source public selection override to a direct peer (`relay.is_none()`).
     /// Relayed leaves are refused locally; post-write transport errors map to `Ambiguous`.
     pub(crate) async fn public_override(
@@ -1734,6 +1778,7 @@ impl Client {
             }
             if direct_snapshot {
                 request = request
+                    .header(crate::observe_export::LABEL_HEADER, "1")
                     .header(crate::observe_export::TRANSCRIPT_PAGE_HEADER, "1")
                     .header(crate::observe_export::SESSION_METADATA_HEADER, "1")
                     .header(crate::observe_export::CUSTOM_TITLE_HEADER, "1");

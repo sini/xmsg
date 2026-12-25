@@ -502,6 +502,10 @@ impl Projection<'_> {
             });
             return Endpoint {
                 descriptor: EndpointDescriptor {
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
+                    label_witness: None,
                     transcript_page: None,
                     id: source.id.clone(),
                     node: node.to_owned(),

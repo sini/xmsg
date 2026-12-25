@@ -825,15 +825,26 @@ explicitly selected CLI configuration and never appear in this API.
 
 ## Session label contract
 
-<Status id="xmsg.labels-v2" /> The local capability `label_v2` and
-Directory operation `OPERATION_SET_SELF_LABEL` are reserved and unadvertised.
-Read-only collectors return gRPC `UNIMPLEMENTED`. The planned registration
-authority accepts `SetSelfLabelRequest` with `operation_id`, `label` and
-optional `expected_revision`. The authenticated registration supplies the
-target. A receipt reports address, label, source, revision and whether it
-changed. The error arm distinguishes invalid, denied, unattested,
-unsupported, reserved_service, human_label_pinned, stale_registration,
-revision_conflict, request_conflict and unavailable.
+<Status id="xmsg.labels-v2" />
+
+Planned. Ask `agent.sock` with `{"action":"capabilities"}` from the
+registered process. Only an attested whole session receives `label_v2`.
+Read with `{"action":"label_show"}`. To set a label, supply a stable
+operation ID and optionally the revision you reviewed.
+
+```json
+{"action":"label","label":"review","operation_id":"review-1","expected_revision":3}
+```
+
+The local adapter supplies the authenticated registration to Directory
+`SetSelfLabel`. Its Describe result contains `OPERATION_SET_SELF_LABEL`.
+Read-only collectors omit this operation and return gRPC `UNIMPLEMENTED`.
+The request has no target or owner selector. A successful receipt gives the
+address, label, source, revision and change flag. The error arm distinguishes
+`invalid`, `denied`, `unattested`, `unsupported`, `reserved_service`,
+`human_label_pinned`, `stale_registration`, `revision_conflict`,
+`request_conflict` and `unavailable`. Reusing an operation ID with different
+input conflicts. A previous registration cannot change its successor.
 
 The optional `Messaging.CommitReceipt.resolution_failure` accompanies a
 refusal without a commit ID. For an ambiguous label, candidates carry
@@ -858,7 +869,7 @@ For example, a 409 can carry the following object.
 
 A candidate page holds at most six addresses. The opaque continuation belongs
 to the original reader and policy scope for 60 seconds. List again after expiry.
-Public label discovery and client pagination are still planned. Never choose a recipient from
+Client pagination is still planned. Never choose a recipient from
 partial evidence. See [reusable labels](/concepts/addressing/#reusable-session-labels).
 
 ## Session capability tags

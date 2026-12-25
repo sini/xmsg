@@ -523,3 +523,135 @@ fn locate_text_displays_only_local_reach_as_inert_separate_hint() {
     assert!(!marker.exists(), "display-only reach hint was executed");
     assert!(!server.join().unwrap().contains("ssh"));
 }
+
+#[test]
+fn label_clients_require_capability_and_never_retry_an_unconfirmed_write() {
+    use std::os::unix::net::UnixListener;
+    use xmsg::mcp::{handle_jsonrpc, McpConfig};
+    let tmp = tempfile::tempdir().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = tmp.path().join("agent.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut config = McpConfig::new(vec![], String::new()).with_agent_sock(socket.clone());
+    let client = reqwest::blocking::Client::new();
+    let rpc = |config: &McpConfig, args: Value| {
+        let msg = json!({"jsonrpc":"2.0","id":"tool-1","method":"tools/call",
+            "params":{"name":"label","arguments":args,"_meta":{"sessionId":"root","threadId":"thread","x-codex-turn-metadata":{"turn_id":"turn"}}}});
+        handle_jsonrpc(config, &client, &msg).unwrap()["result"].clone()
+    };
+    for key in [
+        "from",
+        "source",
+        "owner",
+        "target",
+        "harness",
+        "service",
+        "as_agent",
+        "operation_id",
+        "codex_session",
+        "session_id",
+    ] {
+        let mut args = json!({"label":"review"});
+        args[key] = json!("forged");
+        assert_eq!(rpc(&config, args)["isError"], true);
+    }
+    for args in [
+        json!({}),
+        json!({"label":1}),
+        json!({"label":"bad@node"}),
+        json!({"label":" review "}),
+        json!({"label":"review","expected_revision":null}),
+        json!({"label":"review","expected_revision":-1}),
+        json!({"label":"review","expected_revision":1.25}),
+    ] {
+        assert_eq!(rpc(&config, args)["isError"], true);
+    }
+    config.reply_only = true;
+    assert_eq!(rpc(&config, json!({"label":"review"}))["isError"], true);
+    config.reply_only = false;
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let server = std::thread::spawn(move || {
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while frames.len() < 5 {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(e) => panic!("expected client frame: {e}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["action"] == "capabilities" {
+                let capabilities = if frames.is_empty() {
+                    json!([])
+                } else {
+                    json!(["label_v2"])
+                };
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"status":"ok","capabilities":capabilities})
+                )
+                .unwrap();
+            }
+            frames.push(frame);
+        }
+        frames
+    });
+    let unsupported = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+        .args(["label", "set", "review", "--json", "--agent-sock"])
+        .arg(&socket)
+        .output()
+        .unwrap();
+    assert!(!unsupported.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unsupported.stdout).unwrap()["error"],
+        "unsupported"
+    );
+    let args = json!({"label":"review","expected_revision":u64::MAX});
+    let first = rpc(&config, args.clone());
+    assert_eq!(
+        first["structuredContent"]["error"], "outcome_unknown",
+        "{first}"
+    );
+    let replay = rpc(&config, args);
+    assert_eq!(first, replay);
+    let frames = server.join().unwrap();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| f["action"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "capabilities",
+            "capabilities",
+            "label",
+            "capabilities",
+            "label"
+        ]
+    );
+    assert_eq!(frames[2], frames[4]);
+    assert_eq!(frames[2]["expected_revision"], u64::MAX);
+    assert_eq!(
+        frames[2]["operation_id"],
+        first["structuredContent"]["operation_id"]
+    );
+    for frame in &frames[1..] {
+        assert_eq!(frame["codex_session"], "root");
+        assert_eq!(frame["codex_thread"], "thread");
+        assert_eq!(frame["codex_turn"], "turn");
+    }
+}

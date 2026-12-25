@@ -115,7 +115,7 @@ impl Edge {
                 }))
             }).transpose().map_err(|_| ())?;
             Ok(super::super::protocol::Endpoint {
-                descriptor: EndpointDescriptor {
+                descriptor: EndpointDescriptor {label_source:None,label_revision:None,label_shadowed:None,label_witness:None,
                     id:e.id, node:e.node, kind, state,
                     harness:serde_json::from_value(json!(e.harness)).map_err(|_| ())?,
                     source_at:e.source_at, label:e.label,

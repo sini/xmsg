@@ -13,7 +13,7 @@ import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/proto
 import { suppressInjectedHarnessDuplicates } from "../../mc-roster/src/harness-pages.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
-import { sessionCardLines } from "../../mc-roster/src/conversations.ts";
+import { labelDescription, sessionCardLines } from "../../mc-roster/src/conversations.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
@@ -162,7 +162,8 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
         aria-current={c.key === selected ? "true" : undefined}>
         <span class={`mc-dot mc-dot-${c.status.status}`} role="img" aria-label={tip} title={tip} />
         <Avatar name={c.name} />
-        <span class="mc-session-name" title={c.name}>{c.name}</span>
+        <span class="mc-session-name" title={c.id}>{c.name}</span>
+        {c.entry.descriptor.label_source ? <span class="mc-session-sub mc-address">{c.id}</span> : null}
         {waiting.has(c.key)
           ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
           : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span>
@@ -983,6 +984,7 @@ const CANNOT_SEND: Record<string, string> = {
 
 /** Server refusal codes in plain words (what happened, why, and what the owner can do). */
 const SEND_REFUSALS: Record<string, string> = {
+  ambiguous: "several sessions share this label. Choose an address for a new message",
   unavailable: `${UNAVAILABLE} right now; try again shortly`,
   executor_busy: "executor busy, try again",
   executor_unreachable: `${UNAVAILABLE} right now because its sender could not be reached; wait for the host to reconnect or send from a terminal`,
@@ -1474,7 +1476,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const serverNow = store.nowServerMs(Date.now());
   const requests = requestsFor(client, conv, serverNow);
   const [actionsOpened, openActions] = useState(false);
-  const reviews = useRouteModule(createReviews, actionsOpened || requests.length > 0 || client.sessionActions.has(conv.key));
+  const refusal = client.sendState(conv)?.resolution;
+  const reviews = useRouteModule(createReviews, !!refusal || actionsOpened || requests.length > 0 || client.sessionActions.has(conv.key));
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
@@ -1621,7 +1624,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         <button type="button" class="mc-btn" aria-label="Close details" onClick={() => { setDetailsOpen(false); detailsButton.current?.focus(); }}>×</button>
       </div>
       <p class="mc-participant"><Avatar name={conv.name}/><strong>{conv.name}</strong></p>
-      {conv.label && conv.label !== conv.name ? <p>Label: {conv.label}</p> : null}
+      <p data-route-label>{labelDescription(conv.entry.descriptor)}</p>
+      <code>{conv.id}</code>
       <p>{conv.harness} · {conv.node}</p>
       {task ? <><h3>Current work</h3><p>{task}</p></> : null}
       {requests.filter(r => r.decide).map(r => <p key={r.key}><a href={requestsHref(r.key)}>{r.what}</a></p>)}
@@ -1740,6 +1744,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             ? () => loadEarlier(true) : undefined}
           rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
+      {refusal && reviews ? <reviews.LabelChoices client={client} all={all} refusal={refusal} /> : null}
       {unknown
         ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
         : <Composer place={place} onPlace={save} name={conv.name} client={client} conv={conv} />}
@@ -1750,9 +1755,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   );
 }
 
-export const reviewDeps = { h, Fragment, Component, useNow, decisionBusy };
+export const reviewDeps = { h, Fragment, Component, useNow, decisionBusy, useState, useEffect };
 const createReviews = (routes: Awaited<ReturnType<typeof loadRoutes>>) => routes.createReviews(reviewDeps);
-export const inboxDeps = { ...reviewDeps, useEffect, requestsFor, requestSig };
+export const inboxDeps = { ...reviewDeps, requestsFor, requestSig };
 
 function useRouteModule<T>(create: (routes: Awaited<ReturnType<typeof loadRoutes>>) => T, enabled = true) {
   const [view, setView] = useState<T | false>();

@@ -351,6 +351,7 @@ fn validate_snapshot(policy: &NodePolicy, snapshot: &ExportSnapshot) -> Result<(
                 .iter()
                 .chain(&e.custom_title)
                 .any(|s| !policy.labels || s.len() > 256)
+            || !e.valid_label_details(policy.labels)
             || e.context
                 .as_ref()
                 .is_some_and(|context| !context.is_valid())

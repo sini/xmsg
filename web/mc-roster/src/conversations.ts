@@ -6,7 +6,7 @@
 import { appendMessageText, submitComposerOnEnter } from "./chat-text.ts";
 import { bodyTextKey, exactReplyKey, formatAgeMs, resolveAddressName, selectReceiptBody, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
-import type { EndpointDescriptor, EndpointEntry, RecipientReceipt } from "./protocol.ts";
+import type { EndpointDescriptor, EndpointEntry, RecipientReceipt, LabelFailure } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
 import { hostGroup } from "./tree.ts";
 import {
@@ -55,6 +55,7 @@ export type Delivery = "sent" | "queued" | "delivered" | "replied" | "failed";
 
 /** One browser send to a conversation, as this tab last saw it. */
 export interface SendView {
+  resolution?: LabelFailure;
   stage: "sending" | "admitted" | "refused" | "unknown";
   text: string;
   code?: string;
@@ -129,6 +130,10 @@ export interface SessionCardLines {
   details: string;
 }
 
+export function labelDescription(d: EndpointDescriptor): string {
+  return [d.label ? `Label: ${d.label}` : "No label", d.label_source, d.label_shadowed && "Shadowed by service"].filter(Boolean).join(" · ");
+}
+
 export function sessionCardLines(d: EndpointDescriptor, nowServerMs: number): SessionCardLines {
   const repo = stripRepoId(d.context?.repo?.trim());
   const branch = d.context?.branch?.trim();
@@ -140,7 +145,7 @@ export function sessionCardLines(d: EndpointDescriptor, nowServerMs: number): Se
     : undefined;
   const title = endpointTitle(d);
   const label = d.label?.trim();
-  const route = label && label !== title ? `Label: ${label}` : undefined;
+  const route = d.label_source || d.label_shadowed || (label && label !== title) ? labelDescription(d) : undefined;
   const details = [d.harness, modelEffort, d.terminal, lastActive, route].filter(Boolean).join(" · ");
   return { title, repoBranch, pr, details };
 }
@@ -305,6 +310,7 @@ export interface ConversationCallbacks {
   renderAgentDetail: (agent: Agent) => HTMLElement;
   /** The server offered `send` (UX only). */
   canSend?: boolean;
+  findCandidate?: (address: string, label: string) => Agent | undefined;
   sendState?: (agent: Agent) => SendView | undefined;
   onSend?: (agent: Agent, text: string) => void;
 }
@@ -500,7 +506,8 @@ export class ConversationsView {
     input.required = true;
     input.dataset.executorField = "send-text";
     input.id = "mc-composer-text";
-    input.dataset.keep = "draft";
+    input.dataset.keep = state?.resolution ? "refused-draft" : "draft";
+    if (state?.resolution && !this.drafts.has(key)) this.drafts.set(key, state.text);
     label.htmlFor = input.id;
     input.value = this.drafts.get(key) ?? "";
     const send = keepContainer(el("button", "mc-btn", state?.stage === "sending" ? "Sending…" : "Send"), "send");
@@ -543,6 +550,21 @@ export class ConversationsView {
       status.dataset.sendState = shown;
       if (state.messageId) status.dataset.messageId = state.messageId;
       form.appendChild(status);
+      if (state.resolution) {
+        const section = el("section", "mc-muted", "Choose an address for a new message. Your draft stays here.");
+        section.setAttribute("aria-label", "Matching addresses");
+        for (const { address, label } of state.resolution.candidates) {
+          const target = cb.findCandidate?.(address, label);
+          if (!target) continue;
+          const choice = el("button", "mc-btn", `${address} · ${label}`);
+          choice.type = "button";
+          choice.addEventListener("click", () => cb.onSelectAgent(target.node, address));
+          section.appendChild(choice);
+        }
+        if (state.resolution.disclosure_incomplete) section.appendChild(el("p", undefined, "Some addresses are withheld."));
+        if (state.resolution.continuation) section.appendChild(el("p", undefined, "Check the session list for more matches."));
+        form.appendChild(section);
+      }
     }
     return form;
   }

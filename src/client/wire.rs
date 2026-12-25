@@ -242,6 +242,40 @@ pub enum AgentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         codex_turn: Option<String>,
     },
+    Capabilities {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_turn: Option<String>,
+    },
+    Label {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_turn: Option<String>,
+        operation_id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+    },
+    LabelShow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_turn: Option<String>,
+    },
     Tag {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,

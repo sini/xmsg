@@ -204,6 +204,10 @@ fn snapshot() -> ExportSnapshot {
         scope: "a".repeat(64),
         observed_at: NOW,
         endpoints: vec![EndpointDescriptor {
+            label_source: None,
+            label_revision: None,
+            label_shadowed: None,
+            label_witness: None,
             transcript_page: None,
             id: "bot@node".into(),
             node: "node".into(),

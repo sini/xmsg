@@ -28,7 +28,7 @@ use tokio::net::UnixStream;
 use tokio::time::timeout;
 use wire::{AgentFrame, DeliveryFrame, ServiceResponse, SvcFrame, SvcRegisterRequest};
 
-/// Reserved for attested session self-labeling. No current daemon advertises it.
+/// The daemon can show and update the attested calling session's label.
 pub const CAP_LABEL_V2: &str = "label_v2";
 
 /// The local daemon supports exact service delivery.

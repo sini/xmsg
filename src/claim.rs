@@ -1,3 +1,5 @@
+mod lineage;
+
 use rusqlite::{params, Connection, Result};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -480,6 +482,7 @@ type ObservedProcess = (u32, String);
 struct ClaimObservations {
     entries: Vec<(SessionFileEntry, ProcLiveness)>,
     launch_labels: HashMap<ObservedProcess, String>,
+    lineage: lineage::Observations,
     by_process: HashMap<ObservedProcess, HashMap<String, usize>>,
     missing: HashMap<ObservedProcess, ProcLiveness>,
     backend: ProbeBackend,
@@ -540,6 +543,7 @@ impl ClaimObservations {
         Self {
             entries,
             launch_labels,
+            lineage: Default::default(),
             by_process,
             missing,
             backend,
@@ -560,16 +564,10 @@ fn claim_entry(
     claim: &InstanceClaim,
     raw: &SessionFileEntry,
     launch: Option<&str>,
+    parent: Option<&str>,
 ) -> Result<SessionFileEntry> {
     let mut entry = raw.clone();
-    entry.name = crate::labels::register(
-        conn,
-        "claude",
-        &claim.address(),
-        &claim.reg(),
-        launch,
-        Some(&entry.cwd),
-    )?;
+    entry.name = crate::labels::register_claude(conn, claim, launch, &entry.cwd, parent)?;
     Ok(entry)
 }
 
@@ -588,6 +586,7 @@ fn apply_claims(
     let ClaimObservations {
         entries,
         launch_labels,
+        lineage,
         by_process,
         missing,
         backend,
@@ -807,6 +806,7 @@ fn apply_claims(
                     launch_labels
                         .get(&(claim.pid, claim.proc_start.clone()))
                         .map(String::as_str),
+                    lineage.parent(entry),
                 )
                 .map_err(claim_db_error)?,
             ));
@@ -1255,11 +1255,12 @@ async fn claim_scan<T>(
         if retry_delay_ms != 0 {
             tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms)).await;
         }
-        let (claims, subagents) = {
+        let (claims, subagents, settled) = {
             let conn = db.lock().map_err(claim_db_error)?;
             (
                 active_claims(&conn)?,
                 storage::list_all_subagents(&conn).map_err(claim_db_error)?,
+                lineage::settled(&conn).map_err(claim_db_error)?,
             )
         };
         #[cfg(test)]
@@ -1269,12 +1270,17 @@ async fn claim_scan<T>(
         let Some((claims, subagents, observations, ready, entries, witnesses)) =
             tokio::task::spawn_blocking(move || {
                 let mut witnesses = Vec::new();
-                let (entries, partial) =
-                    registry::read_session_entries_with_witness(&dirs, |path, meta| {
+                let mut roots = lineage::Roots::default();
+                let (entries, partial) = registry::read_session_entries_with_witness(
+                    &dirs,
+                    |path, meta| {
                         witnesses.push((path.to_owned(), meta.map(FileWitness::from)));
-                    });
-                let observations =
+                    },
+                    |root, entry| roots.observe(root, entry),
+                );
+                let mut observations =
                     ClaimObservations::collect(&proc_root, entries.clone(), partial, &claims);
+                observations.lineage = roots.read(&observations, &settled);
                 let ready = subagents
                     .iter()
                     .filter(|sub| !is_subagent_in_turn(&proc_root, sub))
@@ -1284,7 +1290,7 @@ async fn claim_scan<T>(
                 if let Some(after_observation) = after_observation {
                     after_observation();
                 }
-                witnesses_current(&witnesses).then_some((
+                (witnesses_current(&witnesses) && observations.lineage.current()).then_some((
                     claims,
                     subagents,
                     observations,

@@ -243,6 +243,7 @@ class Fixture:
         self.legacy = False         # add a session that reports no activity, so no generation
         self.principal = "p_1"
         self.actor_display = "owner"
+        self.label_mode = None
         self.launch_allowed = {"p_1"}
         self.launch_declared = True
         self.launch_drop = False
@@ -477,6 +478,11 @@ class Fixture:
         receipt, then the settled receipt pushed with the daemon's message id."""
         mode = self.send_mode
         if msg["type"] == "prepare":
+            if mode == "ambiguous":
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": "ambiguous",
+                    "fatal": False, "resolution_failure": {"code": "ambiguous", "label": "review", "selector_kind": "label",
+                    "disclosure_incomplete": True, "candidates": [{"address": a, "label": "review"} for a in sorted([BUILD, LEAD])]}}))
+                return
             if mode.startswith("prepare-error:"):
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": mode.split(":", 1)[1],
                                                "fatal": False}))
@@ -522,6 +528,15 @@ class Fixture:
 
     def reply(self, conn, msg):
         t = msg.get("type")
+        if t == "label_set" and self.label_mode:
+            result = {"v": 1, "type": "label_result", "id": msg["id"], "request_id": msg["request_id"]}
+            if self.label_mode == "refuse":
+                result.update(status="error", error="revision_conflict")
+            else:
+                result.update(status="ok", address=msg["endpoint"], source="owner", label=msg["label"],
+                              changed=True, revision=msg["expected_revision"] + 1, actor="Ada via Mission Control")
+            ws_send_text(conn, json.dumps(result))
+            return
         if t == "decision_history" and self.decision_history_handler is not None:
             sources = self.decision_history_handler(msg)
             if sources is None:
@@ -571,6 +586,8 @@ class Fixture:
                 caps.append("session_history_v1")
             if not self.viewer and self.decision_history_handler is not None and "decision_history_v1" in (offered or []):
                 caps.append("decision_history_v1")
+            if not self.viewer and self.label_mode and "label_manage_v2" in offered:
+                caps.append("label_manage_v2")
             if self.recipient_body_cap and "recipient_body" in offered:
                 caps.append("recipient_body")
             if self.reply_id_cap and "transcript" in caps and "reply_transport_ids" in offered:
@@ -4047,6 +4064,121 @@ def cell_scoped_send_reply(run):
         BODIES.pop(mid, None)
         BODIES.pop(resumed, None)
         BODIES.pop(marker_id, None)
+
+
+def label_endpoint(run, address, node, revision=3, label="review", source="self"):
+    ep = endpoint(address, node, "claude" if address == LEAD else "codex", label, act("working", NOW, revision))
+    ep["descriptor"].update(label_source=source, label_revision=revision, label_shadowed=True,
+                            label_witness="registration-v1", custom_title="Independent title")
+    run.fx.push({"kind": "endpoint_upserted", "node": node, **ep})
+
+
+def cell_owner_label(run):
+    run.fx.label_mode = "ok"
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Keep my draft")
+        label_endpoint(run, LEAD, WS1)
+        open_session_details(page)
+        detail = page.locator("#mc-session-details")
+        expect(detail).to_contain_text("Label: review · self · Shadowed by service")
+        expect(detail).to_contain_text(LEAD)
+        expect(page.locator(".mc-session-identity h2")).to_have_text("Independent title")
+        menu = open_session_menu(page, "actions")
+        menu.get_by_role("button", name="Edit label").click()
+        editor = menu.get_by_role("region", name="Owner label")
+        expect(editor).to_contain_text(LEAD)
+        expect(editor).to_contain_text("owner (p_1)")
+        editor.get_by_label("Session label").fill("release")
+        editor.get_by_role("button", name="Save label").click()
+        expect(editor).to_contain_text("release · revision 4 · Ada via Mission Control")
+        writes = frames_of(run.fx, "label_set")
+        assert len(writes) == 1
+        write = writes[0]
+        assert re.fullmatch("[0-9a-f]{32}", write["request_id"])
+        assert write == {"v": 1, "type": "label_set", "id": write["id"], "request_id": write["request_id"],
+                         "node": WS1, "endpoint": LEAD, "witness": "registration-v1",
+                         "expected_revision": 3, "label": "release"}, write
+        label_endpoint(run, LEAD, WS1, 4, "release", "owner")
+        expect(detail).to_contain_text("Label: release · owner")
+        expect(page.locator("[data-draft]")).to_have_value("Keep my draft")
+        menu.get_by_role("button", name="Edit label").click()
+        label_endpoint(run, LEAD, WS1, 5, "newer", "owner")
+        expect(editor.get_by_role("button", name="Save label")).to_be_disabled()
+        editor.get_by_role("button", name="Cancel").click()
+        run.fx.label_mode = "refuse"
+        menu.get_by_role("button", name="Edit label").click()
+        editor.get_by_label("Session label").fill("blocked")
+        editor.get_by_role("button", name="Save label").click()
+        expect(editor).to_contain_text("revision_conflict")
+        assert len(frames_of(run.fx, "label_set")) == 2
+        assert not frames_of(run.fx, "prepare") and not frames_of(run.fx, "commit")
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_classic_label(run):
+    run.fx.label_mode = "ok"
+    run.fx.send_mode = "ambiguous"
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    page.set_default_timeout(8000)
+    from urllib.parse import quote
+    try:
+        page.goto(f"{run.origin}/#/conversations/agent/{WS1}/{quote(LEAD, safe='')}")
+        detail = page.locator("[data-agent-detail]")
+        expect(detail).to_contain_text("design-lead")
+        label_endpoint(run, LEAD, WS1)
+        label_endpoint(run, BUILD, BOX)
+        expect(detail).to_contain_text("Label: review · self · Shadowed by service")
+        expect(detail).to_contain_text(LEAD)
+        draft = page.locator("form[data-composer='send'] textarea")
+        draft.fill("Classic draft stays here")
+        page.locator("[data-action='Send message']").click()
+        choice = page.get_by_role("button", name=f"{BUILD} · review")
+        expect(choice).to_be_visible()
+        expect(draft).to_have_value("Classic draft stays here")
+        choice.click()
+        expect(detail).to_contain_text(BUILD)
+        expect(draft).to_have_value("")
+        lead_key = json.dumps([WS1, LEAD], separators=(",", ":"))
+        page.locator(f".mc-convo-rail [data-agent='{lead_key}']").click()
+        expect(detail).to_contain_text(LEAD)
+        expect(draft).to_have_value("Classic draft stays here")
+        assert len(frames_of(run.fx, "prepare")) == 1 and not frames_of(run.fx, "commit")
+        detail.get_by_role("button", name="Edit label in Next").click()
+        expect(page).to_have_url(run.origin + "/next/" + conv_hash(WS1, LEAD) + "/e1")
+        assert not frames_of(run.fx, "label_set")
+    finally:
+        context.close()
+
+
+def cell_label_ambiguity(run):
+    run.fx.send_mode = "ambiguous"
+    context, page = open_lead(run)
+    try:
+        label_endpoint(run, LEAD, WS1)
+        label_endpoint(run, BUILD, BOX)
+        menu = open_session_menu(page, "actions")
+        expect(menu.get_by_role("button", name="Review stop")).to_be_visible()
+        expect(menu.get_by_role("button", name="Edit label")).to_have_count(0)
+        type_draft(page, "Do not move this draft")
+        page.locator("[data-send]").click()
+        choices = page.get_by_role("region", name="Matching addresses")
+        expect(choices).to_contain_text("Some addresses are withheld.")
+        expect(choices.get_by_role("link")).to_have_count(2)
+        other = choices.get_by_role("link", name=f"{BUILD} · review")
+        expect(other).to_have_attribute("href", conv_hash(BOX, BUILD) + "/e1")
+        other.click()
+        expect(page.locator(f"[data-conversation='{conv_key(BOX, BUILD)}']")).to_be_visible()
+        expect(page.locator("[data-draft]")).to_have_value("")
+        page.go_back()
+        expect(page.locator("[data-draft]")).to_have_value("Do not move this draft")
+        assert len(frames_of(run.fx, "prepare")) == 1 and not frames_of(run.fx, "commit")
+        assert not frames_of(run.fx, "label_set") and not page.errors
+    finally:
+        context.close()
 
 
 def cell_send_refused(run):
@@ -8106,6 +8238,9 @@ CELLS = {
     "flag-drop-unknown": cell_flag_drop_unknown,
     "flag-outcomes": cell_flag_outcomes,
     "flag-revoke": cell_flag_revoke,
+    "classic-label": cell_classic_label,
+    "owner-label": cell_owner_label,
+    "label-ambiguity": cell_label_ambiguity,
     "send-golden": cell_send_golden,
     "send-codex-agy": cell_send_codex_and_agy,
     "send-receipt": cell_send_receipt,
@@ -8528,8 +8663,8 @@ MUTANTS = [
      '        this.controlSession.sendCommit(msg.request_id, msg.intent, msg.digest, undefined, commit);\n',
      '        this.setSend({ ...state, stage: "sent" });\n'),
     ("send-refused-as-unknown", "send-refused", "client.ts",
-     '          this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });',
-     '          this.setSend({ ...state, stage: "unknown", code: msg.code ?? "denied" });'),
+     '          this.setSend({ ...state, stage: "refused", resolution: msg.resolution_failure, code: msg.code ?? "denied" });',
+     '          this.setSend({ ...state, stage: "unknown", resolution: msg.resolution_failure, code: msg.code ?? "denied" });'),
     ("send-clear-on-submit", "send-refused-keeps-draft", "app.tsx",
      "    if (text) this.props.client.sendMessage(this.props.conv, text);",
      '    if (text) { this.props.client.sendMessage(this.props.conv, text); this.box!.value = ""; this.props.place.draft = ""; }'),

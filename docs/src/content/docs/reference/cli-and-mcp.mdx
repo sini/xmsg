@@ -717,14 +717,36 @@ first reply.
 
 ### Session label contract
 
-<Status id="xmsg.labels-v2" /> The proposed MCP `label` tool and
-`xmsg label set review` act on the calling session only. Neither is
-advertised yet. Planned examples include `xmsg label set review --if-revision 3` for self and
-`xmsg label set review --session 11111111-1111-4111-8111-111111111111@build --if-revision 3`
-for an authorized owner on a separate management channel. Without that channel the owner edit is unsupported. A caller cannot supply another session,
-a service principal or an owner override. The local capability name is
-`label_v2`. Do not infer it from support for tags. See the
+<Status id="xmsg.labels-v2" />
+
+Planned. From a registered session, check the current label and revision,
+then use the returned revision to avoid overwriting a concurrent edit.
+
+```sh
+xmsg label show --json
+xmsg label set review --if-revision 3 --json
+```
+
+The MCP tool `label` takes only a required `label` string and optional
+`expected_revision`, for example `{"label":"review","expected_revision":3}`.
+The adapter supplies the operation ID. The result includes the exact address,
+label, source, revision and `changed`. An unchanged retry returns its original
+receipt. If the response is lost, check `xmsg label show` before starting
+another edit.
+
+The agent socket advertises `label_v2` only for a uniquely attested whole
+session. A service, subagent or unbound process cannot edit a parent.
+A human pin returns `human_label_pinned`. See the
 [wire contract](/reference/http-and-sockets/#session-label-contract).
+
+`xmsg label set review --session 11111111-1111-4111-8111-111111111111@build --if-revision 3`
+returns `unsupported`. A shared local UID cannot prove an owner's identity.
+Use [Mission Control](/mission-control/#editing-a-session-label) for an owner edit.
+
+When a send is ambiguous, the CLI prints visible full addresses and labels.
+MCP includes the candidate page in `structuredContent.resolution_failure`.
+Choose the intended address and make a new send. Never retry a failed label
+send automatically.
 
 ### `tag(add?, remove?)`
 
