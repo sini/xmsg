@@ -5595,14 +5595,21 @@ fn codex_client_note_marker_path(sock_path: Option<&Path>, session_id: &str) -> 
     Some(base_dir.join(format!(".codex-unavail-{safe_sid}")))
 }
 
-fn take_client_unavailable_note(sock_path: Option<&Path>, session_id: Option<&str>) -> bool {
+fn take_client_unavailable_note(
+    sock_path: Option<&Path>,
+    session_id: Option<&str>,
+    note: &str,
+) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
     let Some(sid) = session_id else {
         return false;
     };
-    let Some(marker) = codex_client_note_marker_path(sock_path, sid) else {
+    let Some(mut marker) = codex_client_note_marker_path(sock_path, sid) else {
         return false;
     };
+    if note == CODEX_HOOK_LOCAL_NOTE {
+        marker.set_extension("local");
+    }
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -5616,6 +5623,7 @@ fn clear_client_unavailable_note(sock_path: Option<&Path>, session_id: Option<&s
         return;
     };
     if let Some(marker) = codex_client_note_marker_path(sock_path, sid) {
+        let _ = std::fs::remove_file(marker.with_extension("local"));
         let _ = std::fs::remove_file(marker);
     }
 }
@@ -5695,11 +5703,11 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
                 let should_emit = match server_note_decision {
                     Some(decision) => {
                         if decision {
-                            let _ = take_client_unavailable_note(sock_opt, session_id);
+                            let _ = take_client_unavailable_note(sock_opt, session_id, note);
                         }
                         decision
                     }
-                    None => take_client_unavailable_note(sock_opt, session_id),
+                    None => take_client_unavailable_note(sock_opt, session_id, note),
                 };
                 if should_emit {
                     let out_bytes = format!("{note_json}\n");
@@ -7300,12 +7308,12 @@ mod tests {
             "standalone codex hook must emit unavailable note, got: {standalone_str}"
         );
 
-        let input = input.replace("01a28202", "01a28203");
+        let executor_input = input.replace("01a28202", "01a28203");
         let mut executor_out = Vec::new();
         run_codex_hook_with_launch(
             "UserPromptSubmit",
             None,
-            &input,
+            &executor_input,
             Some(&missing_sock),
             Some("0123456789abcdef0123456789abcdef".to_string()),
             &mut executor_out,

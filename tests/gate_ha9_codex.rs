@@ -11688,8 +11688,51 @@ async fn codex_mcp_and_hook_recover_on_same_thread_after_real_restart() {
     );
     assert!(marker.exists());
     assert!(hook("UserPromptSubmit").is_empty());
+    // Wait for a real failed connect from the effectful tool before bringing the daemon back.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(Va41LogWriter(log.clone()))
+        .finish();
+    let cfg = McpConfig::new(vec![], "http://127.0.0.1:0".into()).with_agent_sock(agent.clone());
+    let meta = extract_codex_meta(Some(&tool("tag", json!({}))));
+    let pending = tokio::task::spawn_blocking(move || {
+        tracing::subscriber::with_default(subscriber, || {
+            execute_tool_with_meta(
+                &cfg,
+                &reqwest::blocking::Client::new(),
+                "tag",
+                &json!({"add":"restart.during"}),
+                &meta,
+            )
+        })
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if String::from_utf8_lossy(&log.lock().unwrap())
+                .contains("retrying agent connection before submission")
+            {
+                break;
+            }
+            assert!(
+                !pending.is_finished(),
+                "Codex tag did not retry the refused connection"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
     let _replacement = start();
     scratch_ready(&agent).await;
+    let result = pending.await.unwrap();
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("restart.during"));
     let list = rpc(3, "tools/call", tool("list", json!({"tag":"restart.keep"})));
     assert!(list.contains(ROOT), "{list}");
     assert!(!hook("UserPromptSubmit").contains("unavailable"));

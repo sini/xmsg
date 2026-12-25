@@ -52,6 +52,7 @@ fn connect_with(
                 if delay >= deadline.saturating_duration_since(Instant::now()) {
                     return Err(error);
                 }
+                tracing::debug!("retrying agent connection before submission");
                 drop(socket);
                 pause(delay);
             }
