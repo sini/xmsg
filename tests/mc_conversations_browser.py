@@ -140,6 +140,10 @@ class Fixture:
         self.pushed_endpoints = {}
         self.seq = 100
         self.cond = threading.Condition()
+        self.send_lock = threading.Lock()
+        self.closed_conns = set()
+        self.conn_events = {}
+        self.conn_timers = {}
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
         self.body_overrides = {}
         self.send_mode = None
@@ -256,9 +260,40 @@ class Fixture:
             f"<div id=\"mc-live\"{' data-viewer=\"true\"' if self.viewer else ''}></div><div id=\"mc-ssr\"></div></main></body></html>"
         ).encode()
 
-    def push(self, node, ev):
+    def register_conn(self, conn):
+        ev = threading.Event()
+        with self.cond:
+            self.conns.append(conn)
+            self.conn_events[conn] = ev
+            self.conn_timers[conn] = []
+            self.cond.notify_all()
+        return ev
+
+    def close_conn(self, conn):
+        with self.cond:
+            self.closed_conns.add(conn)
+            ev = self.conn_events.get(conn)
+            if ev is not None:
+                ev.set()
+            timers = self.conn_timers.pop(conn, [])
+        for timer in timers:
+            timer.cancel()
+        # Drain any in-flight send_ws(conn, ...) before Handler.do_GET returns and closes the socket.
+        with self.send_lock:
+            pass
+
+    def send_ws(self, conn, text: str) -> bool:
+        with self.send_lock:
+            with self.cond:
+                if conn in self.closed_conns:
+                    return False
+            ws_send_text(conn, text)
+            return True
+
+    def push(self, node, ev, conn=None):
         self.seq += 1
-        ws_send_text(self.conns[-1], json.dumps({
+        target = conn if conn is not None else self.conns[-1]
+        return self.send_ws(target, json.dumps({
             "v": 1, "type": "event", "sub": "fleet", "seq": self.seq, "cursor": f"c{self.seq}",
             "at": NOW_MS, "delta": {"kind": "exchange", "node": node, "event": ev}}))
 
@@ -342,21 +377,34 @@ class Fixture:
                     ws_send_text(conn, json.dumps({**receipt, "outcome": "effect_unknown", "code": "pending"}))
 
             def settle():
-                if self.send_mode == "refuse":
-                    ws_send_text(conn, json.dumps({**receipt, "outcome": "refused", "code": "not_found_or_denied"}))
+                with self.cond:
+                    ev = self.conn_events.get(conn)
+                if ev is None or ev.is_set():
                     return
-                ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted",
-                                               "message": {"id": "m-mc", "address": endpoint}}))
-                time.sleep(0.6)
+                if self.send_mode == "refuse":
+                    self.send_ws(conn, json.dumps({**receipt, "outcome": "refused", "code": "not_found_or_denied"}))
+                    return
+                if not self.send_ws(conn, json.dumps({**receipt, "outcome": "admitted",
+                                                      "message": {"id": "m-mc", "address": endpoint}})):
+                    return
+                if ev.wait(0.6):
+                    return
                 node = endpoint.rsplit("@", 1)[1]
                 # The sender is an anonymous label, so the export names no `from` (or `to`, for the reply).
                 sent = event(20, NOW - 1, "message_recorded", None, endpoint, "m-mc", "not_recorded", outcome="delivered")
-                self.push(node, {k: v for k, v in sent.items() if v is not None})
-                time.sleep(0.6)
+                if not self.push(node, {k: v for k, v in sent.items() if v is not None}, conn=conn):
+                    return
+                if ev.wait(0.6):
+                    return
                 reply = event(21, NOW, "reply_recorded", endpoint, None, "m-mc", "not_recorded", reply_id=1, outcome="pushed")
-                self.push(node, {k: v for k, v in reply.items() if v is not None})
+                self.push(node, {k: v for k, v in reply.items() if v is not None}, conn=conn)
             if self.send_mode != "lookup-denied":
-                threading.Timer(0.8, settle).start()
+                timer = threading.Timer(0.8, settle)
+                with self.cond:
+                    if conn in self.closed_conns:
+                        return
+                    self.conn_timers.setdefault(conn, []).append(timer)
+                timer.start()
         elif t == "choice_view":
             # The executor's `choice` read: a form for `choice-live`, nothing for any other.
             reply = {"v": 1, "type": "choice_view", "re": msg["id"], **{k: msg[k] for k in (
@@ -449,9 +497,7 @@ def make_handler(fx: Fixture):
                 self.end_headers()
                 conn = self.connection
                 conn.settimeout(30.0)
-                with fx.cond:
-                    fx.conns.append(conn)
-                    fx.cond.notify_all()
+                fx.register_conn(conn)
                 closing = False
                 try:
                     while True:
@@ -468,6 +514,8 @@ def make_handler(fx: Fixture):
                             fx.reply(conn, msg)
                 except OSError:
                     pass
+                finally:
+                    fx.close_conn(conn)
                 return
             if path == "/":
                 self._send(200, "text/html; charset=utf-8", fx.shell())
@@ -2603,24 +2651,61 @@ def build_mutant(name, fname, find, replace, workdir: Path) -> Path:
     return out
 
 
+def install_thread_excepthook():
+    """Record uncaught background-thread exceptions so fixture races fail the test."""
+    errors = []
+    lock = threading.Lock()
+    prev_hook = threading.excepthook
+
+    def hook(args):
+        with lock:
+            errors.append(f"{args.thread.name}: {args.exc_type.__name__}: {args.exc_value}")
+        prev_hook(args)
+
+    threading.excepthook = hook
+    return errors, lock, prev_hook
+
+
+def drain_thread_errors(errors, lock):
+    with lock:
+        if not errors:
+            return []
+        drained = list(errors)
+        errors.clear()
+        return drained
+
+
 def run_cells(browser, assets, names):
     fx = Fixture(assets)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fx))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{srv.server_port}"
     failed = []
+    thread_errors, thread_lock, prev_hook = install_thread_excepthook()
     try:
         for name, cell in CELLS:
             if names is not None and name not in names:
                 continue
             try:
                 cell(browser, origin, fx)
-                print(f"PASS {name}", flush=True)
             except Exception as err:  # each cell reports on its own, so a RED run names every failure
+                drain_thread_errors(thread_errors, thread_lock)
                 failed.append(name)
                 print(f"FAIL {name}: {(str(err) or repr(err)).splitlines()[0][:300]}", flush=True)
+                continue
+            bg = drain_thread_errors(thread_errors, thread_lock)
+            if bg:
+                failed.append(name)
+                print(f"FAIL {name}: background thread exception: {bg[0][:300]}", flush=True)
+            else:
+                print(f"PASS {name}", flush=True)
     finally:
         srv.shutdown()
+        bg = drain_thread_errors(thread_errors, thread_lock)
+        if bg:
+            failed.append("<background-thread>")
+            print(f"FAIL <background-thread>: {bg[0][:300]}", flush=True)
+        threading.excepthook = prev_hook
     return failed, fx, origin
 
 
@@ -2653,6 +2738,7 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{srv.server_port}"
     failed = []
+    thread_errors, thread_lock, prev_hook = install_thread_excepthook()
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=args.chromium,
@@ -2663,10 +2749,17 @@ def main():
                         continue
                     try:
                         cell(browser, origin, fx)
-                        print(f"PASS {name}")
                     except Exception as err:  # each cell reports on its own, so a RED run names every failure
+                        drain_thread_errors(thread_errors, thread_lock)
                         failed.append(name)
                         print(f"FAIL {name}: {(str(err) or repr(err)).splitlines()[0][:300]}")
+                        continue
+                    bg = drain_thread_errors(thread_errors, thread_lock)
+                    if bg:
+                        failed.append(name)
+                        print(f"FAIL {name}: background thread exception: {bg[0][:300]}")
+                    else:
+                        print(f"PASS {name}")
                 if args.screenshots and not failed:
                     screenshots(browser, origin, fx, args.screenshots)
                     print(f"screenshots written to {args.screenshots}")
@@ -2674,6 +2767,11 @@ def main():
                 browser.close()
     finally:
         srv.shutdown()
+        bg = drain_thread_errors(thread_errors, thread_lock)
+        if bg:
+            failed.append("<background-thread>")
+            print(f"FAIL <background-thread>: {bg[0][:300]}")
+        threading.excepthook = prev_hook
     if failed:
         sys.exit(f"{len(failed)} Conversations cell(s) failed")
     print("Mission Control Conversations cells PASS")
