@@ -5,7 +5,7 @@ import { probeUpgradeAuth, SessionClient } from "../../mc-roster/src/session-cli
 import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
- * shared strict decoders and projected by the shared RosterStore. It adds no request type.
+ * shared strict decoders and projected by the shared RosterStore. The server grants each optional command capability.
  *
  * Message text is fetched lazily for rows on screen. Where the server offers `text_batch`, the
  * queued rows go as one page request (sent messages by message id, replies by message id and exact
@@ -22,7 +22,7 @@ import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey, readScopeAllows } from "../../mc-roster/src/projection.ts";
 import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, newCommandRequestId, reviewMatches, nativeSubmission } from "../../mc-roster/src/commands.ts";
 import type { ChoiceUi, ExecutorCommand } from "../../mc-roster/src/commands.ts";
-import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
+import type { LabelFailure, LabelResult, PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, forgetPlaces, attestedGeneration, choiceRequestKey, decisionKey, hasUsableAction } from "./model.ts";
@@ -100,6 +100,7 @@ export type ExecutorRead = "ok" | "loading" | "unreachable" | "refused" | "not_r
  *   unknown:    the durable record reports a terminal ambiguous effect.
  */
 export interface SendState {
+  resolution?: LabelFailure;
   stage: "preparing" | "committing" | "sent" | "refused" | "unknown";
   text: string;
   requestId: string;
@@ -270,10 +271,11 @@ export class Client {
   private unsettledDrafts = new Map<string, string>();
   sendDisplay?: string;
   launchActor?: { principal: string; display: string };
+  receiveLabel?: (msg?: LabelResult) => void;
   receiveLaunch?: (msg: ServerMessage) => boolean;
 
   launchFrame(frame: Record<string, unknown>): number | undefined {
-    if (!this.store.wsOpen || !this.has("commands")) return;
+    if (!this.store.wsOpen || !this.has(frame.type === "label_set" ? "label_manage_v2" : "commands")) return;
     const id = this.nextId++;
     const message = { ...frame, v: 1, id };
     if (utf8ByteLength(JSON.stringify(message)) > this.maxClientMessageBytes) return;
@@ -741,6 +743,7 @@ export class Client {
     this.halted = true;
     this.choices.clear();
     this.choiceLookupOnReconnect.clear();
+    this.receiveLabel = undefined;
     this.epoch++;
     this.authorityLost = reason;
     this.launchActor = this.receiveLaunch = undefined;
@@ -796,6 +799,7 @@ export class Client {
     this.attRejections.clear();
     this.choices.clear();
     this.choiceLookupOnReconnect.clear();
+    this.receiveLabel = undefined;
     this.epoch++;
     this.queue = [];
     this.inFlight = null;
@@ -843,7 +847,7 @@ export class Client {
           v: 1, type: "hello", id: this.nextId++, protocol: 1,
           capabilities: this.viewer ? ["observe", "activity", ...ATTENTION_CAPABILITIES]
             // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-            : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", ...ATTENTION_CAPABILITIES],
+            : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "label_manage_v2", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", ...ATTENTION_CAPABILITIES],
           require: ["observe"],
           client: { name: "mc-next", version: "0.1.0" },
         });
@@ -897,6 +901,10 @@ export class Client {
           this.store.watchRequest = undefined;
           this.store.channelNewerGap = true;
           this.historyError = msg.code;
+        }
+        if (msg.type === "label_result") {
+          if (this.has("label_manage_v2")) this.receiveLabel?.(msg);
+          return;
         }
         if (this.receiveDh?.(msg)) { this.emit("data"); return; }
         if (this.settleSessionHistory(msg)) return;
@@ -1012,6 +1020,8 @@ export class Client {
         this.store.wsOpen = false;
         this.suspendReads();
         this.closeExecutors();
+        this.receiveLabel?.();
+        this.receiveLabel = undefined;
         this.closeSends();
         if (this.stopped) {
           this.emit("data");
@@ -1752,13 +1762,13 @@ export class Client {
         if (msg.lookup && this.has("destination_receipts")) {
           this.setSend({ ...state, stage: "unknown", code: "lookup_refused", delivery: "unknown" });
         } else {
-          this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
+          this.setSend({ ...state, stage: "refused", resolution: msg.resolution_failure, code: msg.code ?? "denied" });
         }
       } else if (msg.code === "outcome_unknown" || msg.code === "destination_gap") {
         this.setSend({ ...state, stage: "unknown", delivery: msg.code === "destination_gap" ? "gap" : "unknown" });
       }
     } else if (state.stage === "preparing") {
-      this.setSend({ ...state, stage: "refused", code: msg.code });
+      this.setSend({ ...state, stage: "refused", resolution: msg.resolution_failure, code: msg.code });
     } else if (state.stage === "committing" && msg.code === "not_found_or_denied") {
       this.setSend({ ...state, stage: "unknown" });
     }

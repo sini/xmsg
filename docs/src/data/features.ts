@@ -909,8 +909,10 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'proto/xmsg/directory/v1/directory.proto', anchor: 'rpc SetSelfLabel' },
 			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'ResolutionFailure resolution_failure = 11' },
 			{ path: 'src/mesh.rs', anchor: 'fn resolve_name(' },
+			{ path: 'src/labels/directory.rs', anchor: 'fn set_self_label(' },
+			{ path: 'src/labels/management.rs', anchor: 'async fn apply(' },
 		],
-		note: 'Registration, resolution and alerts are staged. Public label discovery and writes are disabled.',
+		note: 'Self-label discovery requires whole-session attribution. Owner edits require an authorized, direct Mission Control connection.',
 	},
 
 	'xmsg.session-tags': {

@@ -233,6 +233,10 @@ mod tests {
         };
         node.endpoints.push(Endpoint {
             descriptor: EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
                 transcript_page: None,
                 id: "claude@laptop".into(),
                 node: "laptop".into(),

@@ -1260,12 +1260,12 @@ class MissionControlClient {
       if (msg.outcome === "admitted" && state.committed && msg.message?.id && msg.message.address === endpoint) {
         this.sends.set(key, { ...state, stage: "admitted", messageId: msg.message.id });
       } else if (msg.outcome === "refused") {
-        this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
+        this.sends.set(key, { ...state, stage: "refused", resolution: msg.resolution_failure, code: msg.code ?? "denied" });
       } else if (state.committed && msg.code === "outcome_unknown") {
         this.sends.set(key, { ...state, stage: "unknown" });
       }
     } else if (!state.committed) {
-      this.sends.set(key, { ...state, stage: "refused", code: msg.code });
+      this.sends.set(key, { ...state, stage: "refused", resolution: msg.resolution_failure, code: msg.code });
     } else if (msg.code === "not_found_or_denied") {
       this.sends.set(key, { ...state, stage: "unknown" });
     }
@@ -1523,6 +1523,7 @@ class MissionControlClient {
                 "endpoint_transcript_page",
                 "endpoint_session_metadata",
                 "endpoint_custom_title",
+                "label_manage_v2",
                 "message_body",
                 "text_batch",
                 "body_capture_reasons",

@@ -25,6 +25,7 @@ pub(crate) const SESSION_METADATA_HEADER: &str = "x-xmsg-observe-session-metadat
 pub struct Scope {
     pub(crate) reply_transport_ids: bool,
     pub(crate) reply_transport_ids_requested: bool,
+    pub(crate) label_details: bool,
     pub(crate) transcript_page: Option<crate::harness_transcript::PageProviders>,
     pub(crate) observe_transcript: bool,
     custom_title: bool,
@@ -75,6 +76,7 @@ impl Scope {
             recipient_receipts: false,
             reply_transport_ids: false,
             reply_transport_ids_requested: false,
+            label_details: false,
             transcript_page: None,
             observe_transcript: false,
             custom_title: false,
@@ -757,7 +759,17 @@ pub struct ExportPage {
     pub available: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelMeta {
+    pub source: String,
+    pub revision: u64,
+    pub witness: String,
+    pub shadowed: bool,
+}
+pub(crate) const LABEL_HEADER: &str = "x-xmsg-label-details";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRecord {
+    pub label_meta: Option<LabelMeta>,
     pub id: String,
     pub kind: EndpointKind,
     pub harness: Harness,
@@ -786,6 +798,15 @@ pub enum TranscriptPageCapability {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_shadowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_witness: Option<String>,
+
     pub id: String,
     pub node: String,
     pub kind: EndpointKind,
@@ -815,6 +836,27 @@ pub struct EndpointDescriptor {
     pub context: Option<crate::session_context::SessionContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<crate::activity::ActivityDescriptor>,
+}
+impl EndpointDescriptor {
+    pub(crate) fn valid_label_details(&self, enabled: bool) -> bool {
+        match (&self.label_source, self.label_revision, &self.label_witness) {
+            (None, None, None) => self.label_shadowed.is_none(),
+            (Some(source), Some(revision), Some(witness)) => {
+                enabled
+                    && self.kind == EndpointKind::Instance
+                    && self.state == RegistrationState::Registered
+                    && matches!(
+                        source.as_str(),
+                        "owner" | "self" | "launch" | "copy" | "legacy" | "cwd"
+                    )
+                    && revision > 0
+                    && revision < 1 << 53
+                    && witness.len() == 64
+                    && witness.bytes().all(|c| c.is_ascii_hexdigit())
+            }
+            _ => false,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1474,7 +1516,19 @@ pub fn project_snapshot_with_activity(
         let source_at = candidate
             .source_at
             .filter(|value| valid_time(*value) && *value <= observed_at);
+        let meta = candidate.label_meta.filter(|_| {
+            scope.effective_labels
+                && scope.label_details
+                && candidate.state == RegistrationState::Registered
+        });
         let descriptor = EndpointDescriptor {
+            label_source: meta.as_ref().map(|m| m.source.clone()),
+            label_revision: meta.as_ref().map(|m| m.revision),
+            label_shadowed: meta.as_ref().and_then(|m| {
+                (!m.shadowed || label.as_deref().is_some_and(|name| scope.allows(name)))
+                    .then_some(m.shadowed)
+            }),
+            label_witness: meta.map(|m| m.witness),
             id: id.clone(),
             node,
             kind: candidate.kind,
@@ -1522,6 +1576,11 @@ pub fn project_snapshot_with_activity(
                 && inactive(descriptor.state);
             if registered {
                 previous.state = RegistrationState::Registered;
+                previous.label_source = descriptor.label_source.clone();
+                previous.label_revision = descriptor.label_revision;
+                previous.label_shadowed = descriptor.label_shadowed;
+                previous.label_witness = descriptor.label_witness.clone();
+
                 previous.transcript_page = descriptor.transcript_page;
                 previous.label = descriptor.label.clone().or(previous.label.take());
                 previous.custom_title = descriptor.custom_title.clone();
@@ -1542,6 +1601,11 @@ pub fn project_snapshot_with_activity(
                     .transcript_page
                     .map(|_| TranscriptPageCapability::Unavailable);
                 previous.label = None;
+                previous.label_source = None;
+                previous.label_revision = None;
+                previous.label_shadowed = None;
+                previous.label_witness = None;
+
                 previous.custom_title = None;
                 previous.summary_title = None;
                 previous.model = None;
@@ -1661,6 +1725,7 @@ mod tests {
     }
     fn candidate(id: &str) -> SnapshotRecord {
         SnapshotRecord {
+            label_meta: None,
             id: id.into(),
             kind: EndpointKind::Instance,
             harness: Harness::Claude,
@@ -2621,6 +2686,7 @@ mod tests {
         assert!(legacy.terminal.is_none());
 
         let mut rec = SnapshotRecord {
+            label_meta: None,
             id: "00000000-cccc-4111-8111-111111111111".into(),
             kind: EndpointKind::Instance,
             harness: Harness::Claude,

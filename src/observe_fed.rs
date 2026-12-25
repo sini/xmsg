@@ -321,6 +321,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
             post(harness_transcript),
         )
         .route("/fed/v2/executor/call", post(executor_call))
+        .route("/fed/v2/observe/label", post(manage_label))
         .route("/fed/v2/observe/public-override", post(public_override))
         .route(
             "/fed/v2/observe/public-override-status",
@@ -420,6 +421,27 @@ fn override_refused(code: &'static str) -> Response {
 
 /// Applies an MC-source per-generation public selection override when the peer has
 /// `observe_public_overrides: true` and the target session is within `targets`.
+async fn manage_label(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    use crate::labels::{
+        directory::{error, wire::LabelError},
+        management,
+    };
+    let Ok(admission) = admit(&state, &request) else {
+        return denied().into_response();
+    };
+    if request.uri().query().is_some() {
+        return bad_query().into_response();
+    }
+    let Ok(body) = axum::body::to_bytes(request.into_body(), 4096).await else {
+        return bad_query().into_response();
+    };
+    let Ok(edit) = serde_json::from_slice::<management::Request>(&body) else {
+        return Json(error(LabelError::Invalid)).into_response();
+    };
+    let result = management::apply(&state.fed, &admission.peers, &admission.requester, edit).await;
+    Json(result.unwrap_or_else(error)).into_response()
+}
+
 async fn public_override(State(state): State<Arc<ExportState>>, request: Request) -> Response {
     use crate::public_selection as ps;
     let Ok(admission) = admit(&state, &request) else {
@@ -2044,6 +2066,10 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     {
         scope.transcript_page = Some(crate::harness_transcript::page_providers(&state.fed.db));
     }
+    scope.label_details = request
+        .headers()
+        .get(crate::observe_export::LABEL_HEADER)
+        .is_some_and(|v| v == "1");
     scope = scope.with_custom_title(
         request
             .headers()

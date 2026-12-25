@@ -804,6 +804,10 @@ fn ae17_ae22_ae24_restart_two_connection_replay_and_disable_fence() {
         scope: "a".repeat(64),
         observed_at: 4010,
         endpoints: vec![EndpointDescriptor {
+            label_source: None,
+            label_revision: None,
+            label_shadowed: None,
+            label_witness: None,
             transcript_page: None,
             id: ep_id.clone(),
             node: "node-a".into(),
@@ -1223,6 +1227,7 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
         fresh_at: 100,
     };
     let candidate = |n: u64, activity: ActivityDescriptor| SnapshotRecord {
+        label_meta: None,
         id: format!("11111111-1111-4111-8111-{n:012}"),
         kind: EndpointKind::Instance,
         harness: Harness::Claude,
@@ -1325,6 +1330,10 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
         observed_at: 100,
         endpoints: vec![
             EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
                 transcript_page: None,
                 id: ep_a.into(),
                 node: "node-a".into(),
@@ -1353,6 +1362,10 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
                 }),
             },
             EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
                 transcript_page: None,
                 id: ep_b.into(),
                 node: "node-a".into(),

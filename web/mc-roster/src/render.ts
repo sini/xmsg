@@ -22,7 +22,7 @@ import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
 import { STALL_LABELS } from "./protocol.ts";
-import { ConversationsView, endpointTitle, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
+import { ConversationsView, endpointTitle, labelDescription, listAgents, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
 import { attachmentList, WorkspaceView } from "./workspace.ts";
 import { patchChildren } from "./keyed.ts";
 import type { RouteSelection, View } from "./route.ts";
@@ -710,6 +710,8 @@ export class RosterRenderer {
       hideProtectedText: cb.hideProtectedText,
       renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
       canSend: store.capabilities.includes("send"),
+      findCandidate: (address, label) => listAgents(store).find(a => a.id === address && a.label === label &&
+        a.live && !a.entry.activity_stale && store.wsOpen && !store.reconnecting),
       sendState: cb.sendState,
       onSend: cb.onSend,
     };
@@ -722,8 +724,18 @@ export class RosterRenderer {
     const head = el("div", "mc-convo-card-head");
     head.append(statusDot(agent.status), el("h3", undefined, agent.name));
     box.appendChild(head);
-    if (!agent.label) box.appendChild(el("p", "mc-muted", "Label unavailable from this node."));
-    else if (agent.label !== agent.name) box.appendChild(el("p", "mc-muted", `Label: ${agent.label}`));
+    const descriptor = agent.entry.descriptor;
+    box.appendChild(el("p", "mc-muted", agent.label ? labelDescription(descriptor) : "Label unavailable from this node."));
+    if (descriptor.label_witness) box.appendChild(el("code", "mc-muted", agent.id));
+    const activity = agent.entry.activity;
+    if (!this.viewer && store.capabilities.includes("label_manage_v2") && descriptor.label_witness &&
+        descriptor.label_revision !== undefined && activity && agent.live && !agent.entry.activity_stale) {
+      const next = el("button", "mc-btn", "Edit label in Next");
+      next.type = "button";
+      next.addEventListener("click", () => location.assign("/next/#/c/" +
+        [agent.node, agent.id, String(activity.incarnation), activity.state_epoch].map(encodeURIComponent).join("/")));
+      box.appendChild(next);
+    }
     box.appendChild(el("p", "mc-muted", `${agent.harness} on ${agent.host}`));
     const status = el("p", "mc-status-line", describeStatus(agent.status, serverNow));
     status.dataset.sessionStatus = agent.status.status;
