@@ -1327,6 +1327,9 @@ pub struct StartupFailure {
     pub elapsed_ms: u64,
     /// True when the execution's local `stderr.log` under the runtime root is not empty.
     pub local_log: bool,
+    /// Typed failure detail when available (for example `frame_too_large: ...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

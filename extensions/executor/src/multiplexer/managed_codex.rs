@@ -11,6 +11,45 @@ use std::{
 };
 
 const RECORD: &str = "codex-backend.json";
+const BACKEND_FAILURE: &str = "backend-failure.json";
+/// Bound for a single WebSocket text frame from `codex app-server` (for example `mcpServerStatus/list`
+/// when `codex_apps` and other MCP servers carry large tool schemas).
+pub(crate) const MAX_WS_TEXT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct BackendFailure {
+    bytes: u64,
+    limit: usize,
+}
+
+fn write_backend_failure(directory: &Path, error: &SupervisorError) {
+    let SupervisorError::FrameTooLarge { bytes, limit } = *error else {
+        return;
+    };
+    let Ok(bytes) = serde_json::to_vec(&BackendFailure { bytes, limit }) else {
+        return;
+    };
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(BACKEND_FAILURE))
+    {
+        let _ = file.write_all(&bytes);
+    }
+}
+
+pub(crate) fn read_backend_failure(directory: &Path) -> Option<SupervisorError> {
+    let bytes =
+        crate::runtime_config::private_bytes(&directory.join(BACKEND_FAILURE), 4096).ok()?;
+    let failure: BackendFailure = serde_json::from_slice(&bytes).ok()?;
+    Some(SupervisorError::FrameTooLarge {
+        bytes: failure.bytes,
+        limit: failure.limit,
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 struct BackendIdentity {
@@ -146,7 +185,10 @@ pub(super) fn run(
         std::thread::sleep(Duration::from_millis(20));
     };
     if codex_home_has_xmsg_mcp(&handoff.environment) {
-        wait_for_xmsg_mcp_ready(connected_stream, &mut backend.0, deadline)?;
+        if let Err(err) = wait_for_xmsg_mcp_ready(connected_stream, &mut backend.0, deadline) {
+            write_backend_failure(directory, &err);
+            return Err(err);
+        }
     } else {
         drop(connected_stream);
     }
@@ -377,8 +419,14 @@ impl WsUnixClient {
                 let ext = self.read_exact_bytes(8, deadline)?;
                 len = u64::from_be_bytes(ext.try_into().unwrap());
             }
-            if len > 1024 * 1024 {
-                return Err(SupervisorError::BackendUnavailable);
+            if len > MAX_WS_TEXT_FRAME_BYTES as u64 {
+                eprintln!(
+                    "executor: managed Codex WebSocket frame exceeded limit (frame_too_large): {len} bytes (limit {MAX_WS_TEXT_FRAME_BYTES} bytes)"
+                );
+                return Err(SupervisorError::FrameTooLarge {
+                    bytes: len,
+                    limit: MAX_WS_TEXT_FRAME_BYTES,
+                });
             }
             let mask = if masked {
                 Some(self.read_exact_bytes(4, deadline)?)
@@ -636,7 +684,11 @@ if args[0] == "app-server":
                     tools = {"send": {}} if polls >= ready_after else {}
                     if tools:
                         marker.write_text(str(polls))
-                    write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"data": [{"name": "xmsg", "tools": tools}]}})
+                    pad_bytes = int(os.environ.get("MCP_PAD_BYTES", "0"))
+                    srv_entry = {"name": "xmsg", "tools": tools}
+                    if pad_bytes > 0:
+                        srv_entry["pad"] = "x" * pad_bytes
+                    write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"data": [srv_entry]}})
 else:
     assert args[0] == "--remote"
     assert marker.exists(), "TUI launched before xmsg MCP became ready!"
@@ -716,5 +768,88 @@ else:
         let err = run(handoff, &runtime, 300).unwrap_err();
         assert!(matches!(err, SupervisorError::BackendUnavailable));
         assert!(!ready_marker.exists());
+    }
+
+    #[test]
+    fn managed_codex_accepts_large_mcp_server_status_frame_above_one_mib() {
+        let dir = tempfile::Builder::new().prefix("mcl-").tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (codex_home, fake_codex, ready_marker) = delayed_mcp_fixture(&root, 1);
+        let runtime = root.join("rt");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let handoff = TerminalExec {
+            program: crate::runtime_config::PinnedExecutable {
+                path: fake_codex,
+                sha256: "0".repeat(64),
+            },
+            arguments: vec![],
+            workspace: root,
+            environment: vec![
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                (
+                    "XMSG_EXECUTOR_LAUNCH".into(),
+                    "0123456789abcdef0123456789abcdef".into(),
+                ),
+                ("CODEX_HOME".into(), codex_home.to_string_lossy().into()),
+                ("READY_AFTER_POLLS".into(), "1".into()),
+                ("MCP_PAD_BYTES".into(), "1600000".into()),
+                (
+                    "MCP_READY_MARKER".into(),
+                    ready_marker.to_string_lossy().into(),
+                ),
+            ],
+            managed_codex_timeout_ms: Some(5000),
+        };
+        let status = run(handoff, &runtime, 5000).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(std::fs::read_to_string(&ready_marker).unwrap(), "1");
+    }
+
+    #[test]
+    fn managed_codex_refuses_oversized_ws_frame_with_typed_frame_too_large() {
+        let dir = tempfile::Builder::new().prefix("mco-").tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (codex_home, fake_codex, ready_marker) = delayed_mcp_fixture(&root, 1);
+        let runtime = root.join("rt");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pad_bytes = MAX_WS_TEXT_FRAME_BYTES + 1;
+        let handoff = TerminalExec {
+            program: crate::runtime_config::PinnedExecutable {
+                path: fake_codex,
+                sha256: "0".repeat(64),
+            },
+            arguments: vec![],
+            workspace: root,
+            environment: vec![
+                ("PATH".into(), std::env::var("PATH").unwrap()),
+                (
+                    "XMSG_EXECUTOR_LAUNCH".into(),
+                    "0123456789abcdef0123456789abcdef".into(),
+                ),
+                ("CODEX_HOME".into(), codex_home.to_string_lossy().into()),
+                ("READY_AFTER_POLLS".into(), "1".into()),
+                ("MCP_PAD_BYTES".into(), pad_bytes.to_string()),
+                (
+                    "MCP_READY_MARKER".into(),
+                    ready_marker.to_string_lossy().into(),
+                ),
+            ],
+            managed_codex_timeout_ms: Some(5000),
+        };
+        let err = run(handoff, &runtime, 5000).unwrap_err();
+        match err {
+            SupervisorError::FrameTooLarge { bytes, limit } => {
+                assert_eq!(limit, MAX_WS_TEXT_FRAME_BYTES);
+                assert!(bytes > limit as u64, "expected bytes > limit, got {bytes}");
+            }
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
+        assert!(!runtime.join(RECORD).exists());
+        assert!(matches!(
+            read_backend_failure(&runtime),
+            Some(SupervisorError::FrameTooLarge { limit, .. }) if limit == MAX_WS_TEXT_FRAME_BYTES
+        ));
     }
 }

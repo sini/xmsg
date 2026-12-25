@@ -46,7 +46,7 @@ const BRIEF_DELIVERY_WINDOW: Duration = Duration::from_secs(15);
 /// How long one journal attempt blocks inside SQLite while supervising.
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
-mod managed_codex;
+pub(crate) mod managed_codex;
 #[path = "terminal_trust.rs"]
 pub(crate) mod terminal_trust;
 
@@ -1402,7 +1402,14 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                         j.set_terminal_onboarding(identity, screen)
                     })
                 },
-            )?;
+            )
+            .map_err(|err| {
+                if matches!(err, SupervisorError::BackendUnavailable) {
+                    managed_codex::read_backend_failure(directory).unwrap_or(err)
+                } else {
+                    err
+                }
+            })?;
             if !ready {
                 startup_marker.timed_out = true;
                 startup_marker.write(directory)?;

@@ -32,6 +32,8 @@ const MAX_CONTROL: usize = crate::framing::MAX_FRAME_BYTES;
 pub(crate) enum SupervisorError {
     #[error("backend unavailable")]
     BackendUnavailable,
+    #[error("frame_too_large: WebSocket text frame is {bytes} bytes (limit {limit} bytes)")]
+    FrameTooLarge { bytes: u64, limit: usize },
     #[error(transparent)]
     SystemdScope(#[from] SystemdScopeFailure),
     #[error("execution ownership is unknown")]
@@ -917,6 +919,11 @@ fn startup_failure(
         }
     };
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let reason = match startup {
+        Err(err @ SupervisorError::FrameTooLarge { .. }) => Some(err.to_string()),
+        _ => crate::multiplexer::managed_codex::read_backend_failure(directory)
+            .map(|err| err.to_string()),
+    };
     crate::protocol::StartupFailure {
         code,
         exit_status,
@@ -924,6 +931,7 @@ fn startup_failure(
         timeout_ms: millis(timeout),
         elapsed_ms: millis(elapsed),
         local_log: fs::metadata(directory.join(STDERR_LOG)).is_ok_and(|m| m.len() > 0),
+        reason,
     }
 }
 
