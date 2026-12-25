@@ -1722,10 +1722,12 @@ def exercise_return_exact_delayed(run, *, reflow=False):
         assert abs(post - place[1]) <= 2, (place, post)
         # Deliberately scroll to a new position, then wait for a second delayed row (m-0) to arrive;
         # the view must hold the new position and not snap back to `place`.
-        # Bring the older row into view to initiate its read before moving past it.
-        again.locator("[data-item='msg:m-0:']").evaluate("el => el.scrollIntoView({block:'start'})")
-        assert held_reads["m-0"][0].wait(5)
+        # Real reader input releases the restore pin before a resize can undo the scroll.
         again.locator("[data-stream]").hover()
+        older = again.locator("[data-item='msg:m-0:']")
+        again.mouse.wheel(0, round(older.evaluate(measure)) - 12)
+        expect(older).to_be_in_viewport()
+        assert held_reads["m-0"][0].wait(5)
         again.mouse.wheel(0, 340)
         wait_quiet(again, 300)
         moved = again.locator("[data-stream]").evaluate(probe)
