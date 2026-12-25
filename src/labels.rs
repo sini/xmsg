@@ -1,4 +1,7 @@
-//! Registration-owned labels. No transport advertises writes during the staged rollout.
+//! Registration-owned labels, caller attribution and management.
+mod caller;
+pub(crate) mod directory;
+pub(crate) mod management;
 use rusqlite::{params, Connection, OptionalExtension, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -53,11 +56,12 @@ struct Pin {
     label: String,
     revision: i64,
     witness: String,
+    lineage: Option<String>,
 }
 
 fn read(db: &Connection, harness: &str, id: &str) -> Result<Option<Pin>> {
     db.query_row(
-        "SELECT source,label,revision,witness FROM label_pins WHERE harness=? AND id=?",
+        "SELECT source,label,revision,witness,lineage FROM label_pins WHERE harness=? AND id=?",
         [harness, id],
         |r| {
             Ok(Pin {
@@ -65,6 +69,7 @@ fn read(db: &Connection, harness: &str, id: &str) -> Result<Option<Pin>> {
                 label: r.get(1)?,
                 revision: r.get(2)?,
                 witness: r.get(3)?,
+                lineage: r.get(4)?,
             })
         },
     )
@@ -79,11 +84,11 @@ pub(crate) fn effective(db: &Connection, harness: &str, id: &str) -> Result<Opti
 
 fn save(db: &Connection, harness: &str, id: &str, p: &Pin) -> Result<()> {
     db.execute(
-        "INSERT INTO label_pins(harness,id,source,label,revision,witness)
-       VALUES(?,?,?,?,?,?) ON CONFLICT(harness,id) DO UPDATE SET
+        "INSERT INTO label_pins(harness,id,source,label,revision,witness,lineage)
+       VALUES(?,?,?,?,?,?,?) ON CONFLICT(harness,id) DO UPDATE SET
        source=excluded.source,label=excluded.label,revision=excluded.revision,
-       witness=excluded.witness,lineage=CASE WHEN excluded.source='inherited' THEN lineage END",
-        params![harness, id, p.source, p.label, p.revision, p.witness],
+       witness=excluded.witness,lineage=CASE WHEN excluded.source IN ('cwd','inherited') THEN excluded.lineage END",
+        params![harness, id, p.source, p.label, p.revision, p.witness, p.lineage],
     )?;
     Ok(())
 }
@@ -125,6 +130,39 @@ pub(crate) fn register_with(
     evidence: Launch<'_>,
     cwd: Option<&str>,
 ) -> Result<Option<String>> {
+    register_inner(db, harness, id, witness, evidence, cwd, None)
+}
+
+pub(crate) fn register_claude(
+    db: &Connection,
+    claim: &crate::claim::InstanceClaim,
+    launch: Option<&str>,
+    cwd: &str,
+    parent: Option<&str>,
+) -> Result<Option<String>> {
+    register_inner(
+        db,
+        "claude",
+        &claim.address(),
+        &claim.reg(),
+        Launch {
+            environment: launch,
+            ..Default::default()
+        },
+        Some(cwd),
+        parent.filter(|_| claim.suffix == 1),
+    )
+}
+
+fn register_inner(
+    db: &Connection,
+    harness: &str,
+    id: &str,
+    witness: &str,
+    evidence: Launch<'_>,
+    cwd: Option<&str>,
+    parent: Option<&str>,
+) -> Result<Option<String>> {
     let services = DOMAINS
         .lock()
         .unwrap()
@@ -144,6 +182,7 @@ pub(crate) fn register_with(
         source: "cwd".into(),
         label: String::new(),
         revision: 0,
+        lineage: old.as_ref().and_then(|p| p.lineage.clone()),
     };
     if let Some(previous) = &old {
         pin.revision = previous.revision;
@@ -182,6 +221,22 @@ pub(crate) fn register_with(
                 pin.source = "launch".into();
                 pin.label = name.into();
             }
+        }
+    }
+    if let Some(parent) = parent.filter(|_| pin.source == "cwd" && pin.lineage.is_none()) {
+        // All holders, including newly discovered forks, have been admitted in this transaction.
+        let copy = db
+            .query_row(
+                "SELECT label FROM label_pins WHERE harness='claude' AND id=?1 AND source!='cwd'
+             AND NOT EXISTS(SELECT 1 FROM instance_claims WHERE id=?1 AND released=0)",
+                [parent],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        pin.lineage = Some(parent.into());
+        if let Some(label) = copy.as_deref().filter(eligible) {
+            pin.source = "inherited".into();
+            pin.label = label.into();
         }
     }
     if old.as_ref() != Some(&pin) {
@@ -262,7 +317,15 @@ pub(crate) mod writes {
             Authority::WholeSession { .. } => "self",
         };
         let id = &target.session.session_id;
-        let result = commit(state, target, authority, operation, label);
+        let result = commit(
+            &state.local(),
+            state.idempotency_ttl,
+            target,
+            authority,
+            operation,
+            label,
+            || true,
+        );
         match &result {
             Ok(receipt) => tracing::info!(
                 actor,
@@ -276,12 +339,14 @@ pub(crate) mod writes {
         result
     }
 
-    fn commit(
-        state: &AppState,
+    pub(super) fn commit(
+        state: &crate::surface::Local<'_>,
+        retention: std::time::Duration,
         target: Target<'_>,
         authority: Authority<'_>,
         operation: &str,
         label: &str,
+        authorized: impl Fn() -> bool,
     ) -> std::result::Result<Receipt, Error> {
         let caller = target.session;
         let witness = target.registration;
@@ -311,12 +376,18 @@ pub(crate) mod writes {
         }
         let mut db = state.db.lock().map_err(|_| Error::Unavailable)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if crate::agent::lookup_current_reg(state, &tx, caller, target.codex_owner)
+        if crate::agent::lookup_local_reg(state, &tx, caller, target.codex_owner)
             .map_err(|_| Error::Unavailable)?
             .as_deref()
             != Some(witness)
         {
             return Err(Error::StaleRegistration);
+        }
+        if source == "self" && !super::caller::unique(state, &tx, caller) {
+            return Err(Error::Denied);
+        }
+        if !authorized() {
+            return Err(Error::Denied);
         }
         // The registry guards fence disconnects through the SQLite commit.
         let mut agy = (harness == "agy")
@@ -352,7 +423,7 @@ pub(crate) mod writes {
             .ok_or(Error::StaleRegistration)?;
         let address = format!("{id}@{}", state.node_name);
         let expected_text = expected.map(|v| v.to_string());
-        let ttl = i64::try_from(state.idempotency_ttl.as_secs()).unwrap_or(i64::MAX);
+        let ttl = i64::try_from(retention.as_secs()).unwrap_or(i64::MAX);
         tx.execute(
             "DELETE FROM label_receipts WHERE created < unixepoch()-?",
             [ttl],
@@ -410,6 +481,9 @@ pub(crate) mod writes {
         }
         tx.execute("INSERT INTO label_receipts(actor,principal,harness,id,witness,operation,input,expected,source,revision,changed)
             VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![source,principal,harness,id,witness,operation,label,expected_text,source,pin.revision,changed])?;
+        if !authorized() {
+            return Err(Error::Denied);
+        }
         tx.commit()?;
         if changed {
             if let Some(projected) = projected {
@@ -430,3 +504,23 @@ pub(crate) mod writes {
 #[cfg(test)]
 #[path = "labels_tests.rs"]
 pub(crate) mod tests;
+
+pub(crate) fn metadata(
+    db: &Connection,
+    harness: &str,
+    id: &str,
+    label: Option<&str>,
+) -> Result<Option<crate::observe_export::LabelMeta>> {
+    let Some(pin) = read(db, harness, id)? else {
+        return Ok(None);
+    };
+    if pin.witness.is_empty() || pin.label != label.unwrap_or_default() {
+        return Ok(None);
+    }
+    Ok(Some(crate::observe_export::LabelMeta {
+        source: directory::spelling(directory::source(&pin.source)).into(),
+        revision: pin.revision as u64,
+        witness: crate::mesh::witness(harness, id, &pin.witness),
+        shadowed: false,
+    }))
+}

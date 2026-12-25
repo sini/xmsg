@@ -223,8 +223,8 @@ pub(super) fn decode_for_role_with_public(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "choice_view" | "history" | "decision_history"
-        | "pane_view" | "harness_live"
+        "prepare" | "commit" | "lookup" | "choice_view" | "label_set" | "history"
+        | "decision_history" | "pane_view" | "harness_live"
             if viewer =>
         {
             return Err(RequestError {
@@ -252,7 +252,7 @@ pub(super) fn decode_for_role_with_public(
         }
         "hello" | "subscribe" | "unsubscribe" | "history" | "decision_history" | "pane_view"
         | "transcript" | "harness_transcript" | "harness_live" | "message_body" | "text_batch" => {}
-        "prepare" | "commit" | "lookup" | "choice_view" => {
+        "prepare" | "commit" | "lookup" | "choice_view" | "label_set" => {
             return Err(RequestError {
                 code: Code::Unsupported,
                 reply,

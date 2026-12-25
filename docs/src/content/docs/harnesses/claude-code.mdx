@@ -84,6 +84,13 @@ address alone. A concurrent fork has its own address, including the
 `~2` suffix. Two sessions can both display `reviewer`. Use the full
 address when a [label](/concepts/addressing/#reusable-session-labels) is ambiguous.
 
+A verified branch can copy a pin from a parent that has already exited.
+The node reads only bounded lineage metadata from the child’s own project.
+The parent keeps its pin, even on revival. A branch observed with a live
+parent never takes a later copy. Each sibling can use the same spelling
+and [set its own label](/reference/cli-and-mcp/#session-label-contract).
+Changing a title in Claude has no routing effect.
+
 ## MCP configuration
 
 Add `xmsg mcp` to your Claude Code `mcpServers` configuration:

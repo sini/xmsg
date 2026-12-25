@@ -1122,7 +1122,11 @@ async fn test_oracle_10_mcp_four_tools_and_no_idempotency_key() {
     );
     assert_eq!(res.0["isError"], false, "{}", res.0);
     assert_eq!(res.1["isError"], true, "{}", res.1);
-    let frames = frames.lock().unwrap().clone();
+    let mut frames = frames.lock().unwrap().clone();
+    assert_eq!(
+        frames.remove(0),
+        serde_json::json!({"action":"capabilities","schema_version":xmsg::surface::MCP_SCHEMA_VERSION})
+    );
     assert_eq!(
         frames.len(),
         1,
@@ -1241,4 +1245,149 @@ async fn test_oracle_12_names_compare_exactly() {
 #[test]
 fn http_child_entry() {
     http_child::serve_if_child();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_and_mcp_labels_share_the_callers_registration_and_refusals() {
+    if std::env::var_os("XMSG_LABEL").is_some() {
+        let output = spawn::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_and_mcp_labels_share_the_callers_registration_and_refusals",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let tmp = tempdir().unwrap();
+    let node = Node::start(tmp.path(), &[]);
+    let caller = inbox();
+    let other = inbox();
+    let sibling = Sleeper::new();
+    claude_file(
+        &node,
+        "caller",
+        std::process::id(),
+        ID_A,
+        "initial",
+        &caller.sock,
+    );
+    claude_file(&node, "other", sibling.pid(), ID_B, "review", &other.sock);
+    let cli = |args: &[&str]| {
+        spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .env("XMSG_AGENT_SOCK", &node.agent_sock)
+            .env("XMSG_HTTP_SOCK", &node.http_sock)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let label = |args: &[&str]| {
+        let out = cli(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let shown = label(&["label", "show", "--json"]);
+    assert_eq!(shown["label"], "initial");
+    let rev = shown["revision"].as_u64().unwrap().to_string();
+    let assigned = label(&["label", "set", "private", "--if-revision", &rev, "--json"]);
+    assert_eq!(assigned["source"], "self");
+    assert_eq!(assigned["changed"], true);
+    let stale = cli(&["label", "set", "wrong", "--if-revision", &rev, "--json"]);
+    assert!(!stale.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stale.stdout).unwrap()["error"],
+        "revision_conflict"
+    );
+    let owner = cli(&[
+        "label",
+        "set",
+        "forged",
+        "--session",
+        &format!("{ID_A}@{}", node_name()),
+        "--if-revision",
+        "2",
+        "--json",
+    ]);
+    assert!(!owner.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&owner.stdout).unwrap()["error"],
+        "unsupported"
+    );
+    let sock = node.agent_sock.clone();
+    let failure = tokio::task::spawn_blocking(move || {
+        use serde_json::json;
+        let config = xmsg::mcp::McpConfig::new(vec![], String::new()).with_agent_sock(sock);
+        let client = reqwest::blocking::Client::new();
+        let rpc = |id: u64, method: &str, params: serde_json::Value| {
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            xmsg::mcp::handle_jsonrpc(&config, &client, &msg).unwrap()["result"].clone()
+        };
+        let tools = rpc(1, "tools/list", json!({}));
+        let schema = &tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "label")
+            .expect("bound caller should be offered label")["inputSchema"];
+        assert_eq!(schema["required"], json!(["label"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+        let call = |label: &str| {
+            let args = json!({"label": label, "expected_revision": assigned["revision"]});
+            rpc(2, "tools/call", json!({"name":"label","arguments":args}))
+        };
+        let first = call("review");
+        assert_eq!(first["isError"], false, "{first}");
+        assert_eq!(first["structuredContent"]["label"], "review");
+        assert_eq!(call("review"), first);
+        assert_eq!(
+            call("changed")["structuredContent"]["error"],
+            "request_conflict"
+        );
+        let args = json!({"to":"review", "text":"ambiguous"});
+        let refused = rpc(3, "tools/call", json!({"name":"send","arguments":args}));
+        assert_eq!(refused["isError"], true, "{refused}");
+        for id in [ID_A, ID_B] {
+            let rendered = format!("{id}@{}  review", node_name());
+            assert!(refused["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&rendered));
+        }
+        refused["structuredContent"]["resolution_failure"].clone()
+    })
+    .await
+    .unwrap();
+    assert_eq!(failure["code"], "ambiguous");
+    assert_eq!(failure["candidates"].as_array().unwrap().len(), 2);
+    let output = cli(&["send", "review", "ambiguous", "--json"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["resolution_failure"],
+        failure
+    );
+    let human = cli(&["send", "review", "ambiguous"]);
+    assert!(!human.status.success());
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    for id in [ID_A, ID_B] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("{id}@{}  review", node_name())),
+            "{stderr}"
+        );
+    }
+    assert_eq!(label(&["label", "show", "--json"])["label"], "review");
+    assert!(caller.is_empty() && other.is_empty());
 }

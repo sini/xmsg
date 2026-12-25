@@ -105,3 +105,7 @@ remain untouched). Maps `agent_start`/`turn_start` -> `working`,
 <Status id="xmsg.session-tags" />
 
 Pi session tags are keyed by a per-registration mint (`mint:<uuid>`), so **daemon restart or re-registration drops tags**. The daemon accepts `{"action":"tag",...}` on `register.sock`; tag tools are not yet exposed in the Pi extension.
+
+Planned. A uniquely registered session can use
+[`xmsg label show` and `xmsg label set`](/reference/cli-and-mcp/#session-label-contract).
+A process shared by several registrations cannot select one by name.

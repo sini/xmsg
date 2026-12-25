@@ -305,3 +305,9 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
   .mc-bar:has(.mc-account)>a[href="/"]{display:none}
   .mc-account-classic{display:block}
 }
+
+.mc-label-choice,.mc-label-edit,#mc-session-details code,.mc-address { overflow-wrap:anywhere }
+.mc-label-choice { padding:.6rem 1rem; max-height:25vh; overflow:auto; background:var(--panel); border-top:1px solid var(--line); font-size:.85rem }
+.mc-label-choice :is(p,ul) { margin:.3rem 0 }
+.mc-label-edit { margin-bottom:.65rem; padding-bottom:.65rem; border-bottom:1px solid var(--line) }
+.mc-label-edit input { display:block; width:100%; margin:.4rem 0; padding:.5rem; color:var(--ink); background:var(--bg); border:1px solid var(--line); border-radius:.35rem }

@@ -53,6 +53,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "attention_no_listener",
     "executor",
     "commands",
+    "label_manage_v2",
     "approval_review_detail_v1",
     "send",
     "send_attribution",
@@ -314,6 +315,7 @@ async fn session(
                 *name != "public_roster"
             }
         })
+        .filter(|name| *name != "label_manage_v2" || issuer.advertises_labels(&record))
         .filter(|name| *name != "executor" || observe_executor)
         .filter(|name| !matches!(*name, "commands" | "approval_review_detail_v1") || commands)
         .filter(|name| {
@@ -379,6 +381,7 @@ async fn session(
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
+    let labels = capabilities.contains(&"label_manage_v2");
     writer.attention_capabilities = capabilities
         .iter()
         .copied()
@@ -1417,7 +1420,7 @@ async fn session(
                                     Err(()) => break,
                                 }
                             }
-                            Err(error) if commands && error.code == Code::Unsupported => {
+                            Err(error) if (commands || labels) && error.code == Code::Unsupported => {
                                 let command = super::command_wire::decode(
                                     text.as_bytes(), limits.max_json_depth,
                                     limits.max_string_bytes, super::command_wire::Carrier::WebSocket,
@@ -1430,11 +1433,16 @@ async fn session(
                                     }
                                 };
                                 let id = match &command {
-                                    super::command_wire::CommandRequest::Prepare { id, .. }
+                                    super::command_wire::CommandRequest::LabelSet{id,..}
+                                    | super::command_wire::CommandRequest::Prepare { id, .. }
                                     | super::command_wire::CommandRequest::Commit { id, .. }
                                     | super::command_wire::CommandRequest::Lookup { id, .. }
                                     | super::command_wire::CommandRequest::ChoiceView { id, .. } => *id,
                                 };
+                                if !(if matches!(&command,super::command_wire::CommandRequest::LabelSet{..}) {labels} else {commands}) {
+                                    if send_error(&mut socket,id,Code::CapabilityUnavailable,false).await.is_err(){break;}
+                                    continue;
+                                }
                                 let reply = issuer.command_network(&record, &connection, command).await;
                                 match reply {
                                     Ok(reply) => {

@@ -3023,6 +3023,48 @@ async fn handle_agent_frame_in_request(
             revoked,
             ..
         } => apply_codex_revoke(state, &session_id, revoked),
+        AgentFrame::Capabilities {
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => Ok(crate::labels::directory::handle(
+            state,
+            caller_trace,
+            [codex_session, codex_thread, codex_turn],
+            crate::labels::directory::Op::Describe,
+        )),
+        AgentFrame::LabelShow {
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => Ok(crate::labels::directory::handle(
+            state,
+            caller_trace,
+            [codex_session, codex_thread, codex_turn],
+            crate::labels::directory::Op::Show,
+        )),
+        AgentFrame::Label {
+            codex_session,
+            codex_thread,
+            codex_turn,
+            label,
+            operation_id,
+            expected_revision,
+            ..
+        } => Ok(crate::labels::directory::handle(
+            state,
+            caller_trace,
+            [codex_session, codex_thread, codex_turn],
+            crate::labels::directory::Op::Set(
+                crate::labels::directory::wire::SetSelfLabelRequest {
+                    label,
+                    operation_id,
+                    expected_revision,
+                },
+            ),
+        )),
         AgentFrame::Tag {
             add,
             remove,
@@ -3205,6 +3247,15 @@ fn team_brief_token(value: &str) -> bool {
 
 pub(crate) fn lookup_current_reg(
     state: &AppState,
+    db: &rusqlite::Connection,
+    caller: &Session,
+    codex_owner: Option<(i64, &str)>,
+) -> Result<Option<String>, AppError> {
+    lookup_local_reg(&state.local(), db, caller, codex_owner)
+}
+
+pub(crate) fn lookup_local_reg(
+    state: &crate::surface::Local<'_>,
     db: &rusqlite::Connection,
     caller: &Session,
     codex_owner: Option<(i64, &str)>,
@@ -4496,7 +4547,7 @@ pub fn resolve_codex_mcp_caller(
     .map(|(session, _)| session)
 }
 
-fn resolve_codex_mcp_caller_with_reg(
+pub(crate) fn resolve_codex_mcp_caller_with_reg(
     state: &AppState,
     owner_pid: u32,
     owner_starttime: &str,

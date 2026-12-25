@@ -65,6 +65,9 @@ enum Commands {
     /// List mesh recipients and node status
     List(operator::ListArgs),
 
+    /// Read or set the calling session's label
+    Label(operator::LabelArgs),
+
     /// Add or remove a capability tag on the calling session
     Tag(operator::TagArgs),
 
@@ -939,6 +942,7 @@ fn main_from_args(
             command: ObserveCommand::Public(args),
         }) => observe_public(args)?,
         Commands::List(args) => operator::list(args)?,
+        Commands::Label(args) => operator::label(args)?,
         Commands::Tag(args) => operator::tag(args)?,
         Commands::Locate(args) => operator::locate(args)?,
         Commands::Harness(args) => operator::harness(args)?,
@@ -1015,7 +1019,12 @@ fn main_from_args(
                 std::process::exit(code);
             }
         },
-        Commands::Send(args) => operator::send(args)?,
+        Commands::Send(args) => {
+            if let Err(error) = operator::send(args) {
+                eprintln!("Error: {error}");
+                std::process::exit(1);
+            }
+        }
         Commands::Replies(args) => operator::replies(args)?,
         Commands::Show(args) => operator::show(args)?,
 

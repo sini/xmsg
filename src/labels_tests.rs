@@ -505,3 +505,82 @@ fn no_listener_rename_and_inventory_preserve_remote_evidence() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn agent_label_requires_an_exact_current_whole_session() {
+    use super::directory::{handle, wire::SetSelfLabelRequest, Op};
+    use crate::agent::CallerTrace;
+    let (state, session) = fixture();
+    for field in [
+        "session_id",
+        "source",
+        "as_agent",
+        "owner",
+        "harness",
+        "service",
+        "target",
+    ] {
+        let mut frame = serde_json::json!({"action":"label","operation_id":"one","label":"review"});
+        frame[field] = "forged".into();
+        assert!(
+            crate::agent::parse_agent_frame(&frame.to_string()).is_err(),
+            "{field}"
+        );
+    }
+    let request = || {
+        Op::Set(SetSelfLabelRequest {
+            operation_id: "one".into(),
+            label: "review".into(),
+            expected_revision: Some(1),
+        })
+    };
+    let invoke = |caller, op| handle(&state, Ok(caller), Default::default(), op);
+    assert_eq!(
+        invoke(CallerTrace::Session(session.clone()), request())["error"],
+        "unsupported"
+    );
+    let mut child = session.clone();
+    child.session_id.push_str("/child");
+    assert_eq!(
+        invoke(CallerTrace::SessionWithReg(child, REG.into()), request())["error"],
+        "denied"
+    );
+    let trace = || CallerTrace::SessionWithReg(session.clone(), REG.into());
+    assert_eq!(
+        invoke(trace(), Op::Describe)["capabilities"],
+        serde_json::json!(["label_v2"])
+    );
+    state.agy_store.write().unwrap().insert(
+        "another".into(),
+        crate::agy::AgySessionInfo::new("another".into(), session.pid, "st1".into(), None),
+    );
+    assert_eq!(
+        invoke(trace(), request())["error"],
+        "denied",
+        "competing registration won a self-write"
+    );
+    state.agy_store.write().unwrap().clear();
+    assert_eq!(invoke(trace(), request())["source"], "self");
+    assert_eq!(invoke(trace(), Op::Show)["revision"], 2);
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE instance_claims SET released=1", [])
+        .unwrap();
+    assert_eq!(invoke(trace(), request())["error"], "stale_registration");
+    assert_eq!(
+        invoke(trace(), Op::Describe)["capabilities"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        state
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM label_receipts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

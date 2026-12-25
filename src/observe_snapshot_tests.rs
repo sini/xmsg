@@ -105,6 +105,10 @@ impl PostAuthFixture {
     }
 
     async fn snapshot(&self, query: &str) -> (u16, Value) {
+        self.snapshot_labels(query, false).await
+    }
+
+    async fn snapshot_labels(&self, query: &str, details: bool) -> (u16, Value) {
         let peers = self.state.current_peers();
         let config = peers.get_peer_config("collector").unwrap();
         let peer = Arc::new(AuthenticatedPeer {
@@ -121,7 +125,11 @@ impl PostAuthFixture {
             user: "fixture".into(),
             remote_ip: "127.0.0.1".parse().unwrap(),
         });
-        let request = Request::builder()
+        let mut request = Request::builder();
+        if details {
+            request = request.header(crate::observe_export::LABEL_HEADER, "1");
+        }
+        let request = request
             .uri(format!("/fed/v2/observe/snapshot{query}"))
             .extension(peer)
             .extension(crate::observe_fed::TlsAdmission { peers, config })
@@ -1546,4 +1554,62 @@ async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads()
     assert_eq!(ep2.label, bus);
     assert_eq!(ep2.custom_title.as_deref(), Some("Renamed Title"));
     assert_eq!(ep2.summary_title.as_deref(), Some("Updated Summary"));
+}
+
+#[tokio::test]
+async fn label_details_require_negotiated_labels_and_follow_the_current_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = live_claude_fixture(&dir, false, true, Some("user"));
+    let (_, legacy) = fixture.snapshot("?v=2&labels=true").await;
+    assert!(endpoint(&legacy, LIVE_CLAUDE)
+        .unwrap()
+        .get("label_witness")
+        .is_none());
+    let (_, private) = fixture.snapshot_labels("?v=2&labels=false", true).await;
+    let row = endpoint(&private, LIVE_CLAUDE).unwrap();
+    for key in [
+        "label",
+        "label_source",
+        "label_revision",
+        "label_witness",
+        "label_shadowed",
+    ] {
+        assert!(row.get(key).is_none(), "{key}");
+    }
+    fixture.state.svc_store.write().unwrap().insert(
+        "synthetic".into(),
+        crate::svc::SvcSessionInfo {
+            session_id: "synthetic".into(),
+            name: "synthetic".into(),
+            pid: 0,
+            starttime: "fixture".into(),
+            cwd: String::new(),
+            registered_at: crate::storage::now_epoch_secs(),
+            token: 1,
+            liveness: None,
+        },
+    );
+    let (_, page) = fixture.snapshot_labels("?v=2&labels=true", true).await;
+    let row = endpoint(&page, LIVE_CLAUDE).unwrap();
+    assert_eq!(row["label_source"], "cwd", "{row}");
+    assert_eq!(row["label_revision"], 1);
+    assert_eq!(row["label_shadowed"], true);
+    assert_eq!(row["label_witness"].as_str().unwrap().len(), 64);
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE label_pins SET source='inherited',label='review',revision=2 WHERE id=?",
+            [LIVE_CLAUDE],
+        )
+        .unwrap();
+    let (_, page) = fixture.snapshot_labels("?v=2&labels=true", true).await;
+    let updated = endpoint(&page, LIVE_CLAUDE).unwrap();
+    assert_eq!(updated["label"], "review");
+    assert_eq!(updated["label_source"], "copy");
+    assert_eq!(updated["label_revision"], 2);
+    assert_eq!(updated["label_shadowed"], false);
+    assert_eq!(row["label_witness"], updated["label_witness"]);
 }

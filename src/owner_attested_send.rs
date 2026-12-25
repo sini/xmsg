@@ -24,6 +24,8 @@ pub struct Acceptance {
     workload: Option<String>,
     #[serde(default, deserialize_with = "owner_list")]
     owners: Option<Vec<OwnerIdentity>>,
+    #[serde(default)]
+    label_managers: Vec<OwnerIdentity>,
     issuer: Option<String>,
     subject: Option<String>,
     #[serde(rename = "display_name")]
@@ -92,7 +94,14 @@ impl Policy {
                         && accept.subject.as_deref().is_some_and(field)
                 }
             };
-            if !valid_leaf || !valid_owners {
+            let mut managers = std::collections::HashSet::new();
+            let valid_managers = accept.label_managers.len() <= 64
+                && accept.label_managers.iter().all(|p| {
+                    field(&p.issuer)
+                        && field(&p.subject)
+                        && managers.insert((&p.issuer, &p.subject))
+                });
+            if !valid_leaf || !valid_owners || !valid_managers {
                 return Err("invalid owner_attested_send.accept".into());
             }
         }
@@ -223,6 +232,28 @@ impl Mark {
                 *epoch == self.state_epoch && *incarnation == self.incarnation
             })
     }
+}
+
+pub(crate) fn permits_label_manager(
+    peers: &PeersMap,
+    peer: &AuthenticatedPeer,
+    actor: &Actor,
+) -> bool {
+    let Some(policy) = &peers.owner_attested_send.accept else {
+        return false;
+    };
+    let trusted = if policy.leaf.starts_with("spiffe://") {
+        peer.uri.as_deref() == Some(policy.leaf.as_str())
+    } else {
+        peer.pin == crate::fed::normalize_pin(&policy.leaf)
+    };
+    trusted
+        && policy.workload.as_deref().unwrap_or("mission-control") == "mission-control"
+        && (policy.matches_owner(&actor.issuer, &actor.subject)
+            || policy
+                .label_managers
+                .iter()
+                .any(|p| p.issuer == actor.issuer && p.subject == actor.subject))
 }
 
 pub(crate) fn permits_actor(

@@ -288,6 +288,7 @@ const STREAM_GAP_REASON = new Set([
 ]);
 const ATTENTION_KIND: Set<string> = new Set(ATTENTION_KIND_LIST);
 const ERROR_CODE = new Set([
+  "ambiguous", "not_found", "no_listener",
   "bad_message",
   "unsupported_type",
   "unsupported",
@@ -312,7 +313,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set([...ATTENTION_CAPABILITIES, "observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["label_manage_v2", ...ATTENTION_CAPABILITIES, "observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -418,6 +419,10 @@ export interface EndpointDescriptor {
   state: "registered" | "released" | "seen" | "unknown";
   source_at?: number;
   label?: string;
+  label_source?: "owner" | "launch" | "self" | "copy" | "cwd" | "legacy";
+  label_revision?: number;
+  label_shadowed?: boolean;
+  label_witness?: string;
   custom_title?: string;
   summary_title?: string;
   model?: string;
@@ -721,7 +726,36 @@ export type PreparedCommand = {
   };
 };
 
+export interface LabelFailure {
+  label: string;
+  candidates: { address: string; label: string }[];
+  disclosure_incomplete: boolean;
+  continuation?: string;
+}
+
+export type LabelResult = { v: 1; type: "label_result"; id: number; request_id: string } & (
+  | { status: "ok"; address: string; label: string; source: string; revision: number; changed: boolean; actor: string }
+  | { status: "error"; error: string }
+);
+
+function labelFailure(frame: Record<string, unknown>): LabelFailure | undefined {
+  if (frame.resolution_failure === undefined) return;
+  const o = asObject(frame.resolution_failure, "resolution", new Set(["code","selector_kind","label","candidates","disclosure_incomplete","continuation"]));
+  const label = asString(o.label, "label");
+  const candidates = asArray(o.candidates, "candidates").map(raw => {
+    const c = asObject(raw, "candidate", new Set(["address","label"]));
+    if (c.label !== label) throw new DecodeError("candidate label");
+    return { address: asString(c.address, "address"), label };
+  });
+  if (o.selector_kind !== "label" || o.code !== frame.code || (frame.type === "receipt" && frame.outcome !== "refused") ||
+      candidates.length > 6 || candidates.some((c, i) => i > 0 && candidates[i - 1].address >= c.address)) throw new DecodeError("resolution");
+  const disclosure_incomplete = asBool(o.disclosure_incomplete, "disclosure");
+  const continuation = o.continuation === undefined ? undefined : asString(o.continuation, "continuation");
+  return o.code === "ambiguous" ? { label, candidates, disclosure_incomplete, continuation } : undefined;
+}
+
 export type CommandReceipt = {
+  resolution_failure?: LabelFailure;
   v: 1;
   type: "receipt";
   re?: number;
@@ -1012,6 +1046,7 @@ function decodeOutgoing(value: unknown): OutgoingAttribution | undefined {
 }
 
 export type ServerMessage =
+  | LabelResult
   | {
       v: 1;
       type: "hello";
@@ -1104,12 +1139,12 @@ export type ServerMessage =
   | TextItem
   | { v: 1; type: "text_batch_done"; re: number }
   | { v: 1; type: "decision_history_page"; re: number; sources: unknown[] }
-  | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
+  | { v: 1; type: "error"; re?: number; code: string; fatal: boolean; resolution_failure?: LabelFailure };
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
 const ACTIVITY_KEYS = new Set(["state", "block", "reason", "state_epoch", "incarnation", "revision", "changed_at", "fresh_at"]);
-const DESCRIPTOR_STRINGS = ["label", "custom_title", "summary_title", "model", "effort", "terminal"] as const;
-const DESCRIPTOR_KEYS = new Set(["transcript_page", "id", "node", "kind", "harness", "state", "source_at", ...DESCRIPTOR_STRINGS, "started_at", "last_active_at", "context", "activity"]);
+const DESCRIPTOR_STRINGS = ["label", "label_witness", "custom_title", "summary_title", "model", "effort", "terminal"] as const;
+const DESCRIPTOR_KEYS = new Set(["label_revision", "label_source", "label_shadowed", "transcript_page", "id", "node", "kind", "harness", "state", "source_at", ...DESCRIPTOR_STRINGS, "started_at", "last_active_at", "context", "activity"]);
 const ENDPOINT_ENTRY_KEYS = new Set(["descriptor", "activity", "activity_stale"]);
 const EXPORT_EVENT_KEYS = new Set([
   "sequence",
@@ -1205,6 +1240,9 @@ export function decodeDescriptor(v: unknown): EndpointDescriptor {
   for (const key of DESCRIPTOR_STRINGS) {
     if (o[key] !== undefined) out[key] = asString(o[key], `descriptor.${key}`);
   }
+  if (o.label_source !== undefined) out.label_source = asEnum(o.label_source, new Set(["owner","launch","self","copy","cwd","legacy"]), "label_source");
+  if (o.label_revision !== undefined) out.label_revision = asInt(o.label_revision, "label_revision", 0);
+  if (o.label_shadowed !== undefined) out.label_shadowed = asBool(o.label_shadowed, "label_shadowed");
   if (o.started_at !== undefined) out.started_at = asInt(o.started_at, "descriptor.started_at", 0);
   if (o.last_active_at !== undefined) out.last_active_at = asInt(o.last_active_at, "descriptor.last_active_at", 0);
   if (o.context !== undefined) out.context = decodeSessionContext(o.context);
@@ -1885,9 +1923,18 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         },
       };
     }
+    case "label_result": {
+      const ok = o.status === "ok";
+      asObject(o, type, new Set(["v","type","id","request_id","status",...(ok ? ["address","label","source","revision","changed","actor"] : ["error"])]));
+      const id = asInt(o.id, type, 1), request_id = asString(o.request_id, type);
+      if (!ok && o.status !== "error") throw new DecodeError(type);
+      return ok ? { v, type, id, request_id, status: "ok", address: asString(o.address, type), label: asString(o.label, type),
+        source: asString(o.source, type), revision: asInt(o.revision, type, 0), changed: asBool(o.changed, type), actor: asString(o.actor, type) }
+        : { v, type, id, request_id, status: "error", error: asString(o.error, type) };
+    }
     case "receipt": {
       if (!commands) throw new DecodeError("unsolicited command receipt");
-      asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor", "message"]));
+      asObject(o, "receipt", new Set(["resolution_failure", "v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor", "message"]));
       const message = o.message === undefined ? undefined
         : asObject(o.message, "receipt.message", new Set(["id", "address", "commit_id", "delivery"]));
       if (message && (message.commit_id !== undefined || message.delivery !== undefined)) {
@@ -1899,6 +1946,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return {
         v: 1,
         type: "receipt",
+        resolution_failure: labelFailure(o),
         re: o.re === undefined ? undefined : asInt(o.re, "receipt.re", 1),
         request_id: asString(o.request_id, "receipt.request_id"),
         receipt_id: asString(o.receipt_id, "receipt.receipt_id"),
@@ -2119,10 +2167,11 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return { v: 1, type: "decision_history_page", re: asInt(o.re, "dh", 1), sources };
     }
     case "error": {
-      asObject(o, "error", new Set(["v", "type", "re", "code", "fatal"]));
+      asObject(o, "error", new Set(["resolution_failure", "v", "type", "re", "code", "fatal"]));
       const out: Extract<ServerMessage, { type: "error" }> = {
         v: 1,
         type: "error",
+        resolution_failure: labelFailure(o),
         code: asEnum(o.code, ERROR_CODE, "error.code"),
         fatal: asBool(o.fatal, "error.fatal"),
       };

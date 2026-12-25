@@ -15,6 +15,10 @@ pub(super) enum Carrier {
 
 #[derive(Debug)]
 pub(super) enum CommandRequest {
+    LabelSet {
+        id: Option<u32>,
+        edit: crate::labels::management::Edit,
+    },
     Prepare {
         id: Option<u32>,
         request: PreparedRequest,
@@ -856,6 +860,14 @@ pub(super) fn decode(
                 intent: fields.intent,
                 digest: fields.digest,
             })
+        }
+        Some("label_set") if carrier == Carrier::WebSocket => {
+            let edit: crate::labels::management::Edit =
+                serde_json::from_value(value).map_err(|_| bad(id))?;
+            if !edit.valid() || !authority::valid_endpoint(&edit.node, &edit.endpoint) {
+                return Err(bad(id));
+            }
+            Ok(CommandRequest::LabelSet { id, edit })
         }
         Some("choice_view") if carrier == Carrier::WebSocket => {
             let fields: ChoiceViewFields = serde_json::from_value(value).map_err(|_| bad(id))?;
