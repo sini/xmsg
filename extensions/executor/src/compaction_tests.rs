@@ -880,7 +880,7 @@ pub(crate) fn serve() {
 }
 
 use crate::multiplexer::compact_mock::{Peer, Script};
-use serde_json::{json, Value};
+use serde_json::json;
 struct MockCodex {
     peer: Peer,
     busy: std::cell::Cell<bool>,
@@ -908,28 +908,6 @@ impl Manager for MockCodex {
     }
 }
 
-// The fixture supplies an independent turn fence. No wire field links the empty ack to a turn.
-fn matches_boundary(frames: &[Value], fence: Option<&str>) -> bool {
-    let (Some(turn), [start, opened, closed, terminal]) = (fence, frames) else {
-        return false;
-    };
-    let item = &opened["params"]["item"];
-    frames.iter().all(|f| f["params"]["threadId"] == "thread")
-        && start["method"] == "turn/started"
-        && start["params"]["turn"]["id"] == turn
-        && start["params"]["turn"]["status"] == "inProgress"
-        && opened["method"] == "item/started"
-        && opened["params"]["turnId"] == turn
-        && item["type"] == "contextCompaction"
-        && item["id"].as_str().is_some_and(|id| !id.is_empty())
-        && closed["method"] == "item/completed"
-        && closed["params"]["turnId"] == turn
-        && closed["params"]["item"] == *item
-        && terminal["method"] == "turn/completed"
-        && terminal["params"]["turn"]["id"] == turn
-        && terminal["params"]["turn"]["status"] == "completed"
-}
-
 #[test]
 fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
     for script in [
@@ -943,6 +921,8 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
         Script::Interrupted,
         Script::OtherThread,
         Script::WrongItem,
+        Script::WrongTerminalItem,
+        Script::ReversedTime,
     ] {
         let (dir, cfg, mut j) = setup();
         let manager = MockCodex {
@@ -994,7 +974,10 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
         assert_eq!(writes, 1);
         if matches!(script, Script::LostAck | Script::DropAfterItem) {
             drop(j);
-            j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+            let local =
+                crate::unix::private_parent(&dir.path().join("db"), xmsg::client::current_uid())
+                    .unwrap();
+            j = Journal::open(&local, &cfg).unwrap();
             assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
             if script == Script::LostAck {
                 frames = recovered
@@ -1009,26 +992,20 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
                 _ => 4,
             }
         );
-        assert!(!matches_boundary(&frames, None));
-        let matched = matches_boundary(&frames, Some("t2"));
+        let n = native(&j);
         assert_eq!(
-            matched,
+            history::observe_codex(&mut j, &n, &digest, None, 1, &frames),
+            Ok(None)
+        );
+        let marker = history::observe_codex(&mut j, &n, &digest, Some("t2"), 1, &frames).unwrap();
+        assert_eq!(
+            marker.is_some(),
             matches!(script, Script::Delayed | Script::LostAck),
             "{script:?}"
         );
-        if matched {
-            let n = native(&j);
-            let boundary = history::Boundary {
-                native_id: frames[2]["params"]["item"]["id"].as_str().unwrap().into(),
-                position: 1,
-                at_ms: frames[2]["params"]["completedAtMs"].as_i64().unwrap(),
-            };
-            observe(&mut j, &n, Evidence::TerminalSuccess(&digest)).unwrap();
-            let marker = observe(&mut j, &n, Evidence::Manual(&digest, boundary.clone()))
-                .unwrap()
-                .unwrap();
+        if let Some(marker) = marker {
             assert_eq!(
-                observe(&mut j, &n, Evidence::Manual(&digest, boundary)),
+                history::observe_codex(&mut j, &n, &digest, Some("t2"), 1, &frames),
                 Ok(Some(marker.clone()))
             );
             assert_eq!(

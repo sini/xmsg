@@ -120,6 +120,67 @@ fn pending(tx: &Transaction, digest: &str, native: &NativeBinding) -> Result<Rev
     Ok(review)
 }
 
+/// The manager must prove the turn fence independently. Compact/start returns no turn ID.
+pub(crate) fn observe_codex(
+    j: &mut Journal,
+    native: &NativeBinding,
+    digest: &str,
+    fenced_turn: Option<&str>,
+    position: i64,
+    frames: &[serde_json::Value],
+) -> Result<Option<ContextCompacted>> {
+    let (Some(turn), [start, opened, closed, terminal]) = (fenced_turn, frames) else {
+        return Ok(None);
+    };
+    let item = &opened["params"]["item"];
+    let end = &terminal["params"]["turn"];
+    let (Some(id), Some(begin), Some(at)) = (
+        item["id"].as_str(),
+        opened["params"]["startedAtMs"].as_i64(),
+        closed["params"]["completedAtMs"].as_i64(),
+    ) else {
+        return Ok(None);
+    };
+    if turn.is_empty()
+        || id.is_empty()
+        || begin <= 0
+        || at < begin
+        || frames
+            .iter()
+            .any(|f| f["params"]["threadId"] != native.native_session_id)
+        || start["method"] != "turn/started"
+        || start["params"]["turn"]["id"] != turn
+        || start["params"]["turn"]["status"] != "inProgress"
+        || opened["method"] != "item/started"
+        || opened["params"]["turnId"] != turn
+        || item["type"] != "contextCompaction"
+        || closed["method"] != "item/completed"
+        || closed["params"]["turnId"] != turn
+        || closed["params"]["item"] != *item
+        || terminal["method"] != "turn/completed"
+        || end["id"] != turn
+        || end["status"] != "completed"
+        || end["items"]
+            .as_array()
+            .is_none_or(|items| items.as_slice() != std::slice::from_ref(item))
+    {
+        return Ok(None);
+    }
+    observe(j, native, Evidence::TerminalSuccess(digest))?;
+    observe(
+        j,
+        native,
+        Evidence::Manual(
+            digest,
+            Boundary {
+                native_id: id.into(),
+                position,
+                at_ms: at,
+            },
+        ),
+    )
+}
+
 pub(crate) fn observe(
     j: &mut Journal,
     native: &NativeBinding,

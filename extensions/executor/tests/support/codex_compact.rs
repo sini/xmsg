@@ -24,6 +24,8 @@ pub(crate) enum Script {
     DropAfterItem,
     Interrupted,
     WrongItem,
+    WrongTerminalItem,
+    ReversedTime,
     OtherThread,
 }
 
@@ -89,8 +91,14 @@ fn events(script: Script) -> Vec<Value> {
         json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":turn,"status":"inProgress","items":[]}}}),
         json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,"item":item,"startedAtMs":100001}}),
         json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":end,"completedAtMs":100002}}),
-        json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":status,"items":[end]}}}),
+        json!({"method":"turn/completed","params":{"threadId":thread,"turn":{"id":turn,"status":status,"items":[item]}}}),
     ];
+    if script == Script::WrongTerminalItem {
+        frames[3]["params"]["turn"]["items"][0]["id"] = json!("different");
+    }
+    if script == Script::ReversedTime {
+        frames[2]["params"]["completedAtMs"] = json!(99999);
+    }
     if script == Script::NoMarker {
         frames.drain(1..3);
         frames[1]["params"]["turn"]["items"] = json!([]);
@@ -211,10 +219,24 @@ impl Peer {
             .unwrap();
     }
     pub(crate) fn read(&self) -> Option<Value> {
-        self.client
-            .borrow_mut()
-            .read_text(Instant::now() + BOUND)
-            .ok()
+        let mut client = self.client.borrow_mut();
+        if client.buf.is_empty() {
+            let mut first = [0];
+            if client
+                .stream
+                .read(&mut first)
+                .expect("fixture stream read failed")
+                == 0
+            {
+                return None;
+            }
+            client.buf.push(first[0]);
+        }
+        Some(
+            client
+                .read_text(Instant::now() + BOUND)
+                .expect("invalid or incomplete fixture frame"),
+        )
     }
     pub(crate) fn release(&self) {
         self.gate.send(()).unwrap()
