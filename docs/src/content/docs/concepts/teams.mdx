@@ -29,6 +29,16 @@ A parent's [local teams tools](/reference/executor-contracts/#planned-local-team
 automatically. `spawn` and `stop` still need approval unless the operator
 pre-approves the xmsg MCP server.
 
+### Sharing a worker by label
+
+<Status id="xmsg.labels-v2" /> To share a reviewer through Mission Control’s
+label rule, set `launch_label` to `public-review` on its dispatch template.
+Configure the observer to match `public-*` and include the worker’s project
+root or launch profile in the allowed boundary. Verify the worker’s full
+address in `xmsg list`. A nested session cannot claim that label by
+inheriting the launch tag. Without the template field, a directory basename
+alone never activates sharing.
+
 ## Cross-host handback
 
 <Status id="teams.cross-host-handback" />

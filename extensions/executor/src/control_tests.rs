@@ -1011,6 +1011,7 @@ fn template() -> DispatchTemplate {
         lifecycle_verbs: Vec::new(),
         team_id: "team-a".into(),
         profile_id: "safe".into(),
+        launch_label: None,
         chain_tag: None,
         resolved: ResolvedDispatch {
             program_mode: None,
@@ -1883,6 +1884,18 @@ fn delegated_grant_cannot_outlive_its_owner_template_revision() {
 
 #[test]
 fn dispatch_template_refuses_approval_dispatch_and_duplicate_verbs() {
+    let mut cfg = config(vec![]);
+    cfg.defaults.push(template());
+    assert!(serde_json::to_value(&cfg.defaults[0])
+        .unwrap()
+        .get("launch_label")
+        .is_none());
+    for invalid in ["", " bad", "xmsg", "other@host", "nested/child", "svc:ops"] {
+        cfg.defaults[0].launch_label = Some(invalid.into());
+        assert_eq!(cfg.validate(), Err(ErrorCode::InvalidConfiguration));
+    }
+    cfg.defaults[0].launch_label = Some("review".into());
+    cfg.validate().unwrap();
     for verbs in [
         vec![Verb::Approve],
         vec![Verb::Dispatch],

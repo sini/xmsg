@@ -142,6 +142,8 @@ pub struct DispatchTemplate {
     /// Optional tag name used by `verify_handoff` to check sole live node-local holder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_label: Option<String>,
 }
 pub use crate::teammate_stall::NoticeLimits as StallNoticeLimits;
 
@@ -266,6 +268,14 @@ impl OwnerConfig {
             }
         }
         for (template, d) in self.defaults.iter().enumerate() {
+            if d.launch_label
+                .as_deref()
+                .is_some_and(|label| !xmsg::client::valid_launch_label(label))
+            {
+                return Err(format!(
+                    "control.defaults[{template}].launch_label: expected a canonical session label"
+                ));
+            }
             if let Some(tag) = &d.chain_tag {
                 if tag.is_empty()
                     || tag.len() > 128

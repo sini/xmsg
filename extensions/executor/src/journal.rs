@@ -187,7 +187,7 @@ impl Journal {
             "CREATE TABLE IF NOT EXISTS public_launch_records(
                 session_id TEXT NOT NULL, generation INTEGER NOT NULL,
                 profile_id TEXT NOT NULL, profile_revision TEXT NOT NULL,
-                pid INTEGER NOT NULL, proc_start TEXT NOT NULL, boot_id TEXT NOT NULL,
+                pid INTEGER NOT NULL, proc_start TEXT NOT NULL, boot_id TEXT NOT NULL, launch_label TEXT,
                 PRIMARY KEY(session_id,generation)
              );",
         )
@@ -211,6 +211,18 @@ impl Journal {
                 migration
                     .execute(
                         "ALTER TABLE audit ADD COLUMN carrier_asserted_actor TEXT",
+                        [],
+                    )
+                    .map_err(metadata_error)?;
+            }
+            let label_column: bool = migration.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('public_launch_records') WHERE name='launch_label')",
+                [], |row| row.get(0),
+            ).map_err(metadata_error)?;
+            if !label_column {
+                migration
+                    .execute(
+                        "ALTER TABLE public_launch_records ADD COLUMN launch_label TEXT",
                         [],
                     )
                     .map_err(metadata_error)?;

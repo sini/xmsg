@@ -75,6 +75,22 @@ journal has the original dispatch selection. Replacement generations keep
 that profile. Older records may omit the field. Update strict lifecycle
 reply readers, including the collector, before using the new executor.
 
+### Worker launch labels
+
+<Status id="xmsg.labels-v2" /> Set `control.defaults[].launch_label` on the
+owner’s dispatch template to give the worker a verified launch label.
+For example, add `"launch_label": "public-review"` to the existing template
+and advance the control revision. Use a canonical [session label](/concepts/addressing/#reusable-session-labels).
+Omit the field to leave it unset. The executor never substitutes the team
+name or a worker-supplied value.
+
+The supervisor reads the recorded launch value and waits for a unique
+registration of the pane, managed Codex backend or resolved headless
+Claude session. The node rechecks the launch nonce, process and registration
+before recording the label. An unregistered adapter or an older daemon
+without that witness cannot publish it. Inherited environment alone is
+insufficient. The label does not grant permission to send or operate.
+
 ### Planned local teams tools
 
 <Status id="teams.local-tools" />

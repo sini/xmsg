@@ -1084,23 +1084,43 @@ fn record_public_launch(
     let Some(boot) = boot else {
         return Ok(Some(LaunchGap::MissingBoot));
     };
-    let profile_id: String = tx
+    let (team, profile_id): (String, String) = tx
         .query_row(
-            "SELECT profile_id FROM sessions WHERE id=?1 AND generation=?2",
+            "SELECT team_id,profile_id FROM sessions WHERE id=?1 AND generation=?2",
             params![id.session_id, integer(id.generation)?],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(journal::metadata_error)?;
     let profile = journal::profile(&configuration, &profile_id)?;
+    let mut templates = configuration
+        .defaults
+        .iter()
+        .filter(|d| d.team_id == team && d.profile_id == profile_id);
+    let label = templates
+        .next()
+        .and_then(|d| d.launch_label.as_deref())
+        .filter(|_| templates.next().is_none());
     tx.execute(
-        "INSERT INTO public_launch_records(session_id,generation,profile_id,profile_revision,pid,proc_start,boot_id)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![id.session_id, integer(id.generation)?, profile.id, profile.revision, i64::from(pid), start.to_string(), boot],
+        "INSERT INTO public_launch_records(session_id,generation,profile_id,profile_revision,pid,proc_start,boot_id,launch_label)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id.session_id, integer(id.generation)?, profile.id, profile.revision, i64::from(pid), start.to_string(), boot, label],
     ).map_err(journal::metadata_error)?;
     Ok(None)
 }
 
 impl Journal {
+    pub(crate) fn launch_label(
+        &self,
+        identity: &ExecutionIdentity,
+    ) -> Result<Option<xmsg::client::PendingLaunchLabel>, ErrorCode> {
+        let label: Option<String> = self.db.query_row(
+            "SELECT launch_label FROM public_launch_records WHERE session_id=? AND generation=?",
+            params![identity.session_id, integer(identity.generation)?],
+            |row| row.get(0),
+        ).optional().map_err(journal::metadata_error)?.flatten();
+        Ok(label.map(xmsg::client::PendingLaunchLabel::new))
+    }
+
     pub(crate) fn spawn_native_backend(
         &mut self,
         admission: i64,

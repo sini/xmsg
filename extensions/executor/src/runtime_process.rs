@@ -601,7 +601,10 @@ fn run_session(
         }
     }
     let harness_resolver = if let Some((nonce, bus, _)) = claude_session_mcp_launch {
-        let resolver = HarnessSessionResolver::new(&bus, nonce, ready_by)?;
+        let mut resolver = HarnessSessionResolver::new(&bus, nonce, ready_by)?;
+        resolver.launch_label = retry_metadata(&mut journal, ready_by, |j| {
+            j.launch_label(&manifest.identity)
+        })?;
         journal.set_harness_address(
             &manifest.identity,
             &crate::execution::HarnessAddressUpdate {
@@ -1276,6 +1279,7 @@ enum HarnessResolution {
 }
 
 struct HarnessSessionResolver {
+    launch_label: Option<xmsg::client::PendingLaunchLabel>,
     options: xmsg::client::ClientOptions,
     runtime: tokio::runtime::Runtime,
     nonce: String,
@@ -1300,6 +1304,7 @@ impl HarnessSessionResolver {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
+            launch_label: None,
             nonce,
             ready_by,
             next_check: now,
@@ -1602,25 +1607,29 @@ impl Session {
             return self.refuse_pending_if_past_ready_by(deadline, now);
         };
         let mut matches = Vec::new();
+        let mut candidate = None;
         for &(pid, start) in &descendants {
-            let Ok(found) =
-                resolver
-                    .runtime
-                    .block_on(xmsg::client::lookup_executor_launch_attested(
-                        &resolver.options,
-                        &resolver.nonce,
-                        pid,
-                    ))
+            let Ok(found) = resolver
+                .runtime
+                .block_on(xmsg::client::executor_launch_binding(
+                    &resolver.options,
+                    &resolver.nonce,
+                    pid,
+                ))
             else {
                 return self.refuse_pending_if_past_ready_by(deadline, now);
             };
-            if let Some((address, activity)) = found {
+            if let Some(binding) = found {
                 matches.push((
                     pid,
                     start,
-                    address,
-                    activity.map(|a| (a.state_epoch, a.incarnation)),
+                    binding.address.clone(),
+                    binding
+                        .activity
+                        .as_ref()
+                        .map(|a| (a.state_epoch.clone(), a.incarnation)),
                 ));
+                candidate = Some(binding);
             }
         }
         let boot = crate::supervisor::boot_id();
@@ -1632,6 +1641,19 @@ impl Session {
             timed_out,
             crate::supervisor::process_start,
         );
+        // Individual descendants can inherit the nonce. Only a completed unique sweep may publish.
+        if let (HarnessResolution::Resolved(b), Some(label), Some(binding)) =
+            (&resolver.resolution, &mut resolver.launch_label, candidate)
+        {
+            if b.address == binding.address
+                && resolver
+                    .runtime
+                    .block_on(label.publish(&resolver.options, &binding))
+                    .unwrap_or(false)
+            {
+                resolver.launch_label = None;
+            }
+        }
         if changed {
             let identity = &self.binding.identity;
             let update = resolver.record_fields();

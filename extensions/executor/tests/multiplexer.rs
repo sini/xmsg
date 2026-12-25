@@ -261,6 +261,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
                     Verb::Stop,
                     Verb::Status,
                 ],
+                launch_label: None,
                 chain_tag: None,
             }],
         },
@@ -2025,6 +2026,9 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<BriefFault>) {
     const DESCENDANT: &str = "0199cecf-6000-7000-8000-000000006001";
     let f = start_with(&[], |_, socket, configuration| {
         configuration.control.profiles[0].revision = "profile-r7".into();
+        if starter && lost_receipt.is_none() {
+            configuration.control.defaults[0].launch_label=Some("public-fixture-worker".into());
+        }
         let root = socket.parent().unwrap();
         let sessions = root.join("sessions");
         let register_socket = root.join("register.sock");
@@ -2244,7 +2248,7 @@ printf 'registration input received\n'
 [ "${{#XMSG_EXECUTOR_LAUNCH}}" = 32 ] || exit 8
 IFS= read -r stat < /proc/$$/stat
 set -- ${{stat##*) }}
-printf '{{"pid":%s,"sessionId":"{SESSION}","name":"fake TUI","cwd":"/tmp","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$$" "${{20}}" > '{}/'$$.json
+printf '{{"pid":%s,"sessionId":"{SESSION}","name":"fake TUI","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$$" "$(pwd -P)" "${{20}}" > '{}/'$$.json
 XMSG_LABEL=public-fixture-child '{}' 120 &
 descendant=$!
 IFS= read -r descendant_stat < /proc/$descendant/stat
@@ -2518,6 +2522,15 @@ done
         stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19),
         Some(start.as_str())
     );
+    let stored: Option<String> = journal
+        .query_row("SELECT launch_label FROM public_launch_records", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        starter.then_some("public-fixture-worker")
+    );
     drop(journal);
 
     let marker = initial_id.as_ref().map_or_else(
@@ -2602,15 +2615,46 @@ done
             .unwrap();
         assert!(observed.status.success(), "{observed:?}");
         let rows: Vec<Value> = serde_json::from_slice(&observed.stdout).unwrap();
-        if rows.iter().any(|row| {
-            row["generation"]["key"]["session_id"] == DESCENDANT
-                && row["verdict"]["verdict"] == "public"
-        }) {
+        let public = |id: &str, label: &str| {
+            rows.iter().any(|row| {
+                row["generation"]["key"]["session_id"] == id
+                    && row["generation"]["name"] == label
+                    && row["verdict"]["verdict"] == "public"
+            })
+        };
+        if public(DESCENDANT, "public-fixture-child")
+            && (!starter || public(SESSION, "public-fixture-worker"))
+        {
+            let listing = agent_call(
+                &agent,
+                json!({"action":"list","schema_version":xmsg::client::SCHEMA_VERSION}),
+            );
+            let workers: Vec<_> = listing["recipients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["label"] == "public-fixture-worker")
+                .collect();
+            assert_eq!(workers.len(), usize::from(starter), "{listing}");
+            if starter {
+                assert_eq!(workers[0]["address"], address)
+            }
+            let db = rusqlite::Connection::open(root.join("bus.db")).unwrap();
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM executor_launch_labels", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, i64::from(starter));
+            if starter {
+                let exact:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM executor_launch_labels e JOIN label_pins p ON p.harness=e.harness AND p.id=e.address AND p.witness=e.registration AND p.label=e.label WHERE p.id=? AND p.source='launch')",[SESSION],|r|r.get(0)).unwrap();
+                assert!(exact);
+            }
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "U2 did not resolve the launched descendant: {rows:?}"
+            "expected the descendant’s own label and the configured worker label: {rows:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
