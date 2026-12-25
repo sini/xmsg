@@ -705,10 +705,10 @@ export class ConversationsView {
     if (cb.selection) box.dataset.textAll = "";
     if (agent && opts.requests !== false) {
       const req = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
-        (i.kind === "blocked_input" || i.kind === "blocked_permission"));
+        (i.kind === "blocked_input" || i.kind === "blocked_permission" || i.kind === "tools_denied"));
       for (const r of req) {
         const p = el("p", "mc-request-banner",
-          `Waiting on a person: ${r.kind === "blocked_input" ? "needs input" : "needs permission"} since ${formatWhen(r.since, cb.serverNow)} (${formatAgeMs(cb.serverNow - r.since)} ago)`);
+          `Waiting on a person: ${r.kind === "blocked_input" ? "needs input" : r.kind === "tools_denied" ? "tools denied by hook" : "needs permission"} since ${formatWhen(r.since, cb.serverNow)} (${formatAgeMs(cb.serverNow - r.since)} ago)`);
         p.dataset.awaiting = r.id;
         box.appendChild(p);
       }

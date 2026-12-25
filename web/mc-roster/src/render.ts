@@ -777,12 +777,12 @@ export class RosterRenderer {
     }
 
     const requests = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
-      (i.kind === "blocked_input" || i.kind === "blocked_permission"));
+      (i.kind === "blocked_input" || i.kind === "blocked_permission" || i.kind === "tools_denied"));
     if (requests.length || executor?.attention.state === "awaiting_approval" || executor?.attention.blocked) {
       box.appendChild(el("h4", undefined, "Waiting on a person"));
       const ul = el("ul", "mc-plain-list");
       for (const r of requests) {
-        const li = el("li", undefined, `${r.kind === "blocked_input" ? "Needs input" : "Needs permission"} · ${formatAgeMs(serverNow - r.since)} ago`);
+        const li = el("li", undefined, `${r.kind === "blocked_input" ? "Needs input" : r.kind === "tools_denied" ? "Tools denied by hook" : "Needs permission"} · ${formatAgeMs(serverNow - r.since)} ago`);
         li.dataset.live = "";
         ul.appendChild(li);
       }
@@ -1375,9 +1375,9 @@ export class RosterRenderer {
     const items = [...store.attention.values()].sort((a, b) => a.since - b.since || a.id.localeCompare(b.id));
     for (const item of items) {
       const age = formatAgeMs(serverNowMs - item.since);
-      if (item.kind === "blocked_input" || item.kind === "blocked_permission") {
+      if (item.kind === "blocked_input" || item.kind === "blocked_permission" || item.kind === "tools_denied") {
         if (!item.endpoint || store.nodes.get(item.node)?.history_hidden) continue;
-        const label = item.kind === "blocked_input" ? "needs input" : "needs approval";
+        const label = item.kind === "blocked_input" ? "needs input" : item.kind === "tools_denied" ? "tools denied" : "needs approval";
         const row = el("li", undefined, `${item.node} · ${item.endpoint} · ${label} · ${age} ago`);
         row.setAttribute("data-request-id", item.id);
         if (!this.viewer && item.detail.reason) {

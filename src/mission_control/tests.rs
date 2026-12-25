@@ -2311,6 +2311,7 @@ fn attention_kind_and_detail_match_mc_roster_schema() {
         AttentionKind::NodeDenied,
         AttentionKind::CoverageGap,
         AttentionKind::NoListener,
+        AttentionKind::ToolsDenied,
     ];
     let offered = quoted_list_after(schema, "export const ATTENTION_CAPABILITIES = [");
     let mut gated = std::collections::BTreeSet::new();

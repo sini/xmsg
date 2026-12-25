@@ -8,10 +8,12 @@ export const ATTENTION_KIND_LIST = [
   "node_denied",
   "coverage_gap",
   "no_listener",
+  "tools_denied",
 ] as const;
 
 export const ATTENTION_CAPABILITIES = [
   "attention_no_listener",
+  "attention_tools_denied",
 ] as const;
 
 export type KnownAttentionKind = (typeof ATTENTION_KIND_LIST)[number];

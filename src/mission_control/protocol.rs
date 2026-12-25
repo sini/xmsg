@@ -101,6 +101,7 @@ pub(super) enum AttentionKind {
     NodeDenied,
     CoverageGap,
     NoListener,
+    ToolsDenied,
 }
 
 impl AttentionKind {
@@ -113,6 +114,7 @@ impl AttentionKind {
             | Self::NodeDenied
             | Self::CoverageGap => None,
             Self::NoListener => Some("attention_no_listener"),
+            Self::ToolsDenied => Some("attention_tools_denied"),
         }
     }
 }

@@ -192,10 +192,14 @@ to authorized readers, subject to its [context controls](/reference/cli-and-mcp/
 <Status id="fleet-observer.activity-export" />
 
 With the Antigravity harness enabled, set `programs.xmsg.activity.enable = true;`
-in Home Manager to install activity hooks alongside registration. For a manual
-installation, enable `xmsg serve --activity` and add `xmsg activity hook agy`
-for `PreInvocation`, `PostInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`.
-The helper prints `{}` and exits successfully even when reporting fails.
+in Home Manager to install activity hooks alongside registration. **Requires
+`agy >= 1.5.31`**: older `agy` processes treat `PreToolUse` hooks that exit `0`
+with `{}` (omitting `decision`) as a denial with an empty reason, blocking all
+matching tools until restarted. Restart any running `agy < 1.5.31` processes
+before enabling `activity.enable`. For a manual installation, enable
+`xmsg serve --activity` and add `xmsg activity hook agy` for `PreInvocation`,
+`PostInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`. The helper prints `{}`
+and exits successfully even when reporting fails.
 
 The daemon matches the native `conversationId` to the registered process in
 the hook's ancestry. A child conversation cannot report for its parent.

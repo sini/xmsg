@@ -358,7 +358,7 @@ pub fn normalize_hook_payload(
     Some(frame)
 }
 
-fn detect_process_owner(harness: ActivityHarness) -> Option<OwnerProof> {
+pub fn detect_process_owner(harness: ActivityHarness) -> Option<OwnerProof> {
     if harness == ActivityHarness::Claude {
         return None;
     }
