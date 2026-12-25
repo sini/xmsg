@@ -845,7 +845,7 @@ explicitly selected CLI configuration and never appear in this API.
 
 <Status id="xmsg.labels-v2" />
 
-Planned. Ask `agent.sock` with `{"action":"capabilities"}` from the
+Ask `agent.sock` with `{"action":"capabilities"}` from the
 registered process. Only an attested whole session receives `label_v2`.
 Read with `{"action":"label_show"}`. To set a label, supply a stable
 operation ID and optionally the revision you reviewed.
@@ -854,9 +854,10 @@ operation ID and optionally the revision you reviewed.
 {"action":"label","label":"review","operation_id":"review-1","expected_revision":3}
 ```
 
-The local adapter supplies the authenticated registration to Directory
-`SetSelfLabel`. Its Describe result contains `OPERATION_SET_SELF_LABEL`.
-Read-only collectors omit this operation and return gRPC `UNIMPLEMENTED`.
+The local adapter implements self-labeling over `agent.sock` JSON frames
+(`capabilities`, `label_show`, `label`). The gRPC `Directory.SetSelfLabel`
+service is planned; read-only collectors omit `OPERATION_SET_SELF_LABEL` and
+return gRPC `UNIMPLEMENTED`.
 The request has no target or owner selector. A successful receipt gives the
 address, label, source, revision and change flag. The error arm distinguishes
 `invalid`, `denied`, `unattested`, `unsupported`, `reserved_service`,
@@ -868,7 +869,7 @@ The optional `Messaging.CommitReceipt.resolution_failure` accompanies a
 refusal without a commit ID. For an ambiguous label, candidates carry
 `address` and `label`. A continuation means more visible entries remain.
 Incomplete disclosure means some entries are withheld by policy.
-The planned HTTP and agent socket error includes a bounded `detail` for
+The HTTP and agent socket error includes a bounded `detail` for
 older clients and a `resolution_failure` object for structured readers.
 For example, a 409 can carry the following object.
 
@@ -887,7 +888,7 @@ For example, a 409 can carry the following object.
 
 A candidate page holds at most six addresses. The opaque continuation belongs
 to the original reader and policy scope for 60 seconds. List again after expiry.
-Client pagination is still planned. Never choose a recipient from
+A reader endpoint for continuation pagination is still planned. Never choose a recipient from
 partial evidence. See [reusable labels](/concepts/addressing/#reusable-session-labels).
 
 ## Session capability tags
