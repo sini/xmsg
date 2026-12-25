@@ -683,6 +683,7 @@ carries `startup_failure`:
 | `timeout_ms` | The configured deadline |
 | `elapsed_ms` | How long the launch waited |
 | `local_log` | `true` when the execution's local `stderr.log` is not empty |
+| `reason` | Optional typed failure detail when available (for example `frame_too_large` with frame size and limit) |
 
 Status carries no runtime or adapter output. The adapter's stderr goes to
 `stderr.log` in the execution's directory under `paths.runtime_root`, mode 0600,
@@ -931,7 +932,10 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
   executor-owned pane group. The backend inherits the launch identity and listens
   on a private socket under the execution's runtime directory. The TUI attaches
   to that endpoint, and both processes share the configured Codex home. The executor
-  verifies its backend before using the backend's hook registration.
+  verifies its backend before using the backend's hook registration, and when `xmsg`
+  MCP is configured it polls `mcpServerStatus/list` over the backend's local WebSocket
+  control socket (bounded to a 16 MiB single-frame limit; larger responses fail with
+  `frame_too_large`) before launching the TUI.
   Other bus-enabled Codex launches use `--no-daemon`. Template-supplied
   `--remote` remains invalid. Stop tears down the managed pane and its backend.
 - On the first matching registration, the executor pastes the dispatch

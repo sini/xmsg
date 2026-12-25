@@ -457,6 +457,8 @@
   "membership::tests::stale_execution_content_sends_no_ack_or_row",
   "multiplexer::managed_codex::tests::codex_config_overrides_extracts_mcp_env_flags_only",
   "multiplexer::managed_codex::tests::managed_backends_share_home_and_stop_independently",
+  "multiplexer::managed_codex::tests::managed_codex_accepts_large_mcp_server_status_frame_above_one_mib",
+  "multiplexer::managed_codex::tests::managed_codex_refuses_oversized_ws_frame_with_typed_frame_too_large",
   "multiplexer::managed_codex::tests::managed_codex_times_out_if_xmsg_mcp_never_becomes_ready",
   "multiplexer::managed_codex::tests::managed_codex_waits_for_delayed_xmsg_mcp_readiness_before_launching_tui",
   "multiplexer::terminal_trust::tests::claude_beads_settings_passes_single_settings_flag_and_refuses_explicit_settings",

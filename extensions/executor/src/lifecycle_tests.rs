@@ -5850,6 +5850,7 @@ fn lc10_list_reply_with_a_startup_failure_matches_its_vector() {
         timeout_ms: 30_000,
         elapsed_ms: 30_004,
         local_log: true,
+        reason: None,
     };
     f.service
         .journal
