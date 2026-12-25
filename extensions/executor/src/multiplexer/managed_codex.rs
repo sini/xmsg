@@ -718,3 +718,7 @@ else:
         assert!(!ready_marker.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/codex_compact.rs"]
+pub(crate) mod compact_mock;

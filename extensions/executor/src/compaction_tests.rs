@@ -720,3 +720,173 @@ fn compact_reconnected_transport_cannot_settle_previous_submission() {
     assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
     assert_eq!(epoch(&j), 1);
 }
+
+use crate::multiplexer::compact_mock::{Peer, Script};
+use serde_json::{json, Value};
+struct MockCodex {
+    peer: Peer,
+    busy: std::cell::Cell<bool>,
+}
+impl Manager for MockCodex {
+    fn policy(
+        &self,
+        _: &TrustedPrincipal,
+        _: &crate::execution::ExecutionIdentity,
+    ) -> Result<Policy> {
+        Ok(Policy {
+            gated: true,
+            lease_until_ms: 120000,
+        })
+    }
+    fn observe(&self, _: &crate::execution::ExecutionIdentity) -> Result<Observation> {
+        Ok(Observation {
+            revision: vec![1],
+            epoch: 1,
+            idle: !self.busy.get(),
+        })
+    }
+    fn submit(&self, _: &Review) {
+        self.peer.submit()
+    }
+}
+
+// The fixture supplies an independent turn fence. No wire field links the empty ack to a turn.
+fn matches_boundary(frames: &[Value], fence: Option<&str>) -> bool {
+    let (Some(turn), [start, opened, closed, terminal]) = (fence, frames) else {
+        return false;
+    };
+    let item = &opened["params"]["item"];
+    frames.iter().all(|f| f["params"]["threadId"] == "thread")
+        && start["method"] == "turn/started"
+        && start["params"]["turn"]["id"] == turn
+        && start["params"]["turn"]["status"] == "inProgress"
+        && opened["method"] == "item/started"
+        && opened["params"]["turnId"] == turn
+        && item["type"] == "contextCompaction"
+        && item["id"].as_str().is_some_and(|id| !id.is_empty())
+        && closed["method"] == "item/completed"
+        && closed["params"]["turnId"] == turn
+        && closed["params"]["item"] == *item
+        && terminal["method"] == "turn/completed"
+        && terminal["params"]["turn"]["id"] == turn
+        && terminal["params"]["turn"]["status"] == "completed"
+}
+
+#[test]
+fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
+    for script in [
+        Script::Busy,
+        Script::Delayed,
+        Script::AckOnly,
+        Script::NoMarker,
+        Script::Automatic,
+        Script::LostAck,
+        Script::DropAfterItem,
+        Script::Interrupted,
+        Script::OtherThread,
+        Script::WrongItem,
+    ] {
+        let (dir, cfg, mut j) = setup();
+        let manager = MockCodex {
+            peer: Peer::new(script),
+            busy: std::cell::Cell::new(false),
+        };
+        let Receipt::Prepared(r) =
+            prepare(&mut j, &actor(), command("op"), &manager, &NOW).unwrap()
+        else {
+            panic!()
+        };
+        let digest = r.digest().unwrap();
+        decide(&mut j, &digest, &APPROVAL_CHANNEL_DECIDER, true, &NOW).unwrap();
+        if script == Script::Busy {
+            let started = manager.peer.read().unwrap();
+            assert_eq!(started["method"], "turn/started");
+            manager
+                .busy
+                .set(started["params"]["turn"]["status"] == "inProgress");
+            assert_eq!(
+                commit(&mut j, &actor(), &r, &manager, &NOW),
+                Err(ErrorCode::AlreadyRunning)
+            );
+            assert_eq!(manager.peer.finish().0, 0);
+            assert_eq!(epoch(&j), 1);
+            continue;
+        }
+        assert_eq!(
+            commit(&mut j, &actor(), &r, &manager, &NOW),
+            Ok(Receipt::Unknown)
+        );
+        let ack = manager.peer.read();
+        let mut frames = Vec::new();
+        if script == Script::LostAck {
+            assert!(ack.is_none());
+        } else {
+            assert_eq!(ack, Some(json!({"id":3,"result":{}})));
+            let n = native(&j);
+            observe(&mut j, &n, Evidence::Acknowledged).unwrap();
+            assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+            assert_eq!(epoch(&j), 1);
+            manager.peer.release();
+            while let Some(frame) = manager.peer.read() {
+                frames.push(frame);
+                assert!(frames.len() <= 4);
+            }
+        }
+        let (writes, recovered) = manager.peer.finish();
+        assert_eq!(writes, 1);
+        if matches!(script, Script::LostAck | Script::DropAfterItem) {
+            drop(j);
+            j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+            assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+            if script == Script::LostAck {
+                frames = recovered
+            }
+        }
+        assert_eq!(
+            frames.len(),
+            match script {
+                Script::AckOnly => 0,
+                Script::NoMarker => 2,
+                Script::DropAfterItem => 3,
+                _ => 4,
+            }
+        );
+        assert!(!matches_boundary(&frames, None));
+        let matched = matches_boundary(&frames, Some("t2"));
+        assert_eq!(
+            matched,
+            matches!(script, Script::Delayed | Script::LostAck),
+            "{script:?}"
+        );
+        if matched {
+            let n = native(&j);
+            let boundary = history::Boundary {
+                native_id: frames[2]["params"]["item"]["id"].as_str().unwrap().into(),
+                position: 1,
+                at_ms: frames[2]["params"]["completedAtMs"].as_i64().unwrap(),
+            };
+            observe(&mut j, &n, Evidence::TerminalSuccess(&digest)).unwrap();
+            let marker = observe(&mut j, &n, Evidence::Manual(&digest, boundary.clone()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observe(&mut j, &n, Evidence::Manual(&digest, boundary)),
+                Ok(Some(marker.clone()))
+            );
+            assert_eq!(
+                lookup(&mut j, &actor(), "op"),
+                Ok(Receipt::Completed((&marker).into()))
+            );
+            assert_eq!(epoch(&j), 2);
+            assert_eq!(
+                j.db.query_row("SELECT count(*) FROM context_markers", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        } else {
+            assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+            assert_eq!(epoch(&j), 1);
+        }
+    }
+}
