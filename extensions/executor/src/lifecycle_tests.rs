@@ -262,6 +262,7 @@ pub(crate) fn fixture_with_control(
                 Verb::Resume,
                 Verb::Status,
             ],
+            launch_label: None,
             chain_tag: None,
         }],
     };

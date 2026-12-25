@@ -584,3 +584,87 @@ fn agent_label_requires_an_exact_current_whole_session() {
         1
     );
 }
+
+#[test]
+fn executor_evidence_requires_the_exact_registration_and_is_captured_once() {
+    let (s, c) = fixture();
+    let id = &c.session_id;
+    let endpoint = crate::team_brief::Endpoint {
+        session: id.clone(),
+        harness: "claude".into(),
+        registration: REG.into(),
+    };
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let pin = || read(&s.db.lock().unwrap(), "claude", id).unwrap().unwrap();
+    set(
+        &s,
+        target(&c),
+        WholeSession { expected: None },
+        "self-set",
+        "self",
+    )
+    .unwrap();
+    assert!(!record_executor(&s, nonce, c.pid, &endpoint, "worker").unwrap());
+    let tag = |id: &str, reg: &str| {
+        s.db.lock().unwrap().execute("INSERT INTO executor_launch_tags(nonce,address,harness,registration) VALUES(?,?,'claude',?)",params![nonce,id,reg]).unwrap();
+    };
+    tag(id, REG);
+    let mut stale = endpoint.clone();
+    stale.registration = "prior".into();
+    tag(id, "prior");
+    assert!(!record_executor(&s, nonce, c.pid, &stale, "worker").unwrap());
+    assert_eq!(pin().source, "self");
+    assert!(record_executor(&s, nonce, c.pid, &endpoint, "worker").unwrap());
+    let launch = pin();
+    assert_eq!(
+        (launch.source.as_str(), launch.label.as_str()),
+        ("launch", "worker")
+    );
+    assert!(record_executor(&s, nonce, c.pid, &endpoint, "worker").unwrap());
+    assert_eq!(launch, pin());
+    assert!(!record_executor(&s, nonce, c.pid, &endpoint, "replacement").unwrap());
+    let mut nested = endpoint.clone();
+    nested.session = "nested".into();
+    nested.registration = "claude:1002:st2:11".into();
+    s.db.lock().unwrap().execute("INSERT INTO instance_claims(id,pid,proc_start,suffix,released,created_at) VALUES('nested',1002,'st2',1,0,11)",[]).unwrap();
+    tag(&nested.session, &nested.registration);
+    register(
+        &s.db.lock().unwrap(),
+        "claude",
+        &nested.session,
+        &nested.registration,
+        None,
+        Some("/work/nested"),
+    )
+    .unwrap();
+    assert!(!record_executor(&s, nonce, 1002, &nested, "worker").unwrap());
+    assert_eq!(
+        effective(&s.db.lock().unwrap(), "claude", "nested")
+            .unwrap()
+            .as_deref(),
+        Some("nested")
+    );
+    assert_eq!(
+        set(
+            &s,
+            target(&c),
+            WholeSession { expected: None },
+            "later",
+            "self"
+        ),
+        Err(HumanLabelPinned)
+    );
+    set(
+        &s,
+        target(&c),
+        Owner {
+            principal: "operator",
+            expected: launch.revision as u64,
+        },
+        "owner",
+        "owner-pin",
+    )
+    .unwrap();
+    assert!(record_executor(&s, nonce, c.pid, &endpoint, "worker").unwrap());
+    assert_eq!(pin().label, "owner-pin");
+}

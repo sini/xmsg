@@ -166,6 +166,7 @@ fn setup_service(
         profile_id: c.control.defaults[0].profile_id.clone(),
         resolved: c.control.defaults[0].resolved.clone(),
         lifecycle_verbs: c.control.defaults[0].lifecycle_verbs.clone(),
+        launch_label: None,
         chain_tag: chain_tag.map(str::to_owned),
     });
     let bus_dir = c.paths.journal.parent().unwrap();
