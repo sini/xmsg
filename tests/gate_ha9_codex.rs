@@ -3581,7 +3581,8 @@ async fn c16_codex_hook_fail_open_on_resumed_and_unreachable_and_exit2_mutant() 
         "unreachable daemon UserPromptSubmit must exit 0"
     );
     assert!(
-        out_dead1.contains(CODEX_HOOK_UNAVAILABLE_NOTE),
+        out_dead1.contains(xmsg::agent::CODEX_HOOK_RETRY_NOTE)
+            && !out_dead1.contains("fresh thread"),
         "unreachable daemon first UserPromptSubmit must emit note: {out_dead1}"
     );
     let (c_dead2, out_dead2, _) = invoke_hook_cli(
@@ -9222,6 +9223,50 @@ async fn parked_reply_agent(sock: &Path, frame: Value) -> Value {
     .expect("scratch daemon agent response deadline")
 }
 
+fn scratch_start(
+    dir: &TempDir,
+    env: &CodexTestEnv,
+    db_path: &Path,
+    agent: &Path,
+    sessions: &Path,
+) -> Va41Child {
+    Va41Child(
+        spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .args(["serve", "--db-path"])
+            .arg(db_path)
+            .arg("--http-sock")
+            .arg(dir.path().join("h.sock"))
+            .arg("--agent-sock")
+            .arg(agent)
+            .arg("--register-sock")
+            .arg(dir.path().join("r.sock"))
+            .arg("--sessions-dir")
+            .arg(sessions)
+            .arg("--codex-home")
+            .arg(&env.codex_home)
+            .arg("--codex-exe")
+            .arg(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+async fn scratch_ready(agent: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while UnixStream::connect(agent).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scratch daemon startup deadline");
+}
+
 #[tokio::test]
 async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
     const ROOT: &str = "019a0000-0000-7000-8000-000000000497";
@@ -9237,43 +9282,8 @@ async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
     let db_path = dir.path().join("db");
     let agent = dir.path().join("a.sock");
 
-    let start = || {
-        Va41Child(
-            spawn::command(env!("CARGO_BIN_EXE_xmsg"))
-                .args(["serve", "--db-path"])
-                .arg(&db_path)
-                .arg("--http-sock")
-                .arg(dir.path().join("h.sock"))
-                .arg("--agent-sock")
-                .arg(&agent)
-                .arg("--register-sock")
-                .arg(dir.path().join("r.sock"))
-                .arg("--sessions-dir")
-                .arg(&sessions)
-                .arg("--codex-home")
-                .arg(&env.codex_home)
-                .arg("--codex-exe")
-                .arg(std::env::current_exe().unwrap())
-                .env_clear()
-                .env("HOME", dir.path())
-                .env("XDG_RUNTIME_DIR", dir.path())
-                .current_dir(dir.path())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
-    };
-    let ready = || async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while UnixStream::connect(&agent).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("scratch daemon startup deadline");
-    };
+    let start = || scratch_start(&dir, &env, &db_path, &agent, &sessions);
+    let ready = || scratch_ready(&agent);
     for (index, root) in [ROOT, REPLIER].into_iter().enumerate() {
         env.create_writer_lock(&env.codex_home, std::process::id(), root, 3 + index as u32);
     }
@@ -11523,4 +11533,111 @@ fn codex_hook_drain_emits_the_envelope_without_a_banner() {
         select_and_format_codex_drain_batch(&[("fixture".into(), envelope.into())]).unwrap();
     assert_eq!(ids, ["fixture"]);
     assert_eq!(rendered, envelope);
+}
+
+#[tokio::test]
+async fn codex_mcp_and_hook_recover_on_same_thread_after_real_restart() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000820";
+    let env = CodexTestEnv::new();
+    let dir = tempfile::Builder::new()
+        .prefix("cx20-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = dir.path().join("a.sock");
+    let marker = dir.path().join(format!(".codex-unavail-{ROOT}"));
+    let database = dir.path().join("db");
+    let sessions = dir.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    env.create_writer_lock(&env.codex_home, std::process::id(), ROOT, 3);
+    env.write_root_rollout(&env.codex_home, ROOT, "/workspace");
+    let start = || scratch_start(&dir, &env, &database, &agent, &sessions);
+    let daemon = start();
+    scratch_ready(&agent).await;
+    let hook = |event: &str| {
+        let mut out = Vec::new();
+        run_codex_hook(
+            event,
+            None,
+            &json!({"session_id":ROOT,"source":"startup"}).to_string(),
+            Some(&agent),
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert!(!hook("SessionStart").contains("unavailable"));
+    let mut mcp = Va41Child(
+        spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .arg("mcp")
+            .arg("--db-path")
+            .arg(&database)
+            .arg("--agent-sock")
+            .arg(&agent)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = mcp.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut input = mcp.0.stdin.take().unwrap();
+    let mut rpc = |id: u32, method: &str, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","method":method,"id":id,"params":params})
+        )
+        .unwrap();
+        let response: Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(15)).unwrap()).unwrap();
+        assert_eq!(response["id"], id);
+        assert!(
+            response.get("error").is_none() && response["result"]["isError"] != true,
+            "{response}"
+        );
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    rpc(
+        1,
+        "initialize",
+        json!({"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"script","version":"1"}}),
+    );
+    let tool = |name: &str, args: Value| json!({"name":name,"arguments":args,"_meta":{"sessionId":ROOT,"threadId":ROOT}});
+    assert!(
+        rpc(2, "tools/call", tool("tag", json!({"add":"restart.keep"}))).contains("restart.keep")
+    );
+    drop(daemon);
+    let note = hook("UserPromptSubmit");
+    assert!(
+        note.contains("xmsg temporarily unavailable, retrying") && !note.contains("fresh thread"),
+        "{note}"
+    );
+    assert!(marker.exists());
+    assert!(hook("UserPromptSubmit").is_empty());
+    let _replacement = start();
+    scratch_ready(&agent).await;
+    let list = rpc(3, "tools/call", tool("list", json!({"tag":"restart.keep"})));
+    assert!(list.contains(ROOT), "{list}");
+    assert!(!hook("UserPromptSubmit").contains("unavailable"));
+    assert!(!marker.exists());
+    assert!(
+        rpc(4, "tools/call", tool("tag", json!({"add":"restart.after"}))).contains("restart.after")
+    );
 }

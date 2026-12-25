@@ -14,6 +14,7 @@ use crate::process;
 use crate::registry::{self, Session};
 use crate::surface;
 
+pub(crate) mod connection;
 mod leaf;
 
 pub use crate::client::wire::AgentFrame;
@@ -5535,8 +5536,10 @@ async fn handle_codex_hook_frame_for_owner(
     }
 }
 
-/// User-visible and model-visible one-shot note emitted when a Codex lifecycle/drain hook
-/// encounters a resumed/revoked/unregistered thread or an unreachable daemon.
+pub const CODEX_HOOK_RETRY_NOTE: &str = "xmsg temporarily unavailable, retrying";
+const CODEX_HOOK_LOCAL_NOTE: &str =
+    "xmsg unavailable, check the local agent socket and configuration";
+/// Reserved for an explicit daemon refusal, never inferred from a transport error.
 pub const CODEX_HOOK_UNAVAILABLE_NOTE: &str =
     "xmsg unavailable for this thread (resumed); start a fresh thread to use xmsg";
 
@@ -5549,13 +5552,17 @@ pub fn canonical_codex_note_event(event: &str) -> Option<&'static str> {
 }
 
 pub fn codex_unavailable_hook_stdout(event: &str) -> Option<String> {
+    codex_note_stdout(event, CODEX_HOOK_UNAVAILABLE_NOTE)
+}
+
+fn codex_note_stdout(event: &str, note: &str) -> Option<String> {
     let canonical = canonical_codex_note_event(event)?;
     Some(
         serde_json::json!({
-            "systemMessage": CODEX_HOOK_UNAVAILABLE_NOTE,
+            "systemMessage": note,
             "hookSpecificOutput": {
                 "hookEventName": canonical,
-                "additionalContext": CODEX_HOOK_UNAVAILABLE_NOTE,
+                "additionalContext": note,
             }
         })
         .to_string(),
@@ -5647,7 +5654,6 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
     mut stdout_writer: W,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
     let payload_val: serde_json::Value = match serde_json::from_str::<serde_json::Value>(input) {
@@ -5671,14 +5677,22 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
         .filter(|s| !s.is_empty());
 
     let executor_launched = executor_launch.is_some();
+    let transport_note = |error: &io::Error| {
+        if connection::interrupted(error) {
+            CODEX_HOOK_RETRY_NOTE
+        } else {
+            CODEX_HOOK_LOCAL_NOTE
+        }
+    };
     let fail_open_or_err = |reason: String,
                             sock_opt: Option<&Path>,
+                            note: &str,
                             server_note_decision: Option<bool>,
                             writer: &mut W|
      -> Result<(), String> {
         eprintln!("xmsg register codex notice: {reason}");
         if !executor_launched {
-            if let Some(note_json) = codex_unavailable_hook_stdout(event) {
+            if let Some(note_json) = codex_note_stdout(event, note) {
                 let should_emit = match server_note_decision {
                     Some(decision) => {
                         if decision {
@@ -5704,25 +5718,18 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
         None => match default_agent_sock_path() {
             Ok(p) => p,
             Err(e) => {
-                return fail_open_or_err(e.to_string(), None, None, &mut stdout_writer);
-            }
-        },
-    };
-    let my_uid = current_uid();
-    if let Some(parent) = sock_path.parent() {
-        if parent.exists() {
-            if let Err(e) = ensure_secure_socket_dir(parent, my_uid) {
                 return fail_open_or_err(
-                    format!("insecure agent socket directory: {e}"),
-                    Some(&sock_path),
+                    e.to_string(),
+                    None,
+                    CODEX_HOOK_LOCAL_NOTE,
                     None,
                     &mut stdout_writer,
                 );
             }
-        }
-    }
-
-    let mut stream = match UnixStream::connect(&sock_path) {
+        },
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut stream = match connection::connect(&sock_path, deadline, true) {
         Ok(s) => s,
         Err(e) => {
             return fail_open_or_err(
@@ -5731,6 +5738,7 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
                     sock_path.display()
                 ),
                 Some(&sock_path),
+                transport_note(&e),
                 None,
                 &mut stdout_writer,
             );
@@ -5780,6 +5788,7 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
         return fail_open_or_err(
             format!("failed to write to agent socket: {e}"),
             Some(&sock_path),
+            transport_note(&e),
             None,
             &mut stdout_writer,
         );
@@ -5791,6 +5800,7 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
             return fail_open_or_err(
                 format!("failed to clone agent socket stream: {e}"),
                 Some(&sock_path),
+                transport_note(&e),
                 None,
                 &mut stdout_writer,
             );
@@ -5801,6 +5811,7 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
         return fail_open_or_err(
             format!("failed to read response from agent socket: {e}"),
             Some(&sock_path),
+            transport_note(&e),
             None,
             &mut stdout_writer,
         );
@@ -5812,6 +5823,11 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
             return fail_open_or_err(
                 format!("invalid response JSON from agent socket: {e}"),
                 Some(&sock_path),
+                if e.is_eof() {
+                    CODEX_HOOK_RETRY_NOTE
+                } else {
+                    CODEX_HOOK_LOCAL_NOTE
+                },
                 None,
                 &mut stdout_writer,
             );
@@ -5833,17 +5849,26 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
         return fail_open_or_err(
             format!("{err_kind}: {detail}"),
             Some(&sock_path),
+            if matches!(err_kind, "unavailable" | "service_unavailable") {
+                CODEX_HOOK_RETRY_NOTE
+            } else {
+                CODEX_HOOK_UNAVAILABLE_NOTE
+            },
             server_decision,
             &mut stdout_writer,
         );
     }
 
-    if matches!(
-        event,
-        "SessionStart" | "session-start" | "UserPromptSubmit" | "user-prompt-submit"
-    ) {
-        clear_client_unavailable_note(Some(&sock_path), session_id);
+    if resp_val["status"] != "ok" {
+        return fail_open_or_err(
+            "missing agent response status".into(),
+            Some(&sock_path),
+            CODEX_HOOK_LOCAL_NOTE,
+            None,
+            &mut stdout_writer,
+        );
     }
+    clear_client_unavailable_note(Some(&sock_path), session_id);
     if matches!(
         event,
         "SessionStart"
@@ -7261,6 +7286,7 @@ mod tests {
     #[test]
     fn codex_hook_suppresses_unavailable_note_for_executor_launch() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let missing_sock = dir.path().join("missing-agent.sock");
         let input = serde_json::json!({
             "session_id": "01a28202-10ff-7c50-80a1-77e59bc88bb8",
@@ -7280,10 +7306,11 @@ mod tests {
         .unwrap();
         let standalone_str = String::from_utf8(standalone_out).unwrap();
         assert!(
-            standalone_str.contains(CODEX_HOOK_UNAVAILABLE_NOTE),
+            standalone_str.contains(CODEX_HOOK_RETRY_NOTE),
             "standalone codex hook must emit unavailable note, got: {standalone_str}"
         );
 
+        let input = input.replace("01a28202", "01a28203");
         let mut executor_out = Vec::new();
         run_codex_hook_with_launch(
             "UserPromptSubmit",
@@ -7299,6 +7326,20 @@ mod tests {
             "executor-attached codex hook must not emit unavailable note, got: {:?}",
             String::from_utf8_lossy(&executor_out)
         );
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut local_out = Vec::new();
+        run_codex_hook_with_launch(
+            "UserPromptSubmit",
+            None,
+            &input,
+            Some(&missing_sock),
+            None,
+            &mut local_out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(local_out)
+            .unwrap()
+            .contains(CODEX_HOOK_LOCAL_NOTE));
     }
 
     #[test]
