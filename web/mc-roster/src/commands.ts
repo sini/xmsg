@@ -9,6 +9,11 @@ export function newCommandRequestId(): string {
 
 export type ExecutorCommand =
   | {
+      verb: "compact";
+      target: { node: string; selector: { kind: "execution"; session_id: string; generation: number } };
+      params: { epoch: number; revision: string; approval_required: boolean };
+    }
+  | {
       verb: "dispatch";
       target: { node: string; selector: { kind: "team"; team_id: string } };
       params: { brief: string; harness: string; base_revision?: string };
@@ -71,6 +76,10 @@ export function reviewMatches(request: ExecutorCommand, prepared: PreparedComman
       params.length === 2 &&
       params.some((entry) => entry.name === "brief" && entry.value === request.params.brief) &&
       params.some((entry) => entry.name === "base" && entry.value === (request.params.base_revision ?? template.base_revision));
+  }
+  if (request.verb === "compact") {
+    return selector.session_id === request.target.selector.session_id && selector.generation === request.target.selector.generation &&
+      params.length === 3 && Object.entries(request.params).every(([k,v]) => params.some(p => p.name === k && p.value === v));
   }
   if (request.verb === "replace") {
     return selector.session_id === request.target.selector.session_id &&

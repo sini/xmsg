@@ -164,6 +164,8 @@ pub mod registry;
 pub mod runtime_lock;
 #[cfg(feature = "daemon")]
 pub mod schema_status;
+#[cfg(feature = "daemon")]
+pub mod session_cli;
 #[cfg(feature = "client")]
 pub mod session_context;
 #[cfg(feature = "daemon")]

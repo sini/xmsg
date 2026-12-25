@@ -309,7 +309,7 @@ const ERROR_CODE = new Set([
   "deferred",
   "internal",
 ]);
-const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "choose", "decide"]);
+const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "choose", "decide", "compact"]);
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
@@ -591,6 +591,7 @@ export interface ExecutorStartupFailure {
 }
 
 export interface ExecutorSessionRow {
+  compact?: { epoch: number; revision: string; approval_required: boolean };
   session_id: string;
   generation: number;
   team_id: string;
@@ -661,7 +662,7 @@ export interface ExecutorTemplateRow {
   profile_id?: string;
 }
 
-export type ExecutorVerb = "dispatch" | "stop" | "interrupt" | "replace" | "choose" | "decide";
+export type ExecutorVerb = "compact" | "dispatch" | "stop" | "interrupt" | "replace" | "choose" | "decide";
 
 export interface ExecutorView {
   node: string;
@@ -809,18 +810,31 @@ export interface MessageBodyText {
   truncated: boolean;
 }
 
+function marker(value: unknown) {
+  if (value === undefined) return {};
+  const c = asObject(value, "context_compacted", new Set(["executor", "marker_id", "previous_context_epoch", "context_epoch", "source_position", "observed_unix_ms", "cause"]));
+  const e = asObject(c.executor, "executor", new Set(["node", "session_id", "generation"]));
+  const epoch = asInt(c.context_epoch, "epoch", 2);
+  const id = asString(c.marker_id, "marker");
+  if (c.previous_context_epoch !== epoch - 1 || !/^[0-9a-f]{32}$/.test(id) ||
+      !e.node || !e.session_id || (c.cause !== "manual" && c.cause !== "automatic")) throw new DecodeError("invalid compaction marker");
+  asInt(c.source_position, "source_position", 1);
+  asInt(c.observed_unix_ms, "observed_unix_ms", 1);
+  return { marker: { epoch, id: JSON.stringify([asString(e.node, "node"), asString(e.session_id, "session"), asInt(e.generation, "generation", 1), id]) } };
+}
+
 export type HarnessText = { text: string; truncated: boolean };
 export type HarnessEvent = (
   | { kind: "turn_started" | "turn_aborted" }
   | { kind: "turn_completed"; error?: boolean }
-  | { kind: "message"; role: "user" | "assistant"; content: HarnessText; transport_id?: string }
+  | { kind: "message"; role: "user" | "assistant"; content: HarnessText; transport_id?: string; marker?: { epoch: number; id: string } }
   | { kind: "tool_call"; name: string; arguments: HarnessText }
   | { kind: "tool_result"; output: HarnessText }
 ) & { timestamp?: string };
 export type HarnessLiveDisplay =
   | { kind: "turn_started" | "turn_aborted" }
   | { kind: "turn_completed"; error: boolean }
-  | { kind: "message"; role: "user" | "assistant"; content: HarnessText; transport_id?: string };
+  | { kind: "message"; role: "user" | "assistant"; content: HarnessText; transport_id?: string; marker?: { epoch: number; id: string } };
 
 export interface HarnessLiveRow {
   offset: number;
@@ -886,10 +900,10 @@ function decodeHarnessLive(raw: unknown): HarnessLiveFrame {
     const item = row.display as Record<string, unknown> | null;
     const kind = asString(item?.kind, "live harness kind");
     if (kind === "message") {
-      const value = asObject(item, "live harness message", new Set(["kind", "role", "content", "transport_id"]));
+      const value = asObject(item, "live harness message", new Set(["kind", "role", "content", "transport_id", "context_compacted"]));
       const role = asEnum<"user" | "assistant">(value.role, new Set(["user", "assistant"]), "live harness role");
       const transport_id = decodeHarnessTransportId(value.transport_id, "live harness transport_id");
-      return { offset, timestamp, display: { kind, role, content: decodeHarnessText(value.content), ...(transport_id ? { transport_id } : {}) } };
+      return { offset, timestamp, display: { kind, role, ...marker(value.context_compacted), content: decodeHarnessText(value.content), ...(transport_id ? { transport_id } : {}) } };
     }
     if (kind === "turn_completed") {
       const value = asObject(item, "live harness completion", new Set(["kind", "error"]));
@@ -937,11 +951,11 @@ function decodeHarnessPage(raw: unknown): HarnessPage {
           return { kind, timestamp, error };
         }
         case "message": {
-          const item = asObject(o, "harness message", new Set([...fields, "role", "content", "transport_id"]));
+          const item = asObject(o, "harness message", new Set([...fields, "role", "content", "transport_id", "context_compacted"]));
           const role = asString(item.role, "harness message.role");
           if (role !== "user" && role !== "assistant") throw new DecodeError("invalid harness message role");
           const transport_id = decodeHarnessTransportId(item.transport_id, "harness message.transport_id");
-          return { kind, timestamp, role, content: decodeHarnessText(item.content), ...(transport_id ? { transport_id } : {}) };
+          return { kind, timestamp, role, ...marker(item.context_compacted), content: decodeHarnessText(item.content), ...(transport_id ? { transport_id } : {}) };
         }
         case "tool_call": {
           const item = asObject(o, "harness tool call", new Set([...fields, "name", "arguments"]));
@@ -1430,8 +1444,7 @@ function decodeDelta(v: unknown): Record<string, unknown> {
     }
     case "executor_changed": {
       const { kind: _kind, ...rest } = d;
-      decodeExecutorView(rest);
-      return d;
+      return { kind: _kind, ...decodeExecutorView(rest) };
     }
     default:
       throw new DecodeError(`unknown delta.kind: ${kind}`);
@@ -1526,7 +1539,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "replacement",
         "turn_id",
         "interrupt",
-        "ready_for_work",
+        "compact", "ready_for_work",
         "pending_choice",
         "last_choice",
         "binding",
@@ -1642,6 +1655,13 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     }
     if (s.replacement !== undefined) row.replacement = s.replacement;
     if (s.turn_id !== undefined) row.turn_id = asString(s.turn_id, "executor.session.turn_id");
+    if (s.compact !== undefined) {
+      const c = asObject(s.compact, "compact", new Set(["support", "readiness", "epoch", "revision", "approval_required"]));
+      if (c.support === "supported" && c.readiness === "idle" && typeof c.revision === "string" &&
+          /^[a-zA-Z0-9_-]{1,128}$/.test(c.revision) && typeof c.approval_required === "boolean") {
+        row.compact = { epoch: asInt(c.epoch, "epoch", 1), revision: c.revision, approval_required: c.approval_required };
+      }
+    }
     if (s.interrupt !== undefined) {
       const interrupt = asObject(s.interrupt, "executor.session.interrupt", new Set(["turn_id", "state"]));
       row.interrupt = {

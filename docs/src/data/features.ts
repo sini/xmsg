@@ -451,7 +451,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'proto/xmsg/sessions/v1/control.proto', anchor: 'CompactArgs compact = 7' },
 			{ path: 'proto/xmsg/sessions/v1/session.proto', anchor: 'message CompactCapability' },
 		],
-		note: 'Admission and observation use a fake adapter only. All current providers report unsupported.',
+		note: 'CLI, History and Mission Control conformance use a fake adapter only. All current providers report unsupported.',
 	},
 
 	'teams.executor-contracts': {

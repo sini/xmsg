@@ -1411,6 +1411,12 @@ class MissionControlClient {
     if (this.viewer || !pending || pending.stage !== "review") return;
     if (!executorCommandEnabled(this.store, pending.request.target.node, pending.request.verb)) return;
     if (this.store.nowServerMs(Date.now()) >= pending.prepared.expires_at) return;
+    if (pending.request.verb === "compact") {
+      const { node, selector } = pending.request.target;
+      const row = this.store.executors.get(node)?.sessions.find(r => r.session_id === selector.session_id && r.generation === selector.generation);
+      if (!row?.compact || row.state !== "background" || !row.ready_for_work || row.turn_id ||
+          !reviewMatches({ ...pending.request, params: row.compact }, pending.prepared)) return;
+    }
     const correlation = this.nextId++;
     this.command = { stage: "committing", correlation, request: pending.request, requestId: pending.requestId };
     this.pendingLaunch = pending.request.verb === "dispatch"
@@ -1597,6 +1603,15 @@ class MissionControlClient {
         if (msg.type === "hello") {
           if (this.sendPrincipal !== msg.actor.principal) this.clearRequestControls();
           if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("send")) this.clearSends();
+          if (this.command?.request.verb === "compact") {
+            const op = this.command;
+            if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("commands")) this.command = null;
+            else if (op.stage === "status" || op.stage === "receipt") {
+              const correlation = this.nextId++;
+              this.command = {stage:"committing", request:op.request,requestId:op.requestId,correlation};
+              this.sendJson({v:1,type:"lookup",id:correlation,request_id:op.requestId});
+            }
+          }
           this.sendPrincipal = msg.actor.principal;
           // Hold cached/new text until continuity_ready proves the final scope (or immediately if legacy).
           this.textHalted = this.continuityPending;

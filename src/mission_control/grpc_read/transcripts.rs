@@ -352,11 +352,61 @@ fn role_to_proto(role: Role) -> i32 {
     }
 }
 
+impl TryFrom<crate::client::session_controls::ContextCompacted> for TranscriptEvent {
+    type Error = Status;
+    fn try_from(marker: crate::client::session_controls::ContextCompacted) -> Result<Self, Status> {
+        use super::history::{
+            context_compacted::{Cause, ExecutorSource},
+            ContextCompacted,
+        };
+        use crate::client::session_controls::CompactionCause;
+        let e = marker.execution;
+        if e.node.is_empty()
+            || e.session_id.is_empty()
+            || e.generation == 0
+            || e.turn_id.is_some()
+            || marker.before == 0
+            || marker.before.checked_add(1) != Some(marker.after)
+            || marker.at_ms <= 0
+            || marker.position <= 0
+        {
+            return Err(Status::data_loss("invalid executor boundary"));
+        }
+        Ok(Self {
+            kind: TranscriptEventKind::Message.into(),
+            role: TranscriptRole::Assistant.into(),
+            content: Some(TranscriptText {
+                text: format!("context compacted (epoch {})", marker.after),
+                truncated: false,
+            }),
+            context_compacted: Some(ContextCompacted {
+                executor: Some(ExecutorSource {
+                    node: e.node,
+                    session_id: e.session_id,
+                    generation: e.generation,
+                }),
+                marker_id: marker.marker_id.to_vec(),
+                previous_context_epoch: marker.before,
+                context_epoch: marker.after,
+                source_position: marker.position,
+                observed_unix_ms: marker.at_ms as u64,
+                cause: match marker.cause {
+                    CompactionCause::Manual => Cause::Manual,
+                    CompactionCause::Automatic => Cause::Automatic,
+                }
+                .into(),
+            }),
+            ..Default::default()
+        })
+    }
+}
+
 #[allow(dead_code)]
 fn record_to_proto(event: TranscriptRecord) -> TranscriptEvent {
     let timestamp = event.timestamp;
     match event.kind {
         EventKind::TurnStarted => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::TurnStarted.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -367,6 +417,7 @@ fn record_to_proto(event: TranscriptRecord) -> TranscriptEvent {
             transport_id: None,
         },
         EventKind::TurnCompleted { error, turn_id } => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::TurnCompleted.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -377,6 +428,7 @@ fn record_to_proto(event: TranscriptRecord) -> TranscriptEvent {
             transport_id: None,
         },
         EventKind::TurnAborted => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::TurnAborted.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -391,6 +443,7 @@ fn record_to_proto(event: TranscriptRecord) -> TranscriptEvent {
             content,
             transport_id,
         } => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::Message.into(),
             role: role_to_proto(role),
@@ -404,6 +457,7 @@ fn record_to_proto(event: TranscriptRecord) -> TranscriptEvent {
             transport_id,
         },
         EventKind::ToolCall { name, arguments } => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::ToolCall.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -417,6 +471,7 @@ fn record_to_proto(event: TranscriptRecord) -> TranscriptEvent {
             transport_id: None,
         },
         EventKind::ToolResult { output } => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::ToolResult.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -440,6 +495,7 @@ fn display_to_proto(event: DisplayEvent, timestamp: Option<String>) -> Transcrip
             content,
             transport_id,
         } => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::Message.into(),
             role: role_to_proto(role),
@@ -453,6 +509,7 @@ fn display_to_proto(event: DisplayEvent, timestamp: Option<String>) -> Transcrip
             transport_id,
         },
         DisplayEvent::TurnStarted => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::TurnStarted.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -463,6 +520,7 @@ fn display_to_proto(event: DisplayEvent, timestamp: Option<String>) -> Transcrip
             transport_id: None,
         },
         DisplayEvent::TurnCompleted { error } => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::TurnCompleted.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -473,6 +531,7 @@ fn display_to_proto(event: DisplayEvent, timestamp: Option<String>) -> Transcrip
             transport_id: None,
         },
         DisplayEvent::TurnAborted => TranscriptEvent {
+            context_compacted: None,
             timestamp,
             kind: TranscriptEventKind::TurnAborted.into(),
             role: TranscriptRole::Unspecified.into(),
@@ -803,6 +862,7 @@ mod tests {
                                 }),
                                 timestamp: Some("2026-12-21T00:00:01Z".into()),
                                 event: Some(TranscriptEvent {
+                                    context_compacted: None,
                                     timestamp: Some("2026-12-21T00:00:01Z".into()),
                                     kind: TranscriptEventKind::Message.into(),
                                     role: TranscriptRole::Assistant.into(),
@@ -1040,6 +1100,28 @@ mod tests {
 
     #[tokio::test]
     async fn history_transcripts_page_caps_order_and_edge_parity() {
+        use crate::client::session_controls::{CompactionCause, ContextCompacted, ExecutionRef};
+        let marker = ContextCompacted {
+            execution: ExecutionRef {
+                node: "fixture.node".into(),
+                session_id: SESSION_ID.into(),
+                generation: 7,
+                turn_id: None,
+            },
+            before: 1,
+            after: 2,
+            position: 3,
+            at_ms: 1000,
+            cause: CompactionCause::Manual,
+            marker_id: [4; 16],
+        };
+        let event = TranscriptEvent::try_from(marker.clone()).unwrap();
+        assert_eq!(event.kind(), TranscriptEventKind::Message);
+        assert_eq!(event.content.unwrap().text, "context compacted (epoch 2)");
+        let typed = event.context_compacted.unwrap();
+        assert_eq!(typed.executor.unwrap().generation, 7);
+        assert_eq!(typed.marker_id, marker.marker_id);
+        assert!(TranscriptEvent::try_from(ContextCompacted { after: 4, ..marker }).is_err());
         let (_dir, issuer, hub, store, native, _delegated) = setup_fixture().await;
         let live = test_live(&issuer, &native.record).await;
         let stub = Arc::new(StubTranscriptSource::ok(5));

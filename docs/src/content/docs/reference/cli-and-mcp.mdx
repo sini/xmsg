@@ -7,11 +7,34 @@ import Status from '../../../components/Status.astro';
 
 ## Command-line interface (`src/main.rs`)
 
-The `xmsg` binary exposes `list`, `locate`, `watch`, `doctor`, `install`, `uninstall` (<Status id="xmsg.claude-install" />), `send`, `replies`, `show`, `service`, `serve`, `mcp`,
+The `xmsg` binary exposes `session` (<Status id="sessions.compact" />), `list`, `locate`, `watch`, `doctor`, `install`, `uninstall` (<Status id="xmsg.claude-install" />), `send`, `replies`, `show`, `service`, `serve`, `mcp`,
 `register`, `unregister`, `check-peers`, `enroll` (<Status id="xmsg.enroll-ca" />), `enroll-ca`, `harness` (<Status id="xmsg.harness-descriptors" />), `observe-collector` (<Status id="fleet-observer.collector" />), and `observe public` (<Status id="public-observer.selection" />).
 
 ```rust file=<rootDir>/src/main.rs#L54-L136
 ```
+
+### Session status and compact
+
+<Status id="sessions.compact" /> Use the exact local executor session and
+generation, for example `build@3`. Pass the configured lifecycle socket with
+`--socket` or set `XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET`. The executor authenticates
+the caller. The command accepts no actor override.
+
+```sh
+xmsg session status build@3 --socket "$EXECUTOR_SOCKET"
+xmsg session compact build@3 --socket "$EXECUTOR_SOCKET"
+```
+
+Status requires the scoped Status grant. It reports the context epoch or
+`unverified` and the compaction capability. Today all providers return
+`unsupported (no adapter)`. Compact stops there with a nonzero exit, before
+preparing a request. It never sends a prompt or falls back to Replace.
+
+In the [planned review flow](/reference/executor-contracts/#context-compaction),
+a gated request needs a decision through the human approval channel.
+Confirming the CLI prompt cannot supply that decision. The client commits
+the exact review once and uses Lookup on the same operation ID after a lost
+reply. An unknown outcome must not be retried as a new request.
 
 ### Operator commands
 

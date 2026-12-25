@@ -3501,6 +3501,10 @@ fn fixture_process_entrypoint() {
         crate::operator::run(args.into_iter().map(std::ffi::OsString::from)).unwrap();
         return;
     }
+    if role == "compact-controls" {
+        crate::journal::compaction::tests::serve();
+        return;
+    }
     if role == "session-controls" {
         session_controls_fixture::serve();
         return;

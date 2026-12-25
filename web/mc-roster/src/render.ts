@@ -99,7 +99,16 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
     const omitted = page.ignored_records + page.oversized_records + page.malformed_records;
     if (omitted) body.appendChild(el("p", "mc-muted", `${omitted} records omitted.`));
     if (!page.events.length) body.appendChild(el("p", "mc-muted", "No transcript events in this page."));
+    const markers = new Set<string>();
     page.events.forEach((event, index) => {
+      if (event.kind === "message" && event.marker) {
+        if (markers.has(event.marker.id)) return;
+        markers.add(event.marker.id);
+        const divider = el("div", "mc-muted", `context compacted (epoch ${event.marker.epoch})`);
+        divider.setAttribute("role", "separator");
+        body.appendChild(divider);
+        return;
+      }
       const row = index - page.events.length;
       const item = el("div");
       item.dataset.keep = `hr:${row}`;
@@ -2333,6 +2342,7 @@ export class RosterRenderer {
       box.appendChild(el("p", "mc-muted", label));
     }
     const canDispatch = !this.viewer && executorCommandEnabled(store, nodeName, "dispatch");
+    const canCompact = !this.viewer && executorCommandEnabled(store, nodeName, "compact");
     const canStop = !this.viewer && executorCommandEnabled(store, nodeName, "stop");
     if (!this.viewer && cb.command?.request.target.node === nodeName) {
       const canCommit = cb.command.request.verb === "dispatch" ? canDispatch
@@ -2362,7 +2372,7 @@ export class RosterRenderer {
     const thead = el("thead");
     const hr = el("tr");
     const columns = ["Team", "Harness", "Repository", "Base", "Session / Gen", "State", "Attention", "Bus", "Changed"];
-    if (canStop) columns.push("Actions");
+    if (canStop || canCompact) columns.push("Actions");
     if (canWatchLive) columns.push("Live");
     for (const c of columns) {
       const th = el("th", undefined, c);
@@ -2426,9 +2436,19 @@ export class RosterRenderer {
       const readyText = busConnection(row);
       tr.appendChild(el("td", "mc-mono", readyText));
       tr.appendChild(el("td", "mc-mono", formatAgeMs(serverNowMs - row.observed_at)));
-      if (canStop) {
+      if (canStop || canCompact) {
         const actions = el("td");
-        if (!["stopped", "closed", "failed"].includes(row.state) && row.pre_launch_failure === undefined) {
+        const compact = row.compact;
+        if (canCompact && compact && row.state === "background" && row.ready_for_work && !row.turn_id) {
+          const button = el("button", "mc-btn", "Compact");
+          button.type = "button";
+          button.disabled = cb.command !== null;
+          button.addEventListener("click", () => cb.onPrepare({verb: "compact", target: {
+            node: nodeName, selector: {kind: "execution", session_id: row.session_id, generation: row.generation},
+          }, params: compact}));
+          actions.appendChild(button);
+        }
+        if (canStop && !["stopped", "closed", "failed"].includes(row.state) && row.pre_launch_failure === undefined) {
           const stop = el("button", "mc-btn", "Stop");
           stop.type = "button";
           if (row.backend === "tmux") stop.title = "Ask the TUI to quit, then stop it if it does not exit.";
@@ -2558,12 +2578,13 @@ export class RosterRenderer {
 
   private renderCommand(command: CommandState, canCommit: boolean, serverNowMs: number, cb: RenderCallbacks): HTMLElement {
     const box = el("section", "mc-command");
-    const verb = command.request.verb === "dispatch" ? "Launch" : command.request.verb === "interrupt" ? "Interrupt" : command.request.verb === "replace" ? "Restart" : "Stop";
+    const verb = command.request.verb === "compact" ? "Compact" : command.request.verb === "dispatch" ? "Launch" : command.request.verb === "interrupt" ? "Interrupt" : command.request.verb === "replace" ? "Restart" : "Stop";
     box.setAttribute("aria-label", `${verb} command`);
     if (command.stage === "preparing" || command.stage === "committing") {
       box.appendChild(el("p", undefined, command.stage === "preparing" ? "Preparing command…" : "Waiting for receipt…"));
     } else if (command.stage === "review") {
       box.appendChild(el("h5", undefined, `Review ${verb.toLowerCase()}`));
+      if (command.request.verb === "compact") box.appendChild(el("p", undefined, "May lose detail and cost quota. Complete any required human approval separately."));
       box.appendChild(el("pre", "mc-command-review", reviewText(command.prepared.presentation)));
       const confirm = el("button", "mc-btn", `Confirm ${verb.toLowerCase()}`);
       confirm.type = "button";

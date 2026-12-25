@@ -89,21 +89,7 @@ pub(crate) fn baseline(j: &mut Journal, native: &NativeBinding) -> Result<()> {
     tx.commit().map_err(metadata_error)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) enum Cause {
-    Manual,
-    Automatic,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct ContextCompacted {
-    pub execution: ExecutionRef,
-    pub before: u64,
-    pub after: u64,
-    pub marker_id: [u8; 16],
-    pub position: i64,
-    pub at_ms: i64,
-    pub cause: Cause,
-}
+pub(crate) use xmsg::client::session_controls::{CompactionCause as Cause, ContextCompacted};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Boundary {
     pub native_id: String,
