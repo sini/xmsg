@@ -4670,6 +4670,8 @@ def cell_stream_filter_live_and_divider(run):
     # Late retained history still has its own provenance and sorts by timestamp.
     run.fx.reset()
     context, page = open_lead(run)
+    arrived, allow = threading.Event(), threading.Event()
+    run.fx.body_gates["m-late-history"] = (arrived, allow)
     try:
         live(run, "m-g1", LEAD, BUILD, 10)
         expect(page.locator("[data-item='msg:m-g1:']")).to_be_attached(timeout=8000)
@@ -4679,14 +4681,29 @@ def cell_stream_filter_live_and_divider(run):
                      "cursor": f"c{run.fx.seq}", "at": NOW_MS + 20_000,
                      "delta": {"kind": "exchange", "node": WS1, "event": event(
                          980, NOW + 20, "message_recorded", LEGACY, LEAD, "m-late-history", "not_recorded")}})
-        # A replay below the live anchor stays pending until it enters the viewport.
-        page.locator("[data-stream] [data-item$='msg:m-late-history:']").scroll_into_view_if_needed()
+        # Hold the no-text answer until the pending replay and live anchor are in view.
+        stream = page.locator("[data-stream]")
+        replay = stream.locator("[data-item='msg:m-late-history:'][data-pending]")
+        replay.evaluate("el => el.scrollIntoView({block: 'nearest'})")
+        expect(replay).to_be_in_viewport()
+        assert arrived.wait(8), "replay body never requested"
+        anchor = stream.locator("[data-item='msg:m-g1:']")
+        expect(anchor).to_contain_text(GEN1_TEXT)
+        expect(anchor).to_be_in_viewport()
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before = anchor.evaluate(measure)
+        allow.set()
         expect(page.locator("[data-fold='fold:history:msg:m-late-history:']")).to_be_attached(timeout=8000)
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(anchor).to_be_in_viewport()
+        after = anchor.evaluate(measure)
+        assert abs(after - before) <= 2, (before, after)
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
         idx_late = keys.index("fold:history:msg:m-late-history:")
         idx_b1 = keys.index("msg:m-g1:")
         assert idx_b1 < idx_late, (idx_late, idx_b1, keys)
     finally:
+        allow.set()
         context.close()
 
 
