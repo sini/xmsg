@@ -58,6 +58,11 @@ pub enum Error {
     CeilingExceeded(String),
     #[error("collector listener unavailable")]
     Listener,
+    #[error("cannot bind collector listener {address}: {source}")]
+    Bind {
+        address: SocketAddr,
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Admin(crate::mission_control::admin::AdminError),
 }
@@ -1612,7 +1617,10 @@ async fn run_collector(
         Some(listener) => listener,
         None => tokio::net::TcpListener::bind(args.listen)
             .await
-            .map_err(|_| Error::Listener)?,
+            .map_err(|source| Error::Bind {
+                address: args.listen,
+                source,
+            })?,
     };
     if args.listen.port() == 0 && args.listen.ip().is_loopback() {
         eprintln!("{}", listener.local_addr().map_err(|_| Error::Listener)?);
@@ -1860,7 +1868,7 @@ async fn run_collector(
         }
         let listener = tokio::net::TcpListener::bind(address)
             .await
-            .map_err(|_| Error::Listener)?;
+            .map_err(|source| Error::Bind { address, source })?;
         if address.port() == 0 {
             eprintln!(
                 "read-grpc {}",

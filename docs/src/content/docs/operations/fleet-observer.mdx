@@ -491,7 +491,10 @@ programs.xmsg.observeCollector = {
 This staged option requires a build with `--features mc-contracts` and
 `protoc`. Existing configurations keep their current behavior. In an isolated
 test environment, add `--messaging-grpc-listen 127.0.0.1:9430` to a daemon
-already configured for federation. This listener uses the daemon's federation
+already configured for federation. For parallel tests, the planned
+`--messaging-grpc-listen 127.0.0.1:0` reports the OS-assigned address on stderr.
+Use the address following `messaging-grpc ` in the send configuration below.
+Read it again after each restart. This listener uses the daemon's federation
 identity and peer policy. The collector needs a direct source for that same
 node with its normal certificate verification. Within `mission_control`,
 select the following send transport, replacing the example node with the

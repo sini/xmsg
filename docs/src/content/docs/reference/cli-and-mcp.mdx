@@ -415,6 +415,9 @@ The `mail-grpc` feature compiles the Teams transport. The CLI listener
 `--messaging-grpc-listen <IP:PORT>` requires `mc-contracts`, which includes
 `mail-grpc` and `read-grpc`. Enable the listener on each federated daemon.
 For example, the worker at `10.0.0.12` can bind `--messaging-grpc-listen 10.0.0.12:9430`.
+With the planned loopback option `--messaging-grpc-listen 127.0.0.1:0`,
+the daemon prints the bound endpoint on stderr, for example
+`messaging-grpc 127.0.0.1:49232`. Fixed ports and non-loopback binds omit this line.
 On the destination, point `--executor-forward-socket` at the executor's
 absolute lifecycle socket path. The socket stays local to that host.
 
@@ -876,7 +879,9 @@ collector as ready. A non-loopback listener requires
 With the planned `read-grpc` feature, `--read-grpc-listen 127.0.0.1:0`
 prints a separate stderr line such as `read-grpc 127.0.0.1:49231`.
 Match the label independently of line order. The web address remains
-unlabelled. A fixed read port emits no address line. Each restart can
+unlabelled. A fixed read port emits no address line.
+If either collector bind fails, the planned diagnostic includes the requested
+address and the operating system error. Each restart can
 choose a different port. Check readiness before making a request.
 
 The JSON configuration supplies client mTLS files, owner authentication and a static inventory of at most 64 canonical nodes. `sources[].labels`

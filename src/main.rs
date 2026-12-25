@@ -3405,6 +3405,9 @@ async fn run_serve(
     if let Some(addr) = args.federation_listeners.messaging_grpc_listen {
         let state = fed_state.clone().ok_or("Messaging requires federation")?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        if addr.ip().is_loopback() && addr.port() == 0 {
+            eprintln!("messaging-grpc {}", listener.local_addr()?);
+        }
         bg_tasks.push(tokio::spawn(async move {
             if let Err(e) = xmsg::fed::messaging::serve(listener, state).await {
                 eprintln!("Messaging listener stopped: {e}");

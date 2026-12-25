@@ -53,8 +53,6 @@ def run(root, outcome):
     children = []
     servers = []
     try:
-        ports = [t.free_port() for _ in range(5)]
-        fed, mail, web, read, ip = ports
         p = t.openssl_gen_pki(root)
         node = base64.b32encode(bytes.fromhex(p["node_pin"])[:10]).decode().lower()
         EID = UUID + "@" + node
@@ -87,10 +85,10 @@ def run(root, outcome):
             p, source, node=node, endpoint=EID, events=events, transcript=transcript
         )
         servers.append(srcsrv)
-        issuer = f"https://localhost:{ip}"
         hits = []
-        oidc = t.start_oidc_idp(p, issuer, ip, hits)
-        proxy = t.start_reverse_proxy(p, 0, web, "", upgrades=sockets)
+        oidc = t.start_oidc_idp(p, "https://localhost", 0, hits)
+        issuer = f"https://localhost:{oidc.server_address[1]}"
+        proxy = t.start_reverse_proxy(p, 0, None, "", upgrades=sockets)
         servers.extend([oidc, proxy])
         origin = f"https://127.0.0.1:{proxy.server_address[1]}"
         for d in ["s", "r", "state", "chrome", "home"]:
@@ -168,12 +166,29 @@ def run(root, outcome):
             children.append(child)
             return child
 
+        def bound_port(name, prefix):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                assert all(c.poll() is None for c in children), f"{name} startup failed"
+                for line in (root / name).read_text().splitlines(keepends=True):
+                    if not line.endswith("\n"):
+                        continue
+                    host, _, port = line.rstrip().partition(":")
+                    if (
+                        host == prefix + "127.0.0.1"
+                        and port.isdecimal()
+                        and 0 < int(port) <= 65535
+                    ):
+                        return int(port)
+                time.sleep(0.1)
+            raise RuntimeError(f"{name} did not report {prefix or 'web'} listener")
+
         launch(
             "daemon",
             [
                 "serve",
                 "--messaging-grpc-listen",
-                f"127.0.0.1:{mail}",
+                "127.0.0.1:0",
                 "--db-path",
                 root / "daemon.db",
                 "--sessions-dir",
@@ -191,9 +206,10 @@ def run(root, outcome):
                 "--peers-file",
                 root / "peers.json",
                 "--fed-listen",
-                f"127.0.0.1:{fed}",
+                "127.0.0.1:0",
             ],
         )
+        mail = bound_port("daemon", "messaging-grpc ")
         secret = root / "secret"
         secret.write_text("synthetic-oidc-only\n")
         secret.chmod(0o600)
@@ -240,11 +256,13 @@ def run(root, outcome):
                 "--state-dir",
                 root / "state",
                 "--listen",
-                f"127.0.0.1:{web}",
+                "127.0.0.1:0",
                 "--read-grpc-listen",
-                f"127.0.0.1:{read}",
+                "127.0.0.1:0",
             ],
         )
+        proxy.backend_port = bound_port("collector", "")
+        bound_port("collector", "read-grpc ")
         for _ in range(160):
             assert all(c.poll() is None for c in children), "child failed"
             if (
