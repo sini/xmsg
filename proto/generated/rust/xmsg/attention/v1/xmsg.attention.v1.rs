@@ -199,6 +199,7 @@ pub enum AttentionKind {
     NodeDenied = 5,
     CoverageGap = 6,
     NoListener = 7,
+    ToolsDenied = 8,
 }
 impl AttentionKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -215,6 +216,7 @@ impl AttentionKind {
             Self::NodeDenied => "ATTENTION_KIND_NODE_DENIED",
             Self::CoverageGap => "ATTENTION_KIND_COVERAGE_GAP",
             Self::NoListener => "ATTENTION_KIND_NO_LISTENER",
+            Self::ToolsDenied => "ATTENTION_KIND_TOOLS_DENIED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -228,6 +230,7 @@ impl AttentionKind {
             "ATTENTION_KIND_NODE_DENIED" => Some(Self::NodeDenied),
             "ATTENTION_KIND_COVERAGE_GAP" => Some(Self::CoverageGap),
             "ATTENTION_KIND_NO_LISTENER" => Some(Self::NoListener),
+            "ATTENTION_KIND_TOOLS_DENIED" => Some(Self::ToolsDenied),
             _ => None,
         }
     }

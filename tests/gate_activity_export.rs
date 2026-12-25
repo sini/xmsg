@@ -1887,3 +1887,76 @@ for line in sys.stdin:
     );
     svc.ack(&reply_id).await.unwrap();
 }
+
+#[test]
+fn agy_unmatched_pre_tool_use_at_stop_raises_tools_denied_and_clears_on_post_tool_use() {
+    let (_dir, mut conn) = setup_db();
+    let base = Instant::now();
+    let mut resolver = StubResolver::new();
+    let owner = owner1();
+    resolver.bind("conv-agy", "ep-agy@node", 1, owner);
+    let (mut engine, _, _) =
+        ActivityEngine::load_or_init(&mut conn, true, ProofFlags::default(), &resolver, 100, base)
+            .unwrap();
+
+    let agy_frame = |event: &str| ActivityFrame {
+        action: "activity".into(),
+        schema_version: 1,
+        harness: ActivityHarness::Agy,
+        event: event.into(),
+        session: "conv-agy".into(),
+        owner: Some(owner),
+        native_seq: None,
+        event_id: None,
+        correlation: None,
+        prompt_id: None,
+        block: None,
+        background: BackgroundPresence::Absent,
+        wake: WakePresence::Absent,
+        failed: None,
+    };
+
+    // Two PreToolUse events with zero PostToolUse, then Stop -> Blocked(ToolsDenied).
+    let mut pre1 = agy_frame("pre_tool_use");
+    pre1.correlation = Some("tool-1".into());
+    let tr1 = engine
+        .ingest(&mut conn, &pre1, &resolver, 101, base)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tr1.descriptor.state, ActivityState::Working);
+
+    let mut pre2 = agy_frame("pre_tool_use");
+    pre2.correlation = Some("tool-2".into());
+    engine
+        .ingest(&mut conn, &pre2, &resolver, 102, base)
+        .unwrap();
+
+    let mut stop = agy_frame("stop");
+    stop.background = BackgroundPresence::None;
+    let tr_stop = engine
+        .ingest(&mut conn, &stop, &resolver, 103, base)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tr_stop.descriptor.state, ActivityState::Blocked);
+    assert_eq!(tr_stop.descriptor.block, Some(BlockKind::ToolsDenied));
+
+    // Subsequent pre_invocation stays Blocked(ToolsDenied).
+    assert!(engine
+        .ingest(
+            &mut conn,
+            &agy_frame("pre_invocation"),
+            &resolver,
+            104,
+            base
+        )
+        .unwrap()
+        .is_none());
+
+    // A succeeding PostToolUse clears ToolsDenied back to Working.
+    let tr_ok = engine
+        .ingest(&mut conn, &agy_frame("post_tool_use"), &resolver, 105, base)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tr_ok.descriptor.state, ActivityState::Working);
+    assert_eq!(tr_ok.descriptor.block, None);
+}

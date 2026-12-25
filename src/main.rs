@@ -1980,7 +1980,48 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     }
 
     if args.event == AgyHookEvent::PreToolUse {
-        println!("{}", run_hook_agy_pre_tool_use(&input));
+        let decision = run_hook_agy_pre_tool_use(&input);
+        if decision.get("decision").and_then(|v| v.as_str()) == Some("deny") {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&input) {
+                if let Some(conv_id) = val
+                    .get("conversationId")
+                    .or_else(|| val.get("conversation_id"))
+                    .and_then(|c| c.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(agent_sock) = resolve_agy_hook_agent_sock(&args) {
+                        let frame = xmsg::activity::ActivityFrame {
+                            action: "activity".to_owned(),
+                            schema_version: 1,
+                            harness: xmsg::activity::ActivityHarness::Agy,
+                            event: "tools_denied".to_owned(),
+                            session: conv_id.to_owned(),
+                            owner: xmsg::activity::hook::detect_process_owner(
+                                xmsg::activity::ActivityHarness::Agy,
+                            ),
+                            native_seq: None,
+                            event_id: None,
+                            correlation: None,
+                            prompt_id: None,
+                            block: Some(xmsg::activity::BlockKind::ToolsDenied),
+                            background: xmsg::activity::BackgroundPresence::Absent,
+                            wake: xmsg::activity::WakePresence::Absent,
+                            failed: None,
+                        };
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(
+                                xmsg::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+                            );
+                        let _ = xmsg::activity::hook::send_frame_with_deadline(
+                            &agent_sock,
+                            &frame,
+                            deadline,
+                        );
+                    }
+                }
+            }
+        }
+        println!("{decision}");
         return Ok(());
     }
 

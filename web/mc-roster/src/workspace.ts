@@ -67,8 +67,8 @@ export function blockerOf(store: RosterStore, agent: Agent, viewer: boolean, ser
   const items: string[] = [];
   let since: number | undefined;
   for (const r of store.attention.values()) {
-    if (r.node !== agent.node || r.endpoint !== agent.id || (r.kind !== "blocked_input" && r.kind !== "blocked_permission")) continue;
-    items.push(r.kind === "blocked_input" ? "input request" : "permission request");
+    if (r.node !== agent.node || r.endpoint !== agent.id || (r.kind !== "blocked_input" && r.kind !== "blocked_permission" && r.kind !== "tools_denied")) continue;
+    items.push(r.kind === "blocked_input" ? "input request" : r.kind === "tools_denied" ? "tools may be blocked (no tool completed)" : "permission request");
     since = Math.min(since ?? r.since, r.since);
   }
   const { executor, live } = executorFor(store, agent, viewer);

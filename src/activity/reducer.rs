@@ -155,6 +155,7 @@ pub struct ActivityEngine {
     pub fresh_mono: HashMap<String, Instant>,
     pub last_fresh_persist: HashMap<String, i64>,
     claude_prompt: HashMap<String, String>,
+    agy_unmatched_pre_tool_count: HashMap<String, u32>,
 }
 
 impl ActivityEngine {
@@ -169,6 +170,7 @@ impl ActivityEngine {
             fresh_mono: HashMap::new(),
             last_fresh_persist: HashMap::new(),
             claude_prompt: HashMap::new(),
+            agy_unmatched_pre_tool_count: HashMap::new(),
         }
     }
 
@@ -213,6 +215,7 @@ impl ActivityEngine {
                 fresh_mono,
                 last_fresh_persist,
                 claude_prompt: HashMap::new(),
+                agy_unmatched_pre_tool_count: HashMap::new(),
             },
             transitions,
             had_rows,
@@ -583,7 +586,7 @@ impl ActivityEngine {
     }
 
     fn reduce_frame(
-        &self,
+        &mut self,
         row: &mut StoredActivityRow,
         frame: &ActivityFrame,
         has_pending_wake: bool,
@@ -754,23 +757,68 @@ impl ActivityEngine {
                 _ => None,
             },
             ActivityHarness::Agy => match frame.event.as_str() {
-                "pre_invocation" | "post_invocation" | "pre_tool_use" | "post_tool_use" => {
-                    // Never map agy ask_* tools to blocked (AE10).
+                "tools_denied" => {
+                    Some((ActivityState::Blocked, Some(BlockKind::ToolsDenied), None))
+                }
+                "post_tool_use" => {
+                    self.agy_unmatched_pre_tool_count.remove(&row.address);
+                    // Never map agy ask_* tools to blocked (AE10); a succeeding tool clears tools_denied.
                     Some((ActivityState::Working, None, None))
                 }
-                "stop" => match frame.background {
-                    BackgroundPresence::Absent => Some((
-                        ActivityState::Unknown,
-                        None,
-                        Some(ActivityReason::Unreported),
-                    )),
-                    BackgroundPresence::Active => Some((
-                        ActivityState::Working,
-                        None,
-                        Some(ActivityReason::Background),
-                    )),
-                    BackgroundPresence::None => Some((ActivityState::Idle, None, None)),
-                },
+                "pre_tool_use" => {
+                    let count = self
+                        .agy_unmatched_pre_tool_count
+                        .entry(row.address.clone())
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                    if row.state == ActivityState::Blocked
+                        && row.block == Some(BlockKind::ToolsDenied)
+                    {
+                        None
+                    } else {
+                        // Never map agy ask_* tools to blocked (AE10).
+                        Some((ActivityState::Working, None, None))
+                    }
+                }
+                "pre_invocation" | "post_invocation" => {
+                    if row.state == ActivityState::Blocked
+                        && row.block == Some(BlockKind::ToolsDenied)
+                    {
+                        None
+                    } else {
+                        // Never map agy ask_* tools to blocked (AE10).
+                        Some((ActivityState::Working, None, None))
+                    }
+                }
+                "stop" => {
+                    if row.state == ActivityState::Blocked
+                        && row.block == Some(BlockKind::ToolsDenied)
+                    {
+                        None
+                    } else if self
+                        .agy_unmatched_pre_tool_count
+                        .get(&row.address)
+                        .copied()
+                        .unwrap_or(0)
+                        >= 2
+                    {
+                        Some((ActivityState::Blocked, Some(BlockKind::ToolsDenied), None))
+                    } else {
+                        match frame.background {
+                            BackgroundPresence::Absent => Some((
+                                ActivityState::Unknown,
+                                None,
+                                Some(ActivityReason::Unreported),
+                            )),
+                            BackgroundPresence::Active => Some((
+                                ActivityState::Working,
+                                None,
+                                Some(ActivityReason::Background),
+                            )),
+                            BackgroundPresence::None => Some((ActivityState::Idle, None, None)),
+                        }
+                    }
+                }
                 _ => None,
             },
             ActivityHarness::Opencode => match frame.event.as_str() {

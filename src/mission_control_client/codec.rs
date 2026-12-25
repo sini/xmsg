@@ -216,6 +216,8 @@ pub enum AttentionKind {
     NodeUnreachable,
     NodeDenied,
     CoverageGap,
+    NoListener,
+    ToolsDenied,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

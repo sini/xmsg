@@ -437,9 +437,9 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
   const approval = out.length > 0;
   for (const a of store.attention.values()) {
     if (a.node !== conv.node || a.endpoint !== conv.id) continue;
-    if (a.kind !== "blocked_input" && (a.kind !== "blocked_permission" || approval)) continue;
+    if (a.kind !== "blocked_input" && a.kind !== "tools_denied" && (a.kind !== "blocked_permission" || approval)) continue;
     out.push({ key: `att:${a.id}`, kind: client.viewer ? "waiting" : "answer",
-      what: a.kind === "blocked_input" ? "an input request" : "a permission request" });
+      what: a.kind === "blocked_input" ? "an input request" : a.kind === "tools_denied" ? "tools may be blocked (no tool completed)" : "a permission request" });
   }
   return out;
 }

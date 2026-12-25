@@ -605,6 +605,8 @@ class Fixture:
                 caps.append("live_view")
             if "attention_no_listener" in offered:
                 caps.append("attention_no_listener")
+            if "attention_tools_denied" in offered:
+                caps.append("attention_tools_denied")
             pane_advertisement = {}
             if self.workspace_pane and "pane_view" in offered:
                 caps.append("pane_view")

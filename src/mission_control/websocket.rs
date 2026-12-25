@@ -51,6 +51,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "observe",
     "activity",
     "attention_no_listener",
+    "attention_tools_denied",
     "executor",
     "commands",
     "label_manage_v2",
