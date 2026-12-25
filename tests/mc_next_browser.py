@@ -8324,7 +8324,7 @@ MUTANTS = [
     ('a11y-stream-no-live', 'a11y-keyboard-and-roles', 'app.tsx', 'class="mc-items" aria-live="polite" aria-relevant="additions"', 'class="mc-items"'),
     ("stop-without-binding-recheck", "stop-replaced", "client.ts",
      ' || !sameBinding(target.binding, state.target.binding)', ""),
-    ("stop-without-grant", "stop-unavailable", "client.ts",
+    ("stop-without-grant", "stop-unavailable", "reviews.tsx",
      ' || !view?.commands?.includes(verb)', ""),
     ("stop-with-wrong-review", "stop-unavailable", "client.ts",
      "reviewMatches(state.target.command, msg)\n", "true\n"),

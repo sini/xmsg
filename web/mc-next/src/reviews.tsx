@@ -1,7 +1,64 @@
-import { NOT_WRITTEN } from "../../mc-roster/src/commands.ts";
-import type { Client } from "./client.ts";
-import { actionText, decisionKey, requestsHref, type Conversation, type PendingRequest } from "./model.ts";
+import { interruptReason, NOT_WRITTEN } from "../../mc-roster/src/commands.ts";
+import type { Client, SessionAction, SessionTarget } from "./client.ts";
+import { attestedGeneration, actionText, decisionKey, requestsHref, type Conversation, type PendingRequest } from "./model.ts";
 import { formatWhen } from "../../mc-roster/src/status.ts";
+
+function sessionTarget(client: Client, conv: Conversation, verb: SessionAction): SessionTarget | string {
+  if (client.viewer || !client.sessionAdmitted || !client.store.wsOpen) return "Session controls are unavailable on this connection.";
+  const node = client.store.nodes.get(conv.node);
+  if (node?.status !== "healthy" || node.history_hidden || client.executorRead(conv.node) !== "ok") {
+    return "Current executor status is unavailable.";
+  }
+  const view = client.store.executors.get(conv.node);
+  if (!client.has("commands") || !view?.commands?.includes(verb)) {
+    return `${verb === "stop" ? "Stop" : "Interrupt"} is unavailable for this node or sign-in.`;
+  }
+  if (view.delivery !== "live" || view.truncated) return "Current executor status is unavailable.";
+  const entry = node.endpoints.find((item) => item.descriptor.id === conv.id);
+  const rows = entry && entry.activity_stale !== true ? view.sessions.filter((row) => attestedGeneration(row, entry) === conv.generation) : [];
+  const row = rows[0];
+  if (rows.length !== 1 || !row.binding) return "No exact executor binding for this conversation.";
+  if (["stopped", "closed", "failed"].includes(row.state)) return "This execution has already ended.";
+  if (verb === "compact") {
+    if (!row.compact || row.turn_id || row.state !== "background" || !row.ready_for_work) return "Compact unavailable";
+    return { binding: row.binding, command: { verb, target: { node: conv.node, selector: {
+      kind: "execution", session_id: row.session_id, generation: row.generation,
+    } }, params: row.compact } };
+  }
+  if (verb === "interrupt") {
+    const reason = interruptReason(row, true, false);
+    if (reason !== null || !row.turn_id) return reason ?? "No active turn.";
+    return {
+      binding: row.binding,
+      command: { verb: "interrupt", target: { node: conv.node, selector: {
+        kind: "turn", session_id: row.session_id, generation: row.generation, turn_id: row.turn_id,
+      } }, params: {} },
+    };
+  }
+  return {
+    binding: row.binding,
+    command: { verb: "stop", target: { node: conv.node, selector: {
+      kind: "execution", session_id: row.session_id, generation: row.generation,
+    } }, params: {} },
+  };
+}
+
+export function sessionActionUnavailable(client: Client, conv: Conversation, verb: SessionAction): string | null {
+  const target = sessionTarget(client, conv, verb);
+  return typeof target === "string" ? target : null;
+}
+
+function sessionActionBusy(client: Client, conv: Conversation, verb: SessionAction): boolean {
+  const prior = client.sessionActions.get(conv.key);
+  if (!prior || prior.stage === "refused" || prior.stage === "not_written") return false;
+  if (prior.target.command.verb === "compact" && verb === "stop" && (prior.stage === "admitted" || prior.stage === "unknown")) return false;
+  if (prior.stage !== "admitted" || prior.target.command.verb === "stop") return true;
+  if (verb === "stop") return false;
+  const target = sessionTarget(client, conv, verb);
+  const old = prior.target.command.target.selector;
+  const next = typeof target === "string" ? undefined : target.command.target.selector;
+  return old.kind !== "turn" || next?.kind !== "turn" || old.turn_id === next.turn_id;
+}
 
 export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: typeof import("./app.tsx").reviewDeps) {
   const REFUSALS: Record<string, string> = {
@@ -161,7 +218,7 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
     if (client.viewer) return null;
     const state = client.sessionActions.get(conv.key);
     const pendingVerb = state?.target.command.verb;
-    const reasons = { compact: client.sessionActionUnavailable(conv, "compact"), stop: client.sessionActionUnavailable(conv, "stop"), interrupt: client.sessionActionUnavailable(conv, "interrupt") };
+    const reasons = { compact: sessionActionUnavailable(client, conv, "compact"), stop: sessionActionUnavailable(client, conv, "stop"), interrupt: sessionActionUnavailable(client, conv, "interrupt") };
     const sharedReason = reasons.stop && reasons.stop === reasons.interrupt ? reasons.stop : null;
     return (
       <div>
@@ -181,12 +238,12 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
                     {selector.kind === "turn" ? `, turn ${selector.turn_id}` : ""})?
                     {verb === "compact" ? " This may lose detail and cost quota. Complete any required human approval separately." : verb === "stop" ? " This ends the executor session." : " This requests cancellation of the active turn."}
                   </p>
-                  <button type="button" class="mc-btn" onClick={() => client.confirmSessionAction(conv)}>Confirm {verb}</button>
+                  <button type="button" class="mc-btn" onClick={() => client.confirmSessionAction(conv, sessionTarget(client, conv, verb))}>Confirm {verb}</button>
                   <button type="button" class="mc-btn" onClick={() => client.cancelSessionAction(conv.key)}>Cancel</button>
                 </div>
               ) : (
-                <button type="button" class="mc-btn" disabled={reason !== null || client.sessionActionBusy(conv, verb)}
-                  onClick={() => client.reviewSessionAction(conv, verb)}>Review {verb}</button>
+                <button type="button" class="mc-btn" disabled={reason !== null || sessionActionBusy(client, conv, verb)}
+                  onClick={() => !sessionActionBusy(client, conv, verb) && client.reviewSessionAction(conv, sessionTarget(client, conv, verb))}>Review {verb}</button>
               )}
               {reason && !sharedReason ? <p class="mc-muted">{reason}</p> : null}
             </div>
