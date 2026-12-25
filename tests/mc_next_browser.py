@@ -5085,6 +5085,7 @@ def cell_merged_timeline(run):
         xmsg("m-g2", 20)
         live_frame(run.fx, first, epoch, [(3, "Mid-turn transcript")], 3, node=WS1, times={3: iso_at(NOW + 15)})
         expect(page.get_by_text("Mid-turn transcript", exact=True)).to_be_visible()
+        expect(page.locator("[data-stream] [data-item='msg:m-g2:']")).to_be_attached()
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(el => el.dataset.item)")
         want = [f"tx:{epoch}:1", f"tx:{epoch}:2", "msg:m-g1:", f"tx:{epoch}:3", "msg:m-g2:"]
         assert [k for k in keys if k in want] == want, keys
