@@ -848,14 +848,13 @@ impl TerminalBus {
                     }
                     self.recorded_registration = None;
                 }
-                if let (Some(label), Some(found)) = (&mut self.launch_label, &binding) {
-                    if self
-                        .runtime
-                        .block_on(label.publish(&self.options, found))
-                        .unwrap_or(false)
-                    {
-                        self.launch_label = None;
-                    }
+                if let Some(found) = binding.as_ref().filter(|_| self.launch_label.is_some()) {
+                    self.runtime
+                        .block_on(crate::execution::publish_launch_label(
+                            &mut self.launch_label,
+                            &self.options,
+                            found,
+                        ));
                 }
                 binding.map(|b| b.address)
             }

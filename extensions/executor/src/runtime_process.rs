@@ -1642,16 +1642,15 @@ impl Session {
             crate::supervisor::process_start,
         );
         // Individual descendants can inherit the nonce. Only a completed unique sweep may publish.
-        if let (HarnessResolution::Resolved(b), Some(label), Some(binding)) =
-            (&resolver.resolution, &mut resolver.launch_label, candidate)
-        {
-            if b.address == binding.address
-                && resolver
+        if let (HarnessResolution::Resolved(b), Some(binding)) = (&resolver.resolution, candidate) {
+            if b.address == binding.address && resolver.launch_label.is_some() {
+                resolver
                     .runtime
-                    .block_on(label.publish(&resolver.options, &binding))
-                    .unwrap_or(false)
-            {
-                resolver.launch_label = None;
+                    .block_on(crate::execution::publish_launch_label(
+                        &mut resolver.launch_label,
+                        &resolver.options,
+                        &binding,
+                    ));
             }
         }
         if changed {
@@ -4075,6 +4074,7 @@ mod tests {
         .unwrap();
         resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
+        resolver.launch_label = Some(xmsg::client::PendingLaunchLabel::new("headless".into()));
         session.harness_resolver = Some(resolver);
         session
             .journal
@@ -4095,6 +4095,8 @@ mod tests {
         let backend_pid = session.backend.id();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_srv = std::sync::Arc::clone(&stop);
+        let publications = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = publications.clone();
         let srv = std::thread::spawn(move || {
             use std::io::{BufRead, BufReader, Write};
             while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4108,11 +4110,19 @@ mod tests {
                             let pane_pid = req["pane_pid"].as_u64().unwrap() as u32;
                             let addr = (pane_pid == backend_pid)
                                 .then_some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local");
-                            let resp = serde_json::json!({
-                                "status": "ok",
-                                "node": "fixture.local",
-                                "address": addr,
-                            });
+                            let resp = if let Some(label) = req.get("label") {
+                                assert_eq!(label["value"], "headless");
+                                assert_eq!(label["witness"], "registration");
+                                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                serde_json::json!({"status":"error","error":"denied"})
+                            } else {
+                                serde_json::json!({
+                                    "registration_witness":"registration",
+                                    "status": "ok",
+                                    "node": "fixture.local",
+                                    "address": addr,
+                                })
+                            };
                             let mut w = &stream;
                             let _ = w.write_all(format!("{resp}\n").as_bytes());
                         }
@@ -4128,8 +4138,17 @@ mod tests {
         session
             .refresh_harness_address(Instant::now() + Duration::from_secs(5))
             .unwrap();
+        session.harness_resolver.as_mut().unwrap().next_check = Instant::now();
+        session
+            .refresh_harness_address(Instant::now() + Duration::from_secs(5))
+            .unwrap();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = srv.join();
+        srv.join().unwrap();
+        assert_eq!(
+            publications.load(std::sync::atomic::Ordering::SeqCst),
+            usize::from(cfg!(target_os = "linux")),
+            "permanent denial retried"
+        );
         let status = || {
             crate::execution::journal_reports(
                 &f.service.journal.lock().unwrap().db,

@@ -293,6 +293,7 @@
       {"tests": 2, "desc": "local session status socket and fake compaction approval and recovery"},
       {"tests": 2, "desc": "Codex connection pacing and live MCP and hook recovery across a real daemon restart"},
       {"tests": 1, "desc": "exact executor launch registration and label precedence"},
+      {"tests": 2, "desc": "executor publication lost ack and Codex and agy launch precedence"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
