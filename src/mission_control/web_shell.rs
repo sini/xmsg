@@ -123,7 +123,9 @@ fn viewer_state(endpoint: &Endpoint) -> &'static str {
         Some((ActivityState::Idle, _)) => "idle",
         Some((ActivityState::Blocked, Some(BlockKind::Permission))) => "needs approval",
         Some((ActivityState::Blocked, Some(BlockKind::Input))) => "needs input",
-        Some((ActivityState::Blocked, Some(BlockKind::ToolsDenied))) => "tools denied",
+        Some((ActivityState::Blocked, Some(BlockKind::ToolsDenied))) => {
+            "tools may be blocked (no tool completed)"
+        }
         _ => "unknown",
     }
 }
