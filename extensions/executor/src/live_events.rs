@@ -26,7 +26,7 @@ fn storage(_: impl std::fmt::Debug) -> ErrorCode {
     ErrorCode::Storage
 }
 
-fn bounded(text: &str, limit: usize) -> String {
+pub(crate) fn bounded(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }

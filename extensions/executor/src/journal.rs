@@ -192,6 +192,8 @@ impl Journal {
              );",
         )
         .map_err(metadata_error)?;
+        db.execute_batch(compaction::history::SCHEMA)
+            .map_err(metadata_error)?;
         db.execute_batch(compaction::SCHEMA)
             .map_err(metadata_error)?;
         db.execute_batch(session_controls::SCHEMA)

@@ -1,0 +1,466 @@
+//! Source-side projection. The durable outbox is also the replay log for a lost wake-up.
+use super::*;
+use crate::lifecycle::{binding, NativeBinding};
+use xmsg::client::session_controls::ContextProgress;
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS context_epochs(
+ session_id TEXT NOT NULL,generation INTEGER NOT NULL,epoch INTEGER NOT NULL CHECK(epoch>0),
+ marker BLOB,continuous INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(session_id,generation));
+CREATE TABLE IF NOT EXISTS context_markers(
+ session_id TEXT NOT NULL,generation INTEGER NOT NULL,boundary TEXT NOT NULL,
+ cursor INTEGER NOT NULL, evidence TEXT NOT NULL, marker TEXT NOT NULL,
+ digest TEXT UNIQUE, retained INTEGER NOT NULL DEFAULT 1,
+ PRIMARY KEY(session_id,generation,boundary), UNIQUE(session_id,generation,cursor));
+CREATE TABLE IF NOT EXISTS context_candidates(
+ digest TEXT PRIMARY KEY, boundary TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS context_success(
+ digest TEXT PRIMARY KEY,binding TEXT NOT NULL);";
+
+pub(crate) fn progress(
+    db: &Connection,
+    session: &str,
+    generation: u64,
+) -> Result<Option<ContextProgress>> {
+    db.query_row(
+        "SELECT epoch,marker FROM context_epochs WHERE session_id=? AND generation=? AND continuous=1",
+        params![session, sql_u64(generation)?],
+        |r| {
+            Ok(ContextProgress {
+                epoch: r.get::<_,std::num::NonZeroI64>(0)?.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
+                marker_id: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(metadata_error)
+}
+
+fn key(native: &NativeBinding) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(&(
+            &native.identity,
+            &native.native_session_id,
+            &native.transport_epoch,
+        ))
+        .map_err(storage)?,
+    )))
+}
+pub(super) fn binding_key(db: &Connection, e: &ExecutionRef) -> Result<String> {
+    key(&binding(db, &e.session_id, e.generation)?)
+}
+
+fn current(tx: &Transaction, native: &NativeBinding) -> Result<i64> {
+    let id = &native.identity;
+    if native.native_session_id.is_empty()
+        || native.transport_epoch.is_empty()
+        || binding(tx, &id.session_id, id.generation)? != *native
+    {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    tx.query_row(
+        "SELECT e.cursor FROM executions e
+         JOIN sessions s ON e.session_id=s.id AND e.generation=s.generation
+         WHERE e.session_id=? AND e.generation=? AND e.identity=? AND e.state='running'",
+        params![
+            id.session_id,
+            sql_u64(id.generation)?,
+            serde_json::to_string(id).map_err(storage)?
+        ],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(metadata_error)?
+    .ok_or(ErrorCode::StaleGeneration)
+}
+
+// Only the qualified adapter may establish the first verified baseline.
+pub(crate) fn baseline(j: &mut Journal, native: &NativeBinding) -> Result<()> {
+    let tx = immediate(j)?;
+    current(&tx, native)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO context_epochs(session_id,generation,epoch) VALUES(?,?,1)",
+        params![
+            native.identity.session_id,
+            sql_u64(native.identity.generation)?
+        ],
+    )
+    .map_err(metadata_error)?;
+    tx.commit().map_err(metadata_error)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum Cause {
+    Manual,
+    Automatic,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ContextCompacted {
+    pub execution: ExecutionRef,
+    pub before: u64,
+    pub after: u64,
+    pub marker_id: [u8; 16],
+    pub position: i64,
+    pub at_ms: i64,
+    pub cause: Cause,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Boundary {
+    pub native_id: String,
+    pub position: i64,
+    pub at_ms: i64,
+}
+pub(crate) enum Evidence<'a> {
+    Acknowledged,
+    TerminalSuccess(&'a str),
+    Manual(&'a str, Boundary),
+    Automatic(Boundary),
+}
+
+fn pending(tx: &Transaction, digest: &str, native: &NativeBinding) -> Result<Review> {
+    let raw: String = tx
+        .query_row(
+            "SELECT review FROM compactions WHERE digest=? AND state='unknown'",
+            [digest],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(metadata_error)?
+        .ok_or(ErrorCode::PendingMismatch)?;
+    let review: Review = serde_json::from_str(&raw).map_err(storage)?;
+    if review.digest()? != digest || review.binding.as_ref() != Some(&key(native)?) {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    Ok(review)
+}
+
+pub(crate) fn observe(
+    j: &mut Journal,
+    native: &NativeBinding,
+    event: Evidence<'_>,
+) -> Result<Option<ContextCompacted>> {
+    let tx = immediate(j)?;
+    let cursor = current(&tx, native)?;
+    let session = &native.identity.session_id;
+    let generation = native.identity.generation;
+    let g = sql_u64(generation)?;
+    let (digest, boundary) = match event {
+        Evidence::Acknowledged => return Ok(None),
+        Evidence::TerminalSuccess(d) => {
+            let witnessed: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM context_success WHERE digest=? AND binding=?)",
+                    params![d, key(native)?],
+                    |row| row.get(0),
+                )
+                .map_err(metadata_error)?;
+            if witnessed {
+                return Ok(None);
+            }
+            pending(&tx, d, native)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO context_success VALUES(?,?)",
+                params![d, key(native)?],
+            )
+            .map_err(metadata_error)?;
+            let candidate: Option<String> = tx
+                .query_row(
+                    "SELECT boundary FROM context_candidates WHERE digest=?",
+                    [d],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(metadata_error)?;
+            let Some(raw) = candidate else {
+                tx.commit().map_err(metadata_error)?;
+                return Ok(None);
+            };
+            (Some(d), serde_json::from_str(&raw).map_err(storage)?)
+        }
+        Evidence::Manual(d, b) => (Some(d), b),
+        Evidence::Automatic(b) => (None, b),
+    };
+    crate::protocol::token(&boundary.native_id, "boundary")
+        .map_err(|_| ErrorCode::PendingMismatch)?;
+    let evidence = serde_json::to_string(&(key(native)?, digest, &boundary)).map_err(storage)?;
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT evidence,marker FROM context_markers
+         WHERE session_id=? AND generation=? AND boundary=?",
+            params![session, g, boundary.native_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    if let Some((old, marker)) = existing {
+        if old != evidence {
+            return Err(ErrorCode::PendingMismatch);
+        }
+        return Ok(Some(serde_json::from_str(&marker).map_err(storage)?));
+    }
+    let before = progress(&tx, session, generation)?
+        .ok_or(ErrorCode::UnknownTarget)?
+        .epoch
+        .get();
+    if boundary.at_ms <= 0 {
+        return Err(ErrorCode::PendingMismatch);
+    }
+    let occupied:bool=tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_events WHERE session_id=? AND generation=? AND cursor>=?)",
+        params![session, g, boundary.position],
+        |r| r.get(0),
+    ).map_err(metadata_error)?;
+    if occupied || cursor.checked_add(1) != Some(boundary.position) {
+        if let Some(d) = digest {
+            pending(&tx, d, native)?;
+        }
+        // No proven order: suspend epoch claims and replay until a new verified execution.
+        tx.execute(
+            "UPDATE context_epochs SET continuous=0 WHERE session_id=? AND generation=?",
+            params![session, g],
+        )
+        .map_err(metadata_error)?;
+        tx.commit().map_err(metadata_error)?;
+        return Err(ErrorCode::PendingMismatch);
+    }
+    let cause = if let Some(d) = digest {
+        let review = pending(&tx, d, native)?;
+        let succeeded: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM context_success WHERE digest=? AND binding=?)",
+                params![d, key(native)?],
+                |r| r.get(0),
+            )
+            .map_err(metadata_error)?;
+        if !succeeded {
+            let raw = serde_json::to_string(&boundary).map_err(storage)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO context_candidates VALUES(?,?)",
+                params![d, raw],
+            )
+            .map_err(metadata_error)?;
+            let stored: String = tx
+                .query_row(
+                    "SELECT boundary FROM context_candidates WHERE digest=?",
+                    [d],
+                    |row| row.get(0),
+                )
+                .map_err(metadata_error)?;
+            if stored != raw {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            tx.commit().map_err(metadata_error)?;
+            return Ok(None);
+        }
+        tx.execute("DELETE FROM context_candidates WHERE digest=?", [d])
+            .map_err(metadata_error)?;
+        transition(&tx, &review, "unknown", "completed")?;
+        Cause::Manual
+    } else {
+        Cause::Automatic
+    };
+    let mut marker_id = [0; 16];
+    getrandom::fill(&mut marker_id).map_err(storage)?;
+    let marker = ContextCompacted {
+        execution: ExecutionRef {
+            node: config(&tx)?.local_host,
+            session_id: session.clone(),
+            generation,
+            turn_id: None,
+        },
+        before,
+        after: before.checked_add(1).ok_or(ErrorCode::ResourceLimit)?,
+        marker_id,
+        position: boundary.position,
+        at_ms: boundary.at_ms,
+        cause,
+    };
+    tx.execute(
+        "INSERT INTO context_markers(session_id,generation,boundary,cursor,evidence,marker,digest) VALUES(?,?,?,?,?,?,?)",
+        params![
+            session,
+            g,
+            boundary.native_id,
+            boundary.position,
+            evidence,
+            serde_json::to_string(&marker).map_err(storage)?,
+            digest,
+        ],
+    )
+    .map_err(metadata_error)?;
+    tx.execute(
+        "UPDATE context_epochs SET epoch=?,marker=? WHERE session_id=? AND generation=?",
+        params![sql_u64(marker.after)?, marker_id.as_slice(), session, g],
+    )
+    .map_err(metadata_error)?;
+    tx.execute(
+        "UPDATE executions SET cursor=? WHERE session_id=? AND generation=?",
+        params![boundary.position, session, g],
+    )
+    .map_err(metadata_error)?;
+    tx.commit().map_err(metadata_error)?;
+    Ok(Some(marker))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Checkpoint {
+    execution: ExecutionRef,
+    pub position: i64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    Event(crate::protocol::LiveKind, String),
+    ContextCompacted(ContextCompacted),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub checkpoint: Checkpoint,
+    pub item: Item,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Batch {
+    Rows(Vec<Row>),
+    Gap,
+}
+
+pub(crate) fn page(
+    j: &mut Journal,
+    actor: &TrustedPrincipal,
+    e: &ExecutionRef,
+    before: Option<&Checkpoint>,
+    limit: usize,
+) -> Result<Batch> {
+    read_batch(j, actor, e, before, limit, false)
+}
+
+// Each poll resumes from the last applied row. A wake-up is never a checkpoint.
+pub(crate) fn watch(
+    j: &mut Journal,
+    actor: &TrustedPrincipal,
+    e: &ExecutionRef,
+    after: &Checkpoint,
+    limit: usize,
+) -> Result<Batch> {
+    read_batch(j, actor, e, Some(after), limit, true)
+}
+fn read_batch(
+    j: &mut Journal,
+    actor: &TrustedPrincipal,
+    e: &ExecutionRef,
+    checkpoint: Option<&Checkpoint>,
+    limit: usize,
+    forward: bool,
+) -> Result<Batch> {
+    if !(1..=50).contains(&limit) || e.turn_id.is_some() {
+        return Err(ErrorCode::MalformedFrame);
+    }
+    let tx = j.db.transaction().map_err(metadata_error)?;
+    let cfg = config(&tx)?;
+    let target = Target::Execution {
+        session_id: e.session_id.clone(),
+        generation: e.generation,
+    };
+    if cfg.local_host != e.node
+        || actor.remote_caller().is_some()
+        || crate::control::forwarded_namespace(actor.id()).is_some()
+        || !has_current_grant(&tx, &cfg, actor.id(), Verb::Events, &target)?
+        || !has_current_grant(&tx, &cfg, actor.id(), Verb::Status, &target)?
+    {
+        return Err(ErrorCode::GrantDenied);
+    }
+    let (generation, _, profile_id) = session(&tx, &e.session_id)?;
+    profile(&cfg, &profile_id)?;
+    if generation != e.generation || checkpoint.is_some_and(|c| c.execution != *e) {
+        return Ok(Batch::Gap);
+    }
+    let g = sql_u64(generation)?;
+    if progress(&tx, &e.session_id, generation)?.is_none() {
+        return Ok(Batch::Gap);
+    }
+    let head: i64 = tx
+        .query_row(
+            "SELECT cursor FROM executions WHERE session_id=? AND generation=?",
+            params![e.session_id, g],
+            |r| r.get(0),
+        )
+        .map_err(metadata_error)?;
+    let mut cursor = match checkpoint {
+        Some(c) if (0..=head).contains(&c.position) => c.position,
+        Some(_) => return Ok(Batch::Gap),
+        None => head.checked_add(1).ok_or(ErrorCode::ResourceLimit)?,
+    };
+    let mut rows = Vec::new();
+    for _ in 0..limit {
+        if forward && cursor == head || !forward && cursor <= 1 {
+            break;
+        }
+        cursor += if forward { 1 } else { -1 };
+        let values: (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT (SELECT event FROM execution_events
+                     WHERE session_id=?1 AND generation=?2 AND cursor=?3),
+                    (SELECT marker FROM context_markers
+                     WHERE retained=1 AND session_id=?1 AND generation=?2 AND cursor=?3)",
+                params![e.session_id, g, cursor],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(metadata_error)?;
+        let item = match values {
+            (Some(event), None) => {
+                let (kind, text) = crate::live_events::project(&event);
+                Item::Event(
+                    kind,
+                    crate::live_events::bounded(&text, crate::live_events::ROW_TEXT_BYTES),
+                )
+            }
+            (None, Some(raw)) => {
+                let marker: ContextCompacted = serde_json::from_str(&raw).map_err(storage)?;
+                if marker.execution != *e || marker.position != cursor {
+                    return Ok(Batch::Gap);
+                }
+                Item::ContextCompacted(marker)
+            }
+            _ => return Ok(Batch::Gap),
+        };
+        rows.push(Row {
+            checkpoint: Checkpoint {
+                execution: e.clone(),
+                position: cursor,
+            },
+            item,
+        })
+    }
+    Ok(Batch::Rows(rows))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Completion {
+    pub before: u64,
+    pub after: u64,
+    pub marker_id: [u8; 16],
+    pub at_ms: i64,
+}
+impl From<&ContextCompacted> for Completion {
+    fn from(marker: &ContextCompacted) -> Self {
+        Self {
+            before: marker.before,
+            after: marker.after,
+            marker_id: marker.marker_id,
+            at_ms: marker.at_ms,
+        }
+    }
+}
+pub(super) fn completion(tx: &Transaction, r: &Review) -> Result<Completion> {
+    let raw: String = tx
+        .query_row(
+            "SELECT marker FROM context_markers WHERE digest=?",
+            [r.digest()?],
+            |row| row.get(0),
+        )
+        .map_err(metadata_error)?;
+    let marker: ContextCompacted = serde_json::from_str(&raw).map_err(storage)?;
+    if marker.execution != r.command.execution || marker.cause != Cause::Manual {
+        return Err(ErrorCode::Storage);
+    }
+    Ok(Completion::from(&marker))
+}

@@ -495,6 +495,11 @@ on the exact `Sessions.GetExecution` result. Today support is
 `SUPPORT_UNSUPPORTED` with reason `COMPACT_UNSUPPORTED_REASON_NO_ADAPTER`.
 If a manager omits the field or returns an unknown value, stop there.
 
+In the staged observation path, `context.context_epoch` starts at 1 for a
+verified execution. `context.last_marker` identifies the most recent
+confirmed boundary. Both fields can be absent. Neither grants access to
+transcript content or enables Compact.
+
 The [generated controls contract](https://github.com/sini/xmsg/blob/main/proto/README.md#in-place-context-compaction-planned-unsupported)
 reserves `Command.compact` for an execution without a turn, the expected
 context epoch, capability revision and typed reason. `CommandResult.compaction`
