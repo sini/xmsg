@@ -28,6 +28,37 @@ if mode == "directory":
     # Avoid a stalled completion worker at channel close. If this option goes away, use grpc.aio here.
     from grpc.experimental import ChannelOptions
     options = [(ChannelOptions.SingleThreadedUnaryStream, 1)]
+
+    # Reproduce a starved completion worker after it releases the replacement to the reader.
+    import threading
+    import grpc._channel as grpc_channel
+    closed = threading.Event()
+    stalled = threading.Event()
+    original_handler = grpc_channel._event_handler
+
+    def scheduled_handler(state, deserialize):
+        replacement = False
+
+        def decode(data):
+            nonlocal replacement
+            frame = deserialize(data)
+            replacement = (isinstance(frame, d.Update) and frame.HasField("replacement")
+                           and any(e.label == "live-update" for e in frame.replacement.endpoints))
+            return frame
+
+        handle = original_handler(state, decode if deserialize else None)
+
+        def deliver(event):
+            done = handle(event)
+            if replacement and not done and threading.current_thread() is not threading.main_thread():
+                if not closed.wait(1):
+                    stalled.set()
+            return done
+
+        return deliver
+
+    grpc_channel._event_handler = scheduled_handler
+
 grpc.insecure_channel = lambda target: grpc.intercept_channel(plain(target, options=options), Host())
 root = Path(__file__).resolve().parents[1]
 if mode in ("page", "watch"):
@@ -96,3 +127,7 @@ else:
             assert [json.loads(body)["message_id"] for _, body in rows] == ["event-1","event-2","event-3"], len(rows)
             assert len({key for key, _ in rows}) == 3
             print("EXACT")
+
+    if mode == "directory":
+        closed.set()
+        assert not stalled.is_set(), "directory channel close waited on the stalled completion worker"
