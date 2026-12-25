@@ -45,6 +45,27 @@ authorized inventory. Unobserved intermediate inventories can coalesce.
 Only a complete inventory establishes absence. Partial coverage, truncation
 and unavailable activity must remain visible to the consumer.
 
+A replacement does not end a Directory Watch. When a Python reader
+needs only the first replacement, keep the call handle and cancel it in
+`finally` before leaving the channel context. This also runs when
+processing raises or the loop returns early. A channel can carry other
+calls, so closing it is not a substitute for releasing this watch.
+
+```python
+with grpc.secure_channel(address, credentials) as channel:
+    call = DirectoryStub(channel).Watch(resume, timeout=60)
+    try:
+        for update in call:
+            if update.HasField("gap"):
+                handle_gap(update.gap)
+                break
+            if update.HasField("replacement"):
+                apply_and_save(update.replacement)
+                break
+    finally:
+        call.cancel()
+```
+
 - Treat omitted transcript_page as unknown. UNAVAILABLE explicitly denies
   support and V1 advertises the operation. Neither harness name nor activity
   grants the operation. An endpoint can have no activity descriptor at all.

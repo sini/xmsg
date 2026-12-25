@@ -23,7 +23,43 @@ class Host(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor):
 mode, address, database = sys.argv[1:]
 bearer = sys.stdin.readline().strip()
 plain = grpc.insecure_channel
-grpc.insecure_channel = lambda target: grpc.intercept_channel(plain(target), Host())
+options = []
+if mode == "directory":
+    # Avoid a stalled completion worker at channel close. If this option goes away, use grpc.aio here.
+    from grpc.experimental import ChannelOptions
+    options = [(ChannelOptions.SingleThreadedUnaryStream, 1)]
+
+    # Reproduce a starved completion worker after it releases the replacement to the reader.
+    import threading
+    import grpc._channel as grpc_channel
+    closed = threading.Event()
+    stalled = threading.Event()
+    original_handler = grpc_channel._event_handler
+
+    def scheduled_handler(state, deserialize):
+        replacement = False
+
+        def decode(data):
+            nonlocal replacement
+            frame = deserialize(data)
+            replacement = (isinstance(frame, d.Update) and frame.HasField("replacement")
+                           and any(e.label == "live-update" for e in frame.replacement.endpoints))
+            return frame
+
+        handle = original_handler(state, decode if deserialize else None)
+
+        def deliver(event):
+            done = handle(event)
+            if replacement and not done and threading.current_thread() is not threading.main_thread():
+                if not closed.wait(1):
+                    stalled.set()
+            return done
+
+        return deliver
+
+    grpc_channel._event_handler = scheduled_handler
+
+grpc.insecure_channel = lambda target: grpc.intercept_channel(plain(target, options=options), Host())
 root = Path(__file__).resolve().parents[1]
 if mode in ("page", "watch"):
     sys.argv = [mode, address, database]
@@ -74,16 +110,24 @@ else:
             assert initial.coverage == d.Inventory.COVERAGE_PARTIAL
             print("SNAPSHOT",len(initial.endpoints),flush=True)
             stream = catalog.Watch(d.Resume(selection=selection,after=initial.after), timeout=60)
-            for frame in stream:
-                if frame.WhichOneof("result") == "ready":
-                    print("READY", flush=True)
-                if frame.WhichOneof("result") == "replacement" and any(e.label == "live-update" for e in frame.replacement.endpoints):
-                    print("REPLACED",flush=True)
-                    break
-            else:
-                raise AssertionError("missing directory update")
+            try:
+                for frame in stream:
+                    if frame.WhichOneof("result") == "ready":
+                        print("READY", flush=True)
+                    if frame.WhichOneof("result") == "replacement" and any(e.label == "live-update" for e in frame.replacement.endpoints):
+                        print("REPLACED",flush=True)
+                        break
+                else:
+                    raise AssertionError("missing directory update")
+            finally:
+                stream.cancel()
+            assert not stream.is_active()
         elif mode == "verify":
             rows = sqlite3.connect(database).execute("SELECT id,body FROM events ORDER BY rowid").fetchall()
             assert [json.loads(body)["message_id"] for _, body in rows] == ["event-1","event-2","event-3"], len(rows)
             assert len({key for key, _ in rows}) == 3
             print("EXACT")
+
+    if mode == "directory":
+        closed.set()
+        assert not stalled.is_set(), "directory channel close waited on the stalled completion worker"
