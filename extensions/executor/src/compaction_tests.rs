@@ -74,7 +74,11 @@ fn setup() -> (tempfile::TempDir, OwnerConfig, Journal) {
         .map(|v| grant(v, "s", 1))
         .collect(),
     );
-    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    let mut j = Journal::open(
+        &crate::unix::private_parent(&dir.path().join("db"), xmsg::client::current_uid()).unwrap(),
+        &cfg,
+    )
+    .unwrap();
     j.db.execute_batch(r#"INSERT INTO sessions VALUES('s','team',1,NULL,'running','safe');
  INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state) VALUES('s',1,1,'{"session_id":"s","generation":1,"launch_nonce":"nonce","policy_revision":1,"protocol_version":2,"build_version":"fixture"}','fixture','running');"#).unwrap();
     let raw: String =
@@ -141,7 +145,12 @@ fn compact_crash_windows_and_repeated_lookup() {
             }
         }
         drop(j);
-        let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+        let mut j = Journal::open(
+            &crate::unix::private_parent(&dir.path().join("db"), xmsg::client::current_uid())
+                .unwrap(),
+            &cfg,
+        )
+        .unwrap();
         let expected = match stage {
             0 => Receipt::NotWritten,
             3 => Receipt::Completed(finished.as_ref().unwrap().into()),
@@ -485,7 +494,11 @@ fn compact_manual_needs_matching_terminal_and_boundary() {
     assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
     assert_eq!(epoch(&j), 1);
     drop(j);
-    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    let mut j = Journal::open(
+        &crate::unix::private_parent(&dir.path().join("db"), xmsg::client::current_uid()).unwrap(),
+        &cfg,
+    )
+    .unwrap();
     let marker = observe(&mut j, &n, Evidence::Manual(&d, boundary(1)))
         .unwrap()
         .unwrap();
@@ -583,7 +596,11 @@ fn compact_marker_first_and_failed_outbox_commit_are_recoverable() {
     );
     assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
     drop(j);
-    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    let mut j = Journal::open(
+        &crate::unix::private_parent(&dir.path().join("db"), xmsg::client::current_uid()).unwrap(),
+        &cfg,
+    )
+    .unwrap();
     j.db.execute_batch("CREATE TEMP TRIGGER fail_publish BEFORE INSERT ON context_markers BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
     assert!(observe(&mut j, &n, Evidence::TerminalSuccess(&d)).is_err());
     assert_eq!(epoch(&j), 1);
@@ -631,7 +648,11 @@ fn compact_page_watch_resume_gap_and_revocation() {
         .unwrap();
     // Lose all wake-ups and reconnect from the last applied message.
     drop(j);
-    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    let mut j = Journal::open(
+        &crate::unix::private_parent(&dir.path().join("db"), xmsg::client::current_uid()).unwrap(),
+        &cfg,
+    )
+    .unwrap();
     message(&j, 3);
     let Batch::Rows(rows) = watch(&mut j, &actor(), &e, after, 10).unwrap() else {
         panic!()
