@@ -926,7 +926,6 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		id: 'xmsg.labels-v2',
 		title: 'Session self-labeling and structured resolution failures',
 		owner: 'sini',
-		plannedSince: '2026-12-24',
 		evidence: [
 			{ path: 'proto/xmsg/directory/v1/directory.proto', anchor: 'rpc SetSelfLabel' },
 			{ path: 'proto/xmsg/messaging/v1/messaging.proto', anchor: 'ResolutionFailure resolution_failure = 11' },
@@ -934,7 +933,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/labels/directory.rs', anchor: 'fn set_self_label(' },
 			{ path: 'src/labels/management.rs', anchor: 'async fn apply(' },
 		],
-		note: 'Self-label discovery requires whole-session attribution. Owner edits require an authorized, direct Mission Control connection.',
+		note: 'Self-labeling (agent.sock label_v2, CLI xmsg label, MCP label), init_db auto-migration, and Mission Control owner edits (label_manage_v2) are live. xmsg label set --session, gRPC Directory.SetSelfLabel, and ambiguous-label continuation pagination remain planned.',
 	},
 
 	'xmsg.session-tags': {

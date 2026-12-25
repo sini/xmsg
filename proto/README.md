@@ -37,7 +37,7 @@ The staged native collector and the standalone fixture serve this family. Existi
    resume from that token. If retention overtook it, surface RETENTION and
    explicitly select a new starting point.
 
-## Session labels v2 (planned, disabled)
+## Session labels v2
 
 The registering node owns the label. A display name can be shared and never
 establishes identity, a grant, or service ownership. A write can change only
@@ -47,9 +47,11 @@ submit a target, a label source, an owner flag or an acting service.
 - [Directory](xmsg/directory/v1/directory.proto) reserves
   `OPERATION_SET_SELF_LABEL = 4`. Require it in a successful Describe before
   calling SetSelfLabel. Omission means unsupported. A failed Describe leaves
-  support unknown. Both cases preclude a write. No server advertises the
-  operation or the local `label_v2` capability yet. Read-only replicas return
-  UNIMPLEMENTED even with Page and WatchDeltas enabled.
+  support unknown. Both cases preclude a write. No gRPC server advertises
+  `OPERATION_SET_SELF_LABEL` yet (`SetSelfLabel` is planned; read-only
+  collectors return UNIMPLEMENTED even with Page and WatchDeltas enabled),
+  while local `agent.sock` `label_v2` self-labels, CLI `xmsg label`, MCP
+  `label`, and Mission Control owner edits (`label_manage_v2`) are live.
 - Supply a stable operation ID, a canonical label and optionally the expected
   label revision. Omission differs from zero. The authority binds the key
   to the caller and registration. Repeating the same input returns its
@@ -64,8 +66,9 @@ submit a target, a label source, an owner flag or an acting service.
   11 for resolution_failure on ACCEPTANCE_REFUSED with no commit ID. Submit,
   SubmitAwaited and Lookup share the receipt. A complete view with multiple
   live matches yields AMBIGUOUS. Return authorized candidates ordered by
-  full address, each with its label. An opaque continuation pages that
-  snapshot. disclosure_incomplete means policy withheld entries even after
+  full address, each with its label. An opaque continuation is generated for
+  paging that snapshot (a client reader endpoint to fetch page 2+ is planned).
+  `disclosure_incomplete` means policy withheld entries even after
   the final page. Neither one visible row nor an empty page authorizes a
   retry. A deliberate choice uses a new intent and an exact address.
 - NO_LISTENER means a known pin with no live holder. NOT_FOUND means no

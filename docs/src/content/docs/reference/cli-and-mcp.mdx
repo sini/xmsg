@@ -742,7 +742,7 @@ first reply.
 
 <Status id="xmsg.labels-v2" />
 
-Planned. From a registered session, check the current label and revision,
+From a registered session, check the current label and revision,
 then use the returned revision to avoid overwriting a concurrent edit.
 
 ```sh
@@ -768,6 +768,7 @@ Use [Mission Control](/mission-control/#editing-a-session-label) for an owner ed
 
 When a send is ambiguous, the CLI prints visible full addresses and labels.
 MCP includes the candidate page in `structuredContent.resolution_failure`.
+Candidate pages are bounded (continuation pagination for page 2+ is planned).
 Choose the intended address and make a new send. Never retry a failed label
 send automatically.
 
