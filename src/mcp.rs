@@ -528,19 +528,7 @@ impl AgentFailure {
             frame: None,
             detail,
             unconfirmed,
-            interrupted: matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::WouldBlock
-                    | io::ErrorKind::Interrupted
-            ),
+            interrupted: crate::agent::connection::interrupted(&error),
         }
     }
 }
@@ -568,6 +556,7 @@ impl AgentSockConn {
             sock_path,
             read_timeout,
             std::time::Instant::now() + read_timeout,
+            false,
         )
         .map_err(|failure| failure.detail)
     }
@@ -576,27 +565,20 @@ impl AgentSockConn {
         sock_path: &std::path::Path,
         read_timeout: Duration,
         deadline: std::time::Instant,
+        retry: bool,
     ) -> Result<Self, AgentFailure> {
-        if let Some(parent) = sock_path.parent() {
-            crate::agent::ensure_secure_socket_dir(parent, crate::agent::current_uid()).map_err(
-                |e| AgentFailure::definite(format!("insecure agent socket directory: {e}")),
-            )?;
-        }
-        let stream = (|| {
-            let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-            let address = socket2::SockAddr::unix(sock_path)?;
-            socket.connect_timeout(&address, remaining(deadline)?.min(Duration::from_secs(5)))?;
-            let stream: UnixStream = socket.into();
-            stream.set_nonblocking(true)?;
-            Ok::<UnixStream, io::Error>(stream)
-        })()
-        .map_err(|error| {
-            let detail = format!(
-                "failed to connect to agent socket at {}: {error}",
-                sock_path.display()
-            );
-            AgentFailure::io(error, detail, false)
-        })?;
+        let stream = crate::agent::connection::connect(sock_path, deadline, retry)
+            .and_then(|stream| {
+                stream.set_nonblocking(true)?;
+                Ok(stream)
+            })
+            .map_err(|error| {
+                let detail = format!(
+                    "failed to connect to agent socket at {}: {error}",
+                    sock_path.display()
+                );
+                AgentFailure::io(error, detail, false)
+            })?;
         Ok(Self {
             reader: BufReader::new(stream),
             read_timeout,
@@ -711,6 +693,12 @@ impl AgentSockConn {
     }
 }
 
+fn codex_payload(payload: &Value) -> bool {
+    ["codex_session", "codex_thread", "codex_turn"]
+        .iter()
+        .any(|field| payload.get(field).is_some())
+}
+
 fn agent_attempt(
     sock_path: &std::path::Path,
     payload: &Value,
@@ -719,7 +707,14 @@ fn agent_attempt(
 ) -> Result<Value, AgentFailure> {
     let deadline = std::time::Instant::now() + timeout;
     let connect_deadline = deadline.min(connect_until.unwrap_or(deadline));
-    AgentSockConn::connect_before(sock_path, timeout, connect_deadline)?
+    // Safe reads already own a single bounded recovery window.
+    let retry = connect_until.is_none() && codex_payload(payload);
+    let connect_deadline = if retry {
+        connect_deadline.min(std::time::Instant::now() + Duration::from_secs(3))
+    } else {
+        connect_deadline
+    };
+    AgentSockConn::connect_before(sock_path, timeout, connect_deadline, retry)?
         .call_before(payload, deadline)
 }
 
@@ -745,7 +740,12 @@ fn call_agent_read(
         let time = remaining(deadline).map_err(|error| {
             AgentFailure::io(error, "agent read recovery deadline elapsed".into(), false)
         })?;
-        match agent_attempt(sock_path, payload, timeout.min(time), recovery_deadline) {
+        match agent_attempt(
+            sock_path,
+            payload,
+            timeout.min(time),
+            Some(recovery_deadline.unwrap_or(deadline)),
+        ) {
             Ok(response) => return Ok(response),
             Err(failure) if failure.interrupted => {
                 let now = std::time::Instant::now();
@@ -1558,7 +1558,18 @@ fn stage_reader_on_sock(
     let first = read_up_to(reader, MCP_ATTACH_CHUNK_BYTES + 1)
         .map_err(|e| format!("failed to read attachment {source_label}: {e}"))?;
 
-    let mut conn = AgentSockConn::connect(sock_path, Duration::from_secs(20))?;
+    let timeout = Duration::from_secs(20);
+    let mut conn = if codex_payload(base_attach) {
+        AgentSockConn::connect_before(
+            sock_path,
+            timeout,
+            std::time::Instant::now() + Duration::from_secs(3),
+            true,
+        )
+        .map_err(|e| e.detail)?
+    } else {
+        AgentSockConn::connect(sock_path, timeout)?
+    };
     if first.len() <= MCP_ATTACH_CHUNK_BYTES {
         let mut attach = base_attach.clone();
         attach["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&first));
@@ -2161,7 +2172,8 @@ mod restart_tests {
             &reqwest::blocking::Client::new(),
             &json!({
                 "jsonrpc":"2.0", "id":1, "method":"tools/call",
-                "params":{"name":tool, "arguments":args}
+                "params":{"name":tool, "arguments":args,
+                    "_meta":{"sessionId":"scripted-session","threadId":"scripted-thread"}}
             }),
         )
         .unwrap();
@@ -2212,6 +2224,7 @@ mod restart_tests {
             "{result}"
         );
         assert_eq!(requests.len(), 1, "recovery sent the mutation again");
+        assert_eq!(requests[0]["codex_thread"], "scripted-thread");
     }
 
     #[test]
