@@ -30,8 +30,14 @@ export function suppressInjectedHarnessDuplicates<T extends { ev: HarnessEvent |
   for (const row of xmsgRows) {
     if (row.message_id) ids.add(row.message_id);
   }
-  if (ids.size === 0) return txRows;
-  return txRows.filter(({ ev }) => !(ev.kind === "message" && ev.transport_id && ids.has(ev.transport_id)));
+  const markers = new Set<string>();
+  return txRows.filter(({ ev }) => {
+    if (ev.kind !== "message") return true;
+    if (!ev.marker) return !ev.transport_id || !ids.has(ev.transport_id);
+    if (markers.has(ev.marker.id)) return false;
+    markers.add(ev.marker.id);
+    return true;
+  });
 }
 
 export function prependHarnessPage(previous: HarnessPage | undefined, page: HarnessPage): HarnessPage {

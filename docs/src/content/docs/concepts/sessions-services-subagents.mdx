@@ -12,6 +12,24 @@ import Status from '../../../components/Status.astro';
 - **Subagents** are child turns that a parent conversation starts. See
   [subagent](/glossary/#subagent).
 
+## Context compaction
+
+<Status id="sessions.compact" /> Compaction keeps the same execution,
+mailbox and workspace. A verified boundary advances the context epoch.
+An automatic boundary can advance the epoch without settling a manual request.
+A new execution generation has its own epoch sequence.
+
+### Checking a long-running build after reconnecting
+
+For a build that appears to have lost detail, check
+[session status](/reference/cli-and-mcp/#session-status-and-compact)
+on the exact generation. In the synthetic Mission Control example a reader
+resuming after row 8 sees **context compacted (epoch 2)** at row 9. The
+divider and status share a marker reference. A gap means the reader cannot
+prove the boundary. Leave earlier messages intact and check the operation
+receipt before taking further action. The Compact control stays hidden on
+current providers. No live harness is qualified.
+
 ## Instances and fork claims (`X~n`)
 
 An instance is a live or [parked](/glossary/#parked) conversation in an agent

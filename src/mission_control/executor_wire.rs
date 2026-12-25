@@ -822,6 +822,8 @@ pub(crate) struct Model {
 #[serde(deny_unknown_fields)]
 #[allow(dead_code, reason = "strict mirror fields pinned by shared vectors")]
 pub(crate) struct StatusReport {
+    #[serde(default)]
+    pub context: Option<crate::client::session_controls::ContextProgress>,
     pub session_id: String,
     pub generation: u64,
     #[serde(default)]

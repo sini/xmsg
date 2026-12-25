@@ -494,4 +494,4 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
-mod tests;
+pub(crate) mod tests;

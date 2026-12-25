@@ -207,6 +207,28 @@ message TranscriptText {
   bool truncated = 2;
 }
 
+// A marker belongs to exactly one executor generation. The marker reference
+// is (executor, marker_id), identical to Sessions.ContextStatus.last_marker.
+message ContextCompacted {
+  message ExecutorSource {
+    string node = 1;
+    string session_id = 2;
+    uint64 generation = 3;
+  }
+  enum Cause {
+    CAUSE_UNSPECIFIED = 0;
+    CAUSE_MANUAL = 1;
+    CAUSE_AUTOMATIC = 2;
+  }
+  ExecutorSource executor = 1;
+  bytes marker_id = 2;
+  uint64 previous_context_epoch = 3;
+  uint64 context_epoch = 4;
+  int64 source_position = 5;
+  uint64 observed_unix_ms = 6;
+  Cause cause = 7;
+}
+
 message TranscriptEvent {
   optional string timestamp = 1;
   TranscriptEventKind kind = 2;
@@ -216,6 +238,9 @@ message TranscriptEvent {
   string turn_id = 6;
   bool turn_error = 7;
   optional string transport_id = 8;
+  // Emit on a MESSAGE envelope with a plain fallback. Readers recognizing
+  // this field render one divider in place of the message. Never parse text.
+  ContextCompacted context_compacted = 9;
 }
 
 message TranscriptPageRequest {

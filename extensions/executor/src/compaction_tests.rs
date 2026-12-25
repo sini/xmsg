@@ -741,3 +741,92 @@ fn compact_reconnected_transport_cannot_settle_previous_submission() {
     assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
     assert_eq!(epoch(&j), 1);
 }
+
+// Test-only driver for the independent generated Sessions and History client.
+pub(crate) fn serve() {
+    use serde_json::json;
+    use std::io::{BufRead, Write};
+    let (dir, cfg, mut j) = setup();
+    let manager = Fake {
+        gated: true,
+        ..Default::default()
+    };
+    let e = command("fixture").execution;
+    message(&j, 1);
+    let Batch::Rows(first) = page(&mut j, &actor(), &e, None, 1).unwrap() else {
+        panic!()
+    };
+    let mut reviewed = None::<Review>;
+    for line in std::io::stdin().lock().lines() {
+        let q: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let out = match q["method"].as_str().unwrap() {
+            "status" => json!(
+                crate::execution::journal_reports(&j.db, &target(&command("status")), NOW.now())
+                    .unwrap()
+                    .0
+                    .context
+            ),
+            "prepare" => {
+                let r = review(&mut j, &manager, q["id"].as_str().unwrap());
+                let output = json!({"intent":r.digest().unwrap(),"expires":r.expires});
+                reviewed = Some(r);
+                output
+            }
+            "human" => {
+                decide(
+                    &mut j,
+                    q["intent"].as_str().unwrap(),
+                    &APPROVAL_CHANNEL_DECIDER,
+                    true,
+                    &NOW,
+                )
+                .unwrap();
+                json!(true)
+            }
+            "commit" => {
+                let r = reviewed.as_ref().unwrap();
+                let d = r.digest().unwrap();
+                assert_eq!(q["intent"], d);
+                assert_eq!(q["id"], r.command.op);
+                match commit(&mut j, &actor(), r, &manager, &NOW) {
+                    Err(ErrorCode::ApprovalChannelRequired) => json!("pending"),
+                    Ok(Receipt::Unknown) => {
+                        let n = native(&j);
+                        observe(&mut j, &n, Evidence::TerminalSuccess(&d)).unwrap();
+                        observe(&mut j, &n, Evidence::Manual(&d, boundary(2))).unwrap();
+                        drop(j);
+                        j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+                        json!("lost")
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            "lookup" => {
+                let Receipt::Completed(c) =
+                    lookup(&mut j, &actor(), q["id"].as_str().unwrap()).unwrap()
+                else {
+                    panic!()
+                };
+                json!({"marker_id":c.marker_id,"before":c.before,"after":c.after,"time":c.at_ms,"writes":manager.writes.load(SeqCst)})
+            }
+            "watch" | "page" => {
+                let batch = if q["method"] == "watch" {
+                    watch(&mut j, &actor(), &e, &first[0].checkpoint, 1)
+                } else {
+                    page(&mut j, &actor(), &e, None, 1)
+                };
+                let Batch::Rows(rows) = batch.unwrap() else {
+                    panic!()
+                };
+                let Item::ContextCompacted(marker) = &rows[0].item else {
+                    panic!()
+                };
+                json!(marker)
+            }
+            _ => panic!("unknown fixture operation"),
+        };
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "COMPACT {out}").unwrap();
+        stdout.flush().unwrap();
+    }
+}

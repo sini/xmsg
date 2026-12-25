@@ -172,6 +172,66 @@ pub struct TranscriptText {
     #[prost(bool, tag = "2")]
     pub truncated: bool,
 }
+/// A marker belongs to exactly one executor generation. The marker reference
+/// is (executor, marker_id), identical to Sessions.ContextStatus.last_marker.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ContextCompacted {
+    #[prost(message, optional, tag = "1")]
+    pub executor: ::core::option::Option<context_compacted::ExecutorSource>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub marker_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub previous_context_epoch: u64,
+    #[prost(uint64, tag = "4")]
+    pub context_epoch: u64,
+    #[prost(int64, tag = "5")]
+    pub source_position: i64,
+    #[prost(uint64, tag = "6")]
+    pub observed_unix_ms: u64,
+    #[prost(enumeration = "context_compacted::Cause", tag = "7")]
+    pub cause: i32,
+}
+/// Nested message and enum types in `ContextCompacted`.
+pub mod context_compacted {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct ExecutorSource {
+        #[prost(string, tag = "1")]
+        pub node: ::prost::alloc::string::String,
+        #[prost(string, tag = "2")]
+        pub session_id: ::prost::alloc::string::String,
+        #[prost(uint64, tag = "3")]
+        pub generation: u64,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum Cause {
+        Unspecified = 0,
+        Manual = 1,
+        Automatic = 2,
+    }
+    impl Cause {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "CAUSE_UNSPECIFIED",
+                Self::Manual => "CAUSE_MANUAL",
+                Self::Automatic => "CAUSE_AUTOMATIC",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "CAUSE_UNSPECIFIED" => Some(Self::Unspecified),
+                "CAUSE_MANUAL" => Some(Self::Manual),
+                "CAUSE_AUTOMATIC" => Some(Self::Automatic),
+                _ => None,
+            }
+        }
+    }
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TranscriptEvent {
     #[prost(string, optional, tag = "1")]
@@ -190,6 +250,10 @@ pub struct TranscriptEvent {
     pub turn_error: bool,
     #[prost(string, optional, tag = "8")]
     pub transport_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Emit on a MESSAGE envelope with a plain fallback. Readers recognizing
+    /// this field render one divider in place of the message. Never parse text.
+    #[prost(message, optional, tag = "9")]
+    pub context_compacted: ::core::option::Option<ContextCompacted>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TranscriptPageRequest {
