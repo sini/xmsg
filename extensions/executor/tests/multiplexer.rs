@@ -2245,11 +2245,11 @@ printf 'registration input received\n'
 IFS= read -r stat < /proc/$$/stat
 set -- ${{stat##*) }}
 printf '{{"pid":%s,"sessionId":"{SESSION}","name":"fake TUI","cwd":"/tmp","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$$" "${{20}}" > '{}/'$$.json
- '{}' 120 &
+XMSG_LABEL=public-fixture-child '{}' 120 &
 descendant=$!
 IFS= read -r descendant_stat < /proc/$descendant/stat
 set -- ${{descendant_stat##*) }}
-printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"public-fixture-child","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$descendant" "$(pwd -P)" "${{20}}" > '{}/'$descendant.json
+printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"unrelated-file-name","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$descendant" "$(pwd -P)" "${{20}}" > '{}/'$descendant.json
 '{}' mcp --agent-sock '{}' </dev/null
 {finish_starter}
 while IFS= read -r line; do
