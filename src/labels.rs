@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS label_pins(
  revision INTEGER NOT NULL, witness TEXT NOT NULL DEFAULT '', lineage TEXT,
  PRIMARY KEY(harness,id));
 CREATE INDEX IF NOT EXISTS label_lookup ON label_pins(label);
+CREATE TABLE IF NOT EXISTS executor_launch_labels(
+ nonce TEXT PRIMARY KEY,address TEXT NOT NULL,harness TEXT NOT NULL,
+ registration TEXT NOT NULL,label TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS label_launches(
  harness TEXT NOT NULL,id TEXT NOT NULL,witness TEXT NOT NULL,rank INTEGER NOT NULL,
  PRIMARY KEY(harness,id,witness));
@@ -42,12 +45,7 @@ pub fn bind_services(db: &Arc<Mutex<Connection>>, services: &crate::svc::SvcStor
 }
 
 pub(crate) fn valid(label: &str) -> bool {
-    !matches!(label, "" | "xmsg" | "system" | "." | "..")
-        && !label.contains(['/', '\\', '@', '·'])
-        && !label.starts_with("svc:")
-        && !crate::claim::is_instance_ref(label)
-        && label.chars().count() <= 64
-        && crate::inbox::clean_label(label).as_deref() == Some(label)
+    crate::client::valid_launch_label(label)
 }
 
 #[derive(Debug, PartialEq)]
@@ -99,6 +97,106 @@ pub(crate) struct Launch<'a> {
     pub launcher: Option<&'a str>,
     pub environment: Option<&'a str>,
     pub codex_alias: Option<&'a str>,
+}
+
+/// Apply the supervisor's evidence once, after the live pane lookup and inside the pin transaction.
+pub(crate) fn record_executor(
+    state: &crate::http::AppState,
+    nonce: &str,
+    pid: u32,
+    endpoint: &crate::team_brief::Endpoint,
+    value: &str,
+) -> Result<bool> {
+    let id = &endpoint.session;
+    let harness = endpoint.harness.as_str();
+    let witness = &endpoint.registration;
+    if !valid(value) || witness.is_empty() {
+        return Ok(false);
+    }
+    let mut db = state.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let tagged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+         WHERE nonce=? AND address=? AND harness=? AND registration=?)",
+        params![nonce, id, harness, witness],
+        |r| r.get(0),
+    )?;
+    if !tagged || read(&tx, harness, id)?.is_none_or(|pin| pin.witness != *witness) {
+        return Ok(false);
+    }
+    if harness == "claude" {
+        let root = id.split('~').next().unwrap_or_default();
+        if !crate::claim::get_active_claims_for_id(&tx, root)?
+            .iter()
+            .any(|claim| claim.pid == pid && claim.address() == *id && claim.reg() == *witness)
+        {
+            return Ok(false);
+        }
+    }
+    let mut agy = (harness == "agy")
+        .then(|| state.agy_store.write())
+        .transpose()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let projected = if let Some(store) = agy.as_mut() {
+        let Some(info) = store
+            .get_mut(id)
+            .filter(|info| info.pid == pid && info.reg == *witness)
+        else {
+            return Ok(false);
+        };
+        Some(&mut info.label)
+    } else {
+        None
+    };
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO executor_launch_labels VALUES(?,?,?,?,?)",
+        params![nonce, id, harness, witness, value],
+    )?;
+    if inserted == 0 {
+        return tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executor_launch_labels
+             WHERE nonce=? AND address=? AND harness=? AND registration=? AND label=?)",
+            params![nonce, id, harness, witness, value],
+            |r| r.get(0),
+        );
+    }
+    // Keep consumed nonces while tagged, plus the most recent retired launch records.
+    tx.execute("DELETE FROM executor_launch_labels
+        WHERE rowid IN (SELECT rowid FROM executor_launch_labels ORDER BY rowid DESC LIMIT -1 OFFSET 2048)
+        AND NOT EXISTS(SELECT 1 FROM executor_launch_tags t WHERE t.nonce=executor_launch_labels.nonce)",[])?;
+    let label = register_with(
+        &tx,
+        harness,
+        id,
+        witness,
+        Launch {
+            executor: Some(value),
+            ..Default::default()
+        },
+        None,
+    )?;
+    let Some(pin) = read(&tx, harness, id)? else {
+        return Ok(false);
+    };
+    if pin.source != "owner" && (pin.source != "launch" || pin.label != value) {
+        return Ok(false);
+    }
+    if harness == "codex" {
+        let changed = tx.execute(
+            "UPDATE codex_roots SET label=? WHERE root_id=? AND owner_pid=?
+             AND 'codex:'||generation=? AND active=1 AND revoked=0",
+            params![label, id, pid, witness],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+    }
+    tx.commit()?;
+    if let Some(slot) = projected {
+        *slot = label;
+    }
+    crate::observe::inventory_changed(&db);
+    Ok(true)
 }
 
 pub(crate) fn register(
@@ -256,7 +354,9 @@ fn register_inner(
     if let Some(tx) = tx {
         tx.commit()?;
     }
-    if cleared || old.as_ref() != Some(&pin) {
+    if (cleared || old.as_ref() != Some(&pin))
+        && (db.is_autocommit() || evidence.executor.is_none())
+    {
         crate::observe::inventory_changed(db);
     }
     Ok((!pin.label.is_empty()).then_some(pin.label))

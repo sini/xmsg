@@ -726,6 +726,7 @@ impl BriefClaim {
 }
 
 struct TerminalBus {
+    launch_label: Option<xmsg::client::PendingLaunchLabel>,
     options: xmsg::client::ClientOptions,
     runtime: tokio::runtime::Runtime,
     nonce: String,
@@ -762,6 +763,7 @@ impl TerminalBus {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
+            launch_label: None,
             nonce: hex::encode(bytes),
             brief,
             delivery: initial.as_ref().map(|_| BriefDelivery::Pending),
@@ -828,12 +830,12 @@ impl TerminalBus {
         } else {
             attach.pid
         };
-        let address = match self.runtime.block_on(xmsg::client::lookup_executor_launch(
+        let address = match self.runtime.block_on(xmsg::client::executor_launch_binding(
             &self.options,
             &self.nonce,
             worker_pid,
         )) {
-            Ok(address) => {
+            Ok(binding) => {
                 if self.recorded_registration.is_some() {
                     let deadline = Instant::now() + JOURNAL_ROUND;
                     if busy
@@ -846,7 +848,15 @@ impl TerminalBus {
                     }
                     self.recorded_registration = None;
                 }
-                address
+                if let Some(found) = binding.as_ref().filter(|_| self.launch_label.is_some()) {
+                    self.runtime
+                        .block_on(crate::execution::publish_launch_label(
+                            &mut self.launch_label,
+                            &self.options,
+                            found,
+                        ));
+                }
+                binding.map(|b| b.address)
             }
             Err(error) => {
                 if let Some(report) = persistent_lookup_failure(&error) {
@@ -1381,6 +1391,10 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         retry_metadata(&mut journal, ready_by, |j| {
             j.record_terminal(identity, &attach, pane_binding.as_ref(), proc_start)
         })?;
+        if let Some(bus) = terminal_bus.as_mut() {
+            bus.launch_label =
+                retry_metadata(&mut journal, ready_by, |j| j.launch_label(identity))?;
+        }
         if terminal.starter {
             startup_marker.phase = crate::protocol::StartupPhase::TerminalComposer;
             startup_marker.write(directory)?;

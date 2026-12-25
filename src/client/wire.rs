@@ -90,6 +90,8 @@ pub enum AgentFrame {
         schema_version: u32,
         nonce: String,
         pane_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<super::ExecutorLaunchLabel>,
     },
     RemoteSessionLaunchCreate {
         schema_version: u32,

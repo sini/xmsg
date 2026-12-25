@@ -41,6 +41,10 @@ New labels must already match the display rules below, be nonempty and
 avoid paths, address syntax, instance IDs, reserved names and registered
 local services. Later service registration can shadow a pin.
 
+Within launch evidence, the [executor template label](/reference/executor-contracts/#worker-launch-labels)
+wins over launcher options and session environment values. A verified launch
+can supersede an earlier self-label. An owner pin always wins.
+
 Launch variables apply to the session process. A nested session that
 inherits the same value from its parent does not acquire that pin.
 Set a distinct value for the child. If the node cannot verify both
