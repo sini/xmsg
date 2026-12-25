@@ -472,7 +472,9 @@ def _wait_mcp_ready(client, server_name="xmsg", timeout=MCP_READY_TIMEOUT_SECS):
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
-        res = client.request("mcpServerStatus/list", {})
+        res = client.request("mcpServerStatus/list", {
+            "serverName": server_name, "detail": "toolsAndAuthOnly",
+        })
         data = res.get("result", {}).get("data", [])
         last = data
         for srv in data:

@@ -933,9 +933,12 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
   on a private socket under the execution's runtime directory. The TUI attaches
   to that endpoint, and both processes share the configured Codex home. The executor
   verifies its backend before using the backend's hook registration, and when `xmsg`
-  MCP is configured it polls `mcpServerStatus/list` over the backend's local WebSocket
-  control socket (bounded to a 16 MiB single-frame limit; larger responses fail with
-  `frame_too_large`) before launching the TUI.
+  MCP is configured it polls [`mcpServerStatus/list`](https://developers.openai.com/codex/app-server/)
+  over the backend's local WebSocket before launching the TUI. The probe requests
+  only `serverName: "xmsg"` with `detail: "toolsAndAuthOnly"`. This omits resources
+  and unrelated servers. The TUI still waits for a nonempty tool list on `xmsg`.
+  If a backend returns a wider inventory, the same check applies. Each frame
+  remains bounded to 16 MiB. Larger frames fail with `frame_too_large`.
   Other bus-enabled Codex launches use `--no-daemon`. Template-supplied
   `--remote` remains invalid. Stop tears down the managed pane and its backend.
 - On the first matching registration, the executor pastes the dispatch

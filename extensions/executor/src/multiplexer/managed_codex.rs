@@ -267,7 +267,7 @@ fn wait_for_xmsg_mcp_ready(
         let res = ws.request(
             next_id,
             "mcpServerStatus/list",
-            serde_json::json!({}),
+            serde_json::json!({"serverName":"xmsg","detail":"toolsAndAuthOnly"}),
             deadline,
         )?;
         next_id += 1;
@@ -637,8 +637,29 @@ def read_ws_text(conn):
             payload[i] ^= mask[i % 4]
     return json.loads(payload.decode("utf-8"))
 
-def write_ws_text(conn, obj):
-    data = json.dumps(obj).encode("utf-8")
+def inventory(count):
+    fields = ("title description owner assignee location project category priority "
+              "created_after created_before updated_after updated_before deadline "
+              "status permission region language organization folder repository branch "
+              "reviewer author visibility format extension label milestone account timezone source workspace").split()
+    tools = {}
+    for index in range(count):
+        name = f"search_records_{index:03}"
+        props = {field: {"type": "string", "description":
+                 f"Filter records by {field} in collection {index}. Omit this field to include all values.",
+                 "maxLength": 256} for field in fields}
+        tools[name] = {"name": name, "title": "Search records", "description": f"Find records in collection {index}.",
+                       "inputSchema": {"type": "object", "properties": props, "additionalProperties": False},
+                       "annotations": {"readOnlyHint": True}, "_meta": {"connector_id": "fixture"}}
+    return tools
+
+def server(name, tools):
+    return {"name": name, "tools": tools, "authStatus": "unsupported", "resources": [], "resourceTemplates": []}
+
+def write_ws_text(conn, obj, large=False):
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    if large:
+        assert 1_635_000 <= len(data) < 1_645_000, len(data)
     hdr = bytearray([0x81])
     if len(data) < 126:
         hdr.append(len(data))
@@ -680,15 +701,21 @@ if args[0] == "app-server":
                 if method == "initialize":
                     write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"userAgent": "fake"}})
                 elif method == "mcpServerStatus/list":
+                    assert msg["params"] == {"serverName": "xmsg", "detail": "toolsAndAuthOnly"}, msg["params"]
                     polls += 1
-                    tools = {"send": {}} if polls >= ready_after else {}
+                    tools = {"send": {"name": "send", "inputSchema": {"type": "object"}}} if polls >= ready_after else {}
                     if tools:
                         marker.write_text(str(polls))
-                    pad_bytes = int(os.environ.get("MCP_PAD_BYTES", "0"))
-                    srv_entry = {"name": "xmsg", "tools": tools}
-                    if pad_bytes > 0:
-                        srv_entry["pad"] = "x" * pad_bytes
-                    write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"data": [srv_entry]}})
+                    entry = server("xmsg", tools)
+                    data = [entry]
+                    # A peer ignoring the selector can still send the entire inventory.
+                    large = "MCP_FULL_INVENTORY" in os.environ
+                    if large:
+                        data.insert(0, server("codex_apps", inventory(331)))
+                    if "MCP_PAD_BYTES" in os.environ:
+                        entry["pad"] = "x" * int(os.environ["MCP_PAD_BYTES"])
+                    write_ws_text(conn, {"jsonrpc": "2.0", "id": msg["id"],
+                                         "result": {"data": data, "nextCursor": None}}, large)
 else:
     assert args[0] == "--remote"
     assert marker.exists(), "TUI launched before xmsg MCP became ready!"
@@ -774,7 +801,7 @@ else:
     fn managed_codex_accepts_large_mcp_server_status_frame_above_one_mib() {
         let dir = tempfile::Builder::new().prefix("mcl-").tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let (codex_home, fake_codex, ready_marker) = delayed_mcp_fixture(&root, 1);
+        let (codex_home, fake_codex, ready_marker) = delayed_mcp_fixture(&root, 2);
         let runtime = root.join("rt");
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -792,8 +819,8 @@ else:
                     "0123456789abcdef0123456789abcdef".into(),
                 ),
                 ("CODEX_HOME".into(), codex_home.to_string_lossy().into()),
-                ("READY_AFTER_POLLS".into(), "1".into()),
-                ("MCP_PAD_BYTES".into(), "1600000".into()),
+                ("READY_AFTER_POLLS".into(), "2".into()),
+                ("MCP_FULL_INVENTORY".into(), "1".into()),
                 (
                     "MCP_READY_MARKER".into(),
                     ready_marker.to_string_lossy().into(),
@@ -803,7 +830,7 @@ else:
         };
         let status = run(handoff, &runtime, 5000).unwrap();
         assert_eq!(status, 0);
-        assert_eq!(std::fs::read_to_string(&ready_marker).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(&ready_marker).unwrap(), "2");
     }
 
     #[test]
