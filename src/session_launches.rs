@@ -539,7 +539,7 @@ pub(super) fn create_with_binding(
 pub(crate) fn execution_observation(
     db: &Arc<Mutex<Connection>>,
     session_id: &str,
-) -> Result<Option<(u64, crate::session_reads::wire::ExecutionState)>, rusqlite::Error> {
+) -> Result<Option<crate::session_reads::Observation>, rusqlite::Error> {
     use crate::session_reads::wire::ExecutionState;
 
     let stored_gen: Option<i64> = {
@@ -565,6 +565,7 @@ pub(crate) fn execution_observation(
     };
 
     let mut observed_gen = generation;
+    let mut context = None;
     let mut state = ExecutionState::Unknown;
     if let Some(cfg) = for_db(db) {
         static STATUS_REQUEST_SEQ: std::sync::atomic::AtomicU64 =
@@ -591,7 +592,13 @@ pub(crate) fn execution_observation(
                 {
                     observed_gen = g;
                 }
-                state = match reply["result"]["status"]["state"].as_str() {
+                let status = &reply["result"]["status"];
+                if status["session_id"].as_str() == Some(session_id)
+                    && status["generation"].as_u64() == Some(observed_gen)
+                {
+                    context = serde_json::from_value(status["context"].clone()).ok();
+                }
+                state = match status["state"].as_str() {
                     Some(
                         "running" | "starting" | "working" | "background" | "awaiting_approval"
                         | "reserved" | "admitted",
@@ -606,7 +613,11 @@ pub(crate) fn execution_observation(
         }
     }
 
-    Ok(Some((observed_gen, state)))
+    Ok(Some(crate::session_reads::Observation {
+        generation: observed_gen,
+        state,
+        context,
+    }))
 }
 
 #[cfg(test)]

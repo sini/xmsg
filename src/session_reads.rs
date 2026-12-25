@@ -37,9 +37,10 @@ pub enum Unavailable {
     Storage(#[from] rusqlite::Error),
 }
 
-struct Observation {
-    generation: u64,
-    state: ExecutionState,
+pub(crate) struct Observation {
+    pub(crate) generation: u64,
+    pub(crate) state: ExecutionState,
+    pub(crate) context: Option<crate::client::session_controls::ContextProgress>,
 }
 
 type Observed = Result<Option<Result<Observation, ReadFailure>>, Unavailable>;
@@ -230,15 +231,24 @@ impl<'a> Sessions<'a> {
                 return Ok(failure(ReadFailure::Unsupported));
             }
         }
+        let execution = ExecutionRef {
+            session: Some(session.clone()),
+            generation: observed.generation,
+            turn_id: None,
+        };
+        let mut context = wire::ContextStatus::unsupported();
+        if let Some(progress) = observed.context {
+            context.context_epoch = Some(progress.epoch.get());
+            context.last_marker = progress.marker_id.map(|id| wire::ContextMarkerRef {
+                execution: Some(execution.clone()),
+                marker_id: id.to_vec(),
+            });
+        }
         Ok(ExecutionResult {
             result: Some(Output::Status(ExecutionStatus {
-                execution: Some(ExecutionRef {
-                    session: Some(session.clone()),
-                    generation: observed.generation,
-                    turn_id: None,
-                }),
+                execution: Some(execution),
                 state: observed.state.into(),
-                context: Some(wire::ContextStatus::unsupported()),
+                context: Some(context),
             })),
         })
     }
@@ -412,7 +422,11 @@ impl Provider for Codex {
             return Ok(Some(Err(ReadFailure::Stale)));
         }
 
-        Ok(Some(Ok(Observation { generation, state })))
+        Ok(Some(Ok(Observation {
+            generation,
+            state,
+            context: None,
+        })))
     }
 }
 
@@ -490,6 +504,7 @@ impl Provider for DeclaredPoll {
         };
         // Declared v1 cannot reclaim an address. Each admission gets its own SessionRef.
         Ok(Some(Ok(Observation {
+            context: None,
             generation: 1,
             state,
         })))
@@ -517,7 +532,11 @@ impl Provider for Agy {
             } else {
                 ExecutionState::Exited
             };
-            return Ok(Some(Ok(Observation { generation, state })));
+            return Ok(Some(Ok(Observation {
+                generation,
+                state,
+                context: None,
+            })));
         }
 
         let seen: Option<String> = db(local)?
@@ -560,7 +579,11 @@ impl Provider for Claude {
             let Some(generation) = incarnation_generation(entry.pid, witness, "") else {
                 return Ok(Some(Err(ReadFailure::Unsupported)));
             };
-            return Ok(Some(Ok(Observation { generation, state })));
+            return Ok(Some(Ok(Observation {
+                generation,
+                state,
+                context: None,
+            })));
         }
 
         let seen: Option<String> = db(local)?
@@ -581,12 +604,7 @@ struct ExecutorLaunch;
 
 impl Provider for ExecutorLaunch {
     fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
-        let Some((generation, state)) =
-            crate::session_launches::execution_observation(local.db, id)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Ok(Observation { generation, state })))
+        Ok(crate::session_launches::execution_observation(local.db, id)?.map(Ok))
     }
 }
 
@@ -1014,7 +1032,9 @@ mod tests {
                         "status": "ok",
                         "result": {
                             "receipt": {"admission": {"generation": 1}},
-                            "status": {"state": st}
+                            "status": {"state": st, "session_id":"session-1",
+                            "generation":if st=="running"{1}else{2},
+                            "context":{"epoch":2,"marker_id":vec![7;16]}}
                         }
                     })
                 };
@@ -1075,10 +1095,22 @@ mod tests {
             .expect("admitted launch must carry execution");
 
         let reader = Sessions::local(&state);
+        let Some(Output::Status(status)) = reader.get_execution(&execution).unwrap().result else {
+            panic!()
+        };
+        assert_eq!(status.execution.as_ref(), Some(&execution));
+        assert_eq!(status.state, ExecutionState::Running as i32);
+        let context = status.context.unwrap();
+        assert_eq!(context.context_epoch, Some(2));
         assert_eq!(
-            reader.get_execution(&execution).unwrap().result,
-            expected(&execution, ExecutionState::Running)
+            context.last_marker,
+            Some(wire::ContextMarkerRef {
+                execution: Some(execution.clone()),
+                marker_id: vec![7; 16]
+            })
         );
+        assert_eq!(context.compact, wire::ContextStatus::unsupported().compact);
+        // The second status carries another generation's marker.
         *status_state.lock().unwrap() = "exited".to_string();
         assert_eq!(
             reader.get_execution(&execution).unwrap().result,

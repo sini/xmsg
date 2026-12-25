@@ -4,6 +4,14 @@ use crate::client::caller_attribution::CallerContext;
 use crate::client::remote_caller::RemoteCaller;
 use serde::{Deserialize, Serialize};
 
+/// Verified metadata only. Actor, command and native identifiers remain in the journal.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContextProgress {
+    pub epoch: std::num::NonZeroU64,
+    pub marker_id: Option<[u8; 16]>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionRef {

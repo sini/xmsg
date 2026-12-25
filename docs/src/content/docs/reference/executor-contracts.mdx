@@ -407,6 +407,20 @@ Lookup returns `not_written`. At or beyond the barrier, the result stays
 alone leaves it unknown. The manager refuses a competing turn or Replace
 while the outcome is unresolved. An authorized Stop remains available.
 
+The staged executor verifies a baseline at epoch 1. A manual boundary
+requires terminal success and a matching marker for the exact operation,
+execution, native thread and transport epoch. Either can arrive first.
+A verified automatic boundary advances the epoch separately and leaves
+an outstanding manual request unresolved. An old generation cannot
+advance its successor.
+
+The journal commits the manual receipt, epoch and marker together.
+For example, a test reader that disconnects after row 8 resumes Watch
+after 8 and sees the marker at 9 once. Paging before 9 still returns
+the previous rows. Missing continuity or retention produces an explicit
+gap. These executor reads require both `events` and `status` on every
+read. The public History marker and its display remain planned.
+
 A successful future compaction would keep the same session, running
 generation, workspace, mailbox, grants and history. Only the context
 epoch would advance, with one explicit marker. Resume loads a checkpoint.
