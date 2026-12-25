@@ -553,6 +553,8 @@ def make_handler(state: FixtureState):
                             caps = ["observe", "activity"]
                             if "attention_no_listener" in msg["capabilities"]:
                                 caps.append("attention_no_listener")
+                            if "attention_tools_denied" in msg["capabilities"]:
+                                caps.append("attention_tools_denied")
                             if state.harness_transcript and state.grant_harness_transcript and "harness_transcript" in msg["capabilities"]:
                                 caps.append("harness_transcript")
                                 if state.harness_tail and "harness_transcript_tail" in msg["capabilities"]:
@@ -1618,7 +1620,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "label_manage_v2", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view", "attention_no_listener"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "label_manage_v2", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view", "attention_no_listener", "attention_tools_denied"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -2664,7 +2666,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "label_manage_v2", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view", "attention_no_listener"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "label_manage_v2", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "read_continuity", "live_view", "pane_view", "attention_no_listener", "attention_tools_denied"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")
