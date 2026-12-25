@@ -92,6 +92,7 @@ pub(super) fn derive(node: &Node, condition: &ObservedCondition) -> Vec<Attentio
         let kind = match activity.block.expect("valid blocked activity has a block") {
             BlockKind::Input => AttentionKind::BlockedInput,
             BlockKind::Permission => AttentionKind::BlockedPermission,
+            BlockKind::ToolsDenied => AttentionKind::ToolsDenied,
         };
         items.push(item(
             node,
@@ -545,5 +546,60 @@ mod tests {
             &e.delta,
             Delta::AttentionCleared { removed, .. } if removed.kind == AttentionKind::NoListener
         )));
+    }
+
+    #[test]
+    fn tools_denied_activity_raises_tools_denied_attention_and_clears_on_working() {
+        let mut node = fixture_node(Status::Healthy);
+        node.endpoints.push(Endpoint {
+            descriptor: EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
+                transcript_page: None,
+                id: "ep-agy".into(),
+                node: "laptop".into(),
+                kind: EndpointKind::Instance,
+                harness: Harness::Agy,
+                state: RegistrationState::Registered,
+                source_at: None,
+                label: None,
+                custom_title: None,
+                summary_title: None,
+                model: None,
+                effort: None,
+                terminal: None,
+                started_at: None,
+                last_active_at: None,
+                context: None,
+                activity: None,
+            },
+            activity: Some(ActivityDescriptor {
+                state: ActivityState::Blocked,
+                block: Some(BlockKind::ToolsDenied),
+                reason: None,
+                state_epoch: "0123456789abcdef0123456789abcdef".into(),
+                incarnation: 1,
+                revision: 1,
+                changed_at: 200,
+                fresh_at: 200,
+            }),
+            activity_stale: Some(false),
+        });
+        let cond = ObservedCondition {
+            status_since: 100_000,
+            coverage_since: 100_000,
+            unreachable: false,
+        };
+        let items = derive(&node, &cond);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, AttentionKind::ToolsDenied);
+        assert_eq!(items[0].endpoint.as_deref(), Some("ep-agy"));
+
+        node.endpoints[0].activity.as_mut().unwrap().state = ActivityState::Working;
+        node.endpoints[0].activity.as_mut().unwrap().block = None;
+        let cleared = derive(&node, &cond);
+        assert!(cleared.is_empty());
     }
 }

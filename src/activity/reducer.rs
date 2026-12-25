@@ -754,23 +754,44 @@ impl ActivityEngine {
                 _ => None,
             },
             ActivityHarness::Agy => match frame.event.as_str() {
-                "pre_invocation" | "post_invocation" | "pre_tool_use" | "post_tool_use" => {
-                    // Never map agy ask_* tools to blocked (AE10).
+                "tools_denied" => {
+                    Some((ActivityState::Blocked, Some(BlockKind::ToolsDenied), None))
+                }
+                "post_tool_use" => {
+                    // Never map agy ask_* tools to blocked (AE10); a succeeding tool clears tools_denied.
                     Some((ActivityState::Working, None, None))
                 }
-                "stop" => match frame.background {
-                    BackgroundPresence::Absent => Some((
-                        ActivityState::Unknown,
-                        None,
-                        Some(ActivityReason::Unreported),
-                    )),
-                    BackgroundPresence::Active => Some((
-                        ActivityState::Working,
-                        None,
-                        Some(ActivityReason::Background),
-                    )),
-                    BackgroundPresence::None => Some((ActivityState::Idle, None, None)),
-                },
+                "pre_invocation" | "post_invocation" | "pre_tool_use" => {
+                    if row.state == ActivityState::Blocked
+                        && row.block == Some(BlockKind::ToolsDenied)
+                    {
+                        None
+                    } else {
+                        // Never map agy ask_* tools to blocked (AE10).
+                        Some((ActivityState::Working, None, None))
+                    }
+                }
+                "stop" => {
+                    if row.state == ActivityState::Blocked
+                        && row.block == Some(BlockKind::ToolsDenied)
+                    {
+                        None
+                    } else {
+                        match frame.background {
+                            BackgroundPresence::Absent => Some((
+                                ActivityState::Unknown,
+                                None,
+                                Some(ActivityReason::Unreported),
+                            )),
+                            BackgroundPresence::Active => Some((
+                                ActivityState::Working,
+                                None,
+                                Some(ActivityReason::Background),
+                            )),
+                            BackgroundPresence::None => Some((ActivityState::Idle, None, None)),
+                        }
+                    }
+                }
                 _ => None,
             },
             ActivityHarness::Opencode => match frame.event.as_str() {

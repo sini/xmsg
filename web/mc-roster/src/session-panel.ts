@@ -33,7 +33,7 @@ export function sessionPanel(store: RosterStore, nodeName: string, selection: Tr
 
   const requests = address ? [...store.attention.values()].filter((item) =>
     item.node === nodeName && item.endpoint === address &&
-    (item.kind === "blocked_input" || item.kind === "blocked_permission")) : [];
+    (item.kind === "blocked_input" || item.kind === "blocked_permission" || item.kind === "tools_denied")) : [];
   const exchanges = !viewer && address
     ? node.exchanges.filter(({ event }) => event.from === address || event.to === address)
     : [];

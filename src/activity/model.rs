@@ -65,6 +65,7 @@ impl ActivityState {
 pub enum BlockKind {
     Input,
     Permission,
+    ToolsDenied,
 }
 
 impl BlockKind {
@@ -72,6 +73,7 @@ impl BlockKind {
         match self {
             Self::Input => "input",
             Self::Permission => "permission",
+            Self::ToolsDenied => "tools_denied",
         }
     }
 
@@ -79,6 +81,7 @@ impl BlockKind {
         match s {
             "input" => Some(Self::Input),
             "permission" => Some(Self::Permission),
+            "tools_denied" => Some(Self::ToolsDenied),
             _ => None,
         }
     }

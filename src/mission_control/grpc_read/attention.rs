@@ -95,6 +95,7 @@ fn to_proto_kind(kind: DomainKind) -> i32 {
         DomainKind::NodeDenied => AttentionKind::NodeDenied,
         DomainKind::CoverageGap => AttentionKind::CoverageGap,
         DomainKind::NoListener => AttentionKind::NoListener,
+        DomainKind::ToolsDenied => AttentionKind::ToolsDenied,
     }
     .into()
 }
