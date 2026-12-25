@@ -753,6 +753,12 @@ bind to scope, actor/projection, epoch, and order, oversized items degrade to `o
 summaries (`64` items / `256 KiB` page cap, `64 KiB` watch frame cap), and revocation stops
 release without emitting buffered frames.
 
+**Finishing a Directory watch.** Each replacement is a complete update
+within the reported coverage. The stream remains open for later changes.
+A Python consumer that stops early should keep the call handle and run
+`call.cancel()` in a `finally` block before closing its channel. See the
+[finite Watch example](https://github.com/sini/xmsg/blob/main/proto/README.md#directory-snapshot-and-watch).
+
 **Staged `Directory.Describe`, `Directory.Page`, and `Directory.WatchDeltas` reads (default off).**
 The canonical `xmsg.directory.v1.Directory` RPCs add newest-first `(sort_key, id)` cursor-paged
 roster reads and incremental `DirectoryDelta` (`upsert`, `remove`, `node`) streaming alongside
