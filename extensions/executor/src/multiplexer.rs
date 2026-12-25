@@ -47,6 +47,8 @@ const BRIEF_DELIVERY_WINDOW: Duration = Duration::from_secs(15);
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
 pub(crate) mod managed_codex;
+#[cfg(test)]
+pub(crate) use managed_codex::compact_mock;
 #[path = "terminal_trust.rs"]
 pub(crate) mod terminal_trust;
 

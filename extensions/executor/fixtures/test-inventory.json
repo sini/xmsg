@@ -295,6 +295,7 @@
   "launch_environment::tests::owned_alternate_home_is_refused_and_canonical_alias_is_allowed",
   "launch_environment::tests::pass_env_rejects_loader_overrides_invalid_names_and_unbounded_lists",
   "journal::compaction::tests::compact_auto_does_not_complete_manual_or_revalidate_a_stale_intent",
+  "journal::compaction::tests::compact_codex_mock_requires_owned_item_and_terminal_turn",
   "journal::compaction::tests::compact_completed_epoch_cannot_be_spent_by_second_review",
   "journal::compaction::tests::compact_crash_windows_and_repeated_lookup",
   "journal::compaction::tests::compact_human_allow_once_bound_to_review",
