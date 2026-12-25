@@ -916,6 +916,43 @@ is a separate development fixture. Run `nix build -L --no-link -f proto/default.
 from a checkout to see an independent reader resume after a dropped connection.
 The running collector still uses the WebSocket history protocol described above.
 
+### Editing a session label
+
+<Status id="xmsg.labels-v2" />
+
+Planned. In Next, select a registered session by its full address and open
+**Actions**. Review the label and its source, enter the new spelling and save.
+Classic links to the same session in Next. For example, changing a session
+to `review` pins that name for the owner. A confirmed edit shows the verified
+actor, for example **sini via Mission Control**. If the registration or
+revision changed, review the current session again. A label can be shadowed
+by a service. Its full address remains usable.
+
+A direct collector connection uses mutual TLS. Enable labels on the source
+and grant `observe` with `observe_labels` on the node. Configure the
+collector's exact identity in `owner_attested_send.accept.leaf`.
+The node grants label management to the configured owner issuer and subject
+pairs by default. List any additional principals under `label_managers` in
+that same acceptance object.
+
+```json
+{
+  "leaf": "spiffe://example.test/host/collector/user/owner",
+  "owners": [{"issuer":"https://identity.example.test","subject":"owner-subject"}],
+  "label_managers": [{"issuer":"https://identity.example.test","subject":"editor-subject"}]
+}
+```
+
+The signed-in browser still needs full observation access to that endpoint.
+The node checks its target restrictions and the exact registration before
+writing. A display name alone grants no permission. **Current transport gap.**
+A relay cannot yet carry a verifiable origin for this action. Use a direct
+source for edits.
+
+If a send is ambiguous, choose one visible full address. The editor never
+moves a draft, grant or attachment to another session or automatically
+resubmits the message.
+
 ### Claude session titles
 
 Planned. Mission Control shows the registering node's effective routing

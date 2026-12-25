@@ -955,6 +955,10 @@ mod tests {
         };
         DomainEndpoint {
             descriptor: EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
                 id: full_id,
                 node: node.into(),
                 kind: EndpointKind::Instance,

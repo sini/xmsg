@@ -79,15 +79,6 @@ struct ClaudeSessionMeta {
     last_active_at: Option<i64>,
 }
 
-fn encode_claude_project_dir(cwd: &str) -> String {
-    cwd.encode_utf16()
-        .map(|unit| match char::from_u32(unit.into()) {
-            Some(c) if c.is_ascii_alphanumeric() => c,
-            _ => '-',
-        })
-        .collect()
-}
-
 fn read_claude_index_titles(
     project_dir: &std::path::Path,
 ) -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
@@ -172,7 +163,7 @@ fn claude_labels(
         let mut custom_title = None;
         let mut summary_title = None;
         if !entry.cwd.is_empty() {
-            let encoded = encode_claude_project_dir(&entry.cwd);
+            let encoded = crate::registry::encode_claude_project_dir(&entry.cwd);
             for dir in sessions_dirs {
                 if let Some(root) = dir.parent() {
                     let project_dir = root.join("projects").join(&encoded);
@@ -407,7 +398,7 @@ pub(crate) fn scan_at_with_alerts(
                     } else {
                         registration
                     };
-                    records.push(SnapshotRecord {
+                    records.push(SnapshotRecord {label_meta:None,
                         id,
                         kind,
                         harness: harness(&harnesses, &source),
@@ -452,6 +443,7 @@ pub(crate) fn scan_at_with_alerts(
             crate::activity::runtime_snapshot_state(&state.db, &id)
         };
         records.push(SnapshotRecord {
+            label_meta: None,
             id,
             kind: EndpointKind::Instance,
             harness: harness(&harnesses, &source),
@@ -472,6 +464,7 @@ pub(crate) fn scan_at_with_alerts(
     if let Ok(store) = state.svc_store.try_read() {
         for value in store.values().take(SOURCE_ROWS) {
             records.push(SnapshotRecord {
+                label_meta: None,
                 id: value.name.clone(),
                 kind: EndpointKind::Service,
                 harness: Harness::Unknown,
@@ -497,6 +490,7 @@ pub(crate) fn scan_at_with_alerts(
             let act = crate::activity::runtime_snapshot_state(&state.db, &value.conversation_id);
             let db_meta = session_meta_map.get(&value.conversation_id);
             records.push(SnapshotRecord {
+                label_meta: None,
                 id: value.conversation_id.clone(),
                 kind: EndpointKind::Instance,
                 harness: Harness::Agy,
@@ -526,6 +520,7 @@ pub(crate) fn scan_at_with_alerts(
         for value in store.values().take(SOURCE_ROWS) {
             let act = crate::activity::runtime_snapshot_state(&state.db, &value.session_id);
             records.push(SnapshotRecord {
+                label_meta: None,
                 id: value.session_id.clone(),
                 kind: EndpointKind::Instance,
                 harness: Harness::Pi,
@@ -550,6 +545,32 @@ pub(crate) fn scan_at_with_alerts(
         }
     } else {
         partial = true;
+    }
+    if let Some(db) = connection.as_ref() {
+        let services: std::collections::HashSet<_> = records
+            .iter()
+            .filter(|r| r.kind == EndpointKind::Service)
+            .map(|r| r.id.clone())
+            .collect();
+        for record in &mut records {
+            if record.kind != EndpointKind::Instance
+                || record.state != RegistrationState::Registered
+            {
+                continue;
+            }
+            let harness = record.harness.as_str();
+            match crate::labels::metadata(db, harness, &record.id, record.label.as_deref()) {
+                Ok(Some(mut meta)) => {
+                    meta.shadowed = record
+                        .label
+                        .as_ref()
+                        .is_some_and(|name| services.contains(name));
+                    record.label_meta = Some(meta);
+                }
+                Ok(None) => {}
+                Err(_) => partial = true,
+            }
+        }
     }
     partial |= records.len() > crate::observe_export::MAX_EVENTS;
     #[cfg(any(test, feature = "test-hooks"))]

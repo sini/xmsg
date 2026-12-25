@@ -360,15 +360,25 @@ pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<
     entries
 }
 
+pub(crate) fn encode_claude_project_dir(cwd: &str) -> String {
+    cwd.encode_utf16()
+        .map(|unit| match char::from_u32(unit.into()) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect()
+}
+
 pub(crate) fn read_session_entries_for_inventory(
     sessions_dirs: &(impl SessionDirs + ?Sized),
 ) -> (Vec<SessionFileEntry>, bool) {
-    read_session_entries_with_witness(sessions_dirs, |_, _| {})
+    read_session_entries_with_witness(sessions_dirs, |_, _| {}, |_, _| {})
 }
 
 pub(crate) fn read_session_entries_with_witness(
     sessions_dirs: &(impl SessionDirs + ?Sized),
     mut witness: impl FnMut(&Path, Option<&std::fs::Metadata>),
+    mut origin: impl FnMut(&Path, &SessionFileEntry),
 ) -> (Vec<SessionFileEntry>, bool) {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -466,7 +476,10 @@ pub(crate) fn read_session_entries_with_witness(
                 continue;
             }
             match serde_json::from_slice::<SessionFileEntry>(&bytes) {
-                Ok(entry) if validate_session_file_entry(&entry) => entries.push(entry),
+                Ok(entry) if validate_session_file_entry(&entry) => {
+                    origin(file_path.parent().unwrap(), &entry);
+                    entries.push(entry);
+                }
                 _ => partial = true,
             }
         }

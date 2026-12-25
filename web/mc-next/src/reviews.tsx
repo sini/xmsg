@@ -1,9 +1,10 @@
-import { NOT_WRITTEN } from "../../mc-roster/src/commands.ts";
+import { NOT_WRITTEN, newCommandRequestId } from "../../mc-roster/src/commands.ts";
+import type { LabelFailure } from "../../mc-roster/src/protocol.ts";
 import type { Client } from "./client.ts";
-import { actionText, decisionKey, requestsHref, type Conversation, type PendingRequest } from "./model.ts";
+import { actionText, decisionKey, requestsHref, exactConversationHash, sanitize, type Conversation, type PendingRequest } from "./model.ts";
 import { formatWhen } from "../../mc-roster/src/status.ts";
 
-export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: typeof import("./app.tsx").reviewDeps) {
+export function createReviews({ h, Fragment, Component, useNow, decisionBusy, useState, useEffect }: typeof import("./app.tsx").reviewDeps) {
   const REFUSALS: Record<string, string> = {
     target_changed: "the session changed since this request was shown; reopen the current session or answer in the session",
     expired: "the approval expired before it could run; if the session still waits, answer in the session",
@@ -157,6 +158,87 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
     );
   }
 
+  function LabelChoices({ client, all, refusal }: { client: Client; all: Conversation[]; refusal: LabelFailure }) {
+    const visible = refusal.candidates.flatMap(({ address }) => {
+      const target = all.find(c => c.id === address && c.label === refusal.label && c.live && !c.entry.activity_stale);
+      const href = target && exactConversationHash(target);
+      return href ? [<li key={address}><a href={href}>{address} · {refusal.label}</a></li>] : [];
+    });
+    return <section class="mc-label-choice" aria-label="Matching addresses">
+      <strong>Choose a session for a new message</strong>
+      <p>Your draft stays in this conversation. Opening a session sends nothing.</p>
+      {client.store.wsOpen && visible.length ? <ul>{visible}</ul> : null}
+      {refusal.disclosure_incomplete ? <p>Some addresses are withheld.</p> : null}
+      {refusal.continuation || visible.length < refusal.candidates.length ? <p>Check the current session list for other matches.</p> : null}
+    </section>;
+  }
+
+  function LabelEditor({ client, conv }: { key: string; client: Client; conv: Conversation }) {
+    const d = conv.entry.descriptor;
+    const actor = client.launchActor;
+    const [edit, setEdit] = useState<{ revision: number; value: string }>();
+    const [notice, setNotice] = useState("");
+    const [waiting, setWaiting] = useState(false);
+    const available = client.store.wsOpen && !client.store.reconnecting && conv.live && !conv.entry.activity_stale;
+    const changed = edit && edit.revision !== d.label_revision;
+    useEffect(() => {
+      if (!available) setEdit(undefined);
+    }, [available]);
+    if (client.viewer || !actor || !client.has("label_manage_v2") || d.kind !== "instance" ||
+        !d.label_witness || d.label_revision === undefined) return null;
+    const save = () => {
+      if (!available || !edit || changed || client.receiveLabel || waiting) return;
+      const current = client.store.nodes.get(conv.node)?.endpoints.find(row => row.descriptor.id === conv.id);
+      if (!current || current.activity_stale || current.descriptor.label_witness !== d.label_witness ||
+          current.descriptor.label_revision !== edit.revision || current.descriptor.state !== "registered") {
+        setNotice("Registration changed. Review the session again.");
+        return;
+      }
+      const request_id = newCommandRequestId();
+      const id = client.launchFrame({ type: "label_set", request_id, node: conv.node, endpoint: conv.id,
+        witness: d.label_witness, expected_revision: edit.revision, label: edit.value });
+      if (id === undefined) {
+        setNotice("Unable to submit this label.");
+        return;
+      }
+      setWaiting(true);
+      setNotice("Saving label…");
+      const receive: NonNullable<Client["receiveLabel"]> = result => {
+        if (result && (result.id !== id || result.request_id !== request_id)) return;
+        clearTimeout(timeout);
+        client.receiveLabel = undefined;
+        setWaiting(false);
+        setEdit(undefined);
+        if (result?.status === "error") {
+          setNotice(`Label refused (${sanitize(result.error)}). Review the current label before trying again.`);
+        } else if (!result || result.address !== conv.id || result.label !== edit.value || result.source !== "owner" ||
+            !result.actor || result.revision !== edit.revision + Number(result.changed)) {
+          setNotice("Label outcome unknown. Refresh the session before editing again.");
+        } else {
+          setNotice(`${result.label} · revision ${result.revision} · ${sanitize(result.actor, result.actor.length)}`);
+        }
+      };
+      const timeout = setTimeout(() => {
+        if (client.receiveLabel === receive) receive();
+      }, 30000);
+      client.receiveLabel = receive;
+    };
+    return <section class="mc-label-edit" aria-label="Owner label">
+      {edit ? <form onSubmit={event => { event.preventDefault(); save(); }}>
+        <p>Editing as {actor.display} ({actor.principal})</p>
+        <code>{conv.id}</code>
+        <p>Registration {conv.generation} · label revision {edit.revision}</p>
+        <label>Session label<input required maxLength={64} disabled={waiting} value={edit.value}
+          onInput={event => setEdit({ ...edit, value: event.currentTarget.value })} /></label>
+        {changed ? <p>Label changed. Cancel and review the new revision.</p> : null}
+        <button type="submit" class="mc-btn mc-btn-go" disabled={!available || !!changed || waiting || !edit.value}>Save label</button>{" "}
+        <button type="button" class="mc-btn" disabled={waiting} onClick={() => setEdit(undefined)}>Cancel</button>
+      </form> : <button type="button" class="mc-btn" disabled={!available || waiting}
+        onClick={() => { setNotice(""); setEdit({ revision: d.label_revision!, value: d.label ?? "" }); }}>Edit label</button>}
+      {notice ? <p role="status">{notice}</p> : null}
+    </section>;
+  }
+
   function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
     if (client.viewer) return null;
     const state = client.sessionActions.get(conv.key);
@@ -165,6 +247,7 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
     const sharedReason = reasons.stop && reasons.stop === reasons.interrupt ? reasons.stop : null;
     return (
       <div>
+        <LabelEditor key={JSON.stringify([conv.key, conv.entry.descriptor.label_witness, client.epoch])} client={client} conv={conv} />
         {(["stop", "interrupt"] as const).map((verb) => {
           const action = pendingVerb === verb ? state : undefined;
           const reason = reasons[verb];
@@ -213,5 +296,5 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
     </div>;
   }
 
-  return { RequestCards, SessionActions, SessionActionStatus, decisionText, Expiry };
+  return { RequestCards, SessionActions, SessionActionStatus, LabelChoices, decisionText, Expiry };
 }

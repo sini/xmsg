@@ -1247,6 +1247,10 @@ mod tests {
                         scope: "0".repeat(64),
                         observed_at: now,
                         endpoints: vec![EndpointDescriptor {
+                            label_source: None,
+                            label_revision: None,
+                            label_shadowed: None,
+                            label_witness: None,
                             transcript_page: None,
                             id: format!("{SESSION_ID}@{node}"),
                             node: node.clone(),

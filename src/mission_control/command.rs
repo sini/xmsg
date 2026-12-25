@@ -23,6 +23,7 @@ use super::send::{self as plane_a, SendOutcome};
 mod destination;
 #[cfg(feature = "mc-contracts")]
 pub(super) mod held_decline;
+mod label;
 use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
@@ -1445,6 +1446,9 @@ impl Issuer {
         carrier: &str,
         message: CommandRequest,
     ) -> Result<Reply, Refusal> {
+        if let CommandRequest::LabelSet { id, edit } = message {
+            return self.manage_label(record, id, edit).await;
+        }
         if let CommandRequest::ChoiceView {
             id,
             node,
@@ -1568,7 +1572,9 @@ impl Issuer {
                 ("command_lookup", request_id.clone(), None)
             }
             // Served by `choice_view` before here; never audited as a command.
-            CommandRequest::ChoiceView { .. } => return Err(Refusal::NOT_FOUND),
+            CommandRequest::ChoiceView { .. } | CommandRequest::LabelSet { .. } => {
+                return Err(Refusal::NOT_FOUND)
+            }
         };
         let result = if carrier == "http" && self.remote_decide_prepare(&message) {
             Err(Refusal::FORBIDDEN)
@@ -2203,7 +2209,9 @@ impl Issuer {
                 &digest,
                 at,
             ),
-            CommandRequest::ChoiceView { .. } => Err(Refusal::NOT_FOUND),
+            CommandRequest::ChoiceView { .. } | CommandRequest::LabelSet { .. } => {
+                Err(Refusal::NOT_FOUND)
+            }
         }
     }
 

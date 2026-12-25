@@ -4507,3 +4507,184 @@ async fn r8_remote_interrupt_and_restart_are_attributed_to_the_committing_owner(
         .collect();
     assert_eq!(fixture.node_effect_rows(), expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn label_edit_rechecks_owner_scope_and_registration_over_mutual_tls() {
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    let directory = tempfile::tempdir().unwrap();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let server_pin = crate::fed::spki_sha256_from_der(server.cert.der()).unwrap();
+    let client_pin = crate::fed::spki_sha256_from_der(client.cert.der()).unwrap();
+    let node = crate::node::node_name_from_pin(&server_pin).unwrap();
+    let peer = crate::node::node_name_from_pin(&client_pin).unwrap();
+
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let policy = |subject: &str, scope: Vec<&str>| {
+        Arc::new(crate::fed::PeersMap::load_from_json(&json!({
+      "peers":{peer.clone():{"address":"127.0.0.1:1","pin":client_pin,"allow":["observe"],"observe_labels":true,"targets":scope}},
+      "owner_attested_send":{"accept":{"leaf":client_pin,"owners":[{"issuer":oidc.issuer(),"subject":subject}]}}
+    }).to_string()).unwrap())
+    };
+    let peers_off = policy(OWNER_SUBJECT, vec![ID]);
+    let mut fed = crate::executor_forward::tests::state(peers_off.clone());
+    Arc::get_mut(&mut fed).unwrap().node_name = node.clone();
+    Arc::get_mut(&mut fed).unwrap().agy_config.proc_root = crate::process::LIVE_PROC_ROOT.into();
+    let acceptor = crate::fed::make_tls_acceptor(
+        &[server.cert.der().clone()],
+        &server.signing_key.serialize_der(),
+        peers_off,
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task_fed = fed.clone();
+    let server_task = tokio::spawn(async move {
+        crate::fed::run_fed_listener_with_acceptor(listener, task_fed, acceptor)
+            .await
+            .unwrap();
+    });
+
+    let cert = directory.path().join("client.pem");
+    let key = directory.path().join("client.key");
+    std::fs::write(&cert, client.cert.pem()).unwrap();
+    std::fs::write(&key, client.signing_key.serialize_pem()).unwrap();
+    let net_config: Config = serde_json::from_value(json!({
+        "client_cert": cert, "client_key": key,
+        "sources": [
+            {"node": node, "address": address, "pin": server_pin,"labels":true},
+            {"node": "relayed.leaf", "outbound_only": true, "relay": {"hub": format!("sha256:{}", crate::fed::normalize_pin(&server_pin)), "leaf": "spiffe://fleet/ns/fleet/sa/leaf", "address": address}}
+        ]
+    }))
+    .unwrap();
+    let net = Arc::new(Client::new(&net_config).unwrap());
+
+    let settings = crate::mission_control::tests::config(&oidc.issuer());
+    let (issuer, authority, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(net.clone());
+    let collector = Fixture::command_fixture(issuer.clone()).await;
+    collector
+        .command_read_hub()
+        .set_harness_transcript_client(net.clone());
+
+    let pid = std::process::id();
+    let start = crate::process::starttime(&fed.agy_config.proc_root, pid).unwrap();
+    let install = |reg: &str| {
+        let db = fed.db.lock().unwrap();
+        crate::labels::register(&db, "pi", ID, reg, None, Some("/work/old")).unwrap();
+        fed.pi_store.write().unwrap().insert(
+            ID.into(),
+            crate::pi::PiSessionInfo {
+                session_id: ID.into(),
+                pid,
+                name: crate::labels::effective(&db, "pi", ID).unwrap(),
+                starttime: start.clone(),
+                registered_at: crate::storage::now_epoch_secs(),
+                cwd: "/work/old".into(),
+                reg: reg.into(),
+            },
+        );
+    };
+    install("pi:first");
+    let mut socket = browser_socket(&collector, &owner.handle).await;
+    let hello=exchange(&mut socket,1,json!({"v":1,"type":"hello","protocol":1,"capabilities":["observe","commands","label_manage_v2"]})).await;
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("label_manage_v2")),
+        "{hello}"
+    );
+    let request = |seq: u32, expected: u64| json!({"v":1,"type":"label_set","id":seq,"request_id":format!("{seq:032x}"),"node":node,"endpoint":format!("{ID}@{node}"),"witness":crate::mesh::witness("pi",ID,"pi:first"),"expected_revision":expected,"label":"review"});
+    async fn edit(ws: &mut BrowserSocket, value: Value) -> Value {
+        ws.send(Message::Text(value.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                    let r: Value = serde_json::from_str(&text).unwrap();
+                    if r["type"] == "error" || r["type"] == "label_result" {
+                        return r;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let reply = edit(&mut socket, request(2, 1)).await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(reply["revision"], 2);
+    assert_eq!(
+        reply["actor"],
+        format!("{OWNER_SUBJECT} via Mission Control")
+    );
+    assert_eq!(reply, edit(&mut socket, request(2, 1)).await);
+    assert_eq!(
+        edit(&mut socket, request(3, 1)).await["error"],
+        "revision_conflict"
+    );
+    fed.fixture_replace_initial_peers(policy("different", vec![ID]));
+    assert_eq!(edit(&mut socket, request(4, 2)).await["error"], "denied");
+    fed.fixture_replace_initial_peers(policy(OWNER_SUBJECT, vec![ID]));
+    install("pi:next");
+    let stale = edit(&mut socket, request(6, 2)).await;
+    assert_eq!(stale["error"], "stale_registration", "{stale}");
+    let mut forged = request(7, 2);
+    forged["actor"] = json!("forged");
+    assert_eq!(edit(&mut socket, forged).await["type"], "error");
+    let limited = edit(&mut socket, request(8, 2)).await;
+    assert_eq!(limited["code"], "rate_limited", "{limited}");
+    let management = crate::labels::management::Request {
+        issued_at: crate::storage::now_epoch_secs(),
+        actor: crate::owner_attested_send::Actor {
+            issuer: oidc.issuer(),
+            subject: "manager".into(),
+            display_name: Some("Editor".into()),
+        },
+        edit: crate::labels::management::Edit {
+            node: node.clone(),
+            endpoint: format!("{ID}@{node}"),
+            request_id: format!("{:032x}", 9),
+            expected_revision: 2,
+            label: "second".into(),
+            witness: crate::mesh::witness("pi", ID, "pi:next"),
+        },
+    };
+    fed.fixture_replace_initial_peers(policy("manager", vec!["another"]));
+    let narrow = net.set_owner_label(&management, || true).await.unwrap();
+    assert_eq!(narrow["error"], "denied", "{narrow}");
+    let delegated=Arc::new(crate::fed::PeersMap::load_from_json(&json!({
+      "peers":{peer.clone():{"address":"127.0.0.1:1","pin":client_pin,"allow":["observe"],"observe_labels":true}},
+      "owner_attested_send":{"accept":{"leaf":client_pin,"owners":[{"issuer":oidc.issuer(),"subject":"other"}],
+          "label_managers":[{"issuer":oidc.issuer(),"subject":"manager"}]}}
+    }).to_string()).unwrap());
+    fed.fixture_replace_initial_peers(delegated);
+    let allowed = net.set_owner_label(&management, || true).await.unwrap();
+    assert_eq!(allowed["actor"], "Editor via Mission Control", "{allowed}");
+    assert_eq!(allowed["status"], "ok", "{allowed}");
+    assert_eq!(allowed["revision"], 3);
+    authority.set_node_masked(&node, true).unwrap();
+    let db = fed.db.lock().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM label_receipts", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        crate::labels::effective(&db, "pi", ID).unwrap().as_deref(),
+        Some("second")
+    );
+    server_task.abort();
+}

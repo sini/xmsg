@@ -40,6 +40,10 @@ fn hostile_view() -> NodeView {
             scope: "s".repeat(64),
             observed_at: 100,
             endpoints: vec![EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
                 transcript_page: None,
                 id: "svc:one@fixture.node".into(),
                 node: node.node.clone(),

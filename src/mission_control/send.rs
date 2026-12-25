@@ -528,6 +528,10 @@ mod tests {
     fn endpoint(id: &str, harness: Harness) -> super::super::protocol::Endpoint {
         super::super::protocol::Endpoint {
             descriptor: EndpointDescriptor {
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
+                label_witness: None,
                 transcript_page: None,
                 id: id.into(),
                 node: "n1".into(),

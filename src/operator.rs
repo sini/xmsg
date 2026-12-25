@@ -36,6 +36,86 @@ pub struct ListArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct LabelArgs {
+    /// Agent socket for the calling session
+    #[arg(long, global = true, env = "XMSG_AGENT_SOCK")]
+    agent_sock: Option<PathBuf>,
+    /// Print the response on one line
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: LabelAction,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum LabelAction {
+    /// Show the calling session's label, source and revision
+    Show,
+    /// Set a reusable label on the calling session
+    Set {
+        label: String,
+        /// Refuse unless the current revision matches
+        #[arg(long)]
+        if_revision: Option<u64>,
+        /// Owner control requires a separately authenticated channel
+        #[arg(long, requires = "if_revision", value_name = "ID@NODE")]
+        session: Option<String>,
+    },
+}
+
+pub fn label(args: LabelArgs) -> Result<()> {
+    let response = match args.action {
+        LabelAction::Set {
+            session: Some(_), ..
+        } => json!({
+            "status":"error", "error":"unsupported",
+            "detail":"No authenticated owner control channel is available."
+        }),
+        action => {
+            let socket = match args.agent_sock {
+                Some(path) => path,
+                None => xmsg::agent::default_agent_sock_path()?,
+            };
+            let id = ulid::Ulid::new().to_string();
+            let write = match &action {
+                LabelAction::Show => None,
+                LabelAction::Set {
+                    label, if_revision, ..
+                } => Some((label.as_str(), *if_revision, id.as_str())),
+            };
+            xmsg::mcp::label::request(&socket, &Default::default(), write)
+        }
+    };
+    if args.json {
+        print_json(&response, true)?;
+    }
+    if response["status"] != "ok" {
+        return Err(format!(
+            "{}: {}",
+            response["error"].as_str().unwrap_or("error"),
+            response["detail"]
+                .as_str()
+                .unwrap_or("label request refused")
+        )
+        .into());
+    }
+    if !args.json {
+        let label = response["label"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(no label)");
+        println!(
+            "{}  {}  {}  revision {}",
+            response["address"].as_str().unwrap(),
+            label,
+            response["source"].as_str().unwrap(),
+            response["revision"]
+        );
+    }
+    Ok(())
+}
+
+#[derive(Args, Debug)]
 pub struct TagArgs {
     /// Agent socket path (defaults to XMSG_AGENT_SOCK or the managed runtime directory's agent.sock)
     #[arg(long, global = true, env = "XMSG_AGENT_SOCK")]
@@ -123,6 +203,13 @@ fn request(
     if !status.is_success() {
         if options.json {
             println!("{value}");
+        }
+        if let Ok(detail) = serde_json::from_value::<xmsg::resolution_failure::ResolutionFailure>(
+            value["resolution_failure"].clone(),
+        ) {
+            if value["error"] == detail.code {
+                return Err(format!("{}: {detail}", detail.code).into());
+            }
         }
         let code = value["error"].as_str().unwrap_or("http_error");
         let detail = value["detail"].as_str().unwrap_or("request refused");
