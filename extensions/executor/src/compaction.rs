@@ -6,6 +6,9 @@ use crate::control::WallClock;
 use serde::{Deserialize, Serialize};
 use session_controls::ExecutionRef;
 
+#[path = "compaction_history.rs"]
+pub(crate) mod history;
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS compactions(
  actor TEXT NOT NULL, op TEXT NOT NULL, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -36,6 +39,8 @@ pub(crate) struct Review {
     pub command: Command,
     actor: String,
     identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
     policy: u64,
     gated: bool,
     expires: i64,
@@ -54,7 +59,7 @@ pub(crate) enum Receipt {
     Submitting,
     Unknown,
     NotWritten,
-    Completed,
+    Completed(history::Completion),
 }
 pub(crate) struct Observation {
     pub revision: Vec<u8>,
@@ -185,16 +190,13 @@ fn inspect(
     {
         return Err(ErrorCode::StaleGeneration);
     }
-    let spent: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM compactions WHERE session_id=? AND generation=?
-         AND state='completed' AND epoch>=?)",
-            params![e.session_id, sql_u64(generation)?, sql_u64(cmd.epoch)?],
-            |row| row.get(0),
-        )
-        .map_err(metadata_error)?;
-    if spent {
+    if history::progress(tx, &e.session_id, generation)?.is_none_or(|p| p.epoch.get() != cmd.epoch)
+    {
         return Err(ErrorCode::RequestConflict);
+    }
+    let native = crate::lifecycle::binding(tx, &e.session_id, generation)?;
+    if native.identity != id || native.expires_at <= clock.now() {
+        return Err(ErrorCode::StaleGeneration);
     }
     let policy = manager.policy(actor, &id)?;
     if clock.now_ms() >= policy.lease_until_ms {
@@ -231,7 +233,7 @@ fn read(tx: &Transaction, actor: &TrustedPrincipal, op: &str) -> Result<(Review,
         "submitting" => Receipt::Submitting,
         "unknown" => Receipt::Unknown,
         "not_written" => Receipt::NotWritten,
-        "completed" => Receipt::Completed,
+        "completed" => Receipt::Completed(history::completion(tx, &review)?),
         _ => return Err(ErrorCode::Storage),
     };
     Ok((review, receipt))
@@ -284,6 +286,7 @@ pub(crate) fn prepare(
     }
     let expires = now.checked_add(30000).ok_or(ErrorCode::DeadlineExpired)?;
     let review = Review {
+        binding: Some(history::binding_key(&tx, &cmd.execution)?),
         command: cmd,
         actor: actor.id().into(),
         identity,
@@ -398,7 +401,12 @@ fn recheck(
 ) -> Result<i64> {
     authorize(tx, actor, &r.command, Verb::Status)?;
     let (identity, policy, gated) = inspect(tx, actor, &r.command, manager, clock)?;
-    if actor.id() != r.actor || identity != r.identity || policy != r.policy || gated != r.gated {
+    if r.binding.as_ref() != Some(&history::binding_key(tx, &r.command.execution)?)
+        || actor.id() != r.actor
+        || identity != r.identity
+        || policy != r.policy
+        || gated != r.gated
+    {
         return Err(ErrorCode::RequestConflict);
     }
     valid_time(r, clock)
@@ -475,20 +483,6 @@ pub(crate) fn commit(
     Ok(Receipt::Unknown)
 }
 
-// Only a correlated completion marker can settle an uncertain write.
-pub(crate) fn reconcile(
-    j: &mut Journal,
-    r: &Review,
-    completed_identity: &str,
-    completed_digest: &str,
-) -> Result<()> {
-    if r.identity != completed_identity || r.digest()? != completed_digest {
-        return Err(ErrorCode::PendingMismatch);
-    }
-    let tx = immediate(j)?;
-    transition(&tx, r, "unknown", "completed")?;
-    tx.commit().map_err(metadata_error)
-}
 pub(super) fn recover(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE compactions SET state='not_written' WHERE state='submitting'",

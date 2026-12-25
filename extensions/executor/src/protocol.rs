@@ -1200,6 +1200,8 @@ impl BriefDeliveryFailureReason {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<xmsg::client::session_controls::ContextProgress>,
     pub session_id: String,
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -620,6 +620,7 @@ fn graceful_stop_preserves_the_stop_verb_and_validates_its_deadline() {
 #[test]
 fn status_freshness_background_and_normalized_result_are_explicit() {
     let status = StatusReport {
+        context: None,
         session_id: "s".into(),
         generation: 1,
         trust_profile: None,

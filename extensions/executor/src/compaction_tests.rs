@@ -31,7 +31,7 @@ impl Manager for Fake {
     fn observe(&self, _: &crate::execution::ExecutionIdentity) -> Result<Observation> {
         Ok(Observation {
             revision: vec![1],
-            epoch: self.epoch.load(SeqCst) as u64,
+            epoch: 1 + self.epoch.load(SeqCst) as u64,
 
             idle: true,
         })
@@ -52,7 +52,7 @@ fn command(op: &str) -> Command {
             generation: 1,
             turn_id: None,
         },
-        epoch: 0,
+        epoch: 1,
         revision: vec![1],
         reason: Reason::Operator,
     }
@@ -65,6 +65,7 @@ fn setup() -> (tempfile::TempDir, OwnerConfig, Journal) {
         [
             Verb::Compact,
             Verb::Status,
+            Verb::Events,
             Verb::Stop,
             Verb::Replace,
             Verb::Send,
@@ -73,10 +74,41 @@ fn setup() -> (tempfile::TempDir, OwnerConfig, Journal) {
         .map(|v| grant(v, "s", 1))
         .collect(),
     );
-    let j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
     j.db.execute_batch(r#"INSERT INTO sessions VALUES('s','team',1,NULL,'running','safe');
  INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state) VALUES('s',1,1,'{"session_id":"s","generation":1,"launch_nonce":"nonce","policy_revision":1,"protocol_version":2,"build_version":"fixture"}','fixture','running');"#).unwrap();
+    let raw: String =
+        j.db.query_row("SELECT identity FROM executions", [], |r| r.get(0))
+            .unwrap();
+    let native = crate::lifecycle::NativeBinding {
+        identity: serde_json::from_str(&raw).unwrap(),
+        native_session_id: "thread".into(),
+        transport_epoch: "transport".into(),
+        native_mode: "fake".into(),
+        native_model_id: "fake".into(),
+        expires_at: 200,
+    };
+    j.db.execute(
+        "INSERT INTO native_bindings VALUES('s',1,?,0)",
+        [serde_json::to_string(&native).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(history::progress(&j.db, "s", 1), Ok(None));
+    history::baseline(&mut j, &native).unwrap();
     (dir, cfg, j)
+}
+fn boundary(position: i64) -> history::Boundary {
+    history::Boundary {
+        native_id: format!("boundary-{position}"),
+        position,
+        at_ms: 100001,
+    }
+}
+fn complete(j: &mut Journal, digest: &str) -> Result<history::ContextCompacted> {
+    let native = crate::lifecycle::binding(&j.db, "s", 1)?;
+    history::observe(j, &native, history::Evidence::TerminalSuccess(digest))?;
+    history::observe(j, &native, history::Evidence::Manual(digest, boundary(1)))?
+        .ok_or(ErrorCode::PendingMismatch)
 }
 fn review(j: &mut Journal, a: &Fake, op: &str) -> Review {
     let Receipt::Prepared(r) = prepare(j, &actor(), command(op), a, &NOW).unwrap() else {
@@ -90,6 +122,7 @@ fn compact_crash_windows_and_repeated_lookup() {
         let (dir, cfg, mut j) = setup();
         let a = Fake::default();
         let r = review(&mut j, &a, "op");
+        let mut finished = None;
         match stage {
             0 => assert_eq!(reserve(&mut j, &actor(), &r, &a, &NOW), Ok(None)),
             1 => {
@@ -99,11 +132,11 @@ fn compact_crash_windows_and_repeated_lookup() {
             _ => {
                 assert_eq!(commit(&mut j, &actor(), &r, &a, &NOW), Ok(Receipt::Unknown));
                 assert_eq!(
-                    reconcile(&mut j, &r, &r.identity, "unrelated"),
+                    complete(&mut j, "unrelated"),
                     Err(ErrorCode::PendingMismatch)
                 );
                 if stage == 3 {
-                    reconcile(&mut j, &r, &r.identity, &r.digest().unwrap()).unwrap();
+                    finished = Some(complete(&mut j, &r.digest().unwrap()).unwrap());
                 }
             }
         }
@@ -111,7 +144,7 @@ fn compact_crash_windows_and_repeated_lookup() {
         let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
         let expected = match stage {
             0 => Receipt::NotWritten,
-            3 => Receipt::Completed,
+            3 => Receipt::Completed(finished.as_ref().unwrap().into()),
             _ => Receipt::Unknown,
         };
         for _ in 0..3 {
@@ -119,8 +152,11 @@ fn compact_crash_windows_and_repeated_lookup() {
             assert_eq!(commit(&mut j, &actor(), &r, &a, &NOW).unwrap(), expected);
         }
         if stage == 2 {
-            reconcile(&mut j, &r, &r.identity, &r.digest().unwrap()).unwrap();
-            assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Completed));
+            let marker = complete(&mut j, &r.digest().unwrap()).unwrap();
+            assert_eq!(
+                lookup(&mut j, &actor(), "op"),
+                Ok(Receipt::Completed((&marker).into()))
+            );
         }
         assert_eq!(a.writes.load(SeqCst), usize::from(stage >= 2));
     }
@@ -345,7 +381,7 @@ fn compact_completed_epoch_cannot_be_spent_by_second_review() {
     let r = review(&mut j, &a, "op");
     let second = review(&mut j, &a, "second");
     assert_eq!(commit(&mut j, &actor(), &r, &a, &NOW), Ok(Receipt::Unknown));
-    reconcile(&mut j, &r, &r.identity, &r.digest().unwrap()).unwrap();
+    complete(&mut j, &r.digest().unwrap()).unwrap();
     assert_eq!(
         commit(&mut j, &actor(), &second, &a, &NOW),
         Err(ErrorCode::RequestConflict)
@@ -353,7 +389,7 @@ fn compact_completed_epoch_cannot_be_spent_by_second_review() {
     assert_eq!(a.writes.load(SeqCst), 1);
     a.epoch.store(1, SeqCst);
     let mut next = command("next");
-    next.epoch = 1;
+    next.epoch = 2;
     let Receipt::Prepared(next) = prepare(&mut j, &actor(), next, &a, &NOW).unwrap() else {
         panic!()
     };
@@ -406,4 +442,281 @@ fn compact_lost_lease_and_parked_work_prevent_writes() {
         Err(ErrorCode::StaleGeneration)
     );
     assert_eq!(a.writes.load(SeqCst), 0);
+}
+
+use history::{baseline, observe, page, progress, watch, Batch, Cause, Evidence, Item};
+fn native(j: &Journal) -> crate::lifecycle::NativeBinding {
+    crate::lifecycle::binding(&j.db, "s", 1).unwrap()
+}
+fn epoch(j: &Journal) -> u64 {
+    progress(&j.db, "s", 1).unwrap().unwrap().epoch.get()
+}
+fn submitted(j: &mut Journal, a: &Fake) -> String {
+    let r = review(j, a, "op");
+    assert_eq!(commit(j, &actor(), &r, a, &NOW), Ok(Receipt::Unknown));
+    r.digest().unwrap()
+}
+
+#[test]
+fn compact_manual_needs_matching_terminal_and_boundary() {
+    let (dir, cfg, mut j) = setup();
+    let a = Fake::default();
+    let n = native(&j);
+    let d = submitted(&mut j, &a);
+    assert_eq!(observe(&mut j, &n, Evidence::Acknowledged), Ok(None));
+    assert_eq!(epoch(&j), 1);
+    for changed in ["thread", "transport"] {
+        let mut wrong = n.clone();
+        if changed == "thread" {
+            wrong.native_session_id.push('x')
+        } else {
+            wrong.transport_epoch.push('x')
+        }
+        assert_eq!(
+            observe(&mut j, &wrong, Evidence::TerminalSuccess(&d)),
+            Err(ErrorCode::PendingMismatch)
+        );
+    }
+    assert_eq!(observe(&mut j, &n, Evidence::TerminalSuccess(&d)), Ok(None));
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Manual("another", boundary(1))),
+        Err(ErrorCode::PendingMismatch)
+    );
+    assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+    assert_eq!(epoch(&j), 1);
+    drop(j);
+    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    let marker = observe(&mut j, &n, Evidence::Manual(&d, boundary(1)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (marker.before, marker.after, marker.cause.clone()),
+        (1, 2, Cause::Manual)
+    );
+    assert_eq!(
+        lookup(&mut j, &actor(), "op"),
+        Ok(Receipt::Completed((&marker).into()))
+    );
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Manual(&d, boundary(1))),
+        Ok(Some(marker.clone()))
+    );
+    assert_eq!(observe(&mut j, &n, Evidence::TerminalSuccess(&d)), Ok(None));
+    baseline(&mut j, &n).unwrap();
+    assert_eq!(epoch(&j), 2);
+    let (status, _) =
+        crate::execution::journal_reports(&j.db, &target(&command("op")), 101).unwrap();
+    assert_eq!(status.context.unwrap().marker_id, Some(marker.marker_id));
+    assert_eq!(a.writes.load(SeqCst), 1);
+}
+#[test]
+fn compact_auto_does_not_complete_manual_or_revalidate_a_stale_intent() {
+    let (_dir, _, mut j) = setup();
+    let a = Fake::default();
+    let n = native(&j);
+    let stale = review(&mut j, &a, "stale");
+    let auto = observe(&mut j, &n, Evidence::Automatic(boundary(1)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(auto.cause, Cause::Automatic);
+    assert_eq!(
+        commit(&mut j, &actor(), &stale, &a, &NOW),
+        Err(ErrorCode::RequestConflict)
+    );
+    a.epoch.store(1, SeqCst);
+    let mut cmd = command("op");
+    cmd.epoch = 2;
+    let Receipt::Prepared(r) = prepare(&mut j, &actor(), cmd, &a, &NOW).unwrap() else {
+        panic!()
+    };
+    assert_eq!(commit(&mut j, &actor(), &r, &a, &NOW), Ok(Receipt::Unknown));
+    let d = r.digest().unwrap();
+    observe(&mut j, &n, Evidence::TerminalSuccess(&d)).unwrap();
+    let auto = observe(&mut j, &n, Evidence::Automatic(boundary(2)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Automatic(boundary(2))),
+        Ok(Some(auto))
+    );
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Manual(&d, boundary(2))),
+        Err(ErrorCode::PendingMismatch)
+    );
+    assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+    assert_eq!(epoch(&j), 3);
+    assert_eq!(a.writes.load(SeqCst), 1);
+}
+#[test]
+fn compact_late_generation_cannot_change_successor() {
+    let (_dir, _, mut j) = setup();
+    let n = native(&j);
+    let d = submitted(&mut j, &Fake::default());
+    observe(&mut j, &n, Evidence::TerminalSuccess(&d)).unwrap();
+    j.db.execute_batch("UPDATE sessions SET generation=2;
+ INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state)
+ SELECT session_id,2,2,json_set(identity,'$.generation',2),service_id,state FROM executions;
+ INSERT INTO native_bindings SELECT session_id,2,json_set(binding,'$.identity.generation',2),0 FROM native_bindings;").unwrap();
+    let next = crate::lifecycle::binding(&j.db, "s", 2).unwrap();
+    baseline(&mut j, &next).unwrap();
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Manual(&d, boundary(1))),
+        Err(ErrorCode::StaleGeneration)
+    );
+    assert_eq!(
+        observe(&mut j, &next, Evidence::TerminalSuccess(&d)),
+        Err(ErrorCode::PendingMismatch)
+    );
+    assert_eq!(epoch(&j), 1);
+    assert_eq!(progress(&j.db, "s", 2).unwrap().unwrap().epoch.get(), 1);
+    assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+}
+#[test]
+fn compact_marker_first_and_failed_outbox_commit_are_recoverable() {
+    let (dir, cfg, mut j) = setup();
+    let n = native(&j);
+    let a = Fake::default();
+    let d = submitted(&mut j, &a);
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Manual(&d, boundary(1))),
+        Ok(None)
+    );
+    assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+    drop(j);
+    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    j.db.execute_batch("CREATE TEMP TRIGGER fail_publish BEFORE INSERT ON context_markers BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(observe(&mut j, &n, Evidence::TerminalSuccess(&d)).is_err());
+    assert_eq!(epoch(&j), 1);
+    assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+    j.db.execute_batch("DROP TRIGGER fail_publish").unwrap();
+    let marker = observe(&mut j, &n, Evidence::TerminalSuccess(&d))
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.after, 2);
+    j.db.execute("UPDATE context_markers SET retained=0", [])
+        .unwrap();
+    assert_eq!(
+        lookup(&mut j, &actor(), "op"),
+        Ok(Receipt::Completed((&marker).into()))
+    );
+    assert_eq!(a.writes.load(SeqCst), 1);
+}
+
+fn message(j: &Journal, position: i64) {
+    let row = serde_json::json!({"native_event":{"event":"content","raw":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"visible"}}}}});
+    j.db.execute(
+        "INSERT INTO execution_events VALUES('s',1,?,?)",
+        params![position, row.to_string()],
+    )
+    .unwrap();
+    j.db.execute("UPDATE executions SET cursor=?", [position])
+        .unwrap();
+}
+#[test]
+fn compact_page_watch_resume_gap_and_revocation() {
+    let (dir, mut cfg, mut j) = setup();
+    let n = native(&j);
+    let e = command("op").execution;
+    message(&j, 1);
+    let Batch::Rows(first) = page(&mut j, &actor(), &e, None, 1).unwrap() else {
+        panic!()
+    };
+    let after = &first[0].checkpoint;
+    assert_eq!(
+        first[0].item,
+        Item::Event(crate::protocol::LiveKind::Message, "visible".into())
+    );
+    let marker = observe(&mut j, &n, Evidence::Automatic(boundary(2)))
+        .unwrap()
+        .unwrap();
+    // Lose all wake-ups and reconnect from the last applied message.
+    drop(j);
+    let mut j = Journal::open(&dir.path().join("db"), &cfg).unwrap();
+    message(&j, 3);
+    let Batch::Rows(rows) = watch(&mut j, &actor(), &e, after, 10).unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].item, Item::ContextCompacted(marker));
+    assert_eq!(rows[1].item, first[0].item);
+    assert_eq!(
+        watch(&mut j, &actor(), &e, &rows[0].checkpoint, 10),
+        Ok(Batch::Rows(vec![rows[1].clone()]))
+    );
+    assert_eq!(
+        page(&mut j, &actor(), &e, Some(&rows[1].checkpoint), 10),
+        Ok(Batch::Rows(vec![rows[0].clone(), first[0].clone()]))
+    );
+    assert_eq!(
+        watch(&mut j, &actor(), &e, &rows[1].checkpoint, 10),
+        Ok(Batch::Rows(vec![]))
+    );
+    j.db.execute("UPDATE context_markers SET retained=0", [])
+        .unwrap();
+    assert_eq!(watch(&mut j, &actor(), &e, after, 10), Ok(Batch::Gap));
+    assert_eq!(page(&mut j, &actor(), &e, None, 10), Ok(Batch::Gap));
+    cfg.grants.retain(|g| g.verb != Verb::Events);
+    j.db.execute(
+        "UPDATE configuration SET body=?",
+        [serde_json::to_string(&cfg).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        page(&mut j, &actor(), &e, None, 10),
+        Err(ErrorCode::GrantDenied)
+    );
+    assert_eq!(
+        watch(&mut j, &actor(), &e, after, 10),
+        Err(ErrorCode::GrantDenied)
+    );
+    assert_eq!(epoch(&j), 2);
+}
+
+#[test]
+fn compact_unproven_order_is_a_gap_not_a_new_epoch() {
+    let (_dir, _, mut j) = setup();
+    let n = native(&j);
+    let e = command("op").execution;
+    message(&j, 1);
+    let Batch::Rows(first) = page(&mut j, &actor(), &e, None, 1).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        observe(&mut j, &n, Evidence::Automatic(boundary(3))),
+        Err(ErrorCode::PendingMismatch)
+    );
+    assert_eq!(progress(&j.db, "s", 1), Ok(None));
+    assert_eq!(
+        watch(&mut j, &actor(), &e, &first[0].checkpoint, 10),
+        Ok(Batch::Gap)
+    );
+    assert_eq!(page(&mut j, &actor(), &e, None, 10), Ok(Batch::Gap));
+    assert_eq!(
+        j.db.query_row("SELECT epoch FROM context_epochs", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn compact_reconnected_transport_cannot_settle_previous_submission() {
+    let (_dir, _, mut j) = setup();
+    let d = submitted(&mut j, &Fake::default());
+    let first = native(&j);
+    observe(&mut j, &first, Evidence::TerminalSuccess(&d)).unwrap();
+    j.db.execute(
+        "UPDATE native_bindings SET binding=json_set(binding,'$.transport_epoch','new')",
+        [],
+    )
+    .unwrap();
+    let next = native(&j);
+    for source in [&first, &next] {
+        assert_eq!(
+            observe(&mut j, source, Evidence::Manual(&d, boundary(1))),
+            Err(ErrorCode::PendingMismatch)
+        );
+    }
+    assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
+    assert_eq!(epoch(&j), 1);
 }

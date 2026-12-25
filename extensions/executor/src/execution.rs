@@ -610,6 +610,7 @@ pub(crate) fn journal_reports(
     let background = status == SessionState::Background;
     Ok((
         StatusReport {
+            context: journal::compaction::history::progress(db, session, generation)?,
             session_id: session.clone(),
             generation,
             trust_profile,
