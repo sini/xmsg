@@ -549,13 +549,17 @@ async fn lookup_binding(
     timeout(options.operation_timeout, async {
         let mut connection =
             Connection::connect(&options.agent_socket, options, options.daemon_uid).await?;
+        let recover_eof = label.is_some();
         let response = connection
-            .exchange(&AgentFrame::ExecutorLaunchLookup {
-                schema_version: SCHEMA_VERSION,
-                nonce: nonce.to_owned(),
-                pane_pid,
-                label,
-            })
+            .exchange_with_eof(
+                &AgentFrame::ExecutorLaunchLookup {
+                    schema_version: SCHEMA_VERSION,
+                    nonce: nonce.to_owned(),
+                    pane_pid,
+                    label,
+                },
+                recover_eof,
+            )
             .await?;
         if response.get("status").and_then(Value::as_str) != Some("ok")
             || response.get("node").and_then(Value::as_str) != Some(expected_node)

@@ -668,3 +668,140 @@ fn executor_evidence_requires_the_exact_registration_and_is_captured_once() {
     assert!(record_executor(&s, nonce, c.pid, &endpoint, "worker").unwrap());
     assert_eq!(pin().label, "owner-pin");
 }
+
+#[tokio::test]
+async fn pending_executor_publication_retries_only_its_original_witness() {
+    use crate::client::{executor_launch_binding, ClientError, ClientOptions, PendingLaunchLabel};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = dir.path().join("agent");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let opts = ClientOptions {
+        register_socket: dir.path().join("reg"),
+        agent_socket: sock,
+        max_frame_bytes: 4096,
+        operation_timeout: std::time::Duration::from_secs(5),
+        service: "test".into(),
+        expected_node: Some("local".into()),
+        daemon_uid: crate::agent::current_uid(),
+    };
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let worker = tokio::spawn(async move {
+        for (index, witness) in ["first", "first", "second", "first"]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["nonce"], nonce);
+            if index == 1 || index == 3 {
+                assert_eq!(req["label"]["witness"], "first");
+                if index == 1 {
+                    continue;
+                }
+            } else {
+                assert!(req.get("label").is_none())
+            }
+            let reply = serde_json::json!({"status":"ok","node":"local","address":"11111111-1111-4111-8111-111111111111@local","registration_witness":witness});
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let first = executor_launch_binding(&opts, nonce, 1001)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pending = PendingLaunchLabel::new("worker".into());
+    assert!(matches!(
+        pending.publish(&opts, &first).await,
+        Err(ClientError::Disconnected)
+    ));
+    let second = executor_launch_binding(&opts, nonce, 1001)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!pending.publish(&opts, &second).await.unwrap());
+    assert!(pending.publish(&opts, &first).await.unwrap());
+    worker.await.unwrap();
+}
+
+#[test]
+fn executor_label_overrides_environment_in_codex_and_agy_projections() {
+    let state = test_app_state();
+    bind_services(&state.db, &state.svc_store);
+    let info = crate::agy::AgySessionInfo::new("agy-id".into(), 111, "start".into(), None);
+    let reg = info.reg.clone();
+    state
+        .agy_store
+        .write()
+        .unwrap()
+        .insert("agy-id".into(), info);
+    state.db.lock().unwrap().execute("INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,registered_at) VALUES('codex-id','/fixture',111,'start',2,'env-name',1)",[]).unwrap();
+    for (harness, id, witness, nonce) in [
+        ("agy", "agy-id", reg.as_str(), "a".repeat(32)),
+        ("codex", "codex-id", "codex:2", "b".repeat(32)),
+    ] {
+        let endpoint = crate::team_brief::Endpoint {
+            session: id.into(),
+            harness: harness.into(),
+            registration: witness.into(),
+        };
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO executor_launch_tags VALUES(?,?,?,?)",
+                params![nonce, id, harness, witness],
+            )
+            .unwrap();
+            register_with(&db, harness, id, "stale", Launch::default(), None).unwrap();
+        }
+        assert!(!record_executor(&state, &nonce, 111, &endpoint, "owner-template").unwrap());
+        let initial = register_with(
+            &state.db.lock().unwrap(),
+            harness,
+            id,
+            witness,
+            Launch {
+                environment: Some("env-name"),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(initial.as_deref(), Some("env-name"));
+        assert!(record_executor(&state, &nonce, 111, &endpoint, "owner-template").unwrap());
+        let db = state.db.lock().unwrap();
+        assert_eq!(
+            effective(&db, harness, id).unwrap().as_deref(),
+            Some("owner-template")
+        );
+        let projected = if harness == "agy" {
+            state
+                .agy_store
+                .read()
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .label
+                .clone()
+                .unwrap()
+        } else {
+            db.query_row(
+                "SELECT label FROM codex_roots WHERE root_id=?",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(projected, "owner-template");
+    }
+}

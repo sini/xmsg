@@ -160,6 +160,10 @@ pub(crate) fn record_executor(
             |r| r.get(0),
         );
     }
+    // Keep consumed nonces while tagged, plus the most recent retired launch records.
+    tx.execute("DELETE FROM executor_launch_labels
+        WHERE rowid IN (SELECT rowid FROM executor_launch_labels ORDER BY rowid DESC LIMIT -1 OFFSET 2048)
+        AND NOT EXISTS(SELECT 1 FROM executor_launch_tags t WHERE t.nonce=executor_launch_labels.nonce)",[])?;
     let label = register_with(
         &tx,
         harness,
@@ -189,8 +193,9 @@ pub(crate) fn record_executor(
     }
     tx.commit()?;
     if let Some(slot) = projected {
-        *slot = label
+        *slot = label;
     }
+    crate::observe::inventory_changed(&db);
     Ok(true)
 }
 
@@ -349,7 +354,9 @@ fn register_inner(
     if let Some(tx) = tx {
         tx.commit()?;
     }
-    if cleared || old.as_ref() != Some(&pin) {
+    if (cleared || old.as_ref() != Some(&pin))
+        && (db.is_autocommit() || evidence.executor.is_none())
+    {
         crate::observe::inventory_changed(db);
     }
     Ok((!pin.label.is_empty()).then_some(pin.label))

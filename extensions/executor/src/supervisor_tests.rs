@@ -9402,6 +9402,20 @@ fn headless_launch_attribution_preserves_the_first_record_and_audits_missing_ide
         (Some(42), Some("boot"), None),
     ] {
         let f = fixture();
+        {
+            let mut cfg = f.config.clone();
+            cfg.defaults[0].launch_label = Some("headless".into());
+            f.service
+                .journal
+                .lock()
+                .unwrap()
+                .db
+                .execute(
+                    "UPDATE configuration SET body=?",
+                    [serde_json::to_string(&cfg).unwrap()],
+                )
+                .unwrap();
+        }
         let admission = admit(&f);
         let mut journal = f.service.journal.lock().unwrap();
         let lease = journal.reserve_launch(admission, 100).unwrap();
@@ -9419,6 +9433,10 @@ fn headless_launch_attribution_preserves_the_first_record_and_audits_missing_ide
             .unwrap();
         }
         tx.commit().unwrap();
+        assert_eq!(
+            journal.launch_label(&lease.identity).unwrap().is_some(),
+            gap.is_none()
+        );
         let records: i64 = journal
             .db
             .query_row("SELECT count(*) FROM public_launch_records", [], |r| {
@@ -9546,6 +9564,10 @@ fn opening_a_launch_journal_prunes_legacy_and_other_boot_rows() {
              VALUES(?1,1,'safe','1',5,'42',?2)", (session, boot),
         ).unwrap();
     }
+    journal
+        .db
+        .execute_batch("ALTER TABLE public_launch_records DROP COLUMN launch_label")
+        .unwrap();
     drop(journal);
     let journal = crate::journal::Journal::open(&journal_file, &f.config).unwrap();
     assert_eq!(count(&journal), 1);
@@ -9555,6 +9577,14 @@ fn opening_a_launch_journal_prunes_legacy_and_other_boot_rows() {
             r.get(0)
         })
         .unwrap();
+    assert!(journal
+        .db
+        .query_row(
+            "SELECT launch_label IS NULL FROM public_launch_records WHERE session_id='current'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
     assert_eq!(session, "current");
 }
 

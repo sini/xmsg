@@ -291,6 +291,7 @@
       {"tests": 12, "desc": "attested label clients, MC owner edits, scoped metadata and nonexclusive lineage"},
       {"tests": 3, "desc": "collector startup probes and native device readiness backoff"},
       {"tests": 1, "desc": "exact executor launch registration and label precedence"},
+      {"tests": 2, "desc": "executor publication lost ack and Codex and agy launch precedence"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

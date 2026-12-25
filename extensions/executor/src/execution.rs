@@ -1108,6 +1108,37 @@ fn record_public_launch(
     Ok(None)
 }
 
+/// A missing witness, changed registration or refusal ends this publication.
+pub(crate) async fn publish_launch_label(
+    pending: &mut Option<xmsg::client::PendingLaunchLabel>,
+    options: &xmsg::client::ClientOptions,
+    binding: &xmsg::client::ExecutorLaunchBinding,
+) {
+    use xmsg::client::ClientError;
+    let Some(label) = pending.as_mut() else {
+        return;
+    };
+    let retry = match label.publish(options, binding).await {
+        Err(ClientError::Timeout | ClientError::Disconnected) => true,
+        Err(ClientError::Io(e)) => matches!(
+            e.kind(),
+            std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
+    };
+    if !retry {
+        *pending = None;
+    }
+}
+
 impl Journal {
     pub(crate) fn launch_label(
         &self,
