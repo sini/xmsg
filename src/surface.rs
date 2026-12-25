@@ -363,6 +363,9 @@ fn live_entry(
         registered_at: Some(registered_at),
         last_seen: None,
         context: None,
+        label_source: None,
+        label_revision: None,
+        label_shadowed: None,
         tags: Vec::new(),
     }
 }
@@ -385,6 +388,9 @@ fn inactive_entry(
         registered_at: None,
         last_seen: Some(last_seen),
         context: None,
+        label_source: None,
+        label_revision: None,
+        label_shadowed: None,
         tags: Vec::new(),
     }
 }
@@ -401,6 +407,9 @@ fn recipient(e: FedListEntry, node: &str) -> Recipient {
         registered_at: e.registered_at,
         last_seen: e.last_seen,
         context: e.context,
+        label_source: e.label_source,
+        label_revision: e.label_revision,
+        label_shadowed: e.label_shadowed,
         tags: e.tags,
     }
 }
@@ -780,6 +789,9 @@ pub(crate) async fn listing_live(
                     registered_at: Some(sub.bound_at),
                     last_seen: None,
                     context: None,
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
                     tags: Vec::new(),
                 });
             }
@@ -827,6 +839,9 @@ pub(crate) async fn listing_live(
                         registered_at: Some(sub.bound_at),
                         last_seen: None,
                         context: None,
+                        label_source: None,
+                        label_revision: None,
+                        label_shadowed: None,
                         tags: Vec::new(),
                     });
                 }
@@ -890,6 +905,9 @@ pub(crate) async fn listing_live(
                     registered_at: Some(sub.bound_at),
                     last_seen: None,
                     context: None,
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
                     tags: Vec::new(),
                 });
             }
@@ -944,6 +962,9 @@ pub(crate) async fn listing_live(
                         registered_at: Some(verified_sub.bound_at),
                         last_seen: None,
                         context: None,
+                        label_source: None,
+                        label_revision: None,
+                        label_shadowed: None,
                         tags: Vec::new(),
                     });
                 }
@@ -960,11 +981,28 @@ pub(crate) async fn listing_live(
             s.started_at as i64,
         ));
     }
-    let tags_by_key = {
+    let services: std::collections::HashSet<String> = out
+        .iter()
+        .filter(|e| e.kind == "service")
+        .map(|e| e.id.clone())
+        .collect();
+    let (tags_by_key, label_metas) = {
         let db = local.db.lock().map_err(db_err)?;
-        crate::session_context::live_tags(&db).map_err(db_err)?
+        let tags = crate::session_context::live_tags(&db).map_err(db_err)?;
+        let mut metas = Vec::with_capacity(out.len());
+        for entry in &out {
+            let meta = if entry.kind == "instance" && entry.label.is_some() {
+                let harness = entry.harness.as_deref().unwrap_or_default();
+                crate::labels::metadata(&db, harness, &entry.id, entry.label.as_deref())
+                    .map_err(db_err)?
+            } else {
+                None
+            };
+            metas.push(meta);
+        }
+        (tags, metas)
     };
-    for entry in &mut out {
+    for (entry, meta) in out.iter_mut().zip(label_metas) {
         if entry.kind == "instance" {
             let harness = entry.harness.as_deref().unwrap_or_default().to_string();
             if let Some(reg) = current_regs.get(&(entry.id.clone(), harness.clone())) {
@@ -972,6 +1010,16 @@ pub(crate) async fn listing_live(
                 if let Some(tags) = tags_by_key.get(&(entry.id.clone(), harness, reg.clone())) {
                     entry.tags = tags.clone();
                 }
+            }
+            if let Some(meta) = meta {
+                entry.label_source = Some(meta.source);
+                entry.label_revision = Some(meta.revision);
+                entry.label_shadowed = Some(
+                    entry
+                        .label
+                        .as_deref()
+                        .is_some_and(|name| services.contains(name)),
+                );
             }
         }
     }
@@ -1024,6 +1072,9 @@ pub(crate) async fn listing_inactive(
                 registered_at: None,
                 last_seen: Some(seen_at),
                 context: None,
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
                 tags: Vec::new(),
             });
         }
@@ -1055,6 +1106,9 @@ pub(crate) async fn listing_inactive(
                     registered_at: None,
                     last_seen: Some(item.last_seen),
                     context: None,
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
                     tags: Vec::new(),
                 });
             }
@@ -1106,6 +1160,9 @@ pub(crate) async fn listing(
                 registered_at: None,
                 last_seen: Some(seen_at),
                 context: None,
+                label_source: None,
+                label_revision: None,
+                label_shadowed: None,
                 tags: Vec::new(),
             });
         }
@@ -1131,6 +1188,9 @@ pub(crate) async fn listing(
                     registered_at: None,
                     last_seen: Some(last_live),
                     context: None,
+                    label_source: None,
+                    label_revision: None,
+                    label_shadowed: None,
                     tags: Vec::new(),
                 });
             }

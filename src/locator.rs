@@ -224,7 +224,7 @@ fn local_catalog(local: &Local<'_>, user: &str, detail: bool) -> Result<LocalCat
             let mut stmt = db.prepare(sql).map_err(fail)?;
             let results = stmt.query_map([], |r| {
                 let registered_at: Option<i64> = r.get(4)?;
-                Ok(Recipient { address: r.get(0)?, kind: r.get(1)?, harness: Some(r.get(2)?), label: r.get(3)?, status: r.get(6)?, node: String::new(), user: String::new(), registered_at, last_seen: r.get(5)?, context: None, tags: Vec::new() })
+                Ok(Recipient { address: r.get(0)?, kind: r.get(1)?, harness: Some(r.get(2)?), label: r.get(3)?, label_source: None, label_revision: None, label_shadowed: None, status: r.get(6)?, node: String::new(), user: String::new(), registered_at, last_seen: r.get(5)?, context: None, tags: Vec::new() })
             }).map_err(fail)?;
             for row in results { add(row.map_err(fail)?); }
         }
@@ -246,6 +246,9 @@ fn local_catalog(local: &Local<'_>, user: &str, detail: bool) -> Result<LocalCat
         kind: kind.into(),
         harness: Some(harness.into()),
         label,
+        label_source: None,
+        label_revision: None,
+        label_shadowed: None,
         status: "registered".into(),
         node: String::new(),
         user: String::new(),
@@ -403,6 +406,9 @@ pub async fn locate(state: &AppState, query: &Query) -> Result<Located, AppError
                 kind: e.kind,
                 harness: e.harness,
                 label: e.label,
+                label_source: e.label_source,
+                label_revision: e.label_revision,
+                label_shadowed: e.label_shadowed,
                 status: e.status,
                 user: e.user,
                 registered_at: e.registered_at,
@@ -868,6 +874,9 @@ pub(crate) mod tests {
             kind: "instance".into(),
             harness: None,
             label: None,
+            label_source: None,
+            label_revision: None,
+            label_shadowed: None,
             status: "live".into(),
             node: "node".into(),
             user: "u".into(),

@@ -659,6 +659,9 @@ mod label_tests {
             registered_at: Some(1),
             last_seen: None,
             context: None,
+            label_source: None,
+            label_revision: None,
+            label_shadowed: None,
             tags: vec![],
             witness: Some(witness("pi", ID, reg)),
         }
