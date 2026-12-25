@@ -166,6 +166,9 @@ fn row(
         kind: kind.to_owned(),
         harness: Some(harness),
         label,
+        label_source: None,
+        label_revision: None,
+        label_shadowed: None,
         status: if registered_at.is_some() {
             "registered"
         } else {

@@ -655,3 +655,60 @@ fn label_clients_require_capability_and_never_retry_an_unconfirmed_write() {
         assert_eq!(frame["codex_turn"], "turn");
     }
 }
+
+#[test]
+fn list_shows_label_source_revision_and_shadowed_flag() {
+    let fixture = Fixture::start();
+    let register_sock = fixture._dir.path().join("run/register.sock");
+    let agent_sock = fixture._dir.path().join("run/agent.sock");
+    let mut reg1 = BufReader::new(UnixStream::connect(&register_sock).unwrap());
+    let r1 = frame(&mut reg1, json!({"harness":"pi"}));
+    assert_eq!(r1["status"], "ok", "{r1}");
+    let addr1 = r1["address"].as_str().unwrap().to_owned();
+
+    let mut agent = BufReader::new(UnixStream::connect(&agent_sock).unwrap());
+    let relabel = frame(
+        &mut agent,
+        json!({"action":"label","label":"worker","operation_id":"op-worker"}),
+    );
+    assert_eq!(relabel["status"], "ok", "{relabel}");
+    let rev = relabel["revision"].as_u64().unwrap();
+
+    let listed = fixture.json(&["list", "--kind", "instance", "--json"], None);
+    let row1 = listed["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == addr1)
+        .unwrap_or_else(|| panic!("missing {addr1} in {listed}"));
+    assert_eq!(row1["label"], "worker");
+    assert_eq!(row1["label_source"], "self");
+    assert_eq!(row1["label_revision"], rev);
+    assert_eq!(row1["label_shadowed"], false);
+
+    let human = fixture.run(&["list"], None);
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(human.contains("SOURCE"), "{human}");
+    assert!(human.contains(&format!("self:{rev}")), "{human}");
+
+    let mut mcp_cfg = xmsg::mcp::McpConfig::new(
+        vec![fixture._dir.path().join("sessions")],
+        "http://127.0.0.1:0".into(),
+    );
+    mcp_cfg.http_sock = Some(fixture.socket.clone());
+    mcp_cfg.agent_sock = agent_sock;
+    let client = reqwest::blocking::Client::new();
+    let mcp_out = xmsg::mcp::execute_tool(&mcp_cfg, &client, "list", &json!({"kind": "instance"}));
+    let mcp_text = mcp_out["content"][0]["text"].as_str().unwrap();
+    let mcp_val: Value = serde_json::from_str(mcp_text).unwrap();
+    let mcp_row = mcp_val["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == addr1)
+        .unwrap_or_else(|| panic!("missing {addr1} in {mcp_val}"));
+    assert_eq!(mcp_row["label_source"], "self");
+    assert_eq!(mcp_row["label_revision"], rev);
+    assert_eq!(mcp_row["label_shadowed"], false);
+}
