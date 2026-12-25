@@ -419,7 +419,10 @@ For example, a test reader that disconnects after row 8 resumes Watch
 after 8 and sees the marker at 9 once. Paging before 9 still returns
 the previous rows. Missing continuity or retention produces an explicit
 gap. These executor reads require both `events` and `status` on every
-read. The public History marker and its display remain planned.
+read. The planned History v1 marker carries the exact executor source, marker ID,
+epochs, position, time and cause. Readers that know the field display one
+divider in place of the fallback message. Older protobuf readers see just
+the message. The source and consumer tests use a fake adapter.
 
 A successful future compaction would keep the same session, running
 generation, workspace, mailbox, grants and history. Only the context
@@ -444,7 +447,9 @@ A Stop receipt confirms only when the journal links that Stop reservation to
 the exact owned execution that the supervisor observed stopped. ACP Interrupt
 can remain Unknown after submission because a cancelled prompt does not prove
 quiescence. Multiplexer-backed sessions do not support turn Interrupt. The
-adapter has no production listener in this slice.
+authenticated lifecycle socket accepts `SessionControlFrame` for these
+typed controls under owner trust or the configured attribution bridge.
+This does not enable Compact or expose a public Controls listener.
 
 Reconnect observes the **same owned lease**, generation, native session and
 transport epoch, rechecking caller and adapter eligibility before and after the

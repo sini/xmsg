@@ -124,6 +124,22 @@ provider contract. This repository's history fixture does not serve session read
 
 ## In-place context compaction (planned, unsupported)
 
+History v1 `TranscriptEvent.context_compacted` (9) uses an ordinary
+`MESSAGE` envelope. Replace its fallback text with one divider when
+the typed field is present. Never infer the boundary from text. Deduplicate
+on the exact executor source and marker ID, matching the Sessions marker
+reference. Resume from the last applied row. The source can return an
+explicit gap if it cannot establish continuity.
+
+The independent [compaction consumer](client/compact_roundtrip.py) runs
+against a disposable executor test process. Use the generated Python
+bindings and Python environment described above. Pass the library test
+executable printed by `cargo test --manifest-path extensions/executor/Cargo.toml --lib --no-run`.
+The script checks the approval channel, lost reply, manager restart, scoped
+Lookup, epoch, both History paths and old-reader compatibility. Its
+`--wire-only` mode checks the predecessor descriptor without an executor.
+No production endpoint participates.
+
 The Session Manager owns this operation. Read the exact execution with
 Sessions.GetExecution. ExecutionStatus.context (3) may carry a positive
 context epoch, a last marker reference and a CompactCapability. All current

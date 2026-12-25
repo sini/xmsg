@@ -37,7 +37,7 @@ type ClosedChoiceCommit = ChoiceTarget & { stage: "committing"; requestId: strin
 type NextChoiceUi = (Exclude<ChoiceUi, { stage: "committing" }> | ClosedChoiceCommit) &
   { expires_at: number; correlation?: number };
 
-export type SessionAction = "stop" | "interrupt";
+export type SessionAction = "stop" | "interrupt" | "compact";
 type SessionCommand = Extract<ExecutorCommand, { verb: SessionAction }>;
 
 interface SessionTarget {
@@ -933,6 +933,13 @@ export class Client {
             this.choiceLookupOnReconnect.clear();
             this.clearSends();
           }
+          if (!this.viewer && msg.capabilities.includes("commands")) {
+            for (const [key, op] of this.sessionActions) {
+              if (op.target.command.verb === "compact" && (op.stage === "unknown" || op.stage === "admitted")) {
+                this.sessionActions.set(key, { ...op, stage: "committing", correlation: this.controlSession.sendLookup(op.requestId) });
+              }
+            }
+          }
           this.harnessLivePrincipal = msg.actor.principal;
           this.sendDisplay = msg.actor.send_alias;
           this.launchActor = msg.actor;
@@ -1149,6 +1156,12 @@ export class Client {
     const row = rows[0];
     if (rows.length !== 1 || !row.binding) return "No exact executor binding for this conversation.";
     if (["stopped", "closed", "failed"].includes(row.state)) return "This execution has already ended.";
+    if (verb === "compact") {
+      if (!row.compact || row.turn_id || row.state !== "background" || !row.ready_for_work) return "Compact unavailable";
+      return { binding: row.binding, command: { verb, target: { node: conv.node, selector: {
+        kind: "execution", session_id: row.session_id, generation: row.generation,
+      } }, params: row.compact } };
+    }
     if (verb === "interrupt") {
       const reason = interruptReason(row, true, false);
       if (reason !== null || !row.turn_id) return reason ?? "No active turn.";
@@ -1175,6 +1188,7 @@ export class Client {
   sessionActionBusy(conv: Conversation, verb: SessionAction): boolean {
     const prior = this.sessionActions.get(conv.key);
     if (!prior || prior.stage === "refused" || prior.stage === "not_written") return false;
+    if (prior.target.command.verb === "compact" && verb === "stop" && (prior.stage === "admitted" || prior.stage === "unknown")) return false;
     if (prior.stage !== "admitted" || prior.target.command.verb === "stop") return true;
     if (verb === "stop") return false;
     const target = this.sessionTarget(conv, verb);
@@ -1230,7 +1244,9 @@ export class Client {
       } else if (msg.type === "receipt" && msg.request_id === state.requestId &&
           (correlated || (msg.re === undefined &&
             (state.stage === "committing" || state.stage === "admitted" || state.stage === "unknown")))) {
-        if (msg.outcome === "refused") {
+        if (msg.outcome === "effect_unknown" && state.target.command.verb === "compact") {
+          this.sessionActions.set(key, { ...state, stage: "unknown" });
+        } else if (msg.outcome === "refused") {
           this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
         } else if ((state.stage === "committing" || state.stage === "admitted" || state.stage === "unknown") && msg.outcome === "admitted") {
           this.sessionActions.set(key, { ...state, stage: nativeSubmission(msg) });

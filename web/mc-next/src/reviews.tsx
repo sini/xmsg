@@ -161,14 +161,15 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
     if (client.viewer) return null;
     const state = client.sessionActions.get(conv.key);
     const pendingVerb = state?.target.command.verb;
-    const reasons = { stop: client.sessionActionUnavailable(conv, "stop"), interrupt: client.sessionActionUnavailable(conv, "interrupt") };
+    const reasons = { compact: client.sessionActionUnavailable(conv, "compact"), stop: client.sessionActionUnavailable(conv, "stop"), interrupt: client.sessionActionUnavailable(conv, "interrupt") };
     const sharedReason = reasons.stop && reasons.stop === reasons.interrupt ? reasons.stop : null;
     return (
       <div>
-        {(["stop", "interrupt"] as const).map((verb) => {
+        {(["stop", "interrupt", "compact"] as const).map((verb) => {
+          if (verb === "compact" && reasons.compact && pendingVerb !== verb) return null;
           const action = pendingVerb === verb ? state : undefined;
           const reason = reasons[verb];
-          const label = verb === "stop" ? "Stop" : "Interrupt";
+          const label = verb === "compact" ? "Compact" : verb === "stop" ? "Stop" : "Interrupt";
           const selector = action?.target.command.target.selector;
           return (
             <div key={verb} data-stop-session={verb === "stop" ? "" : undefined}
@@ -178,7 +179,7 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
                   <p id={`mc-${verb}-review`}>
                     {label} {conv.name} on {conv.host} (execution generation {selector.generation}
                     {selector.kind === "turn" ? `, turn ${selector.turn_id}` : ""})?
-                    {verb === "stop" ? " This ends the executor session." : " This requests cancellation of the active turn."}
+                    {verb === "compact" ? " This may lose detail and cost quota. Complete any required human approval separately." : verb === "stop" ? " This ends the executor session." : " This requests cancellation of the active turn."}
                   </p>
                   <button type="button" class="mc-btn" onClick={() => client.confirmSessionAction(conv)}>Confirm {verb}</button>
                   <button type="button" class="mc-btn" onClick={() => client.cancelSessionAction(conv.key)}>Cancel</button>
@@ -200,14 +201,14 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
     const action = client.sessionActions.get(conv.key);
     if (!action || action.stage === "review") return null;
     const verb = action.target.command.verb;
-    const label = verb === "stop" ? "Stop" : "Interrupt";
+    const label = verb === "compact" ? "Compact" : verb === "stop" ? "Stop" : "Interrupt";
     return <div class="mc-session-action-status" role="status" aria-live="polite" aria-atomic="true"
                 data-stop-state={verb === "stop" ? action?.stage : undefined}
                 data-interrupt-state={verb === "interrupt" ? action?.stage : undefined}>
                 {action?.stage === "preparing" ? `Preparing ${verb} for review.`
                   : action?.stage === "committing" ? `Waiting for the ${verb} receipt.`
                   : action?.stage === "not_written" ? NOT_WRITTEN
-                  : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
+                  : action?.stage === "admitted" ? (verb === "compact" ? "Compaction admitted. Awaiting the context marker." : verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
                   : action?.stage === "unknown" ? `The ${verb} outcome is unknown (executor didn't confirm); request ${action.requestId}.`
                   : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}
     </div>;

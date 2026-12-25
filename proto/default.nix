@@ -55,6 +55,7 @@ in
         python ${./client}/fixture.py
         python ${./client}/controls.py
         python ${./client}/compaction.py
+        python ${./client}/compact_roundtrip.py --wire-only
         python ${./client}/decisions.py
         python ${./client}/link_controls.py
         python ${./client}/transcripts.py

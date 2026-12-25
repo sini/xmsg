@@ -4,6 +4,22 @@ use crate::client::caller_attribution::CallerContext;
 use crate::client::remote_caller::RemoteCaller;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CompactionCause {
+    Manual,
+    Automatic,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextCompacted {
+    pub execution: ExecutionRef,
+    pub before: u64,
+    pub after: u64,
+    pub marker_id: [u8; 16],
+    pub position: i64,
+    pub at_ms: i64,
+    pub cause: CompactionCause,
+}
+
 /// Verified metadata only. Actor, command and native identifiers remain in the journal.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
