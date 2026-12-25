@@ -1125,6 +1125,7 @@ function requestSig(client: Client, requests: PendingRequest[]): string {
 function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number | string, dataItem?: string) {
   const txKind = transcriptFilterKey(ev);
   if (ev.kind === "message") {
+    if (ev.marker) return <li key={dataItem ?? key} data-item={dataItem} data-lane="harness" class="mc-muted" role="separator">context compacted (epoch {ev.marker.epoch})</li>;
     return (
       <li key={dataItem ?? key} data-lane="harness" data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class={`mc-tx mc-tx-${ev.role}`}>
         <strong>Harness · {ev.role === "user" ? "User" : "Assistant"}</strong>
@@ -1431,8 +1432,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       ev: row.display, timestamp: row.timestamp, offset: row.offset, incarnation: live.checkpoint?.incarnation ?? "live",
     });
   }
-  const shownTx = showXmsg && showHarness
-    ? suppressInjectedHarnessDuplicates(txSource, [...shownHistory, ...shownBound])
+  const shownTx = showHarness
+    ? suppressInjectedHarnessDuplicates(txSource, showXmsg ? [...shownHistory, ...shownBound] : [])
     : txSource;
   const hasThinking = shownTx.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
   const items: Item[] = [

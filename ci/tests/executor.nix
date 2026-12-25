@@ -41,16 +41,32 @@
         cargoExtraArgs = "--manifest-path extensions/executor/Cargo.toml --locked";
         cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../../extensions/executor/Cargo.lock; };
       };
+      cargoArtifacts = craneLib.buildDepsOnly (
+        args
+        // {
+          preConfigure = "cp ${../../extensions/executor/Cargo.lock} extensions/executor/Cargo.lock";
+        }
+      );
     in
     {
       checks.executor-contracts =
         (craneLib.cargoTest (
           args
           // {
-            cargoArtifacts = craneLib.buildDepsOnly (
+            inherit cargoArtifacts;
+            passthru.compactFixture = craneLib.mkCargoDerivation (
               args
               // {
-                preConfigure = "cp ${../../extensions/executor/Cargo.lock} extensions/executor/Cargo.lock";
+                inherit cargoArtifacts;
+                pname = "xmsg-compact-fixture";
+                nativeBuildInputs = [ pkgs.jq ];
+                buildPhaseCargoCommand = ''
+                  cargoWithProfile test --locked --manifest-path extensions/executor/Cargo.toml --lib --no-run --message-format=json-render-diagnostics > built.json
+                '';
+                installPhaseCommand = ''
+                  executable=$(jq -ser '[.[] | select(.executable != null) | .executable] | if length == 1 then first else error("executor fixture count") end' built.json)
+                  install -Dm755 "$executable" "$out/bin/compact-fixture"
+                '';
               }
             );
             nativeBuildInputs = [

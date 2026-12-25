@@ -53,6 +53,11 @@ enum ActivitySubcommand {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Inspect or request context compaction on one local executor generation
+    Session {
+        #[command(subcommand)]
+        command: xmsg::session_cli::Session,
+    },
     /// Collect authorized read-only observation metadata
     ObserveCollector(xmsg::observe_collector::Args),
 
@@ -914,6 +919,7 @@ fn main_from_args(
     };
 
     match cli.command {
+        Commands::Session { command } => command.run()?,
         Commands::ObserveCollector(args) => {
             // The collector logs its own warnings, with or without an embedded leaf; on stderr,
             // so `observe-collector admin` output stays parseable.

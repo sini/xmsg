@@ -720,3 +720,140 @@ fn compact_reconnected_transport_cannot_settle_previous_submission() {
     assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
     assert_eq!(epoch(&j), 1);
 }
+
+// Test-only driver for the independent generated Sessions and History client.
+pub(crate) fn serve() {
+    use serde_json::json;
+    use std::io::{BufRead, Write};
+    let (dir, cfg, mut j) = setup();
+    let manager = Fake {
+        gated: true,
+        ..Default::default()
+    };
+    let e = command("fixture").execution;
+    message(&j, 1);
+    let Batch::Rows(first) = page(&mut j, &actor(), &e, None, 1).unwrap() else {
+        panic!()
+    };
+    let mut reviewed = None::<Review>;
+    drop(j);
+    let open = || {
+        crate::control::ControlService::open(
+            &dir.path().join("db"),
+            unsafe { libc::geteuid() },
+            cfg.clone(),
+            crate::auth::ProvisionedCredentials::from_bytes(&[1; 32], &[2; 32]).unwrap(),
+        )
+        .unwrap()
+        .fixture_attributed("worker")
+        .fixture_time(NOW.now())
+    };
+    let mut service = open();
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(std::env::var_os("XMSG_COMPACT_SOCKET").unwrap())
+            .unwrap();
+    for line in std::io::BufReader::new(stream.try_clone().unwrap()).lines() {
+        let line = line.unwrap();
+        let (actor, mut j) = service
+            .compact_fixture_call(&stream, line.as_bytes())
+            .unwrap();
+        let q: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let out = match q["method"].as_str().unwrap() {
+            "status" => {
+                let source = native(&j);
+                let observation = manager.observe(&source.identity).unwrap();
+                let policy = manager.policy(&actor, &source.identity).unwrap();
+                drop(j);
+                let request = lifecycle(
+                    &format!("status-{}", service.fixture_call_count()),
+                    Action::Status(crate::protocol::ReadArgs {
+                        max_events: 1,
+                        max_text_bytes: 1024,
+                    }),
+                );
+                let report = service
+                    .lifecycle(crate::unix::peer(&stream).unwrap(), request, NOW.now())
+                    .unwrap()
+                    .status
+                    .unwrap();
+                json!({"context":report.context,"revision":observation.revision,"idle":observation.idle,"gated":policy.gated})
+            }
+            "prepare" => {
+                let mut cmd = command(q["id"].as_str().unwrap());
+                cmd.epoch = q["epoch"].as_u64().unwrap();
+                cmd.revision = serde_json::from_value(q["revision"].clone()).unwrap();
+                let Ok(Receipt::Prepared(r)) = prepare(&mut j, &actor, cmd, &manager, &NOW) else {
+                    writeln!(stream, "null").unwrap();
+                    continue;
+                };
+                let r = *r;
+                let output = json!({"intent":r.digest().unwrap(),"expires":r.expires});
+                reviewed = Some(r);
+                output
+            }
+            "human" => {
+                decide(
+                    &mut j,
+                    q["intent"].as_str().unwrap(),
+                    &APPROVAL_CHANNEL_DECIDER,
+                    true,
+                    &NOW,
+                )
+                .unwrap();
+                json!(true)
+            }
+            "commit" => {
+                let r = reviewed.as_ref().unwrap();
+                let d = r.digest().unwrap();
+                assert_eq!(q["intent"], d);
+                assert_eq!(q["id"], r.command.op);
+                match commit(&mut j, &actor, r, &manager, &NOW) {
+                    Err(ErrorCode::ApprovalChannelRequired) => json!("pending"),
+                    Ok(Receipt::Unknown) => {
+                        json!("lost")
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            "provider" => {
+                let r = reviewed.as_ref().unwrap();
+                let d = r.digest().unwrap();
+                assert_eq!(manager.writes.load(SeqCst), 1);
+                assert_eq!(lookup(&mut j, &actor, &r.command.op), Ok(Receipt::Unknown));
+                let n = native(&j);
+                observe(&mut j, &n, Evidence::TerminalSuccess(&d)).unwrap();
+                observe(&mut j, &n, Evidence::Manual(&d, boundary(2))).unwrap();
+                manager.epoch.fetch_add(1, SeqCst);
+                drop(j);
+                drop(service);
+                service = open();
+                json!(true)
+            }
+            "lookup" => {
+                let Receipt::Completed(c) =
+                    lookup(&mut j, &actor, q["id"].as_str().unwrap()).unwrap()
+                else {
+                    panic!()
+                };
+                json!({"marker_id":c.marker_id,"before":c.before,"after":c.after,"time":c.at_ms,"writes":manager.writes.load(SeqCst)})
+            }
+            "watch" | "page" => {
+                let batch = if q["method"] == "watch" {
+                    watch(&mut j, &actor, &e, &first[0].checkpoint, 1)
+                } else {
+                    page(&mut j, &actor, &e, None, 1)
+                };
+                let Batch::Rows(rows) = batch.unwrap() else {
+                    panic!()
+                };
+                let Item::ContextCompacted(marker) = &rows[0].item else {
+                    panic!()
+                };
+                json!(marker)
+            }
+            _ => panic!("unknown fixture operation"),
+        };
+
+        writeln!(stream, "{out}").unwrap();
+    }
+}

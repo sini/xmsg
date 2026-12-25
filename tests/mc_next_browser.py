@@ -883,14 +883,15 @@ class Fixture:
                 "expires_at": NOW_MS + 60000, "presentation": {"verb": "choose", "node": msg["target"]["node"],
                     "selector": msg["target"]["selector"], "params": [
                         {"name": name, "value": values} for name, values in msg["params"]["answers"].items()]}}))
-        elif t == "prepare" and msg.get("verb") in ("stop", "interrupt"):
+        elif t == "prepare" and msg.get("verb") in ("stop", "interrupt", "compact"):
             selector = dict(msg["target"]["selector"])
             if self.decide_mode == "wrong-stop-generation":
                 selector["generation"] += 1
             prepared = {"v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                         "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64,
                         "expires_at": NOW_MS + 60000, "presentation": {
-                        "node": msg["target"]["node"], "verb": msg["verb"], "selector": selector, "params": []}}
+                        "node": msg["target"]["node"], "verb": msg["verb"], "selector": selector,
+                        "params": [{"name": k, "value": v} for k, v in msg["params"].items()]}}
             ws_send_text(conn, json.dumps(prepared))
         elif t == "prepare":
             mode = self.decide_mode
@@ -4685,6 +4686,49 @@ def cell_a11y_keyboard_and_roles(run):
     finally:
         context.close()
 
+def cell_compact(run):
+    row = exec_row("lead-session", 12, LEAD, binding=bound(LEAD))
+    row.update(state="background", ready_for_work=True)
+    run.fx.exec[WS1] = exec_view(WS1, [row], commands=("compact", "stop"))
+    run.fx.decide_mode = "unknown"
+    run.fx.lookup_outcome = "admitted"
+    marker = {"kind": "message", "role": "assistant", "content": {"text": "legacy fallback", "truncated": False},
+              "context_compacted": {"executor": {"node": WS1, "session_id": "lead-session", "generation": 12},
+                  "marker_id": "ab" * 16, "previous_context_epoch": 1, "context_epoch": 2,
+                  "source_position": 9, "observed_unix_ms": NOW_MS, "cause": "manual"}}
+    run.fx.transcript_events = [marker, marker]
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(page.get_by_text("context compacted (epoch 2)", exact=True)).to_have_count(1)
+        expect(page.get_by_text("legacy fallback")).to_have_count(0)
+        page.get_by_role("button", name="Transcript", exact=True).click()
+        expect(page.get_by_text("context compacted (epoch 2)", exact=True)).to_have_count(1)
+        page.get_by_role("button", name="All", exact=True).click()
+        open_session_menu(page, "actions")
+        expect(page.get_by_role("button", name="Review stop", exact=True)).to_be_visible()
+        button = page.get_by_role("button", name="Review compact")
+        expect(button).to_have_count(0)
+        assert not frames_of(run.fx, "prepare")
+        row["compact"] = {"support": "supported", "readiness": "idle", "epoch": 2,
+                          "revision": "fixture", "approval_required": True}
+        run.fx.push_exec(WS1)
+        button.click(timeout=6000)
+        review = page.get_by_role("group", name="Confirm compact")
+        expect(review).to_contain_text("cost quota")
+        req = frames_of(run.fx, "prepare")[-1]
+        assert req["target"] == {"node": WS1, "selector": {"kind": "execution", "session_id": "lead-session", "generation": 12}}
+        assert req["params"] == {"epoch": 2, "revision": "fixture", "approval_required": True}
+        assert not frames_of(run.fx, "commit")
+        review.get_by_role("button", name="Confirm compact").click()
+        expect(page.locator(".mc-session-action-status")).to_contain_text("outcome is unknown")
+        run.fx.conns[-1].shutdown(2)
+        expect(page.locator(".mc-session-action-status")).to_contain_text("Compaction admitted", timeout=10000)
+        for action in ("prepare", "commit", "lookup"):
+            assert [f["request_id"] for f in frames_of(run.fx, action)] == [req["request_id"]], action
+    finally:
+        context.close()
+
+
 def cell_stop_confirm(run):
     run.fx.set_approval(WS1, "lead-session", 12, LEAD, None, push=False, binding=bound(LEAD))
     context, page = run.page(conv_hash(WS1, LEAD))
@@ -7992,6 +8036,7 @@ CELLS = {
     "backfill-not-live": cell_backfill_not_live,
 
     "executor-subscription-retry": cell_executor_subscription_retry,
+    "compact": cell_compact,
     "interrupt-confirm": cell_interrupt_confirm,
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "merged-timeline": cell_merged_timeline,
@@ -8148,13 +8193,21 @@ CELLS = {
     "decision-history-fanout": cell_decision_history_fanout,
     "attention-no-listener": cell_attention_no_listener_snapshot_and_delta,
 }
-WEBKIT_CELLS = ("viewport-bodies", "stream-filter-live-and-divider", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("compact", "viewport-bodies", "stream-filter-live-and-divider", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers", "attention-no-listener",
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("compact-filter", "compact", "app.tsx",
+     "const shownTx = showHarness", "const shownTx = showXmsg && showHarness"),
+    ("compact-marker", "compact", "../../mc-roster/src/harness-pages.ts",
+     "if (markers.has(ev.marker.id)) return false;", ""),
+    ("compact-capability", "compact", "reviews.tsx",
+     'if (verb === "compact" && reasons.compact && pendingVerb !== verb) return null;', ""),
+    ("compact-lookup", "compact", "client.ts",
+     'if (op.target.command.verb === "compact" &&', 'if (false &&'),
     ("missing-body-shrinks", "viewport-bodies", "mc-next.css",
      ".mc-pending, .mc-msg:has([data-missing-body])", ".mc-pending"),
     ("close-4400-non-terminal", "close-classification", "client.ts",
@@ -8283,7 +8336,7 @@ MUTANTS = [
     ('a11y-stream-no-live', 'a11y-keyboard-and-roles', 'app.tsx', 'class="mc-items" aria-live="polite" aria-relevant="additions"', 'class="mc-items"'),
     ("stop-without-binding-recheck", "stop-replaced", "client.ts",
      ' || !sameBinding(target.binding, state.target.binding)', ""),
-    ("stop-without-grant", "stop-unavailable", "client.ts",
+    ("stop-without-grant", "stop-unavailable", "reviews.tsx",
      ' || !view?.commands?.includes(verb)', ""),
     ("stop-with-wrong-review", "stop-unavailable", "client.ts",
      "reviewMatches(state.target.command, msg)\n", "true\n"),

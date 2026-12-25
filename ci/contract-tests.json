@@ -101,6 +101,7 @@
       "mission_control::decision_history::tests::size_agnostic_newest_first_before_cursor_is_constant_cost_across_history_lengths",
       "mission_control::grpc_read::attention::tests::attention_independent_python_client_contract",
       "mission_control::grpc_read::bodies::tests::history_bodies_independent_python_client_contract",
+      "mission_control::grpc_read::compact_fixture::compact_generated_roundtrip",
       "mission_control::grpc_read::directory_read::tests::directory_independent_python_client_contract",
       "mission_control::grpc_read::observe_export::tests::observe_export_independent_python_client_contract",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_independent_python_client_contract",

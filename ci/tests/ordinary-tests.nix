@@ -1,7 +1,12 @@
 { inputs, ... }:
 {
   perSystem =
-    { pkgs, system, ... }:
+    {
+      pkgs,
+      system,
+      config,
+      ...
+    }:
     let
       craneLib = inputs.crane.mkLib pkgs;
       package = inputs.xmsg.packages.${system}.default;
@@ -50,6 +55,8 @@
               ${pkgs.lib.optionalString linux ''
                 (
                   export PYTHONPATH="$TMPDIR/bindings" XMSG_READ_PYTHON="${reader}/bin/python"
+                  export XMSG_COMPACT_FIXTURE="${config.checks.executor-contracts.compactFixture}/bin/compact-fixture"
+                  export XMSG_COMPACT_CLIENT="${../../proto/client/compact_roundtrip.py}"
                   mkdir -p "$PYTHONPATH"
                   python3 -m grpc_tools.protoc -Iproto --python_out="$PYTHONPATH" --grpc_python_out="$PYTHONPATH" proto/xmsg/*/v1/*.proto
                   python3 ${../checks/contract-tests.py} ${../contract-tests.json} | tee contract-tests.log

@@ -20,7 +20,7 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt, ReadContinuity } from "../../mc-roster/src/protocol.ts";
 import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey, readScopeAllows } from "../../mc-roster/src/projection.ts";
-import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, newCommandRequestId, reviewMatches, nativeSubmission } from "../../mc-roster/src/commands.ts";
+import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, newCommandRequestId, reviewMatches, nativeSubmission } from "../../mc-roster/src/commands.ts";
 import type { ChoiceUi, ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
@@ -37,10 +37,10 @@ type ClosedChoiceCommit = ChoiceTarget & { stage: "committing"; requestId: strin
 type NextChoiceUi = (Exclude<ChoiceUi, { stage: "committing" }> | ClosedChoiceCommit) &
   { expires_at: number; correlation?: number };
 
-export type SessionAction = "stop" | "interrupt";
+export type SessionAction = "stop" | "interrupt" | "compact";
 type SessionCommand = Extract<ExecutorCommand, { verb: SessionAction }>;
 
-interface SessionTarget {
+export interface SessionTarget {
   command: SessionCommand;
   binding: ExecutorBinding;
 }
@@ -933,6 +933,13 @@ export class Client {
             this.choiceLookupOnReconnect.clear();
             this.clearSends();
           }
+          if (!this.viewer && msg.capabilities.includes("commands")) {
+            for (const [key, op] of this.sessionActions) {
+              if (op.target.command.verb === "compact" && (op.stage === "unknown" || op.stage === "admitted")) {
+                this.sessionActions.set(key, { ...op, stage: "committing", correlation: this.controlSession.sendLookup(op.requestId) });
+              }
+            }
+          }
           this.harnessLivePrincipal = msg.actor.principal;
           this.sendDisplay = msg.actor.send_alias;
           this.launchActor = msg.actor;
@@ -1133,59 +1140,9 @@ export class Client {
     }
   }
 
-  private sessionTarget(conv: Conversation, verb: SessionAction): SessionTarget | string {
-    if (this.viewer || !this.admitted || !this.store.wsOpen) return "Session controls are unavailable on this connection.";
-    const node = this.store.nodes.get(conv.node);
-    if (node?.status !== "healthy" || node.history_hidden || this.executorRead(conv.node) !== "ok") {
-      return "Current executor status is unavailable.";
-    }
-    const view = this.store.executors.get(conv.node);
-    if (!this.has("commands") || !view?.commands?.includes(verb)) {
-      return `${verb === "stop" ? "Stop" : "Interrupt"} is unavailable for this node or sign-in.`;
-    }
-    if (view.delivery !== "live" || view.truncated) return "Current executor status is unavailable.";
-    const entry = node.endpoints.find((item) => item.descriptor.id === conv.id);
-    const rows = entry && entry.activity_stale !== true ? view.sessions.filter((row) => attestedGeneration(row, entry) === conv.generation) : [];
-    const row = rows[0];
-    if (rows.length !== 1 || !row.binding) return "No exact executor binding for this conversation.";
-    if (["stopped", "closed", "failed"].includes(row.state)) return "This execution has already ended.";
-    if (verb === "interrupt") {
-      const reason = interruptReason(row, true, false);
-      if (reason !== null || !row.turn_id) return reason ?? "No active turn.";
-      return {
-        binding: row.binding,
-        command: { verb: "interrupt", target: { node: conv.node, selector: {
-          kind: "turn", session_id: row.session_id, generation: row.generation, turn_id: row.turn_id,
-        } }, params: {} },
-      };
-    }
-    return {
-      binding: row.binding,
-      command: { verb: "stop", target: { node: conv.node, selector: {
-        kind: "execution", session_id: row.session_id, generation: row.generation,
-      } }, params: {} },
-    };
-  }
+  get sessionAdmitted(): boolean { return this.admitted; }
 
-  sessionActionUnavailable(conv: Conversation, verb: SessionAction): string | null {
-    const target = this.sessionTarget(conv, verb);
-    return typeof target === "string" ? target : null;
-  }
-
-  sessionActionBusy(conv: Conversation, verb: SessionAction): boolean {
-    const prior = this.sessionActions.get(conv.key);
-    if (!prior || prior.stage === "refused" || prior.stage === "not_written") return false;
-    if (prior.stage !== "admitted" || prior.target.command.verb === "stop") return true;
-    if (verb === "stop") return false;
-    const target = this.sessionTarget(conv, verb);
-    const old = prior.target.command.target.selector;
-    const next = typeof target === "string" ? undefined : target.command.target.selector;
-    return old.kind !== "turn" || next?.kind !== "turn" || old.turn_id === next.turn_id;
-  }
-
-  reviewSessionAction(conv: Conversation, verb: SessionAction): void {
-    if (this.sessionActionBusy(conv, verb)) return;
-    const target = this.sessionTarget(conv, verb);
+  reviewSessionAction(conv: Conversation, target: SessionTarget | string): void {
     if (typeof target === "string") return;
     const requestId = newCommandRequestId();
     const id = this.controlSession.sendPrepare({ request_id: requestId, requested_at: Math.floor(this.store.nowServerMs(Date.now())), ...target.command });
@@ -1193,10 +1150,9 @@ export class Client {
     this.emit("data");
   }
 
-  confirmSessionAction(conv: Conversation): void {
+  confirmSessionAction(conv: Conversation, target: SessionTarget | string): void {
     const state = this.sessionActions.get(conv.key);
     if (state?.stage !== "review") return;
-    const target = this.sessionTarget(conv, state.target.command.verb);
     if (typeof target === "string" || !sameBinding(target.binding, state.target.binding) ||
         !reviewMatches(target.command, state.prepared) ||
         state.prepared.expires_at <= this.store.nowServerMs(Date.now())) {
@@ -1230,7 +1186,9 @@ export class Client {
       } else if (msg.type === "receipt" && msg.request_id === state.requestId &&
           (correlated || (msg.re === undefined &&
             (state.stage === "committing" || state.stage === "admitted" || state.stage === "unknown")))) {
-        if (msg.outcome === "refused") {
+        if (msg.outcome === "effect_unknown" && state.target.command.verb === "compact") {
+          this.sessionActions.set(key, { ...state, stage: "unknown" });
+        } else if (msg.outcome === "refused") {
           this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
         } else if ((state.stage === "committing" || state.stage === "admitted" || state.stage === "unknown") && msg.outcome === "admitted") {
           this.sessionActions.set(key, { ...state, stage: nativeSubmission(msg) });

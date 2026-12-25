@@ -1172,3 +1172,26 @@ pub(crate) fn resolved_target(target: &Target, generation: u64) -> Target {
         other => other.clone(),
     }
 }
+
+#[cfg(test)]
+impl ControlService {
+    pub(crate) fn compact_fixture_call<'a>(
+        &'a self,
+        stream: &std::os::unix::net::UnixStream,
+        input: &[u8],
+    ) -> Result<(auth::TrustedPrincipal, std::sync::MutexGuard<'a, Journal>), ErrorCode> {
+        use sha2::{Digest, Sha256};
+        let binding = CallBinding {
+            peer: crate::unix::peer(stream)?,
+            call_nonce: self.call_nonce()?,
+            input_digest: hex::encode(Sha256::digest(input)),
+        };
+        let principal = auth::principal(self.attestor.as_ref(), &binding, self.uid)?;
+        Ok((
+            principal,
+            self.lock_journal_with_backoff(
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )?,
+        ))
+    }
+}
