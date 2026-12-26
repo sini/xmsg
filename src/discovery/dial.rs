@@ -103,7 +103,7 @@ async fn connect_selected(
     } else {
         ServerName::try_from(peer.name.clone()).map_err(|e| AppError::Internal(e.to_string()))?
     };
-    let tcp = TcpStream::connect(address)
+    let tcp = crate::backoff::connect_tcp_with_retry(address)
         .await
         .map_err(|e| AppError::PeerUnreachable(format!("connecting to {}: {e}", peer.name)))?;
     let tls_connector = match alpn {

@@ -139,7 +139,7 @@ async fn dial(state: &FedState, name: &str) -> Result<LinkClient<Channel>, Statu
             let address = config.address.clone();
             let tls = tls.clone();
             async move {
-                let stream = tokio::net::TcpStream::connect(address).await?;
+                let stream = crate::backoff::connect_tcp_with_retry(address).await?;
                 tls.connect("link.invalid".try_into().unwrap(), stream)
                     .await
                     .map(hyper_util::rt::TokioIo::new)

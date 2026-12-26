@@ -44,9 +44,86 @@ pub fn jittered_backoff(base: Duration, cap: Duration, attempt: usize) -> Durati
     Backoff::new(scaled, cap).delay()
 }
 
+pub const TRANSIENT_SOCKET_RETRY_BUDGET: Duration = Duration::from_secs(2);
+
+pub fn is_transient_connect_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOBUFS | libc::EAGAIN | libc::EADDRNOTAVAIL | libc::EINTR)
+    ) || matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
+}
+
+pub fn is_transient_bind_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOBUFS | libc::EAGAIN | libc::EINTR)
+    ) || matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
+}
+
+pub async fn retry_transient_io<T, F, Fut>(
+    budget: Duration,
+    is_transient: impl Fn(&std::io::Error) -> bool,
+    mut op: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut backoff = Backoff::new(Duration::from_millis(10), Duration::from_millis(250));
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient(&err) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                tokio::time::sleep(backoff.delay().min(remaining)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub async fn connect_tcp_with_retry<A: tokio::net::ToSocketAddrs + Clone>(
+    addr: A,
+) -> std::io::Result<tokio::net::TcpStream> {
+    retry_transient_io(
+        TRANSIENT_SOCKET_RETRY_BUDGET,
+        is_transient_connect_error,
+        || {
+            let addr = addr.clone();
+            async move { tokio::net::TcpStream::connect(addr).await }
+        },
+    )
+    .await
+}
+
+pub async fn bind_tcp_with_retry<A: tokio::net::ToSocketAddrs + Clone>(
+    addr: A,
+) -> std::io::Result<tokio::net::TcpListener> {
+    retry_transient_io(
+        TRANSIENT_SOCKET_RETRY_BUDGET,
+        is_transient_bind_error,
+        || {
+            let addr = addr.clone();
+            async move { tokio::net::TcpListener::bind(addr).await }
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn backoff_jitters_each_step_stays_capped_and_resets() {
@@ -57,5 +134,80 @@ mod tests {
         assert_eq!(delay.sample(u64::MAX), Duration::from_millis(300));
         delay.reset();
         assert_eq!(delay.sample(u64::MAX), Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn transient_connect_retries_enobufs_eagain_eaddrnotavail_and_keeps_econnrefused_final() {
+        let attempts = AtomicUsize::new(0);
+        let res = retry_transient_io(
+            TRANSIENT_SOCKET_RETRY_BUDGET,
+            is_transient_connect_error,
+            || {
+                let n = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    match n {
+                        0 => Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)),
+                        1 => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                        2 => Err(std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL)),
+                        _ => Ok("connected"),
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap(), "connected");
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
+
+        let refused_attempts = AtomicUsize::new(0);
+        let err = retry_transient_io::<(), _, _>(
+            TRANSIENT_SOCKET_RETRY_BUDGET,
+            is_transient_connect_error,
+            || {
+                refused_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED)) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert_eq!(refused_attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_bind_retries_enobufs_and_keeps_eaddrinuse_and_eaddrnotavail_final() {
+        let attempts = AtomicUsize::new(0);
+        let res = retry_transient_io(
+            TRANSIENT_SOCKET_RETRY_BUDGET,
+            is_transient_bind_error,
+            || {
+                let n = attempts.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if n < 2 {
+                        Err(std::io::Error::from_raw_os_error(libc::ENOBUFS))
+                    } else {
+                        Ok("bound")
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(res.unwrap(), "bound");
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+
+        for fatal in [libc::EADDRINUSE, libc::EADDRNOTAVAIL] {
+            let fatal_attempts = AtomicUsize::new(0);
+            let err = retry_transient_io::<(), _, _>(
+                TRANSIENT_SOCKET_RETRY_BUDGET,
+                is_transient_bind_error,
+                || {
+                    fatal_attempts.fetch_add(1, Ordering::Relaxed);
+                    async move { Err(std::io::Error::from_raw_os_error(fatal)) }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(fatal));
+            assert_eq!(fatal_attempts.load(Ordering::Relaxed), 1);
+        }
     }
 }
