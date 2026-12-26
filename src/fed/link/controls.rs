@@ -759,11 +759,9 @@ pub(crate) fn command_result_from_client(res: sc::CommandResult) -> CommandResul
             }
             .into(),
         }),
-        sc::CommandResult::Compaction {
-            command, effect, ..
-        } => Outcome::Receipt(CommandReceipt {
-            command: Some(sc_command_to_wire(command)),
-            effect: match effect {
+        sc::CommandResult::Compaction(c) => Outcome::Receipt(CommandReceipt {
+            command: Some(sc_command_to_wire(c.command)),
+            effect: match c.effect {
                 sc::Effect::Unknown => WireEffect::Unknown,
                 sc::Effect::Admitted | sc::Effect::Submitted => WireEffect::Admitted,
                 sc::Effect::Confirmed => WireEffect::Confirmed,

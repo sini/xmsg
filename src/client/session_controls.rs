@@ -86,7 +86,7 @@ pub struct CompactCommandArgs {
 pub enum CommandAction {
     Stop(ExecutionRef),
     Interrupt(ExecutionRef),
-    Compact(CompactCommandArgs),
+    Compact(Box<CompactCommandArgs>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,19 +150,20 @@ pub enum CompactionOutcome {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionReceipt {
+    pub command: Command,
+    pub actor: String,
+    pub effect: Effect,
+    pub outcome: CompactionOutcome,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandResult {
     Prepared(Approval),
-    Receipt {
-        command: Command,
-        effect: Effect,
-    },
-    Compaction {
-        command: Command,
-        actor: String,
-        effect: Effect,
-        outcome: CompactionOutcome,
-    },
+    Receipt { command: Command, effect: Effect },
+    Compaction(Box<CompactionReceipt>),
     Failure(Failure),
 }
 
