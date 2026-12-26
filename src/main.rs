@@ -2741,7 +2741,7 @@ async fn run_serve(
     let fed_listener = if let Some(addr) = fed_listen_addr {
         let listener = match activated.fed.take() {
             Some(listener) => listener,
-            None => tokio::net::TcpListener::bind(addr)
+            None => xmsg::backoff::bind_tcp_with_retry(addr)
                 .await
                 .map_err(|e| format!("failed to bind federation listener on {addr}: {e}"))?,
         };
@@ -3682,7 +3682,7 @@ async fn run_serve(
                 let tcp_addr = args.listen.as_deref().unwrap();
                 let tcp_listener = match activated.listen.take() {
                     Some(listener) => listener,
-                    None => tokio::net::TcpListener::bind(tcp_addr).await?,
+                    None => xmsg::backoff::bind_tcp_with_retry(tcp_addr).await?,
                 };
                 let actual_tcp_addr = tcp_listener.local_addr()?;
                 info!(listen = %actual_tcp_addr, "starting leaf tcp http server");
@@ -3713,7 +3713,7 @@ async fn run_serve(
     if let Some(ref tcp_addr) = args.listen {
         let tcp_listener = match activated.listen.take() {
             Some(listener) => listener,
-            None => tokio::net::TcpListener::bind(tcp_addr.as_str()).await?,
+            None => xmsg::backoff::bind_tcp_with_retry(tcp_addr.as_str()).await?,
         };
         let actual_tcp_addr = tcp_listener.local_addr()?;
         info!(listen = %actual_tcp_addr, "bound tcp http server");

@@ -738,7 +738,9 @@ async fn oracle_2_pre_occupied_port_contention_control() {
     let _ = contender_handle.join();
     assert_eq!(msg.trim(), "READY=1");
 
-    let mut stream = TcpStream::connect(prebound_addr).await.unwrap();
+    let mut stream = xmsg::backoff::connect_tcp_with_retry(prebound_addr)
+        .await
+        .unwrap();
     stream
         .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
