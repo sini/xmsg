@@ -221,6 +221,7 @@ impl ControlsFixture {
                     Effect::Unknown
                 }
                 CommandAction::Stop(_) => Effect::Confirmed,
+                CommandAction::Compact(_) => Effect::Refused,
             };
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {

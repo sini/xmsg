@@ -79,11 +79,7 @@ impl Target {
             let progress: crate::client::session_controls::ContextProgress =
                 serde_json::from_value(status["context"].clone())
                     .map_err(|_| "invalid executor context")?;
-            context.context_epoch = Some(progress.epoch.get());
-            context.last_marker = progress.marker_id.map(|m| wire::ContextMarkerRef {
-                execution: Some(execution.clone()),
-                marker_id: m.to_vec(),
-            });
+            context.apply_progress(&execution, progress);
         }
         let state = match status["state"].as_str() {
             Some("running" | "background" | "working") => ExecutionState::Running,
@@ -130,13 +126,25 @@ fn capability(status: &ExecutionStatus) -> String {
     if c.support == Support::Supported as i32 {
         return format!("supported ({:?})", c.readiness());
     }
-    let reason = c
-        .reason()
-        .as_str_name()
-        .trim_start_matches("COMPACT_UNSUPPORTED_REASON_")
-        .replace('_', " ")
-        .to_lowercase();
-    format!("unsupported ({reason})")
+    match c.reason() {
+        wire::CompactUnsupportedReason::DisabledByConfig => {
+            "unsupported (disabled_by_config: compact_codex_enabled is false)".into()
+        }
+        wire::CompactUnsupportedReason::NotManaged => {
+            "unsupported (not_managed: hand-started TUI is not managed)".into()
+        }
+        wire::CompactUnsupportedReason::MethodNotAdvertised => {
+            "unsupported (method_not_advertised: thread/compact/start unavailable)".into()
+        }
+        other => {
+            let reason = other
+                .as_str_name()
+                .trim_start_matches("COMPACT_UNSUPPORTED_REASON_")
+                .replace('_', " ")
+                .to_lowercase();
+            format!("unsupported ({reason})")
+        }
+    }
 }
 fn compact(
     status: &ExecutionStatus,
@@ -224,31 +232,40 @@ fn compact(
     let Some(Reply::Receipt(receipt)) = result.result else {
         return Err(unknown());
     };
-    if receipt.command.as_ref() != Some(&command)
-        || receipt.effect != wire::Effect::Confirmed as i32
-    {
+    if receipt.command.as_ref() != Some(&command) {
         return Err(unknown());
     }
-    let Some(Outcome::Completed(done)) = result.compaction.filter(bound).and_then(|d| d.outcome)
-    else {
-        return Err(unknown());
-    };
-    let marker = done
-        .marker
-        .filter(|m| m.execution.as_ref() == Some(execution) && m.marker_id.len() == 16)
-        .ok_or_else(unknown)?;
-    if done.observed_unix_ms == 0
-        || done.previous_context_epoch != epoch
-        || epoch.checked_add(1) != Some(done.context_epoch)
-    {
-        return Err(unknown());
+    let detail = result.compaction.filter(bound).and_then(|d| d.outcome);
+    match detail {
+        Some(Outcome::Admitted(admitted))
+            if admitted.phase == wire::compact_admitted::Phase::Submitted as i32
+                && receipt.effect == wire::Effect::Admitted as i32 =>
+        {
+            Ok(format!(
+                "compaction submitted (completion unknown) operation {}",
+                key.operation_id
+            ))
+        }
+        Some(Outcome::Completed(done)) if receipt.effect == wire::Effect::Confirmed as i32 => {
+            let marker = done
+                .marker
+                .filter(|m| m.execution.as_ref() == Some(execution) && m.marker_id.len() == 16)
+                .ok_or_else(unknown)?;
+            if done.observed_unix_ms == 0
+                || done.previous_context_epoch != epoch
+                || epoch.checked_add(1) != Some(done.context_epoch)
+            {
+                return Err(unknown());
+            }
+            Ok(format!(
+                "context compacted (epoch {}) marker {} operation {}",
+                done.context_epoch,
+                hex::encode(marker.marker_id),
+                key.operation_id
+            ))
+        }
+        _ => Err(unknown()),
     }
-    Ok(format!(
-        "context compacted (epoch {}) marker {} operation {}",
-        done.context_epoch,
-        hex::encode(marker.marker_id),
-        key.operation_id
-    ))
 }
 impl Session {
     pub fn run(self) -> Result<(), String> {
@@ -406,6 +423,36 @@ mod tests {
         assert!(compact(&status, &mut fake, |_| true)
             .unwrap_err()
             .contains("unknown"));
+
+        // Typed unsupported reasons surface the switch name and default-off state.
+        let mut s_cfg = status.clone();
+        s_cfg.context.as_mut().unwrap().compact = Some(wire::CompactCapability {
+            support: Support::Unsupported.into(),
+            reason: wire::CompactUnsupportedReason::DisabledByConfig.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            capability(&s_cfg),
+            "unsupported (disabled_by_config: compact_codex_enabled is false)"
+        );
+        s_cfg.context.as_mut().unwrap().compact = Some(wire::CompactCapability {
+            support: Support::Unsupported.into(),
+            reason: wire::CompactUnsupportedReason::NotManaged.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            capability(&s_cfg),
+            "unsupported (not_managed: hand-started TUI is not managed)"
+        );
+        s_cfg.context.as_mut().unwrap().compact = Some(wire::CompactCapability {
+            support: Support::Unsupported.into(),
+            reason: wire::CompactUnsupportedReason::MethodNotAdvertised.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            capability(&s_cfg),
+            "unsupported (method_not_advertised: thread/compact/start unavailable)"
+        );
     }
     #[test]
     fn local_operator_status_checks_exact_target_and_uses_no_claimed_actor() {

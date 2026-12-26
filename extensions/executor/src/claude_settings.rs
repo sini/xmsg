@@ -167,6 +167,7 @@ mod tests {
                 profiles: vec![sample_profile(non_claude, true)],
                 defaults: vec![],
                 approval: None,
+                compact_codex_enabled: false,
             };
             assert!(cfg.validate_config(false).is_err());
         }

@@ -52,6 +52,7 @@ impl CommandExt for Command {
                     },
                 )
             }
+            CommandAction::Compact(_) => return Err(ErrorCode::NotSupported),
         };
         crate::protocol::token(&reference.node, "node").map_err(|_| ErrorCode::MalformedFrame)?;
         if reference.node != node {
@@ -268,10 +269,20 @@ impl ApprovalExt for Approval {
 pub(crate) fn frame_digest(frame: &SessionControlFrame) -> Result<String, ErrorCode> {
     match &frame.session_control {
         SessionControlOp::Commit(approval) => {
+            if matches!(approval.command.action, CommandAction::Compact(_)) {
+                let bytes = serde_json::to_vec(&(
+                    "executor-session-control-v1",
+                    &frame.session_control,
+                    &frame.remote,
+                ))
+                .map_err(storage)?;
+                return Ok(hex::encode(Sha256::digest(bytes)));
+            }
             let node = match &approval.command.action {
                 CommandAction::Stop(reference) | CommandAction::Interrupt(reference) => {
                     &reference.node
                 }
+                CommandAction::Compact(c) => &c.execution.node,
             };
             approval.admission_digest(node, frame.remote.as_ref())
         }
@@ -287,6 +298,52 @@ pub(crate) fn frame_digest(frame: &SessionControlFrame) -> Result<String, ErrorC
     }
 }
 
+fn compaction_receipt_to_result(
+    command: Command,
+    actor: &str,
+    receipt: compaction::Receipt,
+) -> Result<CommandResult, ErrorCode> {
+    use xmsg::client::session_controls::CompactionOutcome;
+    let (effect, outcome) = match receipt {
+        compaction::Receipt::Prepared(review) => {
+            return Ok(CommandResult::Prepared(Approval {
+                command,
+                intent: review.digest()?.into_bytes(),
+                expires_unix_ms: 0,
+            }));
+        }
+        compaction::Receipt::Submitting | compaction::Receipt::Unknown => {
+            (Effect::Unknown, CompactionOutcome::Unknown)
+        }
+        compaction::Receipt::Submitted {
+            thread_id,
+            ack_at_ms,
+        } => (
+            Effect::Submitted,
+            CompactionOutcome::Submitted {
+                thread_id,
+                ack_at_ms,
+            },
+        ),
+        compaction::Receipt::NotWritten => (Effect::Refused, CompactionOutcome::NotWritten),
+        compaction::Receipt::Completed(done) => (
+            Effect::Confirmed,
+            CompactionOutcome::Completed {
+                previous_context_epoch: done.before,
+                context_epoch: done.after,
+                marker_id: done.marker_id,
+                observed_unix_ms: done.at_ms.max(0) as u64,
+            },
+        ),
+    };
+    Ok(CommandResult::Compaction {
+        command,
+        actor: actor.to_string(),
+        effect,
+        outcome,
+    })
+}
+
 impl Journal {
     pub(crate) fn prepare_session_control(
         &mut self,
@@ -294,6 +351,21 @@ impl Journal {
         command: Command,
         clock: &dyn WallClock,
     ) -> Result<CommandResult, ErrorCode> {
+        if let CommandAction::Compact(ref args) = command.action {
+            let cfg = config(&self.db)?;
+            if !cfg.compact_codex_enabled {
+                return Ok(CommandResult::Compaction {
+                    command,
+                    actor: principal.id().to_string(),
+                    effect: Effect::Refused,
+                    outcome: xmsg::client::session_controls::CompactionOutcome::Unsupported(
+                        xmsg::client::session_controls::CompactUnsupportedKind::DisabledByConfig,
+                    ),
+                });
+            }
+            let _ = args;
+            return mapped(ErrorCode::NotSupported);
+        }
         let with_runtime = self.runtime_policy.is_some();
         let tx = self
             .db
@@ -455,9 +527,41 @@ impl Journal {
             return mapped(ErrorCode::MalformedFrame);
         }
         let tx = self.db.transaction().map_err(metadata_error)?;
-        let Some((prepared, failed)) = approval(&tx, principal.id(), operation_id)? else {
-            return mapped(ErrorCode::NotFound);
-        };
-        projection(&tx, principal, &config(&tx)?, &prepared, failed, true)
+        if let Some((prepared, failed)) = approval(&tx, principal.id(), operation_id)? {
+            return projection(&tx, principal, &config(&tx)?, &prepared, failed, true);
+        }
+        drop(tx);
+        match compaction::lookup(self, principal, operation_id) {
+            Ok(receipt) => {
+                let raw: String = self
+                    .db
+                    .query_row(
+                        "SELECT review FROM compactions WHERE actor=? AND op=?",
+                        params![principal.id(), operation_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(metadata_error)?;
+                let review: compaction::Review = serde_json::from_str(&raw).map_err(storage)?;
+                let cmd = Command {
+                    operation_id: review.command.op,
+                    action: CommandAction::Compact(
+                        xmsg::client::session_controls::CompactCommandArgs {
+                            execution: xmsg::client::session_controls::ExecutionRef {
+                                node: review.command.execution.node,
+                                session_id: review.command.execution.session_id,
+                                generation: review.command.execution.generation,
+                                turn_id: review.command.execution.turn_id,
+                            },
+                            expected_context_epoch: review.command.epoch,
+                            capability_revision: review.command.revision,
+                            reason: format!("{:?}", review.command.reason),
+                        },
+                    ),
+                };
+                compaction_receipt_to_result(cmd, principal.id(), receipt)
+            }
+            Err(ErrorCode::NotFound) => mapped(ErrorCode::NotFound),
+            Err(code) => mapped(code),
+        }
     }
 }

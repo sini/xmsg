@@ -228,6 +228,7 @@ pub(crate) fn fixture_with_control(
         stall_leads: Default::default(),
         stall_notice_limits: Default::default(),
         approval: None,
+        compact_codex_enabled: false,
         revision: 1,
         local_host: "fixture-host".into(),
         grants: vec![Grant {

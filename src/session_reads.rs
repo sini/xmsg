@@ -238,11 +238,7 @@ impl<'a> Sessions<'a> {
         };
         let mut context = wire::ContextStatus::unsupported();
         if let Some(progress) = observed.context {
-            context.context_epoch = Some(progress.epoch.get());
-            context.last_marker = progress.marker_id.map(|id| wire::ContextMarkerRef {
-                execution: Some(execution.clone()),
-                marker_id: id.to_vec(),
-            });
+            context.apply_progress(&execution, progress);
         }
         Ok(ExecutionResult {
             result: Some(Output::Status(ExecutionStatus {
@@ -269,6 +265,66 @@ impl wire::ContextStatus {
                 ..Default::default()
             }),
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn apply_progress(
+        &mut self,
+        execution: &wire::ExecutionRef,
+        progress: crate::client::session_controls::ContextProgress,
+    ) {
+        use crate::client::session_controls::{CompactReadiness, CompactUnsupportedKind};
+        self.context_epoch = Some(progress.epoch.get());
+        self.last_marker = progress.marker_id.map(|id| wire::ContextMarkerRef {
+            execution: Some(execution.clone()),
+            marker_id: id.to_vec(),
+        });
+        if let Some(c) = progress.compact {
+            let reason = match c.unsupported_reason {
+                None => wire::CompactUnsupportedReason::Unspecified,
+                Some(CompactUnsupportedKind::NoAdapter) => {
+                    wire::CompactUnsupportedReason::NoAdapter
+                }
+                Some(CompactUnsupportedKind::NoControl) => {
+                    wire::CompactUnsupportedReason::NoControl
+                }
+                Some(CompactUnsupportedKind::IncompatibleRevision) => {
+                    wire::CompactUnsupportedReason::IncompatibleRevision
+                }
+                Some(CompactUnsupportedKind::NoExclusiveBinding) => {
+                    wire::CompactUnsupportedReason::NoExclusiveBinding
+                }
+                Some(CompactUnsupportedKind::NoCompletionEvidence) => {
+                    wire::CompactUnsupportedReason::NoCompletionEvidence
+                }
+                Some(CompactUnsupportedKind::DisabledByConfig) => {
+                    wire::CompactUnsupportedReason::DisabledByConfig
+                }
+                Some(CompactUnsupportedKind::NotManaged) => {
+                    wire::CompactUnsupportedReason::NotManaged
+                }
+                Some(CompactUnsupportedKind::MethodNotAdvertised) => {
+                    wire::CompactUnsupportedReason::MethodNotAdvertised
+                }
+            };
+            let readiness = match c.readiness {
+                CompactReadiness::Idle => wire::compact_capability::Readiness::Idle,
+                CompactReadiness::Busy => wire::compact_capability::Readiness::Busy,
+                CompactReadiness::Uncertain => wire::compact_capability::Readiness::Uncertain,
+            };
+            self.compact = Some(wire::CompactCapability {
+                harness: c.harness,
+                adapter_revision: c.adapter_revision,
+                support: if c.supported {
+                    wire::compact_capability::Support::Supported.into()
+                } else {
+                    wire::compact_capability::Support::Unsupported.into()
+                },
+                reason: reason.into(),
+                readiness: readiness.into(),
+                approval_required: c.approval_required,
+                capability_revision: c.capability_revision,
+            });
         }
     }
 }
