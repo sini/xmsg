@@ -336,12 +336,14 @@ fn compaction_receipt_to_result(
             },
         ),
     };
-    Ok(CommandResult::Compaction {
-        command,
-        actor: actor.to_string(),
-        effect,
-        outcome,
-    })
+    Ok(CommandResult::Compaction(Box::new(
+        xmsg::client::session_controls::CompactionReceipt {
+            command,
+            actor: actor.to_string(),
+            effect,
+            outcome,
+        },
+    )))
 }
 
 impl Journal {
@@ -354,14 +356,16 @@ impl Journal {
         if let CommandAction::Compact(ref args) = command.action {
             let cfg = config(&self.db)?;
             if !cfg.compact_codex_enabled {
-                return Ok(CommandResult::Compaction {
-                    command,
-                    actor: principal.id().to_string(),
-                    effect: Effect::Refused,
-                    outcome: xmsg::client::session_controls::CompactionOutcome::Unsupported(
-                        xmsg::client::session_controls::CompactUnsupportedKind::DisabledByConfig,
-                    ),
-                });
+                return Ok(CommandResult::Compaction(Box::new(
+                    xmsg::client::session_controls::CompactionReceipt {
+                        command,
+                        actor: principal.id().to_string(),
+                        effect: Effect::Refused,
+                        outcome: xmsg::client::session_controls::CompactionOutcome::Unsupported(
+                            xmsg::client::session_controls::CompactUnsupportedKind::DisabledByConfig,
+                        ),
+                    },
+                )));
             }
             let _ = args;
             return mapped(ErrorCode::NotSupported);
@@ -544,7 +548,7 @@ impl Journal {
                 let review: compaction::Review = serde_json::from_str(&raw).map_err(storage)?;
                 let cmd = Command {
                     operation_id: review.command.op,
-                    action: CommandAction::Compact(
+                    action: CommandAction::Compact(Box::new(
                         xmsg::client::session_controls::CompactCommandArgs {
                             execution: xmsg::client::session_controls::ExecutionRef {
                                 node: review.command.execution.node,
@@ -556,7 +560,7 @@ impl Journal {
                             capability_revision: review.command.revision,
                             reason: format!("{:?}", review.command.reason),
                         },
-                    ),
+                    )),
                 };
                 compaction_receipt_to_result(cmd, principal.id(), receipt)
             }
