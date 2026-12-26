@@ -718,6 +718,21 @@ fn sc_command_to_wire(cmd: sc::Command) -> Command {
             generation: r.generation,
             turn_id: r.turn_id,
         }),
+        sc::CommandAction::Compact(c) => {
+            command::Action::Compact(crate::session_reads::wire::CompactArgs {
+                execution: Some(WireExecutionRef {
+                    session: Some(WireSessionRef {
+                        node: c.execution.node,
+                        session_id: c.execution.session_id,
+                    }),
+                    generation: c.execution.generation,
+                    turn_id: c.execution.turn_id,
+                }),
+                expected_context_epoch: c.expected_context_epoch,
+                capability_revision: c.capability_revision,
+                reason: 0,
+            })
+        }
     };
     Command {
         key: Some(OperationKey {
@@ -738,7 +753,19 @@ pub(crate) fn command_result_from_client(res: sc::CommandResult) -> CommandResul
             command: Some(sc_command_to_wire(command)),
             effect: match effect {
                 sc::Effect::Unknown => WireEffect::Unknown,
-                sc::Effect::Admitted => WireEffect::Admitted,
+                sc::Effect::Admitted | sc::Effect::Submitted => WireEffect::Admitted,
+                sc::Effect::Confirmed => WireEffect::Confirmed,
+                sc::Effect::Refused => WireEffect::Refused,
+            }
+            .into(),
+        }),
+        sc::CommandResult::Compaction {
+            command, effect, ..
+        } => Outcome::Receipt(CommandReceipt {
+            command: Some(sc_command_to_wire(command)),
+            effect: match effect {
+                sc::Effect::Unknown => WireEffect::Unknown,
+                sc::Effect::Admitted | sc::Effect::Submitted => WireEffect::Admitted,
                 sc::Effect::Confirmed => WireEffect::Confirmed,
                 sc::Effect::Refused => WireEffect::Refused,
             }

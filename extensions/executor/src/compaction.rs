@@ -15,10 +15,12 @@ CREATE TABLE IF NOT EXISTS compactions(
  epoch INTEGER NOT NULL, digest TEXT NOT NULL UNIQUE, review TEXT NOT NULL, state TEXT NOT NULL,
  PRIMARY KEY(actor,op));
 CREATE UNIQUE INDEX IF NOT EXISTS compact_active ON compactions(session_id,generation)
- WHERE state IN ('submitting','unknown');
+ WHERE state IN ('submitting','submitted','unknown');
 CREATE TABLE IF NOT EXISTS compact_decisions(
  digest TEXT PRIMARY KEY, authority TEXT NOT NULL, allowed INTEGER NOT NULL,
- decided_ms INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);";
+ decided_ms INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS compact_submissions(
+ digest TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ack_at_ms INTEGER NOT NULL);";
 
 type Result<T> = std::result::Result<T, ErrorCode>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +59,7 @@ impl Review {
 pub(crate) enum Receipt {
     Prepared(Box<Review>),
     Submitting,
+    Submitted { thread_id: String, ack_at_ms: i64 },
     Unknown,
     NotWritten,
     Completed(history::Completion),
@@ -112,7 +115,7 @@ pub(super) fn require_available(tx: &Transaction, target: &Target) -> Result<()>
         _ => return Ok(()),
     };
     let busy:bool=tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM compactions WHERE session_id=? AND generation=? AND state IN ('submitting','unknown'))",
+        "SELECT EXISTS(SELECT 1 FROM compactions WHERE session_id=? AND generation=? AND state IN ('submitting','submitted','unknown'))",
         params![session_id,sql_u64(*generation)?],|r|r.get(0),
     ).map_err(metadata_error)?;
     if busy {
@@ -231,6 +234,19 @@ fn read(tx: &Transaction, actor: &TrustedPrincipal, op: &str) -> Result<(Review,
     let receipt = match state.as_str() {
         "prepared" => Receipt::Prepared(Box::new(review.clone())),
         "submitting" => Receipt::Submitting,
+        "submitted" => {
+            let (thread_id, ack_at_ms): (String, i64) = tx
+                .query_row(
+                    "SELECT thread_id, ack_at_ms FROM compact_submissions WHERE digest=?",
+                    [review.digest()?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(metadata_error)?;
+            Receipt::Submitted {
+                thread_id,
+                ack_at_ms,
+            }
+        }
         "unknown" => Receipt::Unknown,
         "not_written" => Receipt::NotWritten,
         "completed" => Receipt::Completed(history::completion(tx, &review)?),
@@ -384,6 +400,85 @@ fn transition(tx: &Transaction, r: &Review, from: &str, to: &str) -> Result<()> 
         return Err(ErrorCode::RequestConflict);
     }
     Ok(())
+}
+
+/// Records the `{}` ack from `thread/compact/start` as `SUBMITTED` without advancing `context_epoch`.
+pub(crate) fn acknowledge_submitted(
+    j: &mut Journal,
+    actor: &TrustedPrincipal,
+    op: &str,
+    thread_id: &str,
+    ack_at_ms: i64,
+) -> Result<Receipt> {
+    if thread_id.is_empty() || ack_at_ms <= 0 {
+        return Err(ErrorCode::MalformedFrame);
+    }
+    let tx = immediate(j)?;
+    let (review, state) = read(&tx, actor, op)?;
+    if let Receipt::Submitted { .. } | Receipt::Completed(_) = state {
+        return Ok(state);
+    }
+    if state != Receipt::Unknown {
+        return Err(ErrorCode::RequestConflict);
+    }
+    let digest = review.digest()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO compact_submissions(digest,thread_id,ack_at_ms) VALUES(?,?,?)",
+        params![digest, thread_id, ack_at_ms],
+    )
+    .map_err(metadata_error)?;
+    transition(&tx, &review, "unknown", "submitted")?;
+    tx.commit().map_err(metadata_error)?;
+    Ok(Receipt::Submitted {
+        thread_id: thread_id.into(),
+        ack_at_ms,
+    })
+}
+
+/// Typed capability discovery for managed Codex sessions (default-OFF via `compact_codex_enabled`).
+pub(crate) fn discover_codex_capability(
+    cfg: &OwnerConfig,
+    is_managed_codex: bool,
+    method_advertised: bool,
+    idle: bool,
+    approval_required: bool,
+    revision: Vec<u8>,
+) -> xmsg::client::session_controls::CompactDiscovery {
+    use xmsg::client::session_controls::{
+        CompactDiscovery, CompactReadiness, CompactUnsupportedKind,
+    };
+    let readiness = if idle {
+        CompactReadiness::Idle
+    } else {
+        CompactReadiness::Busy
+    };
+    let unsupported = |reason: CompactUnsupportedKind| CompactDiscovery {
+        harness: Some("codex".into()),
+        adapter_revision: Some(history::CODEX_ADAPTER_REVISION.into()),
+        supported: false,
+        unsupported_reason: Some(reason),
+        readiness,
+        approval_required: None,
+        capability_revision: Vec::new(),
+    };
+    if !is_managed_codex {
+        return unsupported(CompactUnsupportedKind::NotManaged);
+    }
+    if !cfg.compact_codex_enabled {
+        return unsupported(CompactUnsupportedKind::DisabledByConfig);
+    }
+    if !method_advertised {
+        return unsupported(CompactUnsupportedKind::MethodNotAdvertised);
+    }
+    CompactDiscovery {
+        harness: Some("codex".into()),
+        adapter_revision: Some(history::CODEX_ADAPTER_REVISION.into()),
+        supported: true,
+        unsupported_reason: None,
+        readiness,
+        approval_required: Some(approval_required),
+        capability_revision: revision,
+    }
 }
 fn valid_time(r: &Review, clock: &dyn WallClock) -> Result<i64> {
     let now = clock.now_ms();

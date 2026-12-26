@@ -29,6 +29,7 @@ pub(crate) fn progress(
             Ok(ContextProgress {
                 epoch: r.get::<_,std::num::NonZeroI64>(0)?.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
                 marker_id: r.get(1)?,
+                compact: None,
             })
         },
     )
@@ -103,12 +104,32 @@ pub(crate) enum Evidence<'a> {
     Automatic(Boundary),
 }
 
-fn pending(tx: &Transaction, digest: &str, native: &NativeBinding) -> Result<Review> {
-    let raw: String = tx
+/// Pinned Codex app-server compaction protocol constants.
+/// Verified against both:
+/// - codex 0.169.1 (`ClientRequest.json` -> `Thread/compact/startRequest`, `ServerNotification.json` -> `ContextCompactionThreadItem`)
+/// - codex 0.179.0 (`ClientRequest.json` -> `Thread/compact/startRequest`, `ServerNotification.json` -> `ContextCompactionThreadItem`)
+pub(crate) const CODEX_COMPACT_METHOD: &str = "thread/compact/start";
+pub(crate) const CODEX_COMPACT_ITEM_TYPE: &str = "contextCompaction";
+pub(crate) const CODEX_ADAPTER_REVISION: &str = "codex-compact-v1";
+pub(crate) const CODEX_PINNED_SCHEMAS: &[(&str, &str, &str)] = &[
+    (
+        "0.169.1",
+        "ClientRequest.json#Thread/compact/startRequest",
+        "ServerNotification.json#ContextCompactionThreadItem",
+    ),
+    (
+        "0.179.0",
+        "ClientRequest.json#Thread/compact/startRequest",
+        "ServerNotification.json#ContextCompactionThreadItem",
+    ),
+];
+
+fn pending(tx: &Transaction, digest: &str, native: &NativeBinding) -> Result<(Review, String)> {
+    let (raw, state): (String, String) = tx
         .query_row(
-            "SELECT review FROM compactions WHERE digest=? AND state='unknown'",
+            "SELECT review,state FROM compactions WHERE digest=? AND state IN ('submitted','unknown')",
             [digest],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(metadata_error)?
@@ -117,10 +138,16 @@ fn pending(tx: &Transaction, digest: &str, native: &NativeBinding) -> Result<Rev
     if review.digest()? != digest || review.binding.as_ref() != Some(&key(native)?) {
         return Err(ErrorCode::PendingMismatch);
     }
-    Ok(review)
+    Ok((review, state))
 }
 
-/// The manager must prove the turn fence independently. Compact/start returns no turn ID.
+fn event_ts_ms(frame: &serde_json::Value, key: &str) -> Option<i64> {
+    frame["params"][key]
+        .as_i64()
+        .or_else(|| frame["emittedAtMs"].as_i64())
+}
+
+/// The manager must prove the turn fence independently. `thread/compact/start` returns `{}` with no turn ID.
 pub(crate) fn observe_codex(
     j: &mut Journal,
     native: &NativeBinding,
@@ -129,23 +156,34 @@ pub(crate) fn observe_codex(
     position: i64,
     frames: &[serde_json::Value],
 ) -> Result<Option<ContextCompacted>> {
-    let (Some(turn), [start, opened, closed, terminal]) = (fenced_turn, frames) else {
+    let Some(turn) = fenced_turn.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let core: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                f["method"].as_str(),
+                Some("turn/started" | "item/started" | "item/completed" | "turn/completed")
+            )
+        })
+        .collect();
+    let [start, opened, closed, terminal] = core.as_slice() else {
         return Ok(None);
     };
     let item = &opened["params"]["item"];
     let end = &terminal["params"]["turn"];
     let (Some(id), Some(begin), Some(at)) = (
         item["id"].as_str(),
-        opened["params"]["startedAtMs"].as_i64(),
-        closed["params"]["completedAtMs"].as_i64(),
+        event_ts_ms(opened, "startedAtMs"),
+        event_ts_ms(closed, "completedAtMs"),
     ) else {
         return Ok(None);
     };
-    if turn.is_empty()
-        || id.is_empty()
+    if id.is_empty()
         || begin <= 0
         || at < begin
-        || frames
+        || core
             .iter()
             .any(|f| f["params"]["threadId"] != native.native_session_id)
         || start["method"] != "turn/started"
@@ -153,7 +191,7 @@ pub(crate) fn observe_codex(
         || start["params"]["turn"]["status"] != "inProgress"
         || opened["method"] != "item/started"
         || opened["params"]["turnId"] != turn
-        || item["type"] != "contextCompaction"
+        || item["type"] != CODEX_COMPACT_ITEM_TYPE
         || closed["method"] != "item/completed"
         || closed["params"]["turnId"] != turn
         || closed["params"]["item"] != *item
@@ -162,7 +200,7 @@ pub(crate) fn observe_codex(
         || end["status"] != "completed"
         || end["items"]
             .as_array()
-            .is_none_or(|items| items.as_slice() != std::slice::from_ref(item))
+            .is_some_and(|items| items.as_slice() != std::slice::from_ref(item))
     {
         return Ok(None);
     }
@@ -176,6 +214,58 @@ pub(crate) fn observe_codex(
                 native_id: id.into(),
                 position,
                 at_ms: at,
+            },
+        ),
+    )
+}
+
+/// Reconciles completion from `thread/read` (`includeTurns: true`) for `Lookup`.
+pub(crate) fn observe_codex_thread_read(
+    j: &mut Journal,
+    native: &NativeBinding,
+    digest: &str,
+    fenced_turn: Option<&str>,
+    position: i64,
+    at_ms: i64,
+    thread_read: &serde_json::Value,
+) -> Result<Option<ContextCompacted>> {
+    let Some(turn_id) = fenced_turn.filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let th = &thread_read["result"]["thread"];
+    if th["id"] != native.native_session_id {
+        return Ok(None);
+    }
+    let Some(turns) = th["turns"].as_array() else {
+        return Ok(None);
+    };
+    let Some(turn) = turns
+        .iter()
+        .find(|t| t["id"] == turn_id && t["status"] == "completed")
+    else {
+        return Ok(None);
+    };
+    let Some(items) = turn["items"].as_array() else {
+        return Ok(None);
+    };
+    let Some(item_id) = items
+        .iter()
+        .find(|it| it["type"] == CODEX_COMPACT_ITEM_TYPE)
+        .and_then(|it| it["id"].as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    observe(j, native, Evidence::TerminalSuccess(digest))?;
+    observe(
+        j,
+        native,
+        Evidence::Manual(
+            digest,
+            Boundary {
+                native_id: item_id.into(),
+                position,
+                at_ms,
             },
         ),
     )
@@ -271,7 +361,7 @@ pub(crate) fn observe(
         return Err(ErrorCode::PendingMismatch);
     }
     let cause = if let Some(d) = digest {
-        let review = pending(&tx, d, native)?;
+        let (review, pending_state) = pending(&tx, d, native)?;
         let succeeded: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM context_success WHERE digest=? AND binding=?)",
@@ -301,7 +391,7 @@ pub(crate) fn observe(
         }
         tx.execute("DELETE FROM context_candidates WHERE digest=?", [d])
             .map_err(metadata_error)?;
-        transition(&tx, &review, "unknown", "completed")?;
+        transition(&tx, &review, &pending_state, "completed")?;
         Cause::Manual
     } else {
         Cause::Automatic

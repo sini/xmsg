@@ -913,8 +913,10 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
     for script in [
         Script::Busy,
         Script::Delayed,
+        Script::RealObserved,
         Script::AckOnly,
         Script::NoMarker,
+        Script::NonCompactionTurn,
         Script::Automatic,
         Script::LostAck,
         Script::DropAfterItem,
@@ -965,9 +967,13 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
             assert_eq!(lookup(&mut j, &actor(), "op"), Ok(Receipt::Unknown));
             assert_eq!(epoch(&j), 1);
             manager.peer.release();
+            let cap = match script {
+                Script::RealObserved => 8,
+                _ => 4,
+            };
             while let Some(frame) = manager.peer.read() {
                 frames.push(frame);
-                assert!(frames.len() <= 4);
+                assert!(frames.len() <= cap);
             }
         }
         let (writes, recovered) = manager.peer.finish();
@@ -989,6 +995,7 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
                 Script::AckOnly => 0,
                 Script::NoMarker => 2,
                 Script::DropAfterItem => 3,
+                Script::RealObserved => 8,
                 _ => 4,
             }
         );
@@ -1000,7 +1007,10 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
         let marker = history::observe_codex(&mut j, &n, &digest, Some("t2"), 1, &frames).unwrap();
         assert_eq!(
             marker.is_some(),
-            matches!(script, Script::Delayed | Script::LostAck),
+            matches!(
+                script,
+                Script::Delayed | Script::RealObserved | Script::LostAck
+            ),
             "{script:?}"
         );
         if let Some(marker) = marker {
@@ -1024,4 +1034,129 @@ fn compact_codex_mock_requires_owned_item_and_terminal_turn() {
             assert_eq!(epoch(&j), 1);
         }
     }
+}
+
+#[test]
+fn compact_codex_first_pass_submitted_capability_and_thread_read() {
+    use xmsg::client::session_controls::{CompactReadiness, CompactUnsupportedKind};
+
+    let (dir, mut cfg, mut j) = setup();
+    // 1. Default-OFF switch and typed capability discovery.
+    assert!(!cfg.compact_codex_enabled);
+    let disabled = discover_codex_capability(&cfg, true, true, true, true, vec![1]);
+    assert!(!disabled.supported);
+    assert_eq!(
+        disabled.unsupported_reason,
+        Some(CompactUnsupportedKind::DisabledByConfig)
+    );
+    cfg.compact_codex_enabled = true;
+    let not_managed = discover_codex_capability(&cfg, false, true, true, true, vec![1]);
+    assert!(!not_managed.supported);
+    assert_eq!(
+        not_managed.unsupported_reason,
+        Some(CompactUnsupportedKind::NotManaged)
+    );
+    let not_adv = discover_codex_capability(&cfg, true, false, true, true, vec![1]);
+    assert!(!not_adv.supported);
+    assert_eq!(
+        not_adv.unsupported_reason,
+        Some(CompactUnsupportedKind::MethodNotAdvertised)
+    );
+    let ready = discover_codex_capability(&cfg, true, true, true, true, vec![1]);
+    assert!(ready.supported);
+    assert_eq!(ready.readiness, CompactReadiness::Idle);
+    assert_eq!(ready.unsupported_reason, None);
+
+    // 2. Ack -> SUBMITTED (epoch stays 1), then RealObserved -> COMPLETED (epoch advances 1 -> 2).
+    let manager = MockCodex {
+        peer: Peer::new(Script::RealObserved),
+        busy: std::cell::Cell::new(false),
+    };
+    let Receipt::Prepared(r) =
+        prepare(&mut j, &actor(), command("op-sub"), &manager, &NOW).unwrap()
+    else {
+        panic!()
+    };
+    let digest = r.digest().unwrap();
+    decide(&mut j, &digest, &APPROVAL_CHANNEL_DECIDER, true, &NOW).unwrap();
+    assert_eq!(
+        commit(&mut j, &actor(), &r, &manager, &NOW),
+        Ok(Receipt::Unknown)
+    );
+    let ack = manager.peer.read();
+    assert_eq!(ack, Some(json!({"id":3,"result":{}})));
+    assert_eq!(
+        acknowledge_submitted(&mut j, &actor(), "op-sub", "thread", 100000).unwrap(),
+        Receipt::Submitted {
+            thread_id: "thread".into(),
+            ack_at_ms: 100000
+        }
+    );
+    assert_eq!(epoch(&j), 1);
+    manager.peer.release();
+    let mut frames = Vec::new();
+    while let Some(frame) = manager.peer.read() {
+        frames.push(frame);
+    }
+    assert_eq!(manager.peer.finish().0, 1);
+    let n = native(&j);
+    let marker = history::observe_codex(&mut j, &n, &digest, Some("t2"), 1, &frames)
+        .unwrap()
+        .expect("real observed contextCompaction turn completes");
+    assert_eq!(
+        lookup(&mut j, &actor(), "op-sub"),
+        Ok(Receipt::Completed((&marker).into()))
+    );
+    assert_eq!(epoch(&j), 2);
+
+    // 3. Reconcile LostAck via thread/read includeTurns=true without resubmitting.
+    let (_dir2, _cfg2, mut j2) = setup();
+    let manager2 = MockCodex {
+        peer: Peer::new(Script::LostAck),
+        busy: std::cell::Cell::new(false),
+    };
+    let Receipt::Prepared(r2) =
+        prepare(&mut j2, &actor(), command("op-read"), &manager2, &NOW).unwrap()
+    else {
+        panic!()
+    };
+    let digest2 = r2.digest().unwrap();
+    decide(&mut j2, &digest2, &APPROVAL_CHANNEL_DECIDER, true, &NOW).unwrap();
+    assert_eq!(
+        commit(&mut j2, &actor(), &r2, &manager2, &NOW),
+        Ok(Receipt::Unknown)
+    );
+    assert!(manager2.peer.read().is_none());
+    assert_eq!(manager2.peer.finish().0, 1);
+    assert_eq!(lookup(&mut j2, &actor(), "op-read"), Ok(Receipt::Unknown));
+    let n2 = native(&j2);
+    let thread_read = json!({
+        "id": 5,
+        "result": {
+            "thread": {
+                "id": "thread",
+                "status": {"type": "idle"},
+                "turns": [
+                    {"id": "t2", "status": "completed", "items": [{"id": "i2", "type": "contextCompaction"}]}
+                ]
+            }
+        }
+    });
+    let marker2 = history::observe_codex_thread_read(
+        &mut j2,
+        &n2,
+        &digest2,
+        Some("t2"),
+        1,
+        100003,
+        &thread_read,
+    )
+    .unwrap()
+    .expect("thread/read settles LostAck");
+    assert_eq!(
+        lookup(&mut j2, &actor(), "op-read"),
+        Ok(Receipt::Completed((&marker2).into()))
+    );
+    assert_eq!(epoch(&j2), 2);
+    drop(dir);
 }

@@ -183,6 +183,9 @@ pub enum CompactUnsupportedReason {
     IncompatibleRevision = 3,
     NoExclusiveBinding = 4,
     NoCompletionEvidence = 5,
+    DisabledByConfig = 6,
+    NotManaged = 7,
+    MethodNotAdvertised = 8,
 }
 impl CompactUnsupportedReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -197,6 +200,9 @@ impl CompactUnsupportedReason {
             Self::IncompatibleRevision => "COMPACT_UNSUPPORTED_REASON_INCOMPATIBLE_REVISION",
             Self::NoExclusiveBinding => "COMPACT_UNSUPPORTED_REASON_NO_EXCLUSIVE_BINDING",
             Self::NoCompletionEvidence => "COMPACT_UNSUPPORTED_REASON_NO_COMPLETION_EVIDENCE",
+            Self::DisabledByConfig => "COMPACT_UNSUPPORTED_REASON_DISABLED_BY_CONFIG",
+            Self::NotManaged => "COMPACT_UNSUPPORTED_REASON_NOT_MANAGED",
+            Self::MethodNotAdvertised => "COMPACT_UNSUPPORTED_REASON_METHOD_NOT_ADVERTISED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -208,6 +214,9 @@ impl CompactUnsupportedReason {
             "COMPACT_UNSUPPORTED_REASON_INCOMPATIBLE_REVISION" => Some(Self::IncompatibleRevision),
             "COMPACT_UNSUPPORTED_REASON_NO_EXCLUSIVE_BINDING" => Some(Self::NoExclusiveBinding),
             "COMPACT_UNSUPPORTED_REASON_NO_COMPLETION_EVIDENCE" => Some(Self::NoCompletionEvidence),
+            "COMPACT_UNSUPPORTED_REASON_DISABLED_BY_CONFIG" => Some(Self::DisabledByConfig),
+            "COMPACT_UNSUPPORTED_REASON_NOT_MANAGED" => Some(Self::NotManaged),
+            "COMPACT_UNSUPPORTED_REASON_METHOD_NOT_ADVERTISED" => Some(Self::MethodNotAdvertised),
             _ => None,
         }
     }

@@ -162,6 +162,9 @@ pub struct OwnerConfig {
     /// By default, decisions go through the approval channel and nobody is notified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<crate::approval::ApprovalPolicy>,
+    /// Default-OFF switch enabling first-pass Codex compaction on managed sessions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_codex_enabled: bool,
 }
 impl OwnerConfig {
     pub(crate) fn validate(&self) -> Result<(), ErrorCode> {

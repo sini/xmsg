@@ -602,6 +602,29 @@ pub(crate) fn journal_reports(
         .map(|raw| serde_json::from_str::<ResolvedDispatch>(&raw).map_err(storage))
         .transpose()?;
     let trust_profile = dispatch.as_ref().map(|resolved| resolved.profile.mode);
+    let is_codex = dispatch
+        .as_ref()
+        .is_some_and(|resolved| resolved.harness == crate::protocol::Harness::Codex);
+    let managed_codex = is_codex
+        && crate::lifecycle::binding(db, session, generation)
+            .is_ok_and(|b| !b.native_session_id.is_empty());
+    let mut context = journal::compaction::history::progress(db, session, generation)?;
+    if let Some(ref mut progress) = context {
+        if is_codex {
+            if let Ok(cfg) = crate::journal::config(db) {
+                let idle = running && alive && turn.is_none() && !interrupt_open;
+                let approval_required = cfg.approval.is_some();
+                progress.compact = Some(journal::compaction::discover_codex_capability(
+                    &cfg,
+                    managed_codex,
+                    managed_codex,
+                    idle,
+                    approval_required,
+                    Vec::new(),
+                ));
+            }
+        }
+    }
     let base = incoming_record
         .as_ref()
         .map(|record| record.result_revision.clone())
@@ -610,7 +633,7 @@ pub(crate) fn journal_reports(
     let background = status == SessionState::Background;
     Ok((
         StatusReport {
-            context: journal::compaction::history::progress(db, session, generation)?,
+            context,
             session_id: session.clone(),
             generation,
             trust_profile,

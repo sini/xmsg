@@ -16,8 +16,10 @@ const BOUND: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Script {
     Delayed,
+    RealObserved,
     AckOnly,
     NoMarker,
+    NonCompactionTurn,
     Busy,
     Automatic,
     LostAck,
@@ -67,6 +69,26 @@ fn emit(socket: &mut BufReader<UnixStream>, frame: &Value) {
 }
 
 fn events(script: Script) -> Vec<Value> {
+    if script == Script::RealObserved {
+        return vec![
+            json!({"method":"thread/status/changed","params":{"threadId":"thread","status":{"type":"active","activeFlags":[]}},"emittedAtMs":100000}),
+            json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t2","status":"inProgress"}},"emittedAtMs":100000}),
+            json!({"method":"item/started","params":{"threadId":"thread","turnId":"t2","item":{"id":"i2","type":"contextCompaction"}},"emittedAtMs":100001}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"t2"},"emittedAtMs":100002}),
+            json!({"method":"account/rateLimits/updated","params":{},"emittedAtMs":100002}),
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"t2","item":{"id":"i2","type":"contextCompaction"}},"emittedAtMs":100002}),
+            json!({"method":"thread/status/changed","params":{"threadId":"thread","status":{"type":"idle"}},"emittedAtMs":100003}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t2","status":"completed"}},"emittedAtMs":100003}),
+        ];
+    }
+    if script == Script::NonCompactionTurn {
+        return vec![
+            json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t2","status":"inProgress"}},"emittedAtMs":100000}),
+            json!({"method":"item/started","params":{"threadId":"thread","turnId":"t2","item":{"id":"i2","type":"agentMessage"}},"emittedAtMs":100001}),
+            json!({"method":"item/completed","params":{"threadId":"thread","turnId":"t2","item":{"id":"i2","type":"agentMessage"}},"emittedAtMs":100002}),
+            json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t2","status":"completed"}},"emittedAtMs":100003}),
+        ];
+    }
     let thread = if script == Script::OtherThread {
         "different"
     } else {

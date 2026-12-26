@@ -407,11 +407,23 @@ background work without a structured ask do not become `awaiting_approval`.
 ### Context compaction
 
 <Status id="sessions.compact" /> The Session Manager reserves a typed
-Compact action. All current providers report unsupported. There is no
-live executor command, terminal shortcut or provider adapter for this operation.
+Compact action. **Codex managed (executor-spawned) sessions** have a first-pass
+adapter **behind `compact_codex_enabled` (default off)** in `OwnerConfig`.
+Hand-started Codex TUIs and all other harnesses remain unsupported (reported via
+typed reasons: `disabled_by_config`, `not_managed`, `method_not_advertised`,
+`no_adapter`).
 
-The planned admission path runs only with a test adapter. The manager
-requires a scoped `compact` grant and a separate `status` grant. Stop and
+In the first-pass Codex adapter (`thread/compact/start` / `contextCompaction`,
+verified against `codex` `0.169.1` and `0.179.0` schemas), Commit requires idle
+state plus the exclusive turn fence, sends `thread/compact/start` once, and on
+the `{}` ack records `Submitted` (`thread_id`, `ack_at_ms`) without advancing
+`context_epoch`. Only a fenced `contextCompaction` turn started after the ack
+that reaches `turn/completed` (`status=completed`) advances to `Completed`
+(epoch + 1, one marker); any other outcome (interrupted, non-compaction turn,
+timeout, stream loss, or lost ack) stays `Unknown` and reconciles only via
+`Lookup` (including `thread/read` `includeTurns=true`).
+
+The manager requires a scoped `compact` grant and a separate `status` grant. Stop and
 Replace grants alone cannot authorize it. The review expires after 30
 seconds. Where policy requires confirmation, only a human allow-once
 decision for that exact review can be consumed at admission. A summary
