@@ -1145,7 +1145,7 @@ async fn test_oracle_xa4_1_agy_between_turns_queues_while_its_queue_lives() {
 // =============================================================================
 #[tokio::test(flavor = "multi_thread")]
 async fn test_oracle_xa4_2_expired_agy_message_is_not_delivered() {
-    let ttl = Duration::from_secs(2);
+    let ttl = Duration::from_secs(8);
     let c = AgyBetweenTurns::start(ttl).await;
     c.register(ttl).await;
     c.park();
@@ -1154,7 +1154,7 @@ async fn test_oracle_xa4_2_expired_agy_message_is_not_delivered() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["outcome"], "queued", "{body}");
 
-    wait_until_epoch(sent + 3).await;
+    wait_until_epoch(sent + 9).await;
     c.register(ttl).await;
     assert_eq!(
         c.deliveries("expired-agy"),
