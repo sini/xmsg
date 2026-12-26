@@ -43,8 +43,6 @@ const COMMAND_BOUND: Duration = Duration::from_secs(3);
 /// far inside serve's 3-second call bound; what is still busy is tried again next round.
 const JOURNAL_ROUND: Duration = Duration::from_millis(200);
 const BRIEF_DELIVERY_WINDOW: Duration = Duration::from_secs(15);
-/// How long one journal attempt blocks inside SQLite while supervising.
-const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
 pub(crate) mod managed_codex;
 #[cfg(test)]
@@ -839,7 +837,7 @@ impl TerminalBus {
         )) {
             Ok(binding) => {
                 if self.recorded_registration.is_some() {
-                    let deadline = Instant::now() + JOURNAL_ROUND;
+                    let deadline = Instant::now();
                     if busy
                         .later(retry_metadata(journal, deadline, |journal| {
                             journal.set_bus_registration_failure(identity, None)
@@ -863,7 +861,7 @@ impl TerminalBus {
             Err(error) => {
                 if let Some(report) = persistent_lookup_failure(&error) {
                     if self.recorded_registration.as_ref() != Some(&report) {
-                        let deadline = Instant::now() + JOURNAL_ROUND;
+                        let deadline = Instant::now();
                         if busy
                             .later(retry_metadata(journal, deadline, |journal| {
                                 journal.set_bus_registration_failure(identity, Some(&report))
@@ -879,7 +877,7 @@ impl TerminalBus {
             }
         };
         if self.address != address {
-            let deadline = Instant::now() + JOURNAL_ROUND;
+            let deadline = Instant::now();
             if busy
                 .later(retry_metadata(journal, deadline, |journal| {
                     journal.set_bus_address(identity, address.as_deref())
@@ -1544,7 +1542,7 @@ fn supervise(
 ) -> Result<Ended, SupervisorError> {
     journal
         .db
-        .busy_timeout(JOURNAL_ATTEMPT)
+        .busy_timeout(Duration::ZERO)
         .map_err(crate::journal::metadata_error)?;
     let mut busy = BusyJournal::default();
     let mut close: Option<Close> = None;
@@ -1560,7 +1558,7 @@ fn supervise(
             adapter.stop(attach)?;
         }
         if let Some(status) = exited {
-            let round = expires.min(Instant::now() + JOURNAL_ROUND);
+            let round = Instant::now();
             if busy
                 .later(settle(
                     journal,
@@ -1575,7 +1573,7 @@ fn supervise(
                 return Ok(Ended::Settled);
             }
         }
-        let deadline = expires.min(Instant::now() + JOURNAL_ROUND);
+        let deadline = Instant::now();
         // A journal busy past this round's bound is read again next round: ending the runtime
         // over it would take the owner's TUI with it.
         if exited.is_none()
@@ -1768,7 +1766,7 @@ fn begin_close(
     quit_keys: &[String],
     expires: Instant,
 ) -> Result<Option<Close>, SupervisorError> {
-    let deadline = expires.min(Instant::now() + JOURNAL_ROUND);
+    let deadline = Instant::now();
     let generation = i64::try_from(identity.generation).map_err(|_| ErrorCode::Storage)?;
     let next: Option<(i64, String)> = retry_metadata(journal, deadline, |j| {
         j.db.query_row(
