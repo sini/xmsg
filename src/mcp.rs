@@ -1076,17 +1076,16 @@ fn call_agent_list_with_compat(
     agent_sock: &std::path::Path,
     payload: &mut Value,
 ) -> Result<Value, String> {
-    match crate::fed::LIST_CLIENT_TIMEOUT {
-        timeout => match call_agent_read(agent_sock, payload, timeout) {
-            Ok(resp) => Ok(resp),
-            Err(failure) if is_unknown_label_details_error(&failure.detail) => {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.remove("label_details");
-                }
-                call_agent_read(agent_sock, payload, timeout).map_err(|f| f.detail)
+    let timeout = crate::fed::LIST_CLIENT_TIMEOUT;
+    match call_agent_read(agent_sock, payload, timeout) {
+        Ok(resp) => Ok(resp),
+        Err(failure) if is_unknown_label_details_error(&failure.detail) => {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("label_details");
             }
-            Err(failure) => Err(failure.detail),
-        },
+            call_agent_read(agent_sock, payload, timeout).map_err(|f| f.detail)
+        }
+        Err(failure) => Err(failure.detail),
     }
 }
 
