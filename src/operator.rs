@@ -187,6 +187,17 @@ fn request(
     body: Option<Value>,
     timeout: Duration,
 ) -> Result<Value> {
+    request_inner(options, method, url, body, timeout, false)
+}
+
+fn request_inner(
+    options: &Options,
+    method: &str,
+    url: reqwest::Url,
+    body: Option<Value>,
+    timeout: Duration,
+    suppress_unknown_label_details_json: bool,
+) -> Result<Value> {
     let socket = match &options.http_sock {
         Some(socket) => socket.clone(),
         None => xmsg::http::default_http_sock_path()?,
@@ -201,7 +212,12 @@ fn request(
         xmsg::http::http_request_unix_within(&socket, method, &path, body.as_deref(), timeout)?;
     let value: Value = serde_json::from_str(&body)?;
     if !status.is_success() {
-        if options.json {
+        let code = value["error"].as_str().unwrap_or("http_error");
+        let detail = value["detail"].as_str().unwrap_or("request refused");
+        let msg = format!("{code}: {detail} (HTTP {status})");
+        let suppress =
+            suppress_unknown_label_details_json && xmsg::mcp::is_unknown_label_details_error(&msg);
+        if options.json && !suppress {
             println!("{value}");
         }
         if let Ok(detail) = serde_json::from_value::<xmsg::resolution_failure::ResolutionFailure>(
@@ -211,9 +227,7 @@ fn request(
                 return Err(format!("{}: {detail}", detail.code).into());
             }
         }
-        let code = value["error"].as_str().unwrap_or("http_error");
-        let detail = value["detail"].as_str().unwrap_or("request refused");
-        return Err(format!("{code}: {detail} (HTTP {status})").into());
+        return Err(msg.into());
     }
     Ok(value)
 }
@@ -266,12 +280,13 @@ pub fn list(args: ListArgs) -> Result<()> {
         }
         url
     };
-    let value = match request(
+    let value = match request_inner(
         &args.options,
         "GET",
         build_url(true),
         None,
         xmsg::fed::LIST_CLIENT_TIMEOUT,
+        true,
     ) {
         Ok(value) => value,
         Err(e) if xmsg::mcp::is_unknown_label_details_error(&e.to_string()) => request(

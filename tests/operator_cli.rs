@@ -920,4 +920,58 @@ fn new_mcp_list_falls_back_when_old_daemon_rejects_label_details() {
         serde_json::from_str(out2["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(parsed2["recipients"][0]["label"], "legacy");
     agent_srv.join().unwrap();
+
+    // 3. CLI `xmsg list --json` against mock old daemon returning JSON 400 emits exactly one JSON doc.
+    let cli_http_sock = dir.path().join("cli-http.sock");
+    let cli_listener = UnixListener::bind(&cli_http_sock).unwrap();
+    let cli_json = old_list_json.to_string();
+    let cli_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = cli_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("label_details") {
+                let body = json!({
+                    "error": "bad_request",
+                    "detail": "Failed to deserialize query string: unknown field `label_details`"
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    cli_json.len(),
+                    cli_json
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        }
+    });
+
+    let cli_out = std::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
+        .args(["list", "--json", "--http-sock"])
+        .arg(&cli_http_sock)
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(
+        cli_out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let stdout = String::from_utf8(cli_out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "expected 1 JSON line: {stdout}");
+    let cli_parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(cli_parsed["recipients"][0]["label"], "legacy");
+    cli_srv.join().unwrap();
 }
