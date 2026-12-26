@@ -296,6 +296,7 @@
       {"tests": 2, "desc": "executor publication lost ack and Codex and agy launch precedence"},
       {"tests": 2, "desc": "agy tools_denied activity and Mission Control attention tests"},
       {"tests": 2, "desc": "xmsg list and MCP list label_source, label_revision, label_shadowed and targets visibility"},
+      {"tests": 1, "desc": "default local list omits label_details for pre-927 deny_unknown_fields clients"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -259,7 +259,8 @@ pub fn list(args: ListArgs) -> Result<()> {
         }
     }
     url.query_pairs_mut()
-        .append_pair("limit", &args.limit.to_string());
+        .append_pair("limit", &args.limit.to_string())
+        .append_pair("label_details", "true");
     let value = request(
         &args.options,
         "GET",

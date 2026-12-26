@@ -1153,6 +1153,7 @@ fn execute_call(
                 "action": "list",
                 "schema_version": crate::surface::MCP_SCHEMA_VERSION,
                 "limit": limit,
+                "label_details": true,
             });
             for k in ["name", "node", "kind", "status", "tag"] {
                 if let Some(v) = str_arg(k) {
@@ -1213,7 +1214,8 @@ fn execute_call(
                 url.query_pairs_mut().append_pair("within", &w.to_string());
             }
             url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string());
+                .append_pair("limit", &limit.to_string())
+                .append_pair("label_details", "true");
             let path = match url.query() {
                 Some(q) => format!("{}?{q}", url.path()),
                 None => url.path().to_string(),

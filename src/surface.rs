@@ -335,6 +335,8 @@ pub struct ListQuery {
     #[serde(default)]
     pub tag: Option<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub label_details: bool,
 }
 
 fn live_entry(
@@ -722,6 +724,13 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
             } else {
                 mask_remote(&db, row.context.take(), Surface::Local)
             };
+        }
+    }
+    if !query.label_details {
+        for row in &mut recipients {
+            row.label_source = None;
+            row.label_revision = None;
+            row.label_shadowed = None;
         }
     }
     let coverage = query.tag.as_ref().map(|_| crate::client::ListCoverage {

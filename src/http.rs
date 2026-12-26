@@ -1216,6 +1216,8 @@ struct RecipientListQuery {
     host: Option<String>,
     tag: Option<String>,
     limit: Option<usize>,
+    #[serde(default)]
+    label_details: bool,
 }
 
 async fn list_recipients_handler(
@@ -1263,6 +1265,7 @@ async fn list_recipients_handler(
         } else {
             request.limit
         },
+        label_details: request.label_details,
     };
     let include_context = local.is_some()
         && peer

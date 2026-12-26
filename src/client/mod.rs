@@ -1145,6 +1145,7 @@ impl AgentClient {
                 within: query.within,
                 limit: query.limit,
                 tag: query.tag,
+                label_details: None,
                 as_agent: None,
                 codex_session: None,
                 codex_thread: None,

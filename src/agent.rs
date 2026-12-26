@@ -2468,6 +2468,7 @@ async fn handle_agent_frame_in_request(
             within,
             limit,
             tag,
+            label_details,
             as_agent,
             codex_session,
             codex_thread,
@@ -2492,6 +2493,7 @@ async fn handle_agent_frame_in_request(
                 limit,
                 host: None,
                 tag,
+                label_details: label_details.unwrap_or(false),
             };
             surface::list(state, &query).await.map(|r| {
                 let mut value = serde_json::to_value(r).expect("list serializes");

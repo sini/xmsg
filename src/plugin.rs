@@ -150,6 +150,8 @@ enum Frame {
         limit: Option<usize>,
         #[serde(default)]
         tag: Option<String>,
+        #[serde(default)]
+        label_details: bool,
     },
     Attach {
         request_id: String,
@@ -999,6 +1001,7 @@ where
                 within,
                 limit,
                 tag,
+                label_details,
             } => {
                 let _ = as_agent;
                 let caller =
@@ -1018,6 +1021,7 @@ where
                         limit,
                         host: None,
                         tag,
+                        label_details,
                     };
                     let res = surface::list(&state, &query).await.map(|r| {
                         let mut value = serde_json::to_value(r).expect("list serializes");

@@ -781,9 +781,8 @@ async fn test_oracle_4_no_cwd_or_pid() {
             "entry must NOT contain registered: {entry:?}"
         );
 
-        // Assert exact key set on client route (A13, A16, XL1, XF3, ac0v.7.7): address, harness,
-        // kind, label, label_revision, label_shadowed, label_source, node, registered_at, status,
-        // user
+        // Assert exact key set on default client route (pre-ac0v.7.7 compat): address, harness,
+        // kind, label, node, registered_at, status, user
         let mut keys: Vec<String> = obj.keys().cloned().collect();
         keys.sort();
         assert_eq!(
@@ -793,9 +792,6 @@ async fn test_oracle_4_no_cwd_or_pid() {
                 "harness",
                 "kind",
                 "label",
-                "label_revision",
-                "label_shadowed",
-                "label_source",
                 "node",
                 "registered_at",
                 "status",
@@ -932,7 +928,7 @@ async fn test_oracle_5_mcp_list_host() {
     let (_status, local_direct_text) = http_request_unix_within(
         &node_b.http_sock,
         "GET",
-        "/v1/recipients",
+        "/v1/recipients?label_details=true",
         None,
         Duration::from_secs(30),
     )

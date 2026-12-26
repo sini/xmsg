@@ -712,3 +712,114 @@ fn list_shows_label_source_revision_and_shadowed_flag() {
     assert_eq!(mcp_row["label_revision"], rev);
     assert_eq!(mcp_row["label_shadowed"], false);
 }
+
+#[test]
+fn default_local_list_omits_label_details_for_frozen_pre_927_clients() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenRecipient {
+        address: String,
+        kind: String,
+        #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        status: String,
+        node: String,
+        user: String,
+        #[serde(default)]
+        registered_at: Option<i64>,
+        #[serde(default)]
+        last_seen: Option<i64>,
+        #[serde(default)]
+        context: Option<Value>,
+        #[serde(default)]
+        tags: Vec<String>,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenListResult {
+        recipients: Vec<FrozenRecipient>,
+        nodes: Vec<Value>,
+        total: usize,
+        truncated: bool,
+        #[serde(default)]
+        coverage: Option<Value>,
+    }
+
+    let fixture = Fixture::start();
+    let register_sock = fixture._dir.path().join("run/register.sock");
+    let agent_sock = fixture._dir.path().join("run/agent.sock");
+    let mut reg1 = BufReader::new(UnixStream::connect(&register_sock).unwrap());
+    let r1 = frame(&mut reg1, json!({"harness":"pi"}));
+    assert_eq!(r1["status"], "ok", "{r1}");
+    let addr1 = r1["address"].as_str().unwrap().to_owned();
+
+    let mut agent = BufReader::new(UnixStream::connect(&agent_sock).unwrap());
+    let relabel = frame(
+        &mut agent,
+        json!({"action":"label","label":"worker","operation_id":"op-frozen"}),
+    );
+    assert_eq!(relabel["status"], "ok", "{relabel}");
+    let rev = relabel["revision"].as_u64().unwrap();
+
+    // Default HTTP /v1/recipients (no label_details) must parse under pre-#927 deny_unknown_fields.
+    let (status, body) = xmsg::http::http_request_unix_within(
+        &fixture.socket,
+        "GET",
+        "/v1/recipients?kind=instance",
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    let frozen_http: FrozenListResult = serde_json::from_str(&body)
+        .unwrap_or_else(|e| panic!("pre-#927 HTTP parse failed: {e}: {body}"));
+    assert!(frozen_http.recipients.iter().any(|r| r.address == addr1));
+
+    // Default agent.sock list (no label_details) must also parse under pre-#927 deny_unknown_fields.
+    let mut agent_list = frame(&mut agent, json!({"action":"list","kind":"instance"}));
+    assert_eq!(agent_list["status"], "ok", "{agent_list}");
+    agent_list.as_object_mut().unwrap().remove("status");
+    let frozen_agent: FrozenListResult = serde_json::from_value(agent_list.clone())
+        .unwrap_or_else(|e| panic!("pre-#927 agent.sock parse failed: {e}: {agent_list}"));
+    assert!(frozen_agent.recipients.iter().any(|r| r.address == addr1));
+
+    // Opt-in HTTP & agent.sock paths still return label_source, label_revision, label_shadowed.
+    let (opt_status, opt_body) = xmsg::http::http_request_unix_within(
+        &fixture.socket,
+        "GET",
+        "/v1/recipients?kind=instance&label_details=true",
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(opt_status.is_success(), "{opt_status}: {opt_body}");
+    let opt_http: Value = serde_json::from_str(&opt_body).unwrap();
+    let http_row = opt_http["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == addr1)
+        .unwrap();
+    assert_eq!(http_row["label_source"], "self");
+    assert_eq!(http_row["label_revision"], rev);
+    assert_eq!(http_row["label_shadowed"], false);
+
+    let opt_agent = frame(
+        &mut agent,
+        json!({"action":"list","kind":"instance","label_details":true}),
+    );
+    let agent_row = opt_agent["recipients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == addr1)
+        .unwrap();
+    assert_eq!(agent_row["label_source"], "self");
+    assert_eq!(agent_row["label_revision"], rev);
+    assert_eq!(agent_row["label_shadowed"], false);
+}

@@ -235,6 +235,8 @@ pub enum AgentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_details: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[allow(dead_code)]
         as_agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
