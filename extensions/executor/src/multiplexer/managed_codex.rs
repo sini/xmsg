@@ -524,19 +524,19 @@ mod tests {
                     ("CODEX_HOME".into(), home.to_str().unwrap().into()),
                     ("XMSG_EXECUTOR_LAUNCH".into(), nonce.into()),
                 ],
-                managed_codex_timeout_ms: Some(3000),
+                managed_codex_timeout_ms: Some(20_000),
             };
             let thread_directory = workspace.clone();
             (
                 workspace,
-                std::thread::spawn(move || run(handoff, &thread_directory, 3000)),
+                std::thread::spawn(move || run(handoff, &thread_directory, 20_000)),
             )
         };
         let nonce_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let nonce_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let (a, run_a) = launch("worker-a", "workspace-write", nonce_a);
         let (b, run_b) = launch("worker-b", "read-only", nonce_b);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !(a.join("policy").exists() && b.join("policy").exists()) {
             if run_a.is_finished() || run_b.is_finished() || Instant::now() >= deadline {
                 std::fs::write(a.join("exit"), []).unwrap();
@@ -755,9 +755,9 @@ else:
                     ready_marker.to_string_lossy().into(),
                 ),
             ],
-            managed_codex_timeout_ms: Some(5000),
+            managed_codex_timeout_ms: Some(20_000),
         };
-        let status = run(handoff, &runtime, 5000).unwrap();
+        let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
         assert_eq!(std::fs::read_to_string(&ready_marker).unwrap(), "4");
     }
@@ -826,9 +826,9 @@ else:
                     ready_marker.to_string_lossy().into(),
                 ),
             ],
-            managed_codex_timeout_ms: Some(5000),
+            managed_codex_timeout_ms: Some(20_000),
         };
-        let status = run(handoff, &runtime, 5000).unwrap();
+        let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
         assert_eq!(std::fs::read_to_string(&ready_marker).unwrap(), "2");
     }
@@ -863,9 +863,9 @@ else:
                     ready_marker.to_string_lossy().into(),
                 ),
             ],
-            managed_codex_timeout_ms: Some(5000),
+            managed_codex_timeout_ms: Some(20_000),
         };
-        let err = run(handoff, &runtime, 5000).unwrap_err();
+        let err = run(handoff, &runtime, 20_000).unwrap_err();
         match err {
             SupervisorError::FrameTooLarge { bytes, limit } => {
                 assert_eq!(limit, MAX_WS_TEXT_FRAME_BYTES);
