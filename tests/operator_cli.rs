@@ -823,3 +823,101 @@ fn default_local_list_omits_label_details_for_frozen_pre_927_clients() {
     assert_eq!(agent_row["label_revision"], rev);
     assert_eq!(agent_row["label_shadowed"], false);
 }
+
+#[test]
+fn new_mcp_list_falls_back_when_old_daemon_rejects_label_details() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let http_sock = dir.path().join("http.sock");
+    let agent_sock = dir.path().join("agent.sock");
+
+    let old_list_json = json!({
+        "recipients": [{
+            "address": "11111111-1111-4111-8111-111111111111@old-node",
+            "kind": "instance",
+            "harness": "claude",
+            "label": "legacy",
+            "status": "live",
+            "node": "old-node",
+            "user": "sini",
+            "registered_at": 1700000000
+        }],
+        "nodes": [{"node": "old-node", "status": "ok"}],
+        "total": 1,
+        "truncated": false
+    });
+
+    // 1. Mock old daemon on http.sock (400 unknown field `label_details`, then 200 without it).
+    let http_listener = UnixListener::bind(&http_sock).unwrap();
+    let http_json = old_list_json.to_string();
+    let http_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = http_listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("label_details") {
+                let body = "Failed to deserialize query string: unknown field `label_details`";
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    http_json.len(),
+                    http_json
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        }
+    });
+
+    let mut cfg = xmsg::mcp::McpConfig::new(vec![], "http://127.0.0.1:0".into());
+    cfg.http_sock = Some(http_sock.clone());
+    cfg.agent_sock = dir.path().join("missing-agent.sock");
+    let client = reqwest::blocking::Client::new();
+    let out = xmsg::mcp::execute_tool(&cfg, &client, "list", &json!({"kind": "instance"}));
+    assert_eq!(out["isError"], false, "{out}");
+    let parsed: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed["recipients"][0]["label"], "legacy");
+    http_srv.join().unwrap();
+
+    // 2. Mock old daemon on agent.sock (bad_request unknown field `label_details`, then ok without it).
+    let agent_listener = UnixListener::bind(&agent_sock).unwrap();
+    let mut agent_ok = old_list_json.clone();
+    agent_ok["status"] = json!("ok");
+    let agent_srv = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = agent_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let resp = if req.get("label_details").is_some() {
+                json!({
+                    "status": "error",
+                    "error": "bad_request",
+                    "detail": "bad_request: invalid JSON: unknown field `label_details`"
+                })
+            } else {
+                agent_ok.clone()
+            };
+            writeln!(stream, "{resp}").unwrap();
+        }
+    });
+
+    cfg.agent_sock = agent_sock;
+    let out2 = xmsg::mcp::execute_tool(&cfg, &client, "list", &json!({"kind": "instance"}));
+    assert_eq!(out2["isError"], false, "{out2}");
+    let parsed2: Value =
+        serde_json::from_str(out2["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed2["recipients"][0]["label"], "legacy");
+    agent_srv.join().unwrap();
+}

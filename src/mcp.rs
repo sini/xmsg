@@ -1068,6 +1068,28 @@ fn agent_tool(
     }
 }
 
+pub fn is_unknown_label_details_error(detail: &str) -> bool {
+    detail.contains("unknown field") && detail.contains("label_details")
+}
+
+fn call_agent_list_with_compat(
+    agent_sock: &std::path::Path,
+    payload: &mut Value,
+) -> Result<Value, String> {
+    match crate::fed::LIST_CLIENT_TIMEOUT {
+        timeout => match call_agent_read(agent_sock, payload, timeout) {
+            Ok(resp) => Ok(resp),
+            Err(failure) if is_unknown_label_details_error(&failure.detail) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("label_details");
+                }
+                call_agent_read(agent_sock, payload, timeout).map_err(|f| f.detail)
+            }
+            Err(failure) => Err(failure.detail),
+        },
+    }
+}
+
 fn format_list_response(mut response: Value) -> Value {
     if let Some(object) = response.as_object_mut() {
         object.remove("status");
@@ -1165,13 +1187,7 @@ fn execute_call(
             }
             if codex_meta.present {
                 attach_codex_meta(&mut agent_payload, codex_meta);
-                return match call_agent_read(
-                    &config.agent_sock,
-                    &agent_payload,
-                    crate::fed::LIST_CLIENT_TIMEOUT,
-                )
-                .map_err(|failure| failure.detail)
-                {
+                return match call_agent_list_with_compat(&config.agent_sock, &mut agent_payload) {
                     Ok(resp) => format_list_response(resp),
                     Err(e) => tool_err(e),
                 };
@@ -1180,13 +1196,7 @@ fn execute_call(
                 agent_payload["as_agent"] = Value::String(as_agent.to_string());
             }
             if config.agent_sock.exists() {
-                match call_agent_read(
-                    &config.agent_sock,
-                    &agent_payload,
-                    crate::fed::LIST_CLIENT_TIMEOUT,
-                )
-                .map_err(|failure| failure.detail)
-                {
+                match call_agent_list_with_compat(&config.agent_sock, &mut agent_payload) {
                     Ok(resp) => return format_list_response(resp),
                     Err(e)
                         if e.starts_with("not_recipient:")
@@ -1204,22 +1214,28 @@ fn execute_call(
                 }
             }
 
-            let mut url = reqwest::Url::parse("http://xmsg/v1/recipients").expect("static url");
-            for k in ["name", "node", "kind", "status", "tag"] {
-                if let Some(v) = str_arg(k) {
-                    url.query_pairs_mut().append_pair(k, v);
+            let build_path = |with_label_details: bool| {
+                let mut url = reqwest::Url::parse("http://xmsg/v1/recipients").expect("static url");
+                for k in ["name", "node", "kind", "status", "tag"] {
+                    if let Some(v) = str_arg(k) {
+                        url.query_pairs_mut().append_pair(k, v);
+                    }
                 }
-            }
-            if let Some(w) = within {
-                url.query_pairs_mut().append_pair("within", &w.to_string());
-            }
-            url.query_pairs_mut()
-                .append_pair("limit", &limit.to_string())
-                .append_pair("label_details", "true");
-            let path = match url.query() {
-                Some(q) => format!("{}?{q}", url.path()),
-                None => url.path().to_string(),
+                if let Some(w) = within {
+                    url.query_pairs_mut().append_pair("within", &w.to_string());
+                }
+                url.query_pairs_mut()
+                    .append_pair("limit", &limit.to_string());
+                if with_label_details {
+                    url.query_pairs_mut().append_pair("label_details", "true");
+                }
+                match url.query() {
+                    Some(q) => format!("{}?{q}", url.path()),
+                    None => url.path().to_string(),
+                }
             };
+            let path = build_path(true);
+            let fallback_path = build_path(false);
             let sock_path = config
                 .http_sock
                 .clone()
@@ -1239,6 +1255,34 @@ fn execute_call(
                                 Err(_) => tool_err("invalid list response".into()),
                             }
                         }
+                        Ok((status, text))
+                            if status == reqwest::StatusCode::BAD_REQUEST
+                                && is_unknown_label_details_error(&text) =>
+                        {
+                            match crate::http::http_request_unix_within(
+                                sock,
+                                "GET",
+                                &fallback_path,
+                                None,
+                                crate::fed::LIST_CLIENT_TIMEOUT,
+                            ) {
+                                Ok((s2, t2)) if s2.is_success() => {
+                                    return match serde_json::from_str(&t2) {
+                                        Ok(value) => format_list_response(value),
+                                        Err(_) => tool_err("invalid list response".into()),
+                                    }
+                                }
+                                Ok((s2, t2)) => return tool_err(format!("HTTP {s2}: {t2}")),
+                                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                    tracing::warn!(
+                                        "http.sock list request failed, falling back to TCP: {e}"
+                                    )
+                                }
+                                Err(e) => {
+                                    tracing::debug!("failed to query http.sock for list: {e}")
+                                }
+                            }
+                        }
                         Ok((status, text)) => return tool_err(format!("HTTP {status}: {text}")),
                         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                             tracing::warn!(
@@ -1251,6 +1295,7 @@ fn execute_call(
             }
 
             let url = format!("{}{path}", config.xmsg_url.trim_end_matches('/'));
+            let fallback_url = format!("{}{fallback_path}", config.xmsg_url.trim_end_matches('/'));
             match client.get(&url).send() {
                 Ok(response) => {
                     let status = response.status();
@@ -1259,6 +1304,26 @@ fn execute_call(
                         match serde_json::from_str(&text) {
                             Ok(value) => format_list_response(value),
                             Err(_) => tool_err("invalid list response".into()),
+                        }
+                    } else if status == reqwest::StatusCode::BAD_REQUEST
+                        && is_unknown_label_details_error(&text)
+                    {
+                        match client.get(&fallback_url).send() {
+                            Ok(r2) => {
+                                let s2 = r2.status();
+                                let t2 = r2.text().unwrap_or_default();
+                                if s2.is_success() {
+                                    match serde_json::from_str(&t2) {
+                                        Ok(value) => format_list_response(value),
+                                        Err(_) => tool_err("invalid list response".into()),
+                                    }
+                                } else {
+                                    tool_err(format!("HTTP {s2}: {t2}"))
+                                }
+                            }
+                            Err(e) => tool_err(format!(
+                                "failed to connect to xmsg server at {fallback_url}: {e}"
+                            )),
                         }
                     } else {
                         tool_err(format!("HTTP {status}: {text}"))

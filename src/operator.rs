@@ -247,27 +247,42 @@ fn print_context(context: &xmsg::session_context::SessionContext) {
 }
 
 pub fn list(args: ListArgs) -> Result<()> {
-    let mut url = endpoint(&["v1", "recipients"]);
-    for (key, value) in [
-        ("node", args.node),
-        ("kind", args.kind),
-        ("status", args.status),
-        ("tag", args.tag),
-    ] {
-        if let Some(value) = value {
-            url.query_pairs_mut().append_pair(key, &value);
+    let build_url = |with_label_details: bool| {
+        let mut url = endpoint(&["v1", "recipients"]);
+        for (key, value) in [
+            ("node", args.node.as_deref()),
+            ("kind", args.kind.as_deref()),
+            ("status", args.status.as_deref()),
+            ("tag", args.tag.as_deref()),
+        ] {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(key, value);
+            }
         }
-    }
-    url.query_pairs_mut()
-        .append_pair("limit", &args.limit.to_string())
-        .append_pair("label_details", "true");
-    let value = request(
+        url.query_pairs_mut()
+            .append_pair("limit", &args.limit.to_string());
+        if with_label_details {
+            url.query_pairs_mut().append_pair("label_details", "true");
+        }
+        url
+    };
+    let value = match request(
         &args.options,
         "GET",
-        url,
+        build_url(true),
         None,
         xmsg::fed::LIST_CLIENT_TIMEOUT,
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(e) if xmsg::mcp::is_unknown_label_details_error(&e.to_string()) => request(
+            &args.options,
+            "GET",
+            build_url(false),
+            None,
+            xmsg::fed::LIST_CLIENT_TIMEOUT,
+        )?,
+        Err(e) => return Err(e),
+    };
     if args.options.json {
         return print_json(&value, true);
     }
