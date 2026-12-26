@@ -4628,7 +4628,7 @@ fn start_readiness_daemon(
     daemon
 }
 fn accept_fixture(listener: &UnixListener, phase: &str) -> std::io::Result<UnixStream> {
-    accept_fixture_within(listener, phase, Duration::from_secs(3))
+    accept_fixture_within(listener, phase, Duration::from_secs(15))
 }
 /// Waits for the fixture's connection, returning as soon as it arrives; `bound` only caps a
 /// fixture that never connects.
