@@ -556,6 +556,12 @@ pub(crate) enum SupervisorRequest {
         transport_epoch: String,
         choice_id: String,
     },
+    /// Forwards a fenced `thread/compact/start` request through the supervisor to `managed_codex`.
+    Compact {
+        identity: ExecutionIdentity,
+        thread_id: String,
+        digest: String,
+    },
 }
 /// The runtime's answer to `ReadChoice`; a refused read gets no reply at all.
 #[derive(Debug, Serialize, Deserialize)]
@@ -2535,7 +2541,8 @@ fn run_fixture_supervisor_until(
             | SupervisorRequest::ReadEvents { identity, .. }
             | SupervisorRequest::SubmitNative { identity, .. }
             | SupervisorRequest::SubmitDecision { identity, .. }
-            | SupervisorRequest::ReadChoice { identity, .. } => identity,
+            | SupervisorRequest::ReadChoice { identity, .. }
+            | SupervisorRequest::Compact { identity, .. } => identity,
         };
         if expected != &manifest.identity {
             continue;
@@ -2545,6 +2552,7 @@ fn run_fixture_supervisor_until(
             SupervisorRequest::SubmitNative { .. }
                 | SupervisorRequest::SubmitDecision { .. }
                 | SupervisorRequest::ReadChoice { .. }
+                | SupervisorRequest::Compact { .. }
         ) {
             continue;
         }

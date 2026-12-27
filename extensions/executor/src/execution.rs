@@ -629,10 +629,16 @@ pub(crate) fn journal_reports(
                 let idle = running && alive && turn.is_none() && !interrupt_open;
                 let approval_required = cfg.approval.is_some();
                 progress.compact = Some(if is_codex {
+                    let commit_path_live = bound_live
+                        && is_tmux_managed_codex
+                        && journal::compaction::history::is_codex_commit_path_live(
+                            db, session, generation,
+                        );
                     journal::compaction::discover_codex_capability(
                         &cfg,
                         bound_live || is_tmux_managed_codex,
-                        bound_live && !is_tmux_managed_codex,
+                        commit_path_live,
+                        commit_path_live,
                         idle,
                         approval_required,
                         Vec::new(),
@@ -1554,7 +1560,9 @@ impl Journal {
         &mut self,
         id: &ExecutionIdentity,
         thread_id: Option<&str>,
+        commit_path_live: Option<bool>,
         frames: &[(i64, serde_json::Value)],
+        compact_frames: &[serde_json::Value],
         now_ms: i64,
     ) -> Result<(), ErrorCode> {
         let mut active_binding =
@@ -1568,7 +1576,7 @@ impl Journal {
                 transport_epoch: format!("managed-codex:{}", id.generation),
                 native_mode: String::new(),
                 native_model_id: String::new(),
-                expires_at: 0,
+                expires_at: i64::MAX,
             };
             let raw = serde_json::to_string(&binding).map_err(storage)?;
             j.db.execute(
@@ -1584,6 +1592,15 @@ impl Journal {
             if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
                 active_binding = Some(bind_thread(self, tid)?);
             }
+        }
+        if let Some(live) = commit_path_live {
+            journal::compaction::history::set_codex_commit_path_live(
+                self,
+                &id.session_id,
+                id.generation,
+                live,
+                now_ms,
+            )?;
         }
         for (observed_at_ms, frame) in frames {
             if active_binding.is_none() {
@@ -1602,6 +1619,24 @@ impl Journal {
                     frame,
                     *observed_at_ms,
                     now_ms,
+                )?;
+            }
+        }
+        if !compact_frames.is_empty() {
+            if let Some(ref binding) = active_binding {
+                let pos: i64 = self
+                    .db
+                    .query_row(
+                        "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
+                        params![id.session_id, integer(id.generation)?],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                let _ = journal::compaction::history::observe_open_codex_compaction(
+                    self,
+                    binding,
+                    pos,
+                    compact_frames,
                 )?;
             }
         }

@@ -1043,26 +1043,26 @@ fn compact_codex_first_pass_submitted_capability_and_thread_read() {
     let (dir, mut cfg, mut j) = setup();
     // 1. Default-OFF switch and typed capability discovery.
     assert!(!cfg.compact_codex_enabled);
-    let disabled = discover_codex_capability(&cfg, true, true, true, true, vec![1]);
+    let disabled = discover_codex_capability(&cfg, true, true, true, true, true, vec![1]);
     assert!(!disabled.supported);
     assert_eq!(
         disabled.unsupported_reason,
         Some(CompactUnsupportedKind::DisabledByConfig)
     );
     cfg.compact_codex_enabled = true;
-    let not_managed = discover_codex_capability(&cfg, false, true, true, true, vec![1]);
+    let not_managed = discover_codex_capability(&cfg, false, true, true, true, true, vec![1]);
     assert!(!not_managed.supported);
     assert_eq!(
         not_managed.unsupported_reason,
         Some(CompactUnsupportedKind::NotManaged)
     );
-    let not_adv = discover_codex_capability(&cfg, true, false, true, true, vec![1]);
+    let not_adv = discover_codex_capability(&cfg, true, true, false, true, true, vec![1]);
     assert!(!not_adv.supported);
     assert_eq!(
         not_adv.unsupported_reason,
         Some(CompactUnsupportedKind::MethodNotAdvertised)
     );
-    let ready = discover_codex_capability(&cfg, true, true, true, true, vec![1]);
+    let ready = discover_codex_capability(&cfg, true, true, true, true, true, vec![1]);
     assert!(ready.supported);
     assert_eq!(ready.readiness, CompactReadiness::Idle);
     assert_eq!(ready.unsupported_reason, None);

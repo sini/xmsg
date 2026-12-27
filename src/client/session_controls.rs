@@ -31,6 +31,7 @@ pub enum CompactUnsupportedKind {
     DisabledByConfig,
     NotManaged,
     MethodNotAdvertised,
+    NoCommitPath,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
