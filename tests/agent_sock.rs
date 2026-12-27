@@ -1274,3 +1274,138 @@ async fn test_socket_binds_refuse_live_listener_and_replace_stale() {
     listener.accept().await.unwrap();
     assert_eq!(dir_entries(dir.path()), ["live.sock", "stale.sock"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_usage_tap_short_lived_process_records_occupancy() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = tempdir().unwrap();
+    let my_pid = std::process::id();
+    let my_uid = current_uid();
+
+    let sock_dir = tmp.path().join("sock");
+    ensure_secure_socket_dir(&sock_dir, my_uid).unwrap();
+    let agent_sock_path = sock_dir.join("agent.sock");
+    let sessions_dir = tmp.path().join("sessions");
+    let presence_dir = tmp.path().join("presence");
+    let proc_locks_path = tmp.path().join("proc_locks");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&presence_dir).unwrap();
+
+    let my_proc_start = get_self_proc_start();
+
+    let session_id = "0199cecf-0123-7000-8000-000000000934";
+    let pi_store_tap = new_pi_store();
+    pi_store_tap.write().unwrap().insert(
+        session_id.into(),
+        xmsg::pi::PiSessionInfo {
+            session_id: session_id.into(),
+            name: None,
+            pid: my_pid,
+            starttime: my_proc_start,
+            cwd: tmp.path().display().to_string(),
+            registered_at: xmsg::storage::now_epoch_secs(),
+            reg: String::new(),
+        },
+    );
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let db = Arc::new(Mutex::new(conn));
+
+    let (notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let (pi_notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let agy_config = AgyConfig {
+        presence_dir,
+        proc_locks_path,
+        proc_root: std::path::PathBuf::from("/proc"),
+        agy_bin: "agy".to_string(),
+        trusted_agy_exes: Vec::new(),
+        brain_dir: std::path::PathBuf::new(),
+        ..Default::default()
+    };
+    let app_state = Arc::new(AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![sessions_dir],
+        agy_config,
+        agy_store: new_agy_store(),
+        pi_store: pi_store_tap,
+        pi_notify_tx,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "test-host".to_string(),
+        max_body: 65536,
+        request_counter: AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx,
+        reply_ttl: Duration::from_secs(3600),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    });
+
+    let s_path = agent_sock_path.clone();
+    let s_state = app_state.clone();
+    tokio::spawn(async move {
+        let _ = run_agent_server(s_path, s_state, my_uid).await;
+    });
+
+    for _ in 0..1500 {
+        if std::os::unix::net::UnixStream::connect(&agent_sock_path).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":50000,"used_percentage":25.0,"current_usage":{"input_tokens":50000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let mut child = spawn::command(bin)
+        .args([
+            "usage",
+            "tap",
+            "--source",
+            "claude-statusline",
+            "--sock",
+            &agent_sock_path.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn xmsg usage tap");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), payload);
+
+    // Give the server task a moment if needed, then verify occupancy was persisted.
+    let mut found: Option<(Option<i64>, Option<i64>)> = None;
+    for _ in 0..20 {
+        {
+            use rusqlite::OptionalExtension;
+            let conn = db.lock().unwrap();
+            found = conn
+                .query_row(
+                    "SELECT used_tokens, window_tokens FROM session_context_occupancy WHERE session_id = ?1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .unwrap();
+        }
+        if found.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (used_tokens, window_tokens) =
+        found.expect("expected session_context_occupancy row from short-lived tap process");
+    assert_eq!(used_tokens, Some(50_000));
+    assert_eq!(window_tokens, Some(200_000));
+}
