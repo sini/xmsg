@@ -7053,15 +7053,23 @@ async fn fed_routed_list_handler(
             {
                 return Err(AppError::RateLimited("Rate limit exceeded".to_string()));
             }
-            let (entries, status, tag_capable) = list_peer_via(
+            let (mut entries, status, tag_capable) = list_peer_via(
                 &fed_state,
                 &dest,
                 false,
                 Routing::Origin(&origin),
                 ROUTED_LIST_HOP_TIMEOUT,
                 filter.as_ref(),
+                include_label_details,
             )
             .await;
+            if !include_label_details {
+                for entry in &mut entries {
+                    entry.label_source = None;
+                    entry.label_revision = None;
+                    entry.label_shadowed = None;
+                }
+            }
             let truncated = is_truncated(&status);
             let detail = status.detail.unwrap_or_default();
             match status.status.as_str() {
@@ -9642,6 +9650,7 @@ async fn list_peer_mode(
         Routing::None,
         LIST_TIMEOUT,
         filter,
+        !read_only,
     )
     .await
 }
@@ -9695,6 +9704,7 @@ pub(crate) async fn list_routed_member(
         Routing::Member(member),
         LIST_TIMEOUT,
         Some(filter),
+        true,
     )
     .await;
     status.node = member.to_string();
@@ -9708,6 +9718,7 @@ async fn list_peer_via(
     routing: Routing<'_>,
     timeout: Duration,
     filter: Option<&ListFilter>,
+    include_label_details: bool,
 ) -> (Vec<FedListEntry>, NodeStatus, bool) {
     let Some(peer) = fed_state.current_peers().get_peer_config(peer_key) else {
         return (
@@ -9735,7 +9746,15 @@ async fn list_peer_via(
             };
             list_dial_out_client(fed_state, &peer.name, read_only, origin, filter).await
         } else {
-            list_direct_peer_routed(fed_state, &peer, read_only, routing, filter).await
+            list_direct_peer_routed(
+                fed_state,
+                &peer,
+                read_only,
+                routing,
+                filter,
+                include_label_details,
+            )
+            .await
         }
     };
     let Ok(res) = tokio::time::timeout(timeout, asked).await else {
@@ -9871,7 +9890,7 @@ async fn list_direct_peer_mode(
     peer: &PeerConfig,
     read_only: bool,
 ) -> Result<(FedListAnswer, String), AppError> {
-    list_direct_peer_routed(fed_state, peer, read_only, Routing::None, None).await
+    list_direct_peer_routed(fed_state, peer, read_only, Routing::None, None, !read_only).await
 }
 
 fn list_request_uri(read_only: bool) -> &'static str {
@@ -9891,6 +9910,7 @@ async fn list_direct_peer_routed(
     read_only: bool,
     routing: Routing<'_>,
     filter: Option<&ListFilter>,
+    include_label_details: bool,
 ) -> Result<(FedListAnswer, String), AppError> {
     let peer_name = peer.name.as_str();
     // What this node reads of a `list` answer: entries, plus room for the wrapper.
@@ -9902,7 +9922,11 @@ async fn list_direct_peer_routed(
             ..f.clone()
         };
         let read_only = if read_only { "&read_only=true" } else { "" };
-        let version = if read_only.is_empty() { 5 } else { 4 };
+        let version = if read_only.is_empty() && include_label_details {
+            5
+        } else {
+            4
+        };
         format!("v={version}{read_only}{}", f.query())
     });
     let crate::discovery::dial::PreparedDirect {
