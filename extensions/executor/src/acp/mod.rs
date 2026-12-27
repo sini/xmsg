@@ -59,9 +59,9 @@ pub struct Adapter {
 }
 pub(crate) fn allowed_approval_modes(harness: &Harness) -> &'static [&'static str] {
     match harness {
-        Harness::Claude => &["default"],
-        Harness::Codex => &["read-only", "workspace-write"],
-        Harness::Agy => &["default"],
+        Harness::Claude => claude::ALLOWED_APPROVAL_MODES,
+        Harness::Codex => codex::ALLOWED_APPROVAL_MODES,
+        Harness::Agy => agy::ALLOWED_APPROVAL_MODES,
         Harness::Demo => &["review"],
     }
 }

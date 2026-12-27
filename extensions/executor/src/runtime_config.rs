@@ -2058,4 +2058,39 @@ mod tests {
         assert_eq!(config.program_mode_refusal(), None);
         assert!(config.validate().is_ok());
     }
+
+    #[test]
+    fn every_adapter_allowed_approval_mode_passes_config_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = builtin_pins().unwrap();
+        for pin in &pins.pins {
+            let adapter = crate::acp::Adapter::for_pin(&pin.pin).unwrap();
+            let allowed = crate::acp::allowed_approval_modes(&pin.pin.harness);
+            assert!(!allowed.is_empty(), "empty modes for {}", pin.pin.id);
+            for &mode in allowed {
+                assert!(
+                    adapter.approval_mode(mode),
+                    "adapter {} rejected allowed mode {mode}",
+                    pin.pin.id
+                );
+                let mut config = minimal(dir.path());
+                config.programs[0].pin_id = pin.pin.id.clone();
+                config.programs[0].native_mode = mode.into();
+                assert_eq!(
+                    config.program_mode_refusal(),
+                    None,
+                    "pin {} mode {mode} refused at config load",
+                    pin.pin.id
+                );
+                if pin.pin.harness != crate::protocol::Harness::Demo {
+                    assert!(
+                        config.validate().is_ok(),
+                        "pin {} mode {mode} failed validate(): {:?}",
+                        pin.pin.id,
+                        config.validate_detailed()
+                    );
+                }
+            }
+        }
+    }
 }

@@ -1,6 +1,7 @@
 pub(super) const ADAPTER_VERSION: &str = "2.7.0";
 pub(super) const RUNTIME_VERSION: &str = "0.169.1";
 pub(super) const REVISION: &str = "7c98a1608022cbb2b7e425ae7a1df5fde86c6ff2";
+pub(super) const ALLOWED_APPROVAL_MODES: &[&str] = &["read-only", "workspace-write"];
 
 /// Splits a Codex `modelId[effort]` string (e.g. `gpt-6.3-astra[low]`) into `(base, effort)`.
 pub(crate) fn split_model_effort(model_id: &str) -> Option<(&str, &str)> {
