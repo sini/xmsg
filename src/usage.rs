@@ -895,6 +895,15 @@ pub fn parse_claude_statusline(
         match current_sum {
             Some(sum) if sum > 0 => {
                 // total_input_tokens already includes cache creation + read; fallback to sum only if absent.
+                if let Some(total) = fields.input_tokens {
+                    if total != sum {
+                        tracing::debug!(
+                            total_input_tokens = total,
+                            current_usage_sum = sum,
+                            "claude statusLine total_input_tokens differs from current_usage sum"
+                        );
+                    }
+                }
                 let raw_used = fields.input_tokens.unwrap_or(sum);
                 fields.context_used_tokens = Some(raw_used);
                 fields.context_sample_key = Some(format!(
@@ -2199,6 +2208,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(loaded_stale.stale);
+
+        // 1c. Mismatch between total_input_tokens and current_usage 3-field sum keeps total_input_tokens primary.
+        let mismatch = br#"{
+            "context_window": {
+                "context_window_size": 200000,
+                "total_input_tokens": 110000,
+                "current_usage": {
+                    "input_tokens": 60000,
+                    "cache_creation_input_tokens": 20000,
+                    "cache_read_input_tokens": 20000
+                }
+            }
+        }"#;
+        let rep_mismatch = parse_claude_statusline(mismatch, 1, 1600, 1600).unwrap();
+        let occ_mismatch = occupancy_from_report(&rep_mismatch, 1_600_000, None);
+        assert_eq!(occ_mismatch.used_tokens, Some(110_000));
+        assert!((occ_mismatch.used_ratio.unwrap() - 0.55).abs() < 1e-9);
 
         // 2. Only used_percentage present (current_usage key omitted): raw fields absent, ratio shown with Effective.
         let ratio_only = br#"{
