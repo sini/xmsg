@@ -624,14 +624,23 @@ pub(crate) fn journal_reports(
                         Vec::new(),
                     )
                 } else {
-                    // Today the executor launches managed Claude via ACP or tmux TUI,
-                    // never `--input-format stream-json --replay-user-messages`, so
-                    // stream_json_owned is false and real Claude sessions report NoControl
-                    // when enabled.
+                    let claude_compact_advertised =
+                        crate::lifecycle::binding(db, session, generation)
+                            .ok()
+                            .filter(|b| !b.native_session_id.is_empty())
+                            .is_some_and(|b| {
+                                journal::compaction::claude_compact_advertised(
+                                    db,
+                                    session,
+                                    generation,
+                                    &b.native_session_id,
+                                )
+                            });
                     journal::compaction::discover_claude_capability(
                         &cfg,
                         bound_live,
-                        false,
+                        bound_live,
+                        claude_compact_advertised,
                         idle,
                         approval_required,
                         Vec::new(),

@@ -82,6 +82,7 @@ pub struct Driver {
     steering_advertised: bool,
     load_advertised: bool,
     close_advertised: bool,
+    compact_advertised: bool,
     close_requested: bool,
     close_result: Option<bool>,
     #[cfg(test)]
@@ -112,6 +113,7 @@ impl Driver {
             steering_advertised: false,
             load_advertised: false,
             close_advertised: false,
+            compact_advertised: false,
             close_requested: false,
             close_result: None,
             #[cfg(test)]
@@ -420,6 +422,21 @@ impl Driver {
                     Operation::Prompt(turn_id),
                 )
             }
+            Command::Compact {
+                native_session_id,
+                turn_id,
+            } => {
+                self.session_matches(&native_session_id)?;
+                if self.adapter.harness() != &Harness::Claude || !self.compact_advertised {
+                    return Err(Error::Unsupported);
+                }
+                self.prompt_preconditions(&native_session_id, &turn_id)?;
+                (
+                    "session/prompt",
+                    json!({"sessionId":native_session_id,"prompt":[{"type":"text","text":crate::journal::compaction::history::CLAUDE_COMPACT_COMMAND}]}),
+                    Operation::Prompt(turn_id),
+                )
+            }
             Command::Steer {
                 native_session_id,
                 turn_id,
@@ -569,6 +586,36 @@ impl Driver {
         Ok(frame)
     }
 
+    pub fn compact_advertised(&self) -> bool {
+        self.compact_advertised
+    }
+
+    fn prompt_preconditions(&self, native_session_id: &str, turn_id: &str) -> Result<(), Error> {
+        self.session_matches(native_session_id)?;
+        if !self.mode_observed {
+            return Err(Error::Mode);
+        }
+        if self.requested_model.is_none()
+            || self.observed_model != self.requested_model
+            || self
+                .pending
+                .iter()
+                .any(|p| matches!(p.operation, Operation::SetMode(_) | Operation::SetModel(_)))
+        {
+            return Err(Error::Model);
+        }
+        if self.active_turn.is_some()
+            || !field(turn_id)
+            || self
+                .pending
+                .iter()
+                .any(|p| matches!(p.operation, Operation::Steer(_)))
+        {
+            return Err(Error::Turn);
+        }
+        Ok(())
+    }
+
     fn session_start(&self, cwd: &str, servers: &[Value]) -> Result<(), Error> {
         if self.session.is_some()
             || !self.pending.is_empty()
@@ -648,6 +695,7 @@ impl Driver {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 self.session = Some(session.clone());
+                self.compact_advertised = false;
                 self.requested_mode = None;
                 self.mode_observed = false;
                 self.requested_model = self.adapter.declared_model().map(str::to_owned);
@@ -990,6 +1038,19 @@ impl Driver {
                 }
             }
             "session_message" | "session_info_update" => Event::NativeChildObserved { raw: params },
+            "available_commands_update" => {
+                self.compact_advertised = update
+                    .get("availableCommands")
+                    .and_then(Value::as_array)
+                    .is_some_and(|cmds| {
+                        cmds.iter()
+                            .any(|c| c.get("name").and_then(Value::as_str) == Some("compact"))
+                    });
+                Event::UnknownNotification {
+                    method: notification.method,
+                    raw: Some(params),
+                }
+            }
             _ => Event::UnknownNotification {
                 method: notification.method,
                 raw: Some(params),

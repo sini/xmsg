@@ -481,11 +481,49 @@ pub(crate) fn discover_codex_capability(
     }
 }
 
-/// Typed capability discovery for manager-owned Claude stream-json sessions (default-OFF via `compact_claude_enabled`).
+/// Returns `true` only when the latest `available_commands_update` in `execution_events` for
+/// `(session, generation)` belongs to `native_session_id` and lists `"compact"`.
+pub(crate) fn claude_compact_advertised(
+    db: &Connection,
+    session: &str,
+    generation: u64,
+    native_session_id: &str,
+) -> bool {
+    let Ok(gen_i64) = i64::try_from(generation) else {
+        return false;
+    };
+    db.query_row(
+        "SELECT json_extract(event,'$.native_event.raw')
+         FROM execution_events
+         WHERE session_id=?1 AND generation=?2
+           AND COALESCE(json_extract(event,'$.native_event.event') IN('unknown_notification','native_child_observed')
+           AND json_extract(event,'$.native_event.raw.update.sessionUpdate')='available_commands_update',0)
+         ORDER BY cursor DESC LIMIT 1",
+        params![session, gen_i64],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .is_some_and(|raw| {
+        raw.get("sessionId").and_then(serde_json::Value::as_str) == Some(native_session_id)
+            && raw
+                .pointer("/update/availableCommands")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|cmds| {
+                    cmds.iter()
+                        .any(|c| c.get("name").and_then(serde_json::Value::as_str) == Some("compact"))
+                })
+    })
+}
+
+/// Typed capability discovery for executor-managed `claude-acp` sessions (default-OFF via `compact_claude_enabled`).
 pub(crate) fn discover_claude_capability(
     cfg: &OwnerConfig,
     is_managed_claude: bool,
-    stream_json_owned: bool,
+    acp_owned: bool,
+    method_advertised: bool,
     idle: bool,
     approval_required: bool,
     revision: Vec<u8>,
@@ -513,8 +551,11 @@ pub(crate) fn discover_claude_capability(
     if !cfg.compact_claude_enabled {
         return unsupported(CompactUnsupportedKind::DisabledByConfig);
     }
-    if !stream_json_owned {
+    if !acp_owned {
         return unsupported(CompactUnsupportedKind::NoControl);
+    }
+    if !method_advertised {
+        return unsupported(CompactUnsupportedKind::MethodNotAdvertised);
     }
     CompactDiscovery {
         harness: Some("claude".into()),
