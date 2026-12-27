@@ -140,6 +140,16 @@ pub(crate) fn record_occupancy(
     occ: &xmsg::client::session_controls::ContextOccupancy,
 ) -> Result<()> {
     let tx = immediate(j)?;
+    record_occupancy_tx(&tx, session, generation, occ)?;
+    tx.commit().map_err(metadata_error)
+}
+
+fn record_occupancy_tx(
+    tx: &Transaction,
+    session: &str,
+    generation: u64,
+    occ: &xmsg::client::session_controls::ContextOccupancy,
+) -> Result<()> {
     let epoch = occ.context_epoch.unwrap_or(1);
     let support = serde_json::to_string(&occ.support).map_err(storage)?;
     let source = serde_json::to_string(&occ.source).map_err(storage)?;
@@ -182,7 +192,7 @@ pub(crate) fn record_occupancy(
         ],
     )
     .map_err(metadata_error)?;
-    tx.commit().map_err(metadata_error)
+    Ok(())
 }
 
 pub(crate) fn record_codex_thread_token_usage(
@@ -211,13 +221,20 @@ pub(crate) fn record_codex_thread_token_usage(
         .filter(|&w| w > 0)
         .map(|w| (used_tokens as f64 / w as f64).clamp(0.0, 1.0));
     let native_used_ratio = window_tokens.and_then(|w| codex_native_ratio(used_tokens, w));
-    let epoch = progress(
-        &j.db,
-        &native.identity.session_id,
-        native.identity.generation,
-    )?
-    .map(|p| p.epoch.get())
-    .unwrap_or(1);
+    let tx = immediate(j)?;
+    let epoch: u64 = tx
+        .query_row(
+            "SELECT epoch FROM context_epochs WHERE session_id=? AND generation=? AND continuous=1",
+            params![
+                &native.identity.session_id,
+                sql_u64(native.identity.generation)?
+            ],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(metadata_error)?
+        .and_then(|e| u64::try_from(e).ok())
+        .unwrap_or(1);
     let occ = ContextOccupancy {
         used_tokens: Some(used_tokens),
         window_tokens,
@@ -245,12 +262,13 @@ pub(crate) fn record_codex_thread_token_usage(
             WindowBasis::Unknown
         },
     };
-    record_occupancy(
-        j,
+    record_occupancy_tx(
+        &tx,
         &native.identity.session_id,
         native.identity.generation,
         &occ,
     )?;
+    tx.commit().map_err(metadata_error)?;
     Ok(true)
 }
 
