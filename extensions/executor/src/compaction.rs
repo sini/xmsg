@@ -480,6 +480,52 @@ pub(crate) fn discover_codex_capability(
         capability_revision: revision,
     }
 }
+
+/// Typed capability discovery for manager-owned Claude stream-json sessions (default-OFF via `compact_claude_enabled`).
+pub(crate) fn discover_claude_capability(
+    cfg: &OwnerConfig,
+    is_managed_claude: bool,
+    stream_json_owned: bool,
+    idle: bool,
+    approval_required: bool,
+    revision: Vec<u8>,
+) -> xmsg::client::session_controls::CompactDiscovery {
+    use xmsg::client::session_controls::{
+        CompactDiscovery, CompactReadiness, CompactUnsupportedKind,
+    };
+    let readiness = if idle {
+        CompactReadiness::Idle
+    } else {
+        CompactReadiness::Busy
+    };
+    let unsupported = |reason: CompactUnsupportedKind| CompactDiscovery {
+        harness: Some("claude".into()),
+        adapter_revision: Some(history::CLAUDE_ADAPTER_REVISION.into()),
+        supported: false,
+        unsupported_reason: Some(reason),
+        readiness,
+        approval_required: None,
+        capability_revision: Vec::new(),
+    };
+    if !is_managed_claude {
+        return unsupported(CompactUnsupportedKind::NotManaged);
+    }
+    if !cfg.compact_claude_enabled {
+        return unsupported(CompactUnsupportedKind::DisabledByConfig);
+    }
+    if !stream_json_owned {
+        return unsupported(CompactUnsupportedKind::NoControl);
+    }
+    CompactDiscovery {
+        harness: Some("claude".into()),
+        adapter_revision: Some(history::CLAUDE_ADAPTER_REVISION.into()),
+        supported: true,
+        unsupported_reason: None,
+        readiness,
+        approval_required: Some(approval_required),
+        capability_revision: revision,
+    }
+}
 fn valid_time(r: &Review, clock: &dyn WallClock) -> Result<i64> {
     let now = clock.now_ms();
     if now <= 0 || now >= r.expires || now < r.expires - 30000 {

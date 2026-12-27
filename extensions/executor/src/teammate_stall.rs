@@ -921,6 +921,7 @@ mod daemon_recovery_tests {
             defaults: vec![],
             approval: None,
             compact_codex_enabled: false,
+            compact_claude_enabled: false,
         };
         config.stall_notice_limits.attempts = 3;
         let creds =
@@ -1060,6 +1061,7 @@ mod daemon_recovery_tests {
             defaults: vec![],
             approval: None,
             compact_codex_enabled: false,
+            compact_claude_enabled: false,
         };
         let creds =
             crate::auth::ProvisionedCredentials::from_bytes(&[b'o'; 32], &[b'p'; 32]).unwrap();
@@ -1326,6 +1328,7 @@ mod daemon_recovery_tests {
             defaults: vec![],
             approval: None,
             compact_codex_enabled: false,
+            compact_claude_enabled: false,
         };
         config.stall_notice_limits.attempts = 3;
         let creds =
@@ -1460,6 +1463,7 @@ mod daemon_recovery_tests {
             defaults: vec![],
             approval: None,
             compact_codex_enabled: false,
+            compact_claude_enabled: false,
         };
         let make_creds =
             || crate::auth::ProvisionedCredentials::from_bytes(&[b'o'; 32], &[b'p'; 32]).unwrap();
@@ -1560,6 +1564,7 @@ mod daemon_recovery_tests {
             defaults: vec![],
             approval: None,
             compact_codex_enabled: false,
+            compact_claude_enabled: false,
         };
         let make_creds =
             || crate::auth::ProvisionedCredentials::from_bytes(&[b'o'; 32], &[b'p'; 32]).unwrap();

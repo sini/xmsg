@@ -602,26 +602,41 @@ pub(crate) fn journal_reports(
         .map(|raw| serde_json::from_str::<ResolvedDispatch>(&raw).map_err(storage))
         .transpose()?;
     let trust_profile = dispatch.as_ref().map(|resolved| resolved.profile.mode);
-    let is_codex = dispatch
-        .as_ref()
-        .is_some_and(|resolved| resolved.harness == crate::protocol::Harness::Codex);
-    let managed_codex = is_codex
+    let harness = dispatch.as_ref().map(|resolved| &resolved.harness);
+    let is_codex = harness == Some(&crate::protocol::Harness::Codex);
+    let is_claude = harness == Some(&crate::protocol::Harness::Claude);
+    let bound_live = (is_codex || is_claude)
         && crate::lifecycle::binding(db, session, generation)
             .is_ok_and(|b| !b.native_session_id.is_empty());
     let mut context = journal::compaction::history::progress(db, session, generation)?;
     if let Some(ref mut progress) = context {
-        if is_codex {
+        if is_codex || is_claude {
             if let Ok(cfg) = crate::journal::config(db) {
                 let idle = running && alive && turn.is_none() && !interrupt_open;
                 let approval_required = cfg.approval.is_some();
-                progress.compact = Some(journal::compaction::discover_codex_capability(
-                    &cfg,
-                    managed_codex,
-                    managed_codex,
-                    idle,
-                    approval_required,
-                    Vec::new(),
-                ));
+                progress.compact = Some(if is_codex {
+                    journal::compaction::discover_codex_capability(
+                        &cfg,
+                        bound_live,
+                        bound_live,
+                        idle,
+                        approval_required,
+                        Vec::new(),
+                    )
+                } else {
+                    // Today the executor launches managed Claude via ACP or tmux TUI,
+                    // never `--input-format stream-json --replay-user-messages`, so
+                    // stream_json_owned is false and real Claude sessions report NoControl
+                    // when enabled.
+                    journal::compaction::discover_claude_capability(
+                        &cfg,
+                        bound_live,
+                        false,
+                        idle,
+                        approval_required,
+                        Vec::new(),
+                    )
+                });
             }
         }
     }

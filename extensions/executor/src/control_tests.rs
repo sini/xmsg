@@ -86,6 +86,7 @@ pub(crate) fn config(grants: Vec<Grant>) -> OwnerConfig {
         stall_notice_limits: Default::default(),
         approval: None,
         compact_codex_enabled: false,
+        compact_claude_enabled: false,
         revision: 1,
         local_host: "host-a".into(),
         grants,

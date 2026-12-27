@@ -168,6 +168,7 @@ mod tests {
                 defaults: vec![],
                 approval: None,
                 compact_codex_enabled: false,
+                compact_claude_enabled: false,
             };
             assert!(cfg.validate_config(false).is_err());
         }
