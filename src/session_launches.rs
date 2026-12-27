@@ -617,6 +617,7 @@ pub(crate) fn execution_observation(
         generation: observed_gen,
         state,
         context,
+        occupancy: None,
     }))
 }
 

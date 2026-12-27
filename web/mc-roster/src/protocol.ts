@@ -619,6 +619,23 @@ export interface ExecutorSessionRow {
   last_choice?: { choice_id: string; state: string };
   /** The conversation the executor attests this row to, while it is exactly the node's current activity. */
   binding?: ExecutorBinding;
+  context_occupancy?: ContextOccupancy;
+}
+
+export interface ContextOccupancy {
+  used_tokens?: number;
+  window_tokens?: number;
+  used_ratio?: number;
+  basis: "unknown" | "effective" | "advertised" | "codex_native_baseline";
+  source: "none" | "claude_statusline" | "claude_sdk_context_usage" | "codex_token_usage" | "adapter";
+  support: "supported" | "unsupported" | "unavailable_yet";
+  unsupported_reason?: string;
+  observed_at?: number;
+  received_at?: number;
+  stale: boolean;
+  context_epoch?: number;
+  native_used_ratio?: number;
+  native_basis?: "unknown" | "effective" | "advertised" | "codex_native_baseline";
 }
 
 /** An attested executor row's conversation: endpoint id, state_epoch and activity incarnation. */
@@ -1543,6 +1560,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "pending_choice",
         "last_choice",
         "binding",
+        "context_occupancy",
       ]),
     );
     const a = "executor.session.attention";
@@ -1691,6 +1709,39 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         endpoint: asString(b.endpoint, "executor.session.binding.endpoint"),
         state_epoch: asString(b.state_epoch, "executor.session.binding.state_epoch"),
         incarnation: asInt(b.incarnation, "executor.session.binding.incarnation", 0),
+      };
+    }
+    if (s.context_occupancy !== undefined) {
+      const o = asObject(
+        s.context_occupancy,
+        "executor.session.context_occupancy",
+        new Set([
+          "used_tokens", "window_tokens", "used_ratio", "basis", "source", "support",
+          "unsupported_reason", "observed_at", "received_at", "stale", "context_epoch",
+          "native_used_ratio", "native_basis",
+        ]),
+      );
+      const bases = new Set(["unknown", "effective", "advertised", "codex_native_baseline"] as const);
+      const sources = new Set(["none", "claude_statusline", "claude_sdk_context_usage", "codex_token_usage", "adapter"] as const);
+      const supports = new Set(["supported", "unsupported", "unavailable_yet"] as const);
+      const asNum = (v: unknown, name: string): number => {
+        if (typeof v !== "number" || !Number.isFinite(v)) throw new DecodeError(`${name} invalid`);
+        return v;
+      };
+      row.context_occupancy = {
+        basis: o.basis !== undefined ? asEnum(o.basis, bases, "executor.session.context_occupancy.basis") : "unknown",
+        source: o.source !== undefined ? asEnum(o.source, sources, "executor.session.context_occupancy.source") : "none",
+        support: o.support !== undefined ? asEnum(o.support, supports, "executor.session.context_occupancy.support") : "unavailable_yet",
+        stale: o.stale !== undefined ? asBool(o.stale, "executor.session.context_occupancy.stale") : false,
+        ...(o.used_tokens !== undefined ? { used_tokens: asInt(o.used_tokens, "executor.session.context_occupancy.used_tokens", 0) } : {}),
+        ...(o.window_tokens !== undefined ? { window_tokens: asInt(o.window_tokens, "executor.session.context_occupancy.window_tokens", 0) } : {}),
+        ...(o.used_ratio !== undefined ? { used_ratio: asNum(o.used_ratio, "executor.session.context_occupancy.used_ratio") } : {}),
+        ...(o.unsupported_reason !== undefined ? { unsupported_reason: asString(o.unsupported_reason, "executor.session.context_occupancy.unsupported_reason") } : {}),
+        ...(o.observed_at !== undefined ? { observed_at: asInt(o.observed_at, "executor.session.context_occupancy.observed_at", 0) } : {}),
+        ...(o.received_at !== undefined ? { received_at: asInt(o.received_at, "executor.session.context_occupancy.received_at", 0) } : {}),
+        ...(o.context_epoch !== undefined ? { context_epoch: asInt(o.context_epoch, "executor.session.context_occupancy.context_epoch", 1) } : {}),
+        ...(o.native_used_ratio !== undefined ? { native_used_ratio: asNum(o.native_used_ratio, "executor.session.context_occupancy.native_used_ratio") } : {}),
+        ...(o.native_basis !== undefined ? { native_basis: asEnum(o.native_basis, bases, "executor.session.context_occupancy.native_basis") } : {}),
       };
     }
     return row;

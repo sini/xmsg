@@ -23,12 +23,19 @@ the caller. The command accepts no actor override.
 ```sh
 xmsg session status build@3 --socket "$EXECUTOR_SOCKET"
 xmsg session compact build@3 --socket "$EXECUTOR_SOCKET"
+xmsg usage tap --source claude-statusline [--session-id ID] [--sock PATH]
 ```
 
 Status requires the scoped Status grant. It reports the context epoch or
-`unverified` and the compaction capability. Today all providers return
-`unsupported (no adapter)`. Compact stops there with a nonzero exit, before
+`unverified`, the read-only context occupancy (raw `context <pct>% of <window> advertised`
+first, secondary `(native <pct>% <basis>)` second when present, `stale` when older than
+15 minutes, `context unknown` when `unavailable_yet`, or `context unsupported (<reason>)`),
+and the compaction capability. Today all providers return
+`unsupported (no adapter)` for compaction. Compact stops there with a nonzero exit, before
 preparing a request. It never sends a prompt or falls back to Replace.
+
+`xmsg usage tap` passes stdin verbatim to stdout within a bounded 64 KiB / 50 ms budget
+and forwards parsed `ContextOccupancy` to `agent.sock` fail-open.
 
 In the [planned review flow](/reference/executor-contracts/#context-compaction),
 a gated request needs a decision through the human approval channel.

@@ -52,7 +52,7 @@ pub(crate) const MAX_QUOTA_ENTRIES: usize = 64;
 
 /// Configuration for private harness usage collection (all gates default-off).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct UsageConfig {
+pub struct UsageConfig {
     /// Master default-off toggle. When `false`, no collection or side-work occurs.
     pub collect: bool,
     /// Per-source opt-in for Claude `statusLine` tap.
@@ -80,7 +80,7 @@ impl UsageConfig {
 /// Origin of a usage report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum UsageSource {
+pub enum UsageSource {
     ClaudeStatusline,
     CodexTokenCount,
     AdapterReported,
@@ -88,7 +88,7 @@ pub(crate) enum UsageSource {
 
 /// A single rate-limit or usage window (e.g. `five_hour`, `seven_day`, `primary`, `secondary`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct UsageWindow {
+pub struct UsageWindow {
     pub name: String,
     pub used_pct: f64,
     pub resets_at: Option<i64>,
@@ -108,9 +108,17 @@ pub(crate) struct UsageWindowDto {
 
 /// Usage fields carried in an ingress update.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct UsageFields {
+pub struct UsageFields {
     pub context_pct: Option<f64>,
     pub context_size: Option<u64>,
+    pub context_used_tokens: Option<u64>,
+    pub context_basis: Option<crate::client::session_controls::WindowBasis>,
+    pub context_native_pct: Option<f64>,
+    pub context_native_basis: Option<crate::client::session_controls::WindowBasis>,
+    pub context_unavailable_yet: bool,
+    pub context_epoch: Option<u64>,
+    pub provider_turn_id: Option<String>,
+    pub context_sample_key: Option<String>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
@@ -121,6 +129,8 @@ impl UsageFields {
     pub(crate) fn is_empty(&self) -> bool {
         self.context_pct.is_none()
             && self.context_size.is_none()
+            && self.context_used_tokens.is_none()
+            && !self.context_unavailable_yet
             && self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.cost_usd.is_none()
@@ -137,7 +147,7 @@ pub(crate) enum CostEstimateKind {
 
 /// Ingress payload submitted for a session generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct UsageReport {
+pub struct UsageReport {
     pub generation: u64,
     pub source: UsageSource,
     pub reported_at: i64,
@@ -148,7 +158,7 @@ pub(crate) struct UsageReport {
 ///
 /// Errors intentionally carry no raw input values or unvalidated field strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UsageError {
+pub enum UsageError {
     CollectionDisabled,
     GenerationMismatch { active: Option<u64>, got: u64 },
     GenerationEnded { generation: u64 },
@@ -846,12 +856,14 @@ fn opt_f64_or_err(
 ///
 /// Rejects scalar/array JSON, wrong-typed present known fields, negative `resets_at`,
 /// and empty reports with no usable fields.
-pub(crate) fn parse_claude_statusline(
+pub fn parse_claude_statusline(
     raw: &[u8],
     generation: u64,
     reported_at: i64,
     now: i64,
 ) -> Result<UsageReport, UsageError> {
+    use crate::client::session_controls::WindowBasis;
+
     let val: Value = serde_json::from_slice(raw).map_err(|_| UsageError::MalformedInput)?;
     let root = val.as_object().ok_or(UsageError::MalformedInput)?;
 
@@ -868,6 +880,60 @@ pub(crate) fn parse_claude_statusline(
         fields.context_size = opt_u64(cw, "context_window_size")?;
         fields.input_tokens = opt_u64(cw, "total_input_tokens")?;
         fields.output_tokens = opt_u64(cw, "total_output_tokens")?;
+
+        let has_current_usage_key = cw.contains_key("current_usage");
+        let current_sum = if let Some(cu) = opt_object(cw, "current_usage")? {
+            let input = opt_u64(cu, "input_tokens")?.unwrap_or(0);
+            let creation = opt_u64(cu, "cache_creation_input_tokens")?.unwrap_or(0);
+            let read = opt_u64(cu, "cache_read_input_tokens")?.unwrap_or(0);
+            Some(input.saturating_add(creation).saturating_add(read))
+        } else {
+            None
+        };
+
+        let effective_pct = fields.context_pct;
+        match current_sum {
+            Some(sum) if sum > 0 => {
+                // total_input_tokens already includes cache creation + read; fallback to sum only if absent.
+                let raw_used = fields.input_tokens.unwrap_or(sum);
+                fields.context_used_tokens = Some(raw_used);
+                fields.context_sample_key = Some(format!(
+                    "claude:{:?}:{:?}:{}:{:?}:{:?}",
+                    fields.input_tokens,
+                    fields.output_tokens,
+                    sum,
+                    fields.context_size,
+                    effective_pct
+                ));
+                if let Some(win) = fields.context_size.filter(|&w| w > 0) {
+                    fields.context_pct =
+                        Some(((raw_used as f64 / win as f64) * 100.0).clamp(0.0, 100.0));
+                    fields.context_basis = Some(WindowBasis::Advertised);
+                    if let Some(eff) = effective_pct {
+                        fields.context_native_pct = Some(eff);
+                        fields.context_native_basis = Some(WindowBasis::Effective);
+                    }
+                } else if effective_pct.is_some() {
+                    fields.context_basis = Some(WindowBasis::Effective);
+                } else {
+                    fields.context_unavailable_yet = true;
+                }
+            }
+            _ if has_current_usage_key => {
+                // Explicit null or zero current_usage (e.g. post-/compact before next API response) -> UNKNOWN.
+                fields.context_used_tokens = None;
+                fields.context_pct = None;
+                fields.context_basis = None;
+                fields.context_unavailable_yet = true;
+            }
+            _ if effective_pct.is_some() => {
+                fields.context_used_tokens = None;
+                fields.context_basis = Some(WindowBasis::Effective);
+            }
+            _ => {
+                fields.context_unavailable_yet = true;
+            }
+        }
     }
 
     if let Some(cost) = opt_object(root, "cost")? {
@@ -920,12 +986,14 @@ pub(crate) fn parse_claude_statusline(
 /// - `rate_limits.{primary, secondary}.{used_percent, resets_at}`
 ///
 /// When `rate_limits` is `null` or absent, `windows` is empty. `cost_usd` is always `None`.
-pub(crate) fn parse_codex_token_count(
+pub fn parse_codex_token_count(
     raw: &[u8],
     generation: u64,
     reported_at: i64,
     now: i64,
 ) -> Result<UsageReport, UsageError> {
+    use crate::client::session_controls::{codex_native_ratio, WindowBasis};
+
     let val: Value = serde_json::from_slice(raw).map_err(|_| UsageError::MalformedInput)?;
     let root = val.as_object().ok_or(UsageError::MalformedInput)?;
 
@@ -937,6 +1005,41 @@ pub(crate) fn parse_codex_token_count(
             fields.output_tokens = opt_u64(usage, "output_tokens")?;
         }
         fields.context_size = opt_u64(info, "model_context_window")?;
+        if let Some(last) = opt_object(info, "last_token_usage")? {
+            let used = match opt_u64(last, "total_tokens")? {
+                Some(total) => Some(total),
+                None => {
+                    let inp = opt_u64(last, "input_tokens")?;
+                    let cached = opt_u64(last, "cached_input_tokens")?;
+                    let out = opt_u64(last, "output_tokens")?;
+                    let reasoning = opt_u64(last, "reasoning_output_tokens")?;
+                    if inp.is_some() || cached.is_some() || out.is_some() || reasoning.is_some() {
+                        Some(
+                            inp.unwrap_or(0)
+                                .saturating_add(cached.unwrap_or(0))
+                                .saturating_add(out.unwrap_or(0))
+                                .saturating_add(reasoning.unwrap_or(0)),
+                        )
+                    } else {
+                        None
+                    }
+                }
+            };
+            fields.context_used_tokens = used;
+            if let (Some(used), Some(win)) = (used, fields.context_size) {
+                if win > 0 {
+                    fields.context_pct =
+                        Some(((used as f64 / win as f64) * 100.0).clamp(0.0, 100.0));
+                    fields.context_basis = Some(WindowBasis::Advertised);
+                    if let Some(ratio) = codex_native_ratio(used, win) {
+                        fields.context_native_pct = Some(ratio * 100.0);
+                        fields.context_native_basis = Some(WindowBasis::CodexNativeBaseline);
+                    }
+                }
+            }
+        } else {
+            fields.context_unavailable_yet = true;
+        }
     }
 
     if let Some(rl) = opt_object(root, "rate_limits")? {
@@ -977,9 +1080,277 @@ pub(crate) fn parse_codex_token_count(
     Ok(report)
 }
 
+/// Strict allowlist parser for Codex `app-server` `thread/tokenUsage/updated` notifications.
+pub fn parse_codex_thread_token_usage(
+    raw: &[u8],
+    generation: u64,
+    reported_at: i64,
+    now: i64,
+) -> Result<UsageReport, UsageError> {
+    use crate::client::session_controls::{codex_native_ratio, WindowBasis};
+
+    let val: Value = serde_json::from_slice(raw).map_err(|_| UsageError::MalformedInput)?;
+    let root = val.as_object().ok_or(UsageError::MalformedInput)?;
+    if root.get("method").and_then(Value::as_str) != Some("thread/tokenUsage/updated") {
+        return Err(UsageError::MalformedInput);
+    }
+    let params = opt_object(root, "params")?.ok_or(UsageError::MalformedInput)?;
+    let mut fields = UsageFields::default();
+    if let Some(turn_id) = params.get("turnId").and_then(Value::as_str) {
+        if !turn_id.trim().is_empty() {
+            fields.provider_turn_id = Some(turn_id.to_string());
+        }
+    }
+    if let Some(tu) = opt_object(params, "tokenUsage")? {
+        fields.context_size = opt_u64(tu, "modelContextWindow")?;
+        if let Some(total) = opt_object(tu, "total")? {
+            fields.input_tokens = opt_u64(total, "inputTokens")?;
+            fields.output_tokens = opt_u64(total, "outputTokens")?;
+        }
+        if let Some(last) = opt_object(tu, "last")? {
+            let used = opt_u64(last, "totalTokens")?;
+            fields.context_used_tokens = used;
+            if let (Some(used), Some(win)) = (used, fields.context_size) {
+                if win > 0 {
+                    fields.context_pct =
+                        Some(((used as f64 / win as f64) * 100.0).clamp(0.0, 100.0));
+                    fields.context_basis = Some(WindowBasis::Advertised);
+                    if let Some(ratio) = codex_native_ratio(used, win) {
+                        fields.context_native_pct = Some(ratio * 100.0);
+                        fields.context_native_basis = Some(WindowBasis::CodexNativeBaseline);
+                    }
+                }
+            }
+        } else {
+            fields.context_unavailable_yet = true;
+        }
+    }
+    if fields.is_empty() {
+        return Err(UsageError::NoUsableFields);
+    }
+    let report = UsageReport {
+        generation,
+        source: UsageSource::CodexTokenCount,
+        reported_at,
+        fields,
+    };
+    validate_report(&report, now)?;
+    Ok(report)
+}
+
+pub fn occupancy_from_report(
+    report: &UsageReport,
+    received_at_ms: i64,
+    context_epoch: Option<u64>,
+) -> crate::client::session_controls::ContextOccupancy {
+    use crate::client::session_controls::{
+        ContextOccupancy, OccupancySource, OccupancySupport, WindowBasis,
+    };
+    if report.fields.context_unavailable_yet
+        && report.fields.context_pct.is_none()
+        && report.fields.context_used_tokens.is_none()
+    {
+        return ContextOccupancy::unavailable_yet(context_epoch, None);
+    }
+    let source = match report.source {
+        UsageSource::ClaudeStatusline => OccupancySource::ClaudeStatusline,
+        UsageSource::CodexTokenCount => OccupancySource::CodexTokenUsage,
+        UsageSource::AdapterReported => OccupancySource::Adapter,
+    };
+    let used_ratio = report
+        .fields
+        .context_pct
+        .map(|p| (p / 100.0).clamp(0.0, 1.0));
+    let support = if used_ratio.is_some() || report.fields.context_used_tokens.is_some() {
+        OccupancySupport::Supported
+    } else {
+        OccupancySupport::UnavailableYet
+    };
+    let basis = report.fields.context_basis.unwrap_or(WindowBasis::Unknown);
+    let (used_tokens, window_tokens) = if basis == WindowBasis::Effective {
+        (None, None)
+    } else {
+        (
+            report.fields.context_used_tokens,
+            report.fields.context_size,
+        )
+    };
+    ContextOccupancy {
+        used_tokens,
+        window_tokens,
+        used_ratio,
+        basis,
+        source,
+        support,
+        unsupported_reason: None,
+        observed_at: Some(report.reported_at.saturating_mul(1000)),
+        received_at: Some(received_at_ms),
+        stale: false,
+        context_epoch: context_epoch.or(report.fields.context_epoch),
+        native_used_ratio: report
+            .fields
+            .context_native_pct
+            .map(|p| (p / 100.0).clamp(0.0, 1.0)),
+        native_basis: report
+            .fields
+            .context_native_basis
+            .unwrap_or(WindowBasis::Unknown),
+    }
+}
+
+pub(crate) fn record_context_occupancy(
+    db: &rusqlite::Connection,
+    session_id: &str,
+    generation: u64,
+    occ: &crate::client::session_controls::ContextOccupancy,
+) -> rusqlite::Result<()> {
+    record_context_occupancy_with_key(db, session_id, generation, occ, None)
+}
+
+pub(crate) fn record_context_occupancy_with_key(
+    db: &rusqlite::Connection,
+    session_id: &str,
+    generation: u64,
+    occ: &crate::client::session_controls::ContextOccupancy,
+    sample_key: Option<&str>,
+) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let existing: Option<(Option<String>, Option<i64>)> = db
+        .query_row(
+            "SELECT sample_key, observed_at FROM session_context_occupancy
+             WHERE session_id = ?1 AND generation = ?2",
+            rusqlite::params![session_id, i64::try_from(generation).unwrap_or(0)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let observed_at = match (sample_key, existing) {
+        (Some(k), Some((Some(prev_k), Some(prev_obs)))) if prev_k == k => Some(prev_obs),
+        _ => occ.observed_at,
+    };
+
+    let support =
+        serde_json::to_string(&occ.support).unwrap_or_else(|_| "\"unavailable_yet\"".into());
+    let source = serde_json::to_string(&occ.source).unwrap_or_else(|_| "\"none\"".into());
+    let basis = serde_json::to_string(&occ.basis).unwrap_or_else(|_| "\"unknown\"".into());
+    let native_basis =
+        serde_json::to_string(&occ.native_basis).unwrap_or_else(|_| "\"unknown\"".into());
+    db.execute(
+        "INSERT INTO session_context_occupancy(
+            session_id, generation, support, source, basis, used_tokens, window_tokens,
+            used_ratio, observed_at, received_at, context_epoch, unsupported_reason,
+            native_used_ratio, native_basis, sample_key
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(session_id, generation) DO UPDATE SET
+            support=excluded.support,
+            source=excluded.source,
+            basis=excluded.basis,
+            used_tokens=excluded.used_tokens,
+            window_tokens=excluded.window_tokens,
+            used_ratio=excluded.used_ratio,
+            observed_at=excluded.observed_at,
+            received_at=excluded.received_at,
+            context_epoch=excluded.context_epoch,
+            unsupported_reason=excluded.unsupported_reason,
+            native_used_ratio=excluded.native_used_ratio,
+            native_basis=excluded.native_basis,
+            sample_key=excluded.sample_key",
+        rusqlite::params![
+            session_id,
+            i64::try_from(generation).unwrap_or(0),
+            support.trim_matches('"'),
+            source.trim_matches('"'),
+            basis.trim_matches('"'),
+            occ.used_tokens.and_then(|v| i64::try_from(v).ok()),
+            occ.window_tokens.and_then(|v| i64::try_from(v).ok()),
+            occ.used_ratio,
+            observed_at,
+            occ.received_at,
+            occ.context_epoch.and_then(|v| i64::try_from(v).ok()),
+            occ.unsupported_reason,
+            occ.native_used_ratio,
+            native_basis.trim_matches('"'),
+            sample_key,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_context_occupancy(
+    db: &rusqlite::Connection,
+    session_id: &str,
+    generation: u64,
+    now_ms: i64,
+) -> rusqlite::Result<Option<crate::client::session_controls::ContextOccupancy>> {
+    use crate::client::session_controls::{
+        ContextOccupancy, OccupancySource, OccupancySupport, WindowBasis,
+    };
+    use rusqlite::OptionalExtension;
+
+    let parse_basis = |s: &str| match s {
+        "effective" => WindowBasis::Effective,
+        "advertised" => WindowBasis::Advertised,
+        "codex_native_baseline" => WindowBasis::CodexNativeBaseline,
+        _ => WindowBasis::Unknown,
+    };
+
+    db.query_row(
+        "SELECT support, source, basis, used_tokens, window_tokens, used_ratio,
+                observed_at, received_at, context_epoch, unsupported_reason,
+                native_used_ratio, native_basis
+         FROM session_context_occupancy
+         WHERE session_id = ?1 AND generation = ?2",
+        rusqlite::params![session_id, i64::try_from(generation).unwrap_or(0)],
+        |r| {
+            let support_s: String = r.get(0)?;
+            let source_s: String = r.get(1)?;
+            let basis_s: String = r.get(2)?;
+            let used_tokens: Option<i64> = r.get(3)?;
+            let window_tokens: Option<i64> = r.get(4)?;
+            let used_ratio: Option<f64> = r.get(5)?;
+            let observed_at: Option<i64> = r.get(6)?;
+            let received_at: Option<i64> = r.get(7)?;
+            let context_epoch: Option<i64> = r.get(8)?;
+            let unsupported_reason: Option<String> = r.get(9)?;
+            let native_used_ratio: Option<f64> = r.get(10)?;
+            let native_basis_s: String = r.get(11)?;
+            let support = match support_s.as_str() {
+                "supported" => OccupancySupport::Supported,
+                "unsupported" => OccupancySupport::Unsupported,
+                _ => OccupancySupport::UnavailableYet,
+            };
+            let source = match source_s.as_str() {
+                "claude_statusline" => OccupancySource::ClaudeStatusline,
+                "claude_sdk_context_usage" => OccupancySource::ClaudeSdkContextUsage,
+                "codex_token_usage" => OccupancySource::CodexTokenUsage,
+                "adapter" => OccupancySource::Adapter,
+                _ => OccupancySource::None,
+            };
+            let basis = parse_basis(basis_s.as_str());
+            let native_basis = parse_basis(native_basis_s.as_str());
+            Ok(ContextOccupancy {
+                used_tokens: used_tokens.and_then(|v| u64::try_from(v).ok()),
+                window_tokens: window_tokens.and_then(|v| u64::try_from(v).ok()),
+                used_ratio,
+                basis,
+                source,
+                support,
+                unsupported_reason,
+                observed_at,
+                received_at,
+                stale: false,
+                context_epoch: context_epoch.and_then(|v| u64::try_from(v).ok()),
+                native_used_ratio,
+                native_basis,
+            }
+            .with_staleness(now_ms))
+        },
+    )
+    .optional()
+}
+
 /// Outcome of the non-blocking side-channel allowlist tap in [`tap_passthrough`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TapSideStatus {
+pub enum TapSideStatus {
     Disabled,
     Sent,
     TruncatedPrefix,
@@ -994,7 +1365,7 @@ pub(crate) enum TapSideStatus {
 /// Runtime budgets are always clamped to `TAP_INSPECT_CAP_BYTES` (`64 KiB`) and
 /// `TAP_SIDE_BUDGET` (`50 ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TapBudgets {
+pub struct TapBudgets {
     pub inspect_cap: usize,
     pub side_budget: Duration,
 }
@@ -1018,7 +1389,7 @@ impl TapBudgets {
 }
 
 /// Streaming full-stdin passthrough with bounded, pre-enqueue allowlist parsing.
-pub(crate) fn tap_passthrough<R: Read, W: Write>(
+pub fn tap_passthrough<R: Read, W: Write>(
     config: &UsageConfig,
     reader: R,
     writer: W,
@@ -1240,6 +1611,7 @@ mod tests {
                             resets_at: Some(1500),
                             reported_at: 1000,
                         }],
+                        ..Default::default()
                     },
                 },
                 1000,
@@ -1761,5 +2133,171 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, UsageError::InvalidWindowName);
         assert!(!format!("{err:?}").contains(secret_win));
+    }
+
+    #[test]
+    fn claude_statusline_primary_advertised_secondary_effective_and_null_unavailable() {
+        use crate::client::session_controls::{OccupancySupport, WindowBasis};
+
+        // 1. Both current_usage and total_input_tokens present:
+        // raw = total_input_tokens / context_window_size (60k fresh + 20k create + 20k read = 100k / 200k = 50%);
+        // do not double-count cache fields or add output_tokens.
+        let both = br#"{
+            "context_window": {
+                "context_window_size": 200000,
+                "total_input_tokens": 100000,
+                "total_output_tokens": 5000,
+                "used_percentage": 62.5,
+                "current_usage": {
+                    "input_tokens": 60000,
+                    "cache_creation_input_tokens": 20000,
+                    "cache_read_input_tokens": 20000
+                }
+            }
+        }"#;
+        let rep = parse_claude_statusline(both, 1, 1000, 1000).unwrap();
+        let occ = occupancy_from_report(&rep, 1_001_000, None);
+        assert_eq!(occ.support, OccupancySupport::Supported);
+        assert_eq!(occ.basis, WindowBasis::Advertised);
+        assert_eq!(occ.used_tokens, Some(100_000));
+        assert_eq!(occ.window_tokens, Some(200_000));
+        assert!((occ.used_ratio.unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(occ.native_basis, WindowBasis::Effective);
+        assert!((occ.native_used_ratio.unwrap() - 0.625).abs() < 1e-9);
+        assert_eq!(occ.observed_at, Some(1_000_000));
+        assert_eq!(occ.received_at, Some(1_001_000));
+
+        // 1b. Statusline redraw with same sample_key at later time must NOT refresh observed_at,
+        // while keeping received_at distinct.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        record_context_occupancy_with_key(
+            &conn,
+            "s-claude",
+            1,
+            &occ,
+            rep.fields.context_sample_key.as_deref(),
+        )
+        .unwrap();
+        let redraw_rep = parse_claude_statusline(both, 1, 1500, 1500).unwrap();
+        let redraw_occ = occupancy_from_report(&redraw_rep, 1_500_500, None);
+        record_context_occupancy_with_key(
+            &conn,
+            "s-claude",
+            1,
+            &redraw_occ,
+            redraw_rep.fields.context_sample_key.as_deref(),
+        )
+        .unwrap();
+        let loaded = load_context_occupancy(&conn, "s-claude", 1, 1_500_500)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.observed_at, Some(1_000_000));
+        assert_eq!(loaded.received_at, Some(1_500_500));
+        assert!(!loaded.stale);
+        let loaded_stale = load_context_occupancy(&conn, "s-claude", 1, 1_900_001)
+            .unwrap()
+            .unwrap();
+        assert!(loaded_stale.stale);
+
+        // 2. Only used_percentage present (current_usage key omitted): raw fields absent, ratio shown with Effective.
+        let ratio_only = br#"{
+            "context_window": {
+                "context_window_size": 200000,
+                "used_percentage": 35.0
+            }
+        }"#;
+        let rep2 = parse_claude_statusline(ratio_only, 1, 1000, 1000).unwrap();
+        let occ2 = occupancy_from_report(&rep2, 1_000_000, None);
+        assert_eq!(occ2.support, OccupancySupport::Supported);
+        assert_eq!(occ2.basis, WindowBasis::Effective);
+        assert_eq!(occ2.used_tokens, None);
+        assert_eq!(occ2.window_tokens, None);
+        assert!((occ2.used_ratio.unwrap() - 0.35).abs() < 1e-9);
+        assert_eq!(occ2.native_used_ratio, None);
+
+        // 3. After /compact: current_usage is null or all-zero -> UnavailableYet (UNKNOWN), even if
+        // total_input_tokens or used_percentage are non-zero.
+        let post_compact_null = br#"{
+            "context_window": {
+                "context_window_size": 200000,
+                "total_input_tokens": 100000,
+                "used_percentage": 50.0,
+                "current_usage": null
+            }
+        }"#;
+        let rep3 = parse_claude_statusline(post_compact_null, 1, 1000, 1000).unwrap();
+        let occ3 = occupancy_from_report(&rep3, 1_000_000, None);
+        assert_eq!(occ3.support, OccupancySupport::UnavailableYet);
+        assert_eq!(occ3.used_ratio, None);
+
+        let post_compact_zero = br#"{
+            "context_window": {
+                "context_window_size": 200000,
+                "total_input_tokens": 100000,
+                "current_usage": {
+                    "input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0
+                }
+            }
+        }"#;
+        let rep4 = parse_claude_statusline(post_compact_zero, 1, 1000, 1000).unwrap();
+        let occ4 = occupancy_from_report(&rep4, 1_000_000, None);
+        assert_eq!(occ4.support, OccupancySupport::UnavailableYet);
+        assert_eq!(occ4.used_ratio, None);
+    }
+
+    #[test]
+    fn codex_parsers_use_last_not_total_with_advertised_primary_and_12k_secondary() {
+        use crate::client::session_controls::{OccupancySupport, WindowBasis};
+
+        // 1. token_count event: cumulative total_token_usage (900k) must NOT be used for occupancy;
+        // last_token_usage (52k) / 200k = 26% advertised, (52k-12k)/(200k-12k) = 40/188 native.
+        let tc = br#"{
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {"input_tokens": 800000, "output_tokens": 100000},
+                "last_token_usage": {"total_tokens": 52000},
+                "model_context_window": 200000
+            }
+        }"#;
+        let rep = parse_codex_token_count(tc, 1, 1000, 1000).unwrap();
+        let occ = occupancy_from_report(&rep, 1_000_000, None);
+        assert_eq!(occ.support, OccupancySupport::Supported);
+        assert_eq!(occ.basis, WindowBasis::Advertised);
+        assert_eq!(occ.used_tokens, Some(52_000));
+        assert_eq!(occ.window_tokens, Some(200_000));
+        assert!((occ.used_ratio.unwrap() - 0.26).abs() < 1e-9);
+        assert_eq!(occ.native_basis, WindowBasis::CodexNativeBaseline);
+        assert!((occ.native_used_ratio.unwrap() - (40_000.0 / 188_000.0)).abs() < 1e-9);
+
+        // 2. thread/tokenUsage/updated notification.
+        let notif = br#"{
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "th-1",
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "total": {"inputTokens": 999999, "outputTokens": 111111},
+                    "last": {"totalTokens": 106000},
+                    "modelContextWindow": 200000
+                }
+            }
+        }"#;
+        let rep2 = parse_codex_thread_token_usage(notif, 1, 1000, 1000).unwrap();
+        let occ2 = occupancy_from_report(&rep2, 1_000_000, Some(2));
+        assert_eq!(occ2.basis, WindowBasis::Advertised);
+        assert!((occ2.used_ratio.unwrap() - 0.53).abs() < 1e-9);
+        assert_eq!(occ2.native_basis, WindowBasis::CodexNativeBaseline);
+        assert!((occ2.native_used_ratio.unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(occ2.context_epoch, Some(2));
+
+        // Staleness & epoch invalidation.
+        let stale = occ2.clone().with_staleness(1_000_000 + 900_001);
+        assert!(stale.stale);
+        let invalidated = occ2.for_epoch(3);
+        assert_eq!(invalidated.support, OccupancySupport::UnavailableYet);
+        assert_eq!(invalidated.used_ratio, None);
     }
 }

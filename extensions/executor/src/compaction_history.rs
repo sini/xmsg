@@ -15,25 +15,242 @@ CREATE TABLE IF NOT EXISTS context_markers(
 CREATE TABLE IF NOT EXISTS context_candidates(
  digest TEXT PRIMARY KEY, boundary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS context_success(
- digest TEXT PRIMARY KEY,binding TEXT NOT NULL);";
+ digest TEXT PRIMARY KEY,binding TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS context_occupancy(
+ session_id TEXT NOT NULL, generation INTEGER NOT NULL, context_epoch INTEGER NOT NULL,
+ support TEXT NOT NULL, source TEXT NOT NULL, basis TEXT NOT NULL,
+ used_tokens INTEGER, window_tokens INTEGER, used_ratio REAL,
+ observed_at INTEGER, received_at INTEGER, unsupported_reason TEXT,
+ native_used_ratio REAL, native_basis TEXT NOT NULL DEFAULT 'unknown',
+ PRIMARY KEY(session_id,generation));";
 
 pub(crate) fn progress(
     db: &Connection,
     session: &str,
     generation: u64,
 ) -> Result<Option<ContextProgress>> {
-    db.query_row(
-        "SELECT epoch,marker FROM context_epochs WHERE session_id=? AND generation=? AND continuous=1",
-        params![session, sql_u64(generation)?],
-        |r| {
-            Ok(ContextProgress {
-                epoch: r.get::<_,std::num::NonZeroI64>(0)?.try_into().map_err(|_|rusqlite::Error::InvalidQuery)?,
-                marker_id: r.get(1)?,
-            })
-        },
+    let row = db
+        .query_row(
+            "SELECT epoch,marker FROM context_epochs WHERE session_id=? AND generation=? AND continuous=1",
+            params![session, sql_u64(generation)?],
+            |r| {
+                Ok((
+                    r.get::<_, std::num::NonZeroI64>(0)?
+                        .try_into()
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    r.get::<_, Option<[u8; 16]>>(1)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    let Some((epoch, marker_id)): Option<(std::num::NonZeroU64, Option<[u8; 16]>)> = row else {
+        return Ok(None);
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let occupancy = load_occupancy(db, session, generation, epoch.get(), now_ms)?;
+    Ok(Some(ContextProgress {
+        epoch,
+        marker_id,
+        occupancy,
+    }))
+}
+
+fn load_occupancy(
+    db: &Connection,
+    session: &str,
+    generation: u64,
+    current_epoch: u64,
+    now_ms: i64,
+) -> Result<Option<xmsg::client::session_controls::ContextOccupancy>> {
+    use xmsg::client::session_controls::{
+        ContextOccupancy, OccupancySource, OccupancySupport, WindowBasis,
+    };
+    let parse_basis = |s: &str| match s {
+        "effective" => WindowBasis::Effective,
+        "advertised" => WindowBasis::Advertised,
+        "codex_native_baseline" => WindowBasis::CodexNativeBaseline,
+        _ => WindowBasis::Unknown,
+    };
+    let occ = db
+        .query_row(
+            "SELECT context_epoch, support, source, basis, used_tokens, window_tokens,
+                    used_ratio, observed_at, received_at, unsupported_reason,
+                    native_used_ratio, native_basis
+             FROM context_occupancy
+             WHERE session_id=? AND generation=?",
+            params![session, sql_u64(generation)?],
+            |r| {
+                let epoch_val: i64 = r.get(0)?;
+                let support_s: String = r.get(1)?;
+                let source_s: String = r.get(2)?;
+                let basis_s: String = r.get(3)?;
+                let used_tokens: Option<i64> = r.get(4)?;
+                let window_tokens: Option<i64> = r.get(5)?;
+                let used_ratio: Option<f64> = r.get(6)?;
+                let observed_at: Option<i64> = r.get(7)?;
+                let received_at: Option<i64> = r.get(8)?;
+                let unsupported_reason: Option<String> = r.get(9)?;
+                let native_used_ratio: Option<f64> = r.get(10)?;
+                let native_basis_s: String = r.get(11)?;
+                let support = match support_s.as_str() {
+                    "supported" => OccupancySupport::Supported,
+                    "unsupported" => OccupancySupport::Unsupported,
+                    _ => OccupancySupport::UnavailableYet,
+                };
+                let source = match source_s.as_str() {
+                    "claude_statusline" => OccupancySource::ClaudeStatusline,
+                    "claude_sdk_context_usage" => OccupancySource::ClaudeSdkContextUsage,
+                    "codex_token_usage" => OccupancySource::CodexTokenUsage,
+                    "adapter" => OccupancySource::Adapter,
+                    _ => OccupancySource::None,
+                };
+                let basis = parse_basis(basis_s.as_str());
+                let native_basis = parse_basis(native_basis_s.as_str());
+                Ok(ContextOccupancy {
+                    used_tokens: used_tokens.and_then(|v| u64::try_from(v).ok()),
+                    window_tokens: window_tokens.and_then(|v| u64::try_from(v).ok()),
+                    used_ratio,
+                    basis,
+                    source,
+                    support,
+                    unsupported_reason,
+                    observed_at,
+                    received_at,
+                    stale: false,
+                    context_epoch: u64::try_from(epoch_val).ok(),
+                    native_used_ratio,
+                    native_basis,
+                })
+            },
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    Ok(occ.map(|o| o.for_epoch(current_epoch).with_staleness(now_ms)))
+}
+
+pub(crate) fn record_occupancy(
+    j: &mut Journal,
+    session: &str,
+    generation: u64,
+    occ: &xmsg::client::session_controls::ContextOccupancy,
+) -> Result<()> {
+    let tx = immediate(j)?;
+    let epoch = occ.context_epoch.unwrap_or(1);
+    let support = serde_json::to_string(&occ.support).map_err(storage)?;
+    let source = serde_json::to_string(&occ.source).map_err(storage)?;
+    let basis = serde_json::to_string(&occ.basis).map_err(storage)?;
+    let native_basis = serde_json::to_string(&occ.native_basis).map_err(storage)?;
+    tx.execute(
+        "INSERT INTO context_occupancy(
+            session_id, generation, context_epoch, support, source, basis,
+            used_tokens, window_tokens, used_ratio, observed_at, received_at,
+            unsupported_reason, native_used_ratio, native_basis
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(session_id, generation) DO UPDATE SET
+            context_epoch=excluded.context_epoch,
+            support=excluded.support,
+            source=excluded.source,
+            basis=excluded.basis,
+            used_tokens=excluded.used_tokens,
+            window_tokens=excluded.window_tokens,
+            used_ratio=excluded.used_ratio,
+            observed_at=excluded.observed_at,
+            received_at=excluded.received_at,
+            unsupported_reason=excluded.unsupported_reason,
+            native_used_ratio=excluded.native_used_ratio,
+            native_basis=excluded.native_basis",
+        params![
+            session,
+            sql_u64(generation)?,
+            sql_u64(epoch)?,
+            support.trim_matches('"'),
+            source.trim_matches('"'),
+            basis.trim_matches('"'),
+            occ.used_tokens.and_then(|v| i64::try_from(v).ok()),
+            occ.window_tokens.and_then(|v| i64::try_from(v).ok()),
+            occ.used_ratio,
+            occ.observed_at,
+            occ.received_at,
+            occ.unsupported_reason,
+            occ.native_used_ratio,
+            native_basis.trim_matches('"'),
+        ],
     )
-    .optional()
-    .map_err(metadata_error)
+    .map_err(metadata_error)?;
+    tx.commit().map_err(metadata_error)
+}
+
+pub(crate) fn record_codex_thread_token_usage(
+    j: &mut Journal,
+    native: &NativeBinding,
+    frame: &serde_json::Value,
+    observed_at_ms: i64,
+    received_at_ms: i64,
+) -> Result<bool> {
+    use xmsg::client::session_controls::{
+        codex_native_ratio, ContextOccupancy, OccupancySource, OccupancySupport, WindowBasis,
+    };
+    if frame["method"] != "thread/tokenUsage/updated" {
+        return Ok(false);
+    }
+    let params = &frame["params"];
+    if params["threadId"].as_str() != Some(native.native_session_id.as_str()) {
+        return Ok(false);
+    }
+    let tu = &params["tokenUsage"];
+    let Some(used_tokens) = tu["last"]["totalTokens"].as_u64() else {
+        return Ok(false);
+    };
+    let window_tokens = tu["modelContextWindow"].as_u64();
+    let used_ratio = window_tokens
+        .filter(|&w| w > 0)
+        .map(|w| (used_tokens as f64 / w as f64).clamp(0.0, 1.0));
+    let native_used_ratio = window_tokens.and_then(|w| codex_native_ratio(used_tokens, w));
+    let epoch = progress(
+        &j.db,
+        &native.identity.session_id,
+        native.identity.generation,
+    )?
+    .map(|p| p.epoch.get())
+    .unwrap_or(1);
+    let occ = ContextOccupancy {
+        used_tokens: Some(used_tokens),
+        window_tokens,
+        used_ratio,
+        basis: if used_ratio.is_some() {
+            WindowBasis::Advertised
+        } else {
+            WindowBasis::Unknown
+        },
+        source: OccupancySource::CodexTokenUsage,
+        support: if used_ratio.is_some() {
+            OccupancySupport::Supported
+        } else {
+            OccupancySupport::UnavailableYet
+        },
+        unsupported_reason: None,
+        observed_at: Some(observed_at_ms),
+        received_at: Some(received_at_ms),
+        stale: false,
+        context_epoch: Some(epoch),
+        native_used_ratio,
+        native_basis: if native_used_ratio.is_some() {
+            WindowBasis::CodexNativeBaseline
+        } else {
+            WindowBasis::Unknown
+        },
+    };
+    record_occupancy(
+        j,
+        &native.identity.session_id,
+        native.identity.generation,
+        &occ,
+    )?;
+    Ok(true)
 }
 
 fn key(native: &NativeBinding) -> Result<String> {

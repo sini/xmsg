@@ -376,7 +376,7 @@ pub(crate) enum ExecutorBackend {
     Tmux,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutorSessionRow {
     pub session_id: String,
@@ -424,6 +424,8 @@ pub(crate) struct ExecutorSessionRow {
     /// activity (`send::executor_binding`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ExecutorBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_occupancy: Option<crate::client::session_controls::ContextOccupancy>,
 }
 
 /// An executor row's attested conversation: the endpoint id, the daemon's `state_epoch` and the
@@ -527,7 +529,7 @@ impl InterruptState {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExecutorView {
     pub node: String,
@@ -1210,6 +1212,7 @@ impl ExecutorPoller {
                             }),
                             harness_address: item.status.harness_address,
                             binding: None,
+                            context_occupancy: item.status.context.and_then(|c| c.occupancy),
                         });
                     }
                     let mut templates = Vec::new();

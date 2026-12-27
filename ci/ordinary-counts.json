@@ -133,6 +133,7 @@
       {"tests": 7, "desc": "scoped named-human remote approval mTLS, withdrawal, peer-right and scope tests"},
       {"tests": 1, "desc": "Darwin unreaped-zombie liveness regression", "platforms": ["darwin"]},
       {"tests": 1, "desc": "leaf relay deny, pending revocation, and CA expiry enforcement test"},
+      {"tests": 3, "desc": "context occupancy parser, per-provider read, and CLI formatting tests"},
       {"tests": 5, "desc": "leaf relay CA-collector SPKI, mismatch guard, CA expiry two-arm, leaf_current mid-read revocation, and collector_spki hex validation tests"},
       {"tests": 11, "desc": "RS1a non-leaf push transport, node admission/bounds, canonical targets intersection, hub failure mapping, and g538 probes"},
       {"tests": 1, "desc": "collector healthz with and without Mission Control"},

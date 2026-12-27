@@ -79,6 +79,7 @@ impl Sessions for Peer {
                         capability_revision: revision,
                         ..Default::default()
                     }),
+                    occupancy: state.occupancy.map(crate::session_reads::to_wire_occupancy),
                 }),
             })),
         }))

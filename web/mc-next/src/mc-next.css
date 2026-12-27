@@ -311,3 +311,10 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-label-choice :is(p,ul) { margin:.3rem 0 }
 .mc-label-edit { margin-bottom:.65rem; padding-bottom:.65rem; border-bottom:1px solid var(--line) }
 .mc-label-edit input { display:block; width:100%; margin:.4rem 0; padding:.5rem; color:var(--ink); background:var(--bg); border:1px solid var(--line); border-radius:.35rem }
+
+.mc-occ{display:inline-flex;align-items:center;gap:.35rem;font-size:.78rem;color:var(--muted);flex:none}
+.mc-occ-bar{display:inline-block;width:3.2rem;height:.42rem;border-radius:999px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+.mc-occ-compact .mc-occ-bar{width:2.4rem;height:.34rem}
+.mc-occ-fill{display:block;height:100%;background:var(--accent,#3b82f6)}
+.mc-occ-stale .mc-occ-fill{background:repeating-linear-gradient(45deg,var(--muted),var(--muted) 4px,transparent 4px,transparent 8px)}
+.mc-occ-pct{font-variant-numeric:tabular-nums}

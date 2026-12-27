@@ -15,10 +15,11 @@ import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, fo
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { labelDescription, sessionCardLines } from "../../mc-roster/src/conversations.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
+import type { ContextOccupancy } from "../../mc-roster/src/protocol.ts";
 import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
-  decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
+  contextOccupancyFor, decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
   loadFilters, loadPlace, nodeHash, pickerGroups, requestAtAddress, parseHash, parseRequestsHash, partition, purgeObsolete, recallLast, rememberLast,
   requestCoverage, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
   transcriptFilterKey, waitsOnPerson,
@@ -92,6 +93,42 @@ function ConnectionStatus({ client }: { client: Client }) {
 }
 
 /** The selected session's live status line: its own component, so heartbeats stop here. */
+function ContextOccupancyMeter({ occ, compact = false }: { occ?: ContextOccupancy; compact?: boolean }) {
+  if (!occ || occ.support === "unavailable_yet") {
+    return compact ? null : (
+      <span class="mc-occ mc-occ-unknown" data-context-occupancy="unknown" title="Context occupancy unknown">—</span>
+    );
+  }
+  if (occ.support === "unsupported") {
+    return compact ? null : (
+      <span class="mc-occ mc-occ-unsupported" data-context-occupancy="unsupported"
+        title={occ.unsupported_reason ?? "Context occupancy unsupported"}>n/a</span>
+    );
+  }
+  if (occ.used_ratio === undefined) {
+    return compact ? null : (
+      <span class="mc-occ mc-occ-unknown" data-context-occupancy="unknown" title="Context occupancy unknown">—</span>
+    );
+  }
+  const pct = Math.round(Math.max(0, Math.min(1, occ.used_ratio)) * 100);
+  const nativePct = occ.native_used_ratio !== undefined
+    ? Math.round(Math.max(0, Math.min(1, occ.native_used_ratio)) * 100)
+    : undefined;
+  const basisLabel = occ.basis === "codex_native_baseline" ? "codex-native" : occ.basis;
+  const winLabel = occ.window_tokens !== undefined ? ` of ${occ.window_tokens.toLocaleString()}` : "";
+  const nativeLabel = nativePct !== undefined ? ` · native ${nativePct}%` : "";
+  const tip = `Context ${pct}%${winLabel} (${basisLabel}${nativeLabel}${occ.stale ? ", stale" : ""})`;
+  return (
+    <span class={`mc-occ${occ.stale ? " mc-occ-stale" : ""}${compact ? " mc-occ-compact" : ""}`}
+      data-context-occupancy={occ.stale ? "stale" : "supported"} title={tip}>
+      <span class="mc-occ-bar" role="progressbar" aria-label="Context usage" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+        <span class="mc-occ-fill" style={{ width: `${pct}%` }} />
+      </span>
+      <span class="mc-occ-pct">{pct}%{!compact && nativePct !== undefined ? ` · native ${nativePct}%` : ""}</span>
+    </span>
+  );
+}
+
 function SessionStatus({ client, node, id, detailed = false }: { client: Client; node: string; id: string; detailed?: boolean }) {
   const now = useNow(client);
   const store = client.store;
@@ -177,6 +214,7 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
         <span class="mc-session-sub" data-session-meta>
           {card.details || c.harness}{inactive ? " · " + c.host : ""}{inactive ? ` · ${c.status.label}` : ""}
         </span>
+        <ContextOccupancyMeter occ={contextOccupancyFor(client.store, c)} compact />
       </a>
     </li>
   );
@@ -1684,6 +1722,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             return <span class="mc-session-origin" title={origin}>{origin}</span>;
           })()}
           <SessionStatus client={client} node={conv.node} id={conv.id} />
+          <ContextOccupancyMeter occ={contextOccupancyFor(client.store, conv)} />
         </div>
         <button type="button" class="mc-btn mc-activity" aria-expanded={detailsOpen && summary}
           onClick={() => { setDetailsOpen(!detailsOpen || !summary); setSummary(true); }}>Activity</button>

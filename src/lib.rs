@@ -215,7 +215,7 @@ mod observe_collector_unknown_tests;
 pub mod ca_health;
 
 #[cfg(feature = "daemon")]
-pub(crate) mod usage;
+pub mod usage;
 
 #[cfg(feature = "daemon")]
 pub mod executor_forward;

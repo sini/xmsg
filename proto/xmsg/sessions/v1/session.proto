@@ -40,6 +40,51 @@ message ContextStatus {
   optional uint64 context_epoch = 1;
   ContextMarkerRef last_marker = 2;
   CompactCapability compact = 3;
+  optional ContextOccupancy occupancy = 4;
+}
+
+enum WindowBasis {
+  WINDOW_BASIS_UNSPECIFIED = 0;
+  WINDOW_BASIS_EFFECTIVE = 1;
+  WINDOW_BASIS_ADVERTISED = 2;
+  WINDOW_BASIS_CODEX_NATIVE_BASELINE = 3;
+  WINDOW_BASIS_UNKNOWN = 4;
+}
+
+enum OccupancySource {
+  OCCUPANCY_SOURCE_UNSPECIFIED = 0;
+  OCCUPANCY_SOURCE_CLAUDE_STATUSLINE = 1;
+  OCCUPANCY_SOURCE_CLAUDE_SDK_CONTEXT_USAGE = 2;
+  OCCUPANCY_SOURCE_CODEX_TOKEN_USAGE = 3;
+  OCCUPANCY_SOURCE_ADAPTER = 4;
+  OCCUPANCY_SOURCE_NONE = 5;
+}
+
+enum OccupancySupport {
+  OCCUPANCY_SUPPORT_UNSPECIFIED = 0;
+  OCCUPANCY_SUPPORT_SUPPORTED = 1;
+  OCCUPANCY_SUPPORT_UNSUPPORTED = 2;
+  OCCUPANCY_SUPPORT_UNAVAILABLE_YET = 3;
+}
+
+message ContextOccupancy {
+  // Absent = unknown (never 0 for unknown).
+  optional uint64 used_tokens = 1;
+  // The denominator actually used (or model context window for Codex).
+  optional uint64 window_tokens = 2;
+  // used/window, or provider/native-equivalent ratio in [0.0, 1.0].
+  optional double used_ratio = 3;
+  WindowBasis basis = 4;
+  OccupancySource source = 5;
+  OccupancySupport support = 6;
+  optional string unsupported_reason = 7;
+  optional int64 observed_at = 8;
+  optional int64 received_at = 9;
+  bool stale = 10;
+  optional uint64 context_epoch = 11;
+  // Secondary provider/native-equivalent ratio (e.g. Codex 12k baseline or Claude effective auto-compact window).
+  optional double native_used_ratio = 12;
+  WindowBasis native_basis = 13;
 }
 
 message ContextMarkerRef {

@@ -2115,6 +2115,51 @@ async fn handle_agent_frame_in_request(
             }
             Ok(serde_json::json!({ "status": "ok" }))
         }
+        AgentFrame::Usage {
+            session_id,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            generation,
+            sample_key,
+            mut occupancy,
+            ..
+        } => {
+            let session = context_owner(
+                state,
+                caller_trace,
+                session_id.as_deref(),
+                codex_session.as_deref(),
+                codex_thread.as_deref(),
+                codex_turn.as_deref(),
+            )?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if occupancy.received_at.is_none() {
+                occupancy.received_at = Some(now_ms);
+            }
+            let gen_id = generation.unwrap_or_else(|| {
+                crate::session_reads::resolve_session_generation(
+                    &state.db,
+                    &state.sessions_dirs,
+                    &state.agy_config.proc_root,
+                    &session.session_id,
+                )
+                .unwrap_or(0)
+            });
+            if let Ok(db) = state.db.lock() {
+                let _ = crate::usage::record_context_occupancy_with_key(
+                    &db,
+                    &session.session_id,
+                    gen_id,
+                    &occupancy,
+                    sample_key.as_deref(),
+                );
+            }
+            Ok(serde_json::json!({ "status": "ok" }))
+        }
         AgentFrame::McpStart { .. }
         | AgentFrame::CodexHook { .. }
         | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(

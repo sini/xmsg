@@ -18,7 +18,7 @@ pub struct ExecutionRef {
     #[prost(string, optional, tag = "3")]
     pub turn_id: ::core::option::Option<::prost::alloc::string::String>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecutionStatus {
     #[prost(message, optional, tag = "1")]
     pub execution: ::core::option::Option<ExecutionRef>,
@@ -28,7 +28,7 @@ pub struct ExecutionStatus {
     #[prost(message, optional, tag = "3")]
     pub context: ::core::option::Option<ContextStatus>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ContextStatus {
     /// Absent until a baseline is verified. Epochs are positive within one execution.
     #[prost(uint64, optional, tag = "1")]
@@ -37,6 +37,41 @@ pub struct ContextStatus {
     pub last_marker: ::core::option::Option<ContextMarkerRef>,
     #[prost(message, optional, tag = "3")]
     pub compact: ::core::option::Option<CompactCapability>,
+    #[prost(message, optional, tag = "4")]
+    pub occupancy: ::core::option::Option<ContextOccupancy>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextOccupancy {
+    /// Absent = unknown (never 0 for unknown).
+    #[prost(uint64, optional, tag = "1")]
+    pub used_tokens: ::core::option::Option<u64>,
+    /// The denominator actually used (or model context window for Codex).
+    #[prost(uint64, optional, tag = "2")]
+    pub window_tokens: ::core::option::Option<u64>,
+    /// used/window, or provider/native-equivalent ratio in \[0.0, 1.0\].
+    #[prost(double, optional, tag = "3")]
+    pub used_ratio: ::core::option::Option<f64>,
+    #[prost(enumeration = "WindowBasis", tag = "4")]
+    pub basis: i32,
+    #[prost(enumeration = "OccupancySource", tag = "5")]
+    pub source: i32,
+    #[prost(enumeration = "OccupancySupport", tag = "6")]
+    pub support: i32,
+    #[prost(string, optional, tag = "7")]
+    pub unsupported_reason: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int64, optional, tag = "8")]
+    pub observed_at: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "9")]
+    pub received_at: ::core::option::Option<i64>,
+    #[prost(bool, tag = "10")]
+    pub stale: bool,
+    #[prost(uint64, optional, tag = "11")]
+    pub context_epoch: ::core::option::Option<u64>,
+    /// Secondary provider/native-equivalent ratio (e.g. Codex 12k baseline or Claude effective auto-compact window).
+    #[prost(double, optional, tag = "12")]
+    pub native_used_ratio: ::core::option::Option<f64>,
+    #[prost(enumeration = "WindowBasis", tag = "13")]
+    pub native_basis: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ContextMarkerRef {
@@ -127,14 +162,14 @@ pub mod compact_capability {
         }
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExecutionResult {
     #[prost(oneof = "execution_result::Result", tags = "1, 2")]
     pub result: ::core::option::Option<execution_result::Result>,
 }
 /// Nested message and enum types in `ExecutionResult`.
 pub mod execution_result {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Result {
         #[prost(message, tag = "1")]
         Status(super::ExecutionStatus),
@@ -170,6 +205,111 @@ impl ExecutionState {
             "EXECUTION_STATE_RUNNING" => Some(Self::Running),
             "EXECUTION_STATE_EXITED" => Some(Self::Exited),
             "EXECUTION_STATE_UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum WindowBasis {
+    Unspecified = 0,
+    Effective = 1,
+    Advertised = 2,
+    CodexNativeBaseline = 3,
+    Unknown = 4,
+}
+impl WindowBasis {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "WINDOW_BASIS_UNSPECIFIED",
+            Self::Effective => "WINDOW_BASIS_EFFECTIVE",
+            Self::Advertised => "WINDOW_BASIS_ADVERTISED",
+            Self::CodexNativeBaseline => "WINDOW_BASIS_CODEX_NATIVE_BASELINE",
+            Self::Unknown => "WINDOW_BASIS_UNKNOWN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "WINDOW_BASIS_UNSPECIFIED" => Some(Self::Unspecified),
+            "WINDOW_BASIS_EFFECTIVE" => Some(Self::Effective),
+            "WINDOW_BASIS_ADVERTISED" => Some(Self::Advertised),
+            "WINDOW_BASIS_CODEX_NATIVE_BASELINE" => Some(Self::CodexNativeBaseline),
+            "WINDOW_BASIS_UNKNOWN" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OccupancySource {
+    Unspecified = 0,
+    ClaudeStatusline = 1,
+    ClaudeSdkContextUsage = 2,
+    CodexTokenUsage = 3,
+    Adapter = 4,
+    None = 5,
+}
+impl OccupancySource {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "OCCUPANCY_SOURCE_UNSPECIFIED",
+            Self::ClaudeStatusline => "OCCUPANCY_SOURCE_CLAUDE_STATUSLINE",
+            Self::ClaudeSdkContextUsage => "OCCUPANCY_SOURCE_CLAUDE_SDK_CONTEXT_USAGE",
+            Self::CodexTokenUsage => "OCCUPANCY_SOURCE_CODEX_TOKEN_USAGE",
+            Self::Adapter => "OCCUPANCY_SOURCE_ADAPTER",
+            Self::None => "OCCUPANCY_SOURCE_NONE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OCCUPANCY_SOURCE_UNSPECIFIED" => Some(Self::Unspecified),
+            "OCCUPANCY_SOURCE_CLAUDE_STATUSLINE" => Some(Self::ClaudeStatusline),
+            "OCCUPANCY_SOURCE_CLAUDE_SDK_CONTEXT_USAGE" => Some(Self::ClaudeSdkContextUsage),
+            "OCCUPANCY_SOURCE_CODEX_TOKEN_USAGE" => Some(Self::CodexTokenUsage),
+            "OCCUPANCY_SOURCE_ADAPTER" => Some(Self::Adapter),
+            "OCCUPANCY_SOURCE_NONE" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OccupancySupport {
+    Unspecified = 0,
+    Supported = 1,
+    Unsupported = 2,
+    UnavailableYet = 3,
+}
+impl OccupancySupport {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "OCCUPANCY_SUPPORT_UNSPECIFIED",
+            Self::Supported => "OCCUPANCY_SUPPORT_SUPPORTED",
+            Self::Unsupported => "OCCUPANCY_SUPPORT_UNSUPPORTED",
+            Self::UnavailableYet => "OCCUPANCY_SUPPORT_UNAVAILABLE_YET",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OCCUPANCY_SUPPORT_UNSPECIFIED" => Some(Self::Unspecified),
+            "OCCUPANCY_SUPPORT_SUPPORTED" => Some(Self::Supported),
+            "OCCUPANCY_SUPPORT_UNSUPPORTED" => Some(Self::Unsupported),
+            "OCCUPANCY_SUPPORT_UNAVAILABLE_YET" => Some(Self::UnavailableYet),
             _ => None,
         }
     }
