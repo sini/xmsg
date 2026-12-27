@@ -434,6 +434,24 @@ fn nodes_in_view(state: &AppState) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn no_route_list_result(node: &str, with_coverage: bool) -> ListResult {
+    ListResult {
+        recipients: Vec::new(),
+        nodes: vec![crate::fed::NodeStatus::failed(
+            node,
+            "no_route",
+            format!("no peer entry or route for {node}"),
+        )],
+        total: 0,
+        truncated: false,
+        coverage: with_coverage.then(|| crate::client::ListCoverage {
+            complete: false,
+            unanswered: vec![node.to_string()],
+            tag_incapable: Vec::new(),
+        }),
+    }
+}
+
 fn unknown_node_in_view(state: &AppState, n: &str) -> AppError {
     let known = nodes_in_view(state);
     AppError::NotFoundDetail(format!(
@@ -563,10 +581,10 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
             if local_match || !peer_matches.is_empty() || !routed.is_empty() {
                 (local_match, peer_matches)
             } else {
-                return Err(unknown_node_in_view(state, n));
+                return Ok(no_route_list_result(n, query.tag.is_some()));
             }
         }
-        (Some(n), _) => return Err(unknown_node_in_view(state, n)),
+        (Some(n), _) => return Ok(no_route_list_result(n, query.tag.is_some())),
         (None, Some(fs)) => {
             routed.clone_from(&routed_members);
             (

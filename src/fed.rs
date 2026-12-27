@@ -209,7 +209,7 @@ impl PeerConfig {
     }
 
     pub(crate) fn polls_inbox(&self, leaf: bool) -> bool {
-        !self.is_observe_only() && (leaf || self.is_outbound())
+        !self.is_observe_only() && !self.has_placeholder_address() && (leaf || self.is_outbound())
     }
 
     pub fn is_observe_only(&self) -> bool {
@@ -7933,7 +7933,7 @@ pub(crate) fn map_tls_connect_error(peer_name: &str, e: std::io::Error) -> AppEr
             rustls::Error::InvalidCertificate(_) | rustls::Error::General(_)
         ) {
             return AppError::PeerRejected(format!(
-                "server TLS certificate verification failed for {peer_name}: {rustls_err}"
+                "TLS identity verification failed for {peer_name}: {rustls_err}"
             ));
         }
     }
@@ -7944,10 +7944,42 @@ pub(crate) fn map_tls_connect_error(peer_name: &str, e: std::io::Error) -> AppEr
         || s.contains("ApplicationVerificationFailure")
     {
         return AppError::PeerRejected(format!(
-            "server TLS certificate verification failed for {peer_name}: {s}"
+            "TLS identity verification failed for {peer_name}: {s}"
         ));
     }
     AppError::PeerUnreachable(format!("TLS handshake failed with {peer_name}: {e}"))
+}
+
+const OUTBOUND_DIAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+fn outbound_dial_failures(
+) -> &'static Mutex<std::collections::HashMap<(String, String), std::time::Instant>> {
+    static FAILURES: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<(String, String), std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+impl FedState {
+    /// Logs the first outbound federation dial failure per peer immediately, then rate-limits
+    /// repeated failures to once per 60 s until a dial succeeds.
+    pub(crate) fn log_outbound_dial_failure(&self, peer_name: &str, error: &AppError) {
+        let now = std::time::Instant::now();
+        let mut map = outbound_dial_failures().lock().unwrap();
+        let key = (self.node_name.clone(), peer_name.to_string());
+        let should_log = map
+            .get(&key)
+            .is_none_or(|last| now.duration_since(*last) >= OUTBOUND_DIAL_LOG_INTERVAL);
+        if should_log {
+            map.insert(key, now);
+            tracing::warn!(peer = %peer_name, error = %error, "Outbound federation dial failed");
+        }
+    }
+
+    pub(crate) fn clear_outbound_dial_failure(&self, peer_name: &str) {
+        let mut map = outbound_dial_failures().lock().unwrap();
+        map.remove(&(self.node_name.clone(), peer_name.to_string()));
+    }
 }
 
 pub async fn send_federated_message(
@@ -9648,7 +9680,11 @@ pub(crate) async fn list_routed_member(
     else {
         return (
             Vec::new(),
-            NodeStatus::failed(member, "unreachable", "not a route member".to_string()),
+            NodeStatus::failed(
+                member,
+                "no_route",
+                format!("no peer entry or route for {member}"),
+            ),
             false,
         );
     };
@@ -9676,7 +9712,11 @@ async fn list_peer_via(
     let Some(peer) = fed_state.current_peers().get_peer_config(peer_key) else {
         return (
             Vec::new(),
-            NodeStatus::failed(peer_key, "unreachable", "not a peer".to_string()),
+            NodeStatus::failed(
+                peer_key,
+                "no_route",
+                format!("no peer entry or route for {peer_key}"),
+            ),
             false,
         );
     };
@@ -9739,7 +9779,7 @@ async fn list_peer_via(
         ),
         Err(AppError::Unavailable(d)) if !matches!(routing, Routing::None) => {
             let (status, detail) = match d.split_once(": ") {
-                Some((s @ ("timeout" | "unreachable" | LIST_ERROR), detail)) => {
+                Some((s @ ("timeout" | "unreachable" | "no_route" | LIST_ERROR), detail)) => {
                     (s, detail.to_string())
                 }
                 _ => ("unreachable", d),

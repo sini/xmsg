@@ -133,6 +133,7 @@ async fn dial(state: &FedState, name: &str) -> Result<LinkClient<Channel>, Statu
     let mut config_tls = (**connector.config()).clone();
     config_tls.alpn_protocols = vec![b"h2".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config_tls));
+    let peer_name = config.name.clone();
     let channel = Endpoint::from_static("http://link.invalid")
         .timeout(ATTEMPT)
         .connect_with_connector(tower::service_fn(move |_| {
@@ -146,7 +147,14 @@ async fn dial(state: &FedState, name: &str) -> Result<LinkClient<Channel>, Statu
             }
         }))
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|e| {
+            state.log_outbound_dial_failure(
+                &peer_name,
+                &AppError::PeerUnreachable(format!("federation link to {peer_name}: {e}")),
+            );
+            unavailable()
+        })?;
+    state.clear_outbound_dial_failure(&peer_name);
     Ok(LinkClient::new(channel).max_decoding_message_size(state.max_body.saturating_add(8192)))
 }
 

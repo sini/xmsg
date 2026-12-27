@@ -901,39 +901,81 @@ async fn federation(report: &mut Report, path: Option<&Path>, configured_names: 
             shown += 1;
             continue;
         }
-        let reach = match row["reachability"].as_str() {
-            Some("reachable") => "reachable",
-            Some("unreachable") => "unreachable",
-            _ => "unknown",
-        };
-        let leaf = certificate_text(&row["leaf"]);
-        let expiry = if leaf.is_some() {
-            row["expiry"].as_str().unwrap_or("unknown")
-        } else {
-            "unknown"
-        };
-        let sample = row["observed_offset_seconds"]
-            .as_f64()
-            .zip(row["offset_uncertainty_seconds"].as_f64())
-            .filter(|(offset, uncertainty)| {
-                offset.is_finite() && uncertainty.is_finite() && *uncertainty >= 0.0
-            });
-        let offset_state = row["offset_state"].as_str().unwrap_or("unknown");
-        let offset = match sample {
-            Some((offset, uncertainty)) => {
-                format!("observed offset {offset:+.3} ± {uncertainty:.3} s ({offset_state})")
-            }
-            None => "observed offset unknown".into(),
-        };
-        let good = reach == "reachable"
-            && expiry == "valid"
-            && offset_state == "within_tolerance"
-            && sample.is_some();
-        report.add(format!("peer.federation.{name}"),if good {Status::Pass}else{Status::Warn},format!("TLS {reach}; leaf {expiry}; {}; {offset}.",leaf.unwrap_or_else(||"certificate metadata unknown".into())),
-            (!good).then_some("Check the peer network, configured identity and normal renewal workflow; compare time synchronization on both nodes using the observed offset and uncertainty."));
+        let (status, summary, remediation) = format_peer_federation_row(row);
+        report.add(
+            format!("peer.federation.{name}"),
+            status,
+            summary,
+            remediation,
+        );
         shown += 1;
     }
     report.add("federation.probe",if partial {Status::Warn}else{Status::Pass},format!("Daemon-only federation diagnostics returned {shown} configured peers; {}. Bounds: 32 peers, 4 concurrent, 2 s per peer, 8 s total; doctor IPC 9 s.",if partial {"partial coverage; unobserved peers are unknown"}else{"configured catalogue sampled"}),None);
+}
+
+fn format_peer_federation_row(row: &Value) -> (Status, String, Option<&'static str>) {
+    let reach = match row["reachability"].as_str() {
+        Some("reachable") => "reachable",
+        Some("unreachable") => "unreachable",
+        _ => "unknown",
+    };
+    let leaf = certificate_text(&row["leaf"]);
+    let expiry = if leaf.is_some() {
+        row["expiry"].as_str().unwrap_or("unknown")
+    } else {
+        "unknown"
+    };
+    let sample = row["observed_offset_seconds"]
+        .as_f64()
+        .zip(row["offset_uncertainty_seconds"].as_f64())
+        .filter(|(offset, uncertainty)| {
+            offset.is_finite() && uncertainty.is_finite() && *uncertainty >= 0.0
+        });
+    let offset_state = row["offset_state"].as_str().unwrap_or("unknown");
+    let offset = match sample {
+        Some((offset, uncertainty)) => {
+            format!("observed offset {offset:+.3} ± {uncertainty:.3} s ({offset_state})")
+        }
+        None => "observed offset unknown".into(),
+    };
+    let good = reach == "reachable"
+        && expiry == "valid"
+        && offset_state == "within_tolerance"
+        && sample.is_some();
+    let dial_detail = row["dial_detail"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    let phase = if reach == "reachable" {
+        format!("TLS {reach}")
+    } else {
+        match row["reason"].as_str() {
+            Some("dns_failed") => format!("DNS {reach}{dial_detail}"),
+            Some("tcp_failed" | "connect_failed") => format!("TCP {reach}{dial_detail}"),
+            Some("tls_failed") => format!("TLS {reach}{dial_detail}"),
+            Some("tls_configuration") => format!("TLS configuration error{dial_detail}"),
+            _ => format!("TLS {reach}{dial_detail}"),
+        }
+    };
+    let summary = format!(
+        "{phase}; leaf {expiry}; {}; {offset}.",
+        leaf.unwrap_or_else(|| "certificate metadata unknown".into())
+    );
+    let remediation = (!good).then_some(match row["reason"].as_str() {
+        Some("dns_failed") => {
+            "Check DNS / Tailscale MagicDNS resolution for the named host before modifying federation configuration."
+        }
+        Some("tcp_failed" | "connect_failed") => {
+            "Check peer host reachability, firewall, and listening federation port."
+        }
+        _ => "Check the peer network, configured identity and normal renewal workflow; compare time synchronization on both nodes using the observed offset and uncertainty.",
+    });
+    (
+        if good { Status::Pass } else { Status::Warn },
+        summary,
+        remediation,
+    )
 }
 
 async fn enrollment(report: &mut Report, directory: &Path) {
@@ -1309,5 +1351,40 @@ mod tests {
             assert!(report.checked_paths.is_empty());
             assert_eq!(report.not_checked, ["loaded_configuration"]);
         }
+    }
+
+    #[test]
+    fn doctor_classifies_dns_tcp_and_tls_dial_failures() {
+        let dns_row = serde_json::json!({
+            "name": "sini.cortex",
+            "reachability": "unreachable",
+            "reason": "dns_failed",
+            "dial_detail": "sini.cortex: DNS resolution failed for sini.cortex (sini.cortex): Name or service not known",
+        });
+        let (status, summary, hint) = format_peer_federation_row(&dns_row);
+        assert!(status == Status::Warn);
+        assert!(summary.starts_with("DNS unreachable"), "{summary}");
+        assert!(summary.contains("sini.cortex"), "{summary}");
+        assert!(hint.unwrap().contains("DNS"), "{hint:?}");
+
+        let tcp_row = serde_json::json!({
+            "name": "sini.cortex",
+            "reachability": "unreachable",
+            "reason": "tcp_failed",
+            "dial_detail": "TCP connect failed to 127.0.0.1:7788 (sini.cortex): Connection refused",
+        });
+        let (status, summary, _) = format_peer_federation_row(&tcp_row);
+        assert!(status == Status::Warn);
+        assert!(summary.starts_with("TCP unreachable"), "{summary}");
+
+        let tls_row = serde_json::json!({
+            "name": "sini.cortex",
+            "reachability": "unreachable",
+            "reason": "tls_failed",
+            "dial_detail": "TLS identity verification failed for sini.cortex: UnknownIssuer",
+        });
+        let (status, summary, _) = format_peer_federation_row(&tls_row);
+        assert!(status == Status::Warn);
+        assert!(summary.starts_with("TLS unreachable"), "{summary}");
     }
 }
