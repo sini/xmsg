@@ -133,7 +133,11 @@ fn capability(status: &ExecutionStatus) -> String {
     }
     match c.reason() {
         wire::CompactUnsupportedReason::DisabledByConfig => {
-            "unsupported (disabled_by_config: compact_codex_enabled is false)".into()
+            let switch = match c.harness.as_deref() {
+                Some("claude") => "compact_claude_enabled",
+                _ => "compact_codex_enabled",
+            };
+            format!("unsupported (disabled_by_config: {switch} is false)")
         }
         wire::CompactUnsupportedReason::NotManaged => {
             "unsupported (not_managed: hand-started TUI is not managed)".into()
@@ -499,6 +503,16 @@ mod tests {
         assert_eq!(
             capability(&s_cfg),
             "unsupported (disabled_by_config: compact_codex_enabled is false)"
+        );
+        s_cfg.context.as_mut().unwrap().compact = Some(wire::CompactCapability {
+            harness: Some("claude".into()),
+            support: Support::Unsupported.into(),
+            reason: wire::CompactUnsupportedReason::DisabledByConfig.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            capability(&s_cfg),
+            "unsupported (disabled_by_config: compact_claude_enabled is false)"
         );
         s_cfg.context.as_mut().unwrap().compact = Some(wire::CompactCapability {
             support: Support::Unsupported.into(),

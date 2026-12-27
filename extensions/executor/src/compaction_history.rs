@@ -346,6 +346,13 @@ pub(crate) enum Evidence<'a> {
 pub(crate) const CODEX_COMPACT_METHOD: &str = "thread/compact/start";
 pub(crate) const CODEX_COMPACT_ITEM_TYPE: &str = "contextCompaction";
 pub(crate) const CODEX_ADAPTER_REVISION: &str = "codex-compact-v1";
+pub(crate) const CLAUDE_COMPACT_COMMAND: &str = "/compact";
+pub(crate) const CLAUDE_ADAPTER_REVISION: &str = "claude-compact-v1";
+/// Pinned against Claude Code 2.1.354 (`reports/xmsg/claude-compaction-native-path-scout-v0.md`,
+/// `agent-sdk/slash-commands.md`, `agent-sdk/typescript.md` `SDKCompactBoundaryMessage`).
+pub(crate) const CLAUDE_PINNED_VERSION: &str = "2.1.354";
+pub(crate) const CLAUDE_BOUNDARY_TYPE: &str = "system";
+pub(crate) const CLAUDE_BOUNDARY_SUBTYPE: &str = "compact_boundary";
 pub(crate) const CODEX_PINNED_SCHEMAS: &[(&str, &str, &str)] = &[
     (
         "0.169.1",
@@ -499,6 +506,71 @@ pub(crate) fn observe_codex_thread_read(
             digest,
             Boundary {
                 native_id: item_id.into(),
+                position,
+                at_ms,
+            },
+        ),
+    )
+}
+
+pub(crate) fn is_claude_compact_echo(frame: &serde_json::Value, session_id: &str) -> bool {
+    frame["type"] == "user"
+        && frame["session_id"] == session_id
+        && frame["message"]["role"] == "user"
+        && frame["message"]["content"] == CLAUDE_COMPACT_COMMAND
+}
+
+/// Observes Claude Code 2.1.354 stream-json output for a fenced `/compact` submission.
+/// Requires `--replay-user-messages` echo first, then a `system/compact_boundary` with
+/// `compact_metadata.trigger == "manual"` and matching `session_id` before any other user turn.
+/// A `result` (`success`) without `compact_boundary`, an `auto` boundary, or a boundary
+/// before the echo leaves completion unresolved (`Ok(None)`).
+pub(crate) fn observe_claude(
+    j: &mut Journal,
+    native: &NativeBinding,
+    digest: &str,
+    position: i64,
+    fallback_at_ms: i64,
+    frames: &[serde_json::Value],
+) -> Result<Option<ContextCompacted>> {
+    let sid = &native.native_session_id;
+    let Some(echo_idx) = frames.iter().position(|f| is_claude_compact_echo(f, sid)) else {
+        return Ok(None);
+    };
+    let mut boundary_frame = None;
+    for frame in &frames[echo_idx + 1..] {
+        if frame["type"] == "user" {
+            // Another user turn began before a manual boundary arrived.
+            break;
+        }
+        if frame["type"] == CLAUDE_BOUNDARY_TYPE
+            && frame["subtype"] == CLAUDE_BOUNDARY_SUBTYPE
+            && frame["session_id"] == *sid
+        {
+            if frame["compact_metadata"]["trigger"] == "manual" {
+                boundary_frame = Some(frame);
+                break;
+            }
+        }
+    }
+    let Some(boundary) = boundary_frame else {
+        return Ok(None);
+    };
+    let Some(boundary_id) = boundary["uuid"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let at_ms = boundary["emittedAtMs"]
+        .as_i64()
+        .filter(|t| *t > 0)
+        .unwrap_or(fallback_at_ms);
+    observe(j, native, Evidence::TerminalSuccess(digest))?;
+    observe(
+        j,
+        native,
+        Evidence::Manual(
+            digest,
+            Boundary {
+                native_id: boundary_id.into(),
                 position,
                 at_ms,
             },

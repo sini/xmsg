@@ -165,6 +165,9 @@ pub struct OwnerConfig {
     /// Default-OFF switch enabling first-pass Codex compaction on managed sessions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_codex_enabled: bool,
+    /// Default-OFF switch enabling first-pass Claude compaction on manager-owned stream-json sessions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_claude_enabled: bool,
 }
 impl OwnerConfig {
     pub(crate) fn validate(&self) -> Result<(), ErrorCode> {

@@ -1208,3 +1208,148 @@ fn codex_thread_token_usage_recorded_and_invalidated_across_compaction_epoch() {
     assert_eq!(occ2.support, OccupancySupport::UnavailableYet);
     assert_eq!(occ2.used_ratio, None);
 }
+
+#[path = "../tests/support/claude_compact.rs"]
+mod claude_compact;
+use claude_compact::{ClaudePeer, ClaudeScript};
+
+struct MockClaude {
+    peer: ClaudePeer,
+}
+
+impl Manager for MockClaude {
+    fn policy(
+        &self,
+        _: &TrustedPrincipal,
+        _: &crate::execution::ExecutionIdentity,
+    ) -> Result<Policy> {
+        Ok(Policy {
+            gated: true,
+            lease_until_ms: 999999,
+        })
+    }
+    fn observe(&self, _: &crate::execution::ExecutionIdentity) -> Result<Observation> {
+        Ok(Observation {
+            revision: vec![1],
+            epoch: 1,
+            idle: true,
+        })
+    }
+    fn submit(&self, _: &Review) {
+        self.peer.submit()
+    }
+}
+
+#[test]
+fn compact_claude_mock_requires_manual_boundary_after_echo() {
+    use xmsg::client::session_controls::{CompactReadiness, CompactUnsupportedKind};
+
+    let (_dir0, mut cfg0, _) = setup();
+    assert!(!cfg0.compact_claude_enabled);
+    assert_eq!(
+        discover_claude_capability(&cfg0, true, true, true, true, vec![1]).unsupported_reason,
+        Some(CompactUnsupportedKind::DisabledByConfig)
+    );
+    cfg0.compact_claude_enabled = true;
+    assert_eq!(
+        discover_claude_capability(&cfg0, false, true, true, true, vec![1]).unsupported_reason,
+        Some(CompactUnsupportedKind::NotManaged)
+    );
+    assert_eq!(
+        discover_claude_capability(&cfg0, true, false, true, true, vec![1]).unsupported_reason,
+        Some(CompactUnsupportedKind::NoControl)
+    );
+    let ready = discover_claude_capability(&cfg0, true, true, true, true, vec![1]);
+    assert!(ready.supported);
+    assert_eq!(ready.readiness, CompactReadiness::Idle);
+
+    for script in [
+        ClaudeScript::ManualBoundary,
+        ClaudeScript::ManualBoundaryWithHook,
+        ClaudeScript::SuccessNoBoundary,
+        ClaudeScript::AutoBoundary,
+        ClaudeScript::BoundaryBeforeSubmit,
+        ClaudeScript::LostEcho,
+    ] {
+        let (_dir, _cfg, mut j) = setup();
+        let manager = MockClaude {
+            peer: ClaudePeer::new(script),
+        };
+        let Receipt::Prepared(r) =
+            prepare(&mut j, &actor(), command("op-claude"), &manager, &NOW).unwrap()
+        else {
+            panic!()
+        };
+        let digest = r.digest().unwrap();
+        decide(&mut j, &digest, &APPROVAL_CHANNEL_DECIDER, true, &NOW).unwrap();
+        assert_eq!(
+            commit(&mut j, &actor(), &r, &manager, &NOW),
+            Ok(Receipt::Unknown)
+        );
+
+        let mut frames = Vec::new();
+        if script == ClaudeScript::LostEcho {
+            assert!(manager.peer.read().is_none());
+            assert_eq!(manager.peer.finish().0, 1);
+            assert_eq!(lookup(&mut j, &actor(), "op-claude"), Ok(Receipt::Unknown));
+            assert_eq!(epoch(&j), 1);
+            continue;
+        }
+        // Read until the --replay-user-messages echo arrives.
+        let mut echoed = false;
+        while let Some(frame) = manager.peer.read() {
+            let is_echo = history::is_claude_compact_echo(&frame, "thread");
+            frames.push(frame);
+            if is_echo {
+                echoed = true;
+                break;
+            }
+        }
+        assert!(echoed, "{script:?}");
+        assert_eq!(
+            acknowledge_submitted(&mut j, &actor(), "op-claude", "thread", 100005).unwrap(),
+            Receipt::Submitted {
+                thread_id: "thread".into(),
+                ack_at_ms: 100005
+            }
+        );
+        // Echo alone never advances context_epoch.
+        assert_eq!(epoch(&j), 1);
+
+        manager.peer.release();
+        while let Some(frame) = manager.peer.read() {
+            frames.push(frame);
+        }
+        assert_eq!(manager.peer.finish().0, 1);
+
+        let n = native(&j);
+        let marker = history::observe_claude(&mut j, &n, &digest, 1, 100010, &frames).unwrap();
+        let should_complete = matches!(
+            script,
+            ClaudeScript::ManualBoundary | ClaudeScript::ManualBoundaryWithHook
+        );
+        assert_eq!(marker.is_some(), should_complete, "{script:?}");
+        if let Some(marker) = marker {
+            assert_eq!(
+                lookup(&mut j, &actor(), "op-claude"),
+                Ok(Receipt::Completed((&marker).into()))
+            );
+            assert_eq!(epoch(&j), 2);
+            assert_eq!(
+                j.db.query_row("SELECT count(*) FROM context_markers", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        } else {
+            assert_eq!(
+                lookup(&mut j, &actor(), "op-claude"),
+                Ok(Receipt::Submitted {
+                    thread_id: "thread".into(),
+                    ack_at_ms: 100005
+                })
+            );
+            assert_eq!(epoch(&j), 1);
+        }
+    }
+}

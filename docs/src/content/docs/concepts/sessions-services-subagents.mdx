@@ -29,12 +29,17 @@ divider and status share a marker reference. A gap means the reader cannot
 prove the boundary. Leave earlier messages intact and check the operation
 receipt before taking further action.
 
-First-pass support covers **Codex managed (executor-spawned) sessions only,
-behind `compact_codex_enabled` (default off)**. Hand-started Codex TUIs and all
-other harnesses remain unsupported. When enabled, `thread/compact/start`
-acknowledgement (`{}`) records `Submitted` (completion unknown, epoch unchanged)
-and only an observed `contextCompaction` turn with `turn/completed`
-(`status=completed`) advances the epoch to `Completed`.
+First-pass support covers **managed (executor-spawned) sessions only**,
+behind default-off switches (`compact_codex_enabled` for Codex managed
+sessions; `compact_claude_enabled` for manager-owned Claude stream-json
+sessions). Hand-started TUIs and all other harnesses remain unsupported. On
+Codex, `thread/compact/start` acknowledgement (`{}`) records `Submitted`
+(completion unknown, epoch unchanged) and only an observed `contextCompaction`
+turn with `turn/completed` (`status=completed`) advances to `Completed`. On
+Claude, writing the fixed bare `/compact` command and seeing it echoed via
+`--replay-user-messages` records `Submitted` (delivery, not command
+acceptance) and only a matching `system/compact_boundary`
+(`compact_metadata.trigger == "manual"`) advances to `Completed`.
 
 ### Context occupancy visibility
 
