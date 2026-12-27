@@ -235,6 +235,26 @@ pub(crate) fn record_codex_thread_token_usage(
         .map_err(metadata_error)?
         .and_then(|e| u64::try_from(e).ok())
         .unwrap_or(1);
+    let existing: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT context_epoch, observed_at FROM context_occupancy WHERE session_id=? AND generation=?",
+            params![
+                &native.identity.session_id,
+                sql_u64(native.identity.generation)?
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    if let Some((prev_epoch, prev_observed)) = existing {
+        if let Ok(prev_u64) = u64::try_from(prev_epoch) {
+            if prev_u64 > epoch
+                || (prev_u64 == epoch && prev_observed.is_some_and(|ts| ts > observed_at_ms))
+            {
+                return Ok(false);
+            }
+        }
+    }
     let occ = ContextOccupancy {
         used_tokens: Some(used_tokens),
         window_tokens,

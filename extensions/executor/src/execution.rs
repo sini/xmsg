@@ -608,6 +608,20 @@ pub(crate) fn journal_reports(
     let bound_live = (is_codex || is_claude)
         && crate::lifecycle::binding(db, session, generation)
             .is_ok_and(|b| !b.native_session_id.is_empty());
+    let is_tmux_managed_codex = is_codex
+        && dispatch.as_ref().is_some_and(|resolved| {
+            resolved.environment.backend
+                == crate::protocol::EnvironmentBackend::Multiplexer {
+                    adapter: crate::protocol::MultiplexerKind::Tmux,
+                }
+        })
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM execution_terminals WHERE session_id=?1 AND generation=?2)",
+                params![session, integer(generation)?],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
     let mut context = journal::compaction::history::progress(db, session, generation)?;
     if let Some(ref mut progress) = context {
         if is_codex || is_claude {
@@ -617,8 +631,8 @@ pub(crate) fn journal_reports(
                 progress.compact = Some(if is_codex {
                     journal::compaction::discover_codex_capability(
                         &cfg,
-                        bound_live,
-                        bound_live,
+                        bound_live || is_tmux_managed_codex,
+                        bound_live && !is_tmux_managed_codex,
                         idle,
                         approval_required,
                         Vec::new(),
@@ -1519,7 +1533,79 @@ impl Journal {
             proc_start,
             crate::supervisor::launch_boot_id(),
         )?;
+        let is_codex_terminal: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2 AND json_extract(a.resolved,'$.harness')='codex')",
+                params![id.session_id, integer(id.generation)?],
+                |r| r.get(0),
+            )
+            .map_err(journal::metadata_error)?;
+        if is_codex_terminal {
+            tx.execute(
+                "INSERT OR IGNORE INTO context_epochs(session_id,generation,epoch) VALUES(?1,?2,1)",
+                params![id.session_id, integer(id.generation)?],
+            )
+            .map_err(journal::metadata_error)?;
+        }
         tx.commit().map_err(journal::metadata_error)
+    }
+
+    pub(crate) fn ingest_managed_codex_telemetry(
+        &mut self,
+        id: &ExecutionIdentity,
+        thread_id: Option<&str>,
+        frames: &[(i64, serde_json::Value)],
+        now_ms: i64,
+    ) -> Result<(), ErrorCode> {
+        let mut active_binding =
+            crate::lifecycle::binding(&self.db, &id.session_id, id.generation).ok();
+        let bind_thread = |j: &mut Self,
+                           tid: &str|
+         -> Result<crate::lifecycle::NativeBinding, ErrorCode> {
+            let binding = crate::lifecycle::NativeBinding {
+                identity: id.clone(),
+                native_session_id: tid.to_owned(),
+                transport_epoch: format!("managed-codex:{}", id.generation),
+                native_mode: String::new(),
+                native_model_id: String::new(),
+                expires_at: 0,
+            };
+            let raw = serde_json::to_string(&binding).map_err(storage)?;
+            j.db.execute(
+                "INSERT OR IGNORE INTO native_bindings(session_id,generation,binding) VALUES(?1,?2,?3)",
+                params![id.session_id, integer(id.generation)?, raw],
+            )
+            .map_err(journal::metadata_error)?;
+            let stored = crate::lifecycle::binding(&j.db, &id.session_id, id.generation)?;
+            journal::compaction::history::baseline(j, &stored)?;
+            Ok(stored)
+        };
+        if active_binding.is_none() {
+            if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
+                active_binding = Some(bind_thread(self, tid)?);
+            }
+        }
+        for (observed_at_ms, frame) in frames {
+            if active_binding.is_none() {
+                if let Some(tid) = frame
+                    .pointer("/params/threadId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    active_binding = Some(bind_thread(self, tid)?);
+                }
+            }
+            if let Some(ref binding) = active_binding {
+                let _ = journal::compaction::history::record_codex_thread_token_usage(
+                    self,
+                    binding,
+                    frame,
+                    *observed_at_ms,
+                    now_ms,
+                )?;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn set_bus_address(
         &mut self,
