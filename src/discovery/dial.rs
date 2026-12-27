@@ -85,6 +85,122 @@ pub(crate) async fn connect_grpc(fs: &FedState, name: &str) -> Result<PreparedDi
     .map_err(|_| AppError::PeerUnreachable("direct gRPC connect deadline".into()))?
 }
 
+const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DialFailureKind {
+    Dns { host: String, detail: String },
+    Tcp { address: String, detail: String },
+    Tls { detail: String },
+    Config { detail: String },
+}
+
+pub(crate) fn extract_host(address: &str) -> &str {
+    if let Some(rest) = address.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(address);
+    }
+    match address.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => address,
+    }
+}
+
+pub(crate) fn classify_dial_error(address: &str, error: &AppError) -> DialFailureKind {
+    match error {
+        AppError::Internal(detail) | AppError::UnknownPeer(detail) => DialFailureKind::Config {
+            detail: detail.clone(),
+        },
+        AppError::PeerRejected(detail) => DialFailureKind::Tls {
+            detail: detail.clone(),
+        },
+        AppError::PeerUnreachable(detail) => {
+            if detail.starts_with("DNS resolution failed for ")
+                || detail.contains("lookup address information")
+                || detail.contains("Name or service not known")
+                || detail.contains("Temporary failure in name resolution")
+            {
+                DialFailureKind::Dns {
+                    host: extract_host(address).to_string(),
+                    detail: detail.clone(),
+                }
+            } else if detail.starts_with("TCP connect failed to ")
+                || detail.starts_with("connecting to ")
+                || detail == "direct gRPC connect deadline"
+            {
+                DialFailureKind::Tcp {
+                    address: address.to_string(),
+                    detail: detail.clone(),
+                }
+            } else {
+                DialFailureKind::Tls {
+                    detail: detail.clone(),
+                }
+            }
+        }
+        other => DialFailureKind::Tls {
+            detail: other.to_string(),
+        },
+    }
+}
+
+pub(crate) async fn resolve_with<F, Fut>(
+    peer_name: &str,
+    address: &str,
+    timeout: std::time::Duration,
+    resolver: F,
+) -> Result<Vec<std::net::SocketAddr>, AppError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+{
+    if let Ok(addr) = address.parse::<std::net::SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let host = extract_host(address);
+    let resolved = tokio::time::timeout(timeout, resolver(address.to_string()))
+        .await
+        .map_err(|_| {
+            AppError::PeerUnreachable(format!(
+                "DNS resolution failed for {host} ({peer_name}): timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| {
+            AppError::PeerUnreachable(format!(
+                "DNS resolution failed for {host} ({peer_name}): {e}"
+            ))
+        })?;
+    if resolved.is_empty() {
+        return Err(AppError::PeerUnreachable(format!(
+            "DNS resolution failed for {host} ({peer_name}): no addresses returned"
+        )));
+    }
+    Ok(resolved)
+}
+
+async fn connect_tcp_addrs(
+    peer_name: &str,
+    address: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<TcpStream, AppError> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let err = last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no resolved addresses",
+        )
+    });
+    Err(AppError::PeerUnreachable(format!(
+        "TCP connect failed to {address} ({peer_name}): {err}"
+    )))
+}
+
 async fn connect_selected(
     fs: &FedState,
     peer: &PeerConfig,
@@ -103,9 +219,24 @@ async fn connect_selected(
     } else {
         ServerName::try_from(peer.name.clone()).map_err(|e| AppError::Internal(e.to_string()))?
     };
-    let tcp = TcpStream::connect(address)
-        .await
-        .map_err(|e| AppError::PeerUnreachable(format!("connecting to {}: {e}", peer.name)))?;
+    let addrs = match resolve_with(&peer.name, address, RESOLVE_TIMEOUT, |target| async move {
+        Ok(tokio::net::lookup_host(target).await?.collect())
+    })
+    .await
+    {
+        Ok(addrs) => addrs,
+        Err(err) => {
+            fs.log_outbound_dial_failure(&peer.name, &err);
+            return Err(err);
+        }
+    };
+    let tcp = match connect_tcp_addrs(&peer.name, address, &addrs).await {
+        Ok(tcp) => tcp,
+        Err(err) => {
+            fs.log_outbound_dial_failure(&peer.name, &err);
+            return Err(err);
+        }
+    };
     let tls_connector = match alpn {
         Some(protocol) => {
             let mut config = (**connector.config()).clone();
@@ -114,10 +245,15 @@ async fn connect_selected(
         }
         None => (*connector).clone(),
     };
-    let tls = tls_connector
-        .connect(name, tcp)
-        .await
-        .map_err(|e| crate::fed::map_tls_connect_error(&peer.name, e))?;
+    let tls = match tls_connector.connect(name, tcp).await {
+        Ok(tls) => tls,
+        Err(e) => {
+            let err = crate::fed::map_tls_connect_error(&peer.name, e);
+            fs.log_outbound_dial_failure(&peer.name, &err);
+            return Err(err);
+        }
+    };
+    fs.clear_outbound_dial_failure(&peer.name);
     if alpn.is_some_and(|protocol| tls.get_ref().1.alpn_protocol() != Some(protocol)) {
         return Err(AppError::PeerRejected(
             "direct gRPC peer did not negotiate HTTP/2".into(),

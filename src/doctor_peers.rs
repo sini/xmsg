@@ -27,6 +27,8 @@ pub(crate) struct Peer {
     name: String,
     reachability: &'static str,
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dial_detail: Option<String>,
     leaf: Option<Certificate>,
     expiry: &'static str,
     offset_state: &'static str,
@@ -40,6 +42,7 @@ impl Peer {
             name: name.chars().take(512).collect(),
             reachability: "unknown",
             reason: "not_attempted",
+            dial_detail: None,
             leaf: None,
             expiry: "unknown",
             offset_state: "unknown",
@@ -173,20 +176,25 @@ async fn probe(fed: Arc<FedState>, peer: PeerConfig, progress: Arc<Mutex<Peer>>)
             Ok(tls) => tls,
             Err(error) => {
                 let mut row = progress.lock().unwrap();
-                match error {
-                    crate::error::AppError::Internal(_)
-                    | crate::error::AppError::UnknownPeer(_) => {
+                match crate::discovery::dial::classify_dial_error(&peer.address, &error) {
+                    crate::discovery::dial::DialFailureKind::Config { detail } => {
                         row.reason = "tls_configuration";
+                        row.dial_detail = Some(detail);
                     }
-                    crate::error::AppError::PeerUnreachable(ref message)
-                        if message.starts_with("connecting to ") =>
-                    {
+                    crate::discovery::dial::DialFailureKind::Dns { host, detail } => {
                         row.reachability = "unreachable";
-                        row.reason = "connect_failed";
+                        row.reason = "dns_failed";
+                        row.dial_detail = Some(format!("{host}: {detail}"));
                     }
-                    _ => {
+                    crate::discovery::dial::DialFailureKind::Tcp { detail, .. } => {
+                        row.reachability = "unreachable";
+                        row.reason = "tcp_failed";
+                        row.dial_detail = Some(detail);
+                    }
+                    crate::discovery::dial::DialFailureKind::Tls { detail } => {
                         row.reachability = "unreachable";
                         row.reason = "tls_failed";
+                        row.dial_detail = Some(detail);
                     }
                 }
                 return;

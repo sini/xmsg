@@ -2670,3 +2670,106 @@ async fn sweep_releases_expired_candidates_before_loading_policy() {
         "sweep held the candidate write while waiting for policy"
     );
 }
+
+#[tokio::test]
+async fn dial_classifies_dns_tcp_tls_and_skips_invalid_leaf_polling() {
+    // 1. Fake resolver error -> DNS + failed host name.
+    let dns_err = super::resolve_with(
+        "sini.cortex",
+        "sini.cortex:7788",
+        Duration::from_secs(2),
+        |_addr| async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "failed to lookup address information: Name or service not known",
+            ))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        super::classify_dial_error("sini.cortex:7788", &dns_err),
+        super::DialFailureKind::Dns { ref host, .. } if host == "sini.cortex"
+    ));
+
+    // 2. TCP connect refused -> Tcp.
+    let tcp_err = AppError::PeerUnreachable(
+        "TCP connect failed to 127.0.0.1:7788 (sini.cortex): Connection refused".into(),
+    );
+    assert!(matches!(
+        super::classify_dial_error("127.0.0.1:7788", &tcp_err),
+        super::DialFailureKind::Tcp { .. }
+    ));
+
+    // 3. TLS identity failure -> Tls.
+    let tls_err = crate::fed::map_tls_connect_error(
+        "sini.cortex",
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid peer certificate: UnknownIssuer",
+        ),
+    );
+    assert!(matches!(
+        super::classify_dial_error("127.0.0.1:7788", &tls_err),
+        super::DialFailureKind::Tls { .. }
+    ));
+
+    // 4. Frozen pre-change client / fed v<=4 wire struct must parse "no_route" cleanly.
+    #[derive(serde::Deserialize)]
+    struct FrozenNodeStatus {
+        node: String,
+        status: String,
+        #[serde(default)]
+        detail: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct FrozenListWire {
+        recipients: Vec<serde_json::Value>,
+        nodes: Vec<FrozenNodeStatus>,
+        total: usize,
+        truncated: bool,
+    }
+    let status = crate::fed::NodeStatus::failed(
+        "sini.blade",
+        "no_route",
+        "no peer entry or route for sini.blade".to_string(),
+    );
+    let wire = serde_json::json!({
+        "recipients": [],
+        "nodes": [status],
+        "total": 0,
+        "truncated": false,
+    });
+    let parsed: FrozenListWire = serde_json::from_value(wire).unwrap();
+    assert_eq!(parsed.recipients.len(), 0);
+    assert_eq!(parsed.total, 0);
+    assert!(!parsed.truncated);
+    assert_eq!(parsed.nodes[0].node, "sini.blade");
+    assert_eq!(parsed.nodes[0].status, "no_route");
+    assert_eq!(
+        parsed.nodes[0].detail.as_deref(),
+        Some("no peer entry or route for sini.blade")
+    );
+
+    // 5. Observe-only .invalid leaf peer must NOT be inbox-polled every 5s.
+    let observe_invalid_leaf: crate::fed::PeerConfig = serde_json::from_value(serde_json::json!({
+        "name": "sini.collector",
+        "address": "sini.collector.invalid:7788",
+        "pin": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "allow": ["observe"],
+        "leaf": true,
+    }))
+    .unwrap();
+    assert!(!observe_invalid_leaf.polls_inbox(true));
+    assert!(!observe_invalid_leaf.polls_inbox(false));
+
+    let placeholder_leaf: crate::fed::PeerConfig = serde_json::from_value(serde_json::json!({
+        "name": "sini.placeholder",
+        "address": "sini.placeholder.invalid:7788",
+        "pin": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "allow": ["send", "reply", "list"],
+        "leaf": true,
+    }))
+    .unwrap();
+    assert!(!placeholder_leaf.polls_inbox(true));
+}
