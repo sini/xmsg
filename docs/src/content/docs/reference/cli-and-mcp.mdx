@@ -23,10 +23,14 @@ the caller. The command accepts no actor override.
 ```sh
 xmsg session status build@3 --socket "$EXECUTOR_SOCKET"
 xmsg session compact build@3 --socket "$EXECUTOR_SOCKET"
+xmsg usage tap --source claude-statusline [--session-id ID] [--sock PATH]
 ```
 
 Status requires the scoped Status grant. It reports the context epoch or
-`unverified` and the compaction capability. **Codex managed (executor-spawned)
+`unverified`, the read-only context occupancy (raw `context <pct>% of <window> advertised`
+first, secondary `(native <pct>% <basis>)` second when present, `stale` when older than
+15 minutes, `context unknown` when `unavailable_yet`, or `context unsupported (<reason>)`),
+and the compaction capability. **Codex managed (executor-spawned)
 sessions** are supported in first pass **behind `compact_codex_enabled` (default
 off)**; hand-started Codex TUIs and all other harnesses remain unsupported. When
 unsupported, `xmsg session status` prints a typed reason (`disabled_by_config:
@@ -39,6 +43,9 @@ When enabled on a managed Codex session, `xmsg session compact` distinguishes
 reconcile via Lookup), `Completed` (observed `contextCompaction` turn with
 `turn/completed` `status=completed`, epoch + 1), and `Unknown` (do not
 resubmit).
+
+`xmsg usage tap` passes stdin verbatim to stdout within a bounded 64 KiB / 50 ms budget
+and forwards parsed `ContextOccupancy` to `agent.sock` fail-open.
 
 In the [planned review flow](/reference/executor-contracts/#context-compaction),
 a gated request needs a decision through the human approval channel.

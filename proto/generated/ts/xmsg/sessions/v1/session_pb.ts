@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/sessions/v1/session.proto.
  */
 export const file_xmsg_sessions_v1_session: GenFile = /*@__PURE__*/
-  fileDesc("Ch54bXNnL3Nlc3Npb25zL3YxL3Nlc3Npb24ucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiLgoKU2Vzc2lvblJlZhIMCgRub2RlGAEgASgJEhIKCnNlc3Npb25faWQYAiABKAkicwoMRXhlY3V0aW9uUmVmEi0KB3Nlc3Npb24YASABKAsyHC54bXNnLnNlc3Npb25zLnYxLlNlc3Npb25SZWYSEgoKZ2VuZXJhdGlvbhgCIAEoBBIUCgd0dXJuX2lkGAMgASgJSACIAQFCCgoIX3R1cm5faWQipwEKD0V4ZWN1dGlvblN0YXR1cxIxCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhIvCgVzdGF0ZRgCIAEoDjIgLnhtc2cuc2Vzc2lvbnMudjEuRXhlY3V0aW9uU3RhdGUSMAoHY29udGV4dBgDIAEoCzIfLnhtc2cuc2Vzc2lvbnMudjEuQ29udGV4dFN0YXR1cyKsAQoNQ29udGV4dFN0YXR1cxIaCg1jb250ZXh0X2Vwb2NoGAEgASgESACIAQESNwoLbGFzdF9tYXJrZXIYAiABKAsyIi54bXNnLnNlc3Npb25zLnYxLkNvbnRleHRNYXJrZXJSZWYSNAoHY29tcGFjdBgDIAEoCzIjLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdENhcGFiaWxpdHlCEAoOX2NvbnRleHRfZXBvY2giWAoQQ29udGV4dE1hcmtlclJlZhIxCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhIRCgltYXJrZXJfaWQYAiABKAwitQQKEUNvbXBhY3RDYXBhYmlsaXR5EhQKB2hhcm5lc3MYASABKAlIAIgBARIdChBhZGFwdGVyX3JldmlzaW9uGAIgASgJSAGIAQESPAoHc3VwcG9ydBgDIAEoDjIrLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdENhcGFiaWxpdHkuU3VwcG9ydBI6CgZyZWFzb24YBCABKA4yKi54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RVbnN1cHBvcnRlZFJlYXNvbhJACglyZWFkaW5lc3MYBSABKA4yLS54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RDYXBhYmlsaXR5LlJlYWRpbmVzcxIeChFhcHByb3ZhbF9yZXF1aXJlZBgGIAEoCEgCiAEBEhsKE2NhcGFiaWxpdHlfcmV2aXNpb24YByABKAwiUgoHU3VwcG9ydBIXChNTVVBQT1JUX1VOU1BFQ0lGSUVEEAASFwoTU1VQUE9SVF9VTlNVUFBPUlRFRBABEhUKEVNVUFBPUlRfU1VQUE9SVEVEEAIiZwoJUmVhZGluZXNzEhkKFVJFQURJTkVTU19VTlNQRUNJRklFRBAAEhIKDlJFQURJTkVTU19JRExFEAESEgoOUkVBRElORVNTX0JVU1kQAhIXChNSRUFESU5FU1NfVU5DRVJUQUlOEANCCgoIX2hhcm5lc3NCEwoRX2FkYXB0ZXJfcmV2aXNpb25CFAoSX2FwcHJvdmFsX3JlcXVpcmVkIoIBCg9FeGVjdXRpb25SZXN1bHQSMwoGc3RhdHVzGAEgASgLMiEueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25TdGF0dXNIABIwCgdmYWlsdXJlGAIgASgOMh0ueG1zZy5zZXNzaW9ucy52MS5SZWFkRmFpbHVyZUgAQggKBnJlc3VsdCqHAQoORXhlY3V0aW9uU3RhdGUSHwobRVhFQ1VUSU9OX1NUQVRFX1VOU1BFQ0lGSUVEEAASGwoXRVhFQ1VUSU9OX1NUQVRFX1JVTk5JTkcQARIaChZFWEVDVVRJT05fU1RBVEVfRVhJVEVEEAISGwoXRVhFQ1VUSU9OX1NUQVRFX1VOS05PV04QAyrTAwoYQ29tcGFjdFVuc3VwcG9ydGVkUmVhc29uEioKJkNPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX1VOU1BFQ0lGSUVEEAASKQolQ09NUEFDVF9VTlNVUFBPUlRFRF9SRUFTT05fTk9fQURBUFRFUhABEikKJUNPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX05PX0NPTlRST0wQAhI0CjBDT01QQUNUX1VOU1VQUE9SVEVEX1JFQVNPTl9JTkNPTVBBVElCTEVfUkVWSVNJT04QAxIzCi9DT01QQUNUX1VOU1VQUE9SVEVEX1JFQVNPTl9OT19FWENMVVNJVkVfQklORElORxAEEjUKMUNPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX05PX0NPTVBMRVRJT05fRVZJREVOQ0UQBRIxCi1DT01QQUNUX1VOU1VQUE9SVEVEX1JFQVNPTl9ESVNBQkxFRF9CWV9DT05GSUcQBhIqCiZDT01QQUNUX1VOU1VQUE9SVEVEX1JFQVNPTl9OT1RfTUFOQUdFRBAHEjQKMENPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX01FVEhPRF9OT1RfQURWRVJUSVNFRBAIKpYBCgtSZWFkRmFpbHVyZRIcChhSRUFEX0ZBSUxVUkVfVU5TUEVDSUZJRUQQABIaChZSRUFEX0ZBSUxVUkVfTk9UX0ZPVU5EEAESFgoSUkVBRF9GQUlMVVJFX1NUQUxFEAISHAoYUkVBRF9GQUlMVVJFX1VOU1VQUE9SVEVEEAMSFwoTUkVBRF9GQUlMVVJFX0RFTklFRBAEMqgBCghTZXNzaW9ucxJJCgZMb29rdXASHC54bXNnLnNlc3Npb25zLnYxLlNlc3Npb25SZWYaIS54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlc3VsdBJRCgxHZXRFeGVjdXRpb24SHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhohLnhtc2cuc2Vzc2lvbnMudjEuRXhlY3V0aW9uUmVzdWx0YgZwcm90bzM");
+  fileDesc("Ch54bXNnL3Nlc3Npb25zL3YxL3Nlc3Npb24ucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiLgoKU2Vzc2lvblJlZhIMCgRub2RlGAEgASgJEhIKCnNlc3Npb25faWQYAiABKAkicwoMRXhlY3V0aW9uUmVmEi0KB3Nlc3Npb24YASABKAsyHC54bXNnLnNlc3Npb25zLnYxLlNlc3Npb25SZWYSEgoKZ2VuZXJhdGlvbhgCIAEoBBIUCgd0dXJuX2lkGAMgASgJSACIAQFCCgoIX3R1cm5faWQipwEKD0V4ZWN1dGlvblN0YXR1cxIxCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhIvCgVzdGF0ZRgCIAEoDjIgLnhtc2cuc2Vzc2lvbnMudjEuRXhlY3V0aW9uU3RhdGUSMAoHY29udGV4dBgDIAEoCzIfLnhtc2cuc2Vzc2lvbnMudjEuQ29udGV4dFN0YXR1cyL2AQoNQ29udGV4dFN0YXR1cxIaCg1jb250ZXh0X2Vwb2NoGAEgASgESACIAQESNwoLbGFzdF9tYXJrZXIYAiABKAsyIi54bXNnLnNlc3Npb25zLnYxLkNvbnRleHRNYXJrZXJSZWYSNAoHY29tcGFjdBgDIAEoCzIjLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdENhcGFiaWxpdHkSOgoJb2NjdXBhbmN5GAQgASgLMiIueG1zZy5zZXNzaW9ucy52MS5Db250ZXh0T2NjdXBhbmN5SAGIAQFCEAoOX2NvbnRleHRfZXBvY2hCDAoKX29jY3VwYW5jeSLcBAoQQ29udGV4dE9jY3VwYW5jeRIYCgt1c2VkX3Rva2VucxgBIAEoBEgAiAEBEhoKDXdpbmRvd190b2tlbnMYAiABKARIAYgBARIXCgp1c2VkX3JhdGlvGAMgASgBSAKIAQESLAoFYmFzaXMYBCABKA4yHS54bXNnLnNlc3Npb25zLnYxLldpbmRvd0Jhc2lzEjEKBnNvdXJjZRgFIAEoDjIhLnhtc2cuc2Vzc2lvbnMudjEuT2NjdXBhbmN5U291cmNlEjMKB3N1cHBvcnQYBiABKA4yIi54bXNnLnNlc3Npb25zLnYxLk9jY3VwYW5jeVN1cHBvcnQSHwoSdW5zdXBwb3J0ZWRfcmVhc29uGAcgASgJSAOIAQESGAoLb2JzZXJ2ZWRfYXQYCCABKANIBIgBARIYCgtyZWNlaXZlZF9hdBgJIAEoA0gFiAEBEg0KBXN0YWxlGAogASgIEhoKDWNvbnRleHRfZXBvY2gYCyABKARIBogBARIeChFuYXRpdmVfdXNlZF9yYXRpbxgMIAEoAUgHiAEBEjMKDG5hdGl2ZV9iYXNpcxgNIAEoDjIdLnhtc2cuc2Vzc2lvbnMudjEuV2luZG93QmFzaXNCDgoMX3VzZWRfdG9rZW5zQhAKDl93aW5kb3dfdG9rZW5zQg0KC191c2VkX3JhdGlvQhUKE191bnN1cHBvcnRlZF9yZWFzb25CDgoMX29ic2VydmVkX2F0Qg4KDF9yZWNlaXZlZF9hdEIQCg5fY29udGV4dF9lcG9jaEIUChJfbmF0aXZlX3VzZWRfcmF0aW8iWAoQQ29udGV4dE1hcmtlclJlZhIxCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZhIRCgltYXJrZXJfaWQYAiABKAwitQQKEUNvbXBhY3RDYXBhYmlsaXR5EhQKB2hhcm5lc3MYASABKAlIAIgBARIdChBhZGFwdGVyX3JldmlzaW9uGAIgASgJSAGIAQESPAoHc3VwcG9ydBgDIAEoDjIrLnhtc2cuc2Vzc2lvbnMudjEuQ29tcGFjdENhcGFiaWxpdHkuU3VwcG9ydBI6CgZyZWFzb24YBCABKA4yKi54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RVbnN1cHBvcnRlZFJlYXNvbhJACglyZWFkaW5lc3MYBSABKA4yLS54bXNnLnNlc3Npb25zLnYxLkNvbXBhY3RDYXBhYmlsaXR5LlJlYWRpbmVzcxIeChFhcHByb3ZhbF9yZXF1aXJlZBgGIAEoCEgCiAEBEhsKE2NhcGFiaWxpdHlfcmV2aXNpb24YByABKAwiUgoHU3VwcG9ydBIXChNTVVBQT1JUX1VOU1BFQ0lGSUVEEAASFwoTU1VQUE9SVF9VTlNVUFBPUlRFRBABEhUKEVNVUFBPUlRfU1VQUE9SVEVEEAIiZwoJUmVhZGluZXNzEhkKFVJFQURJTkVTU19VTlNQRUNJRklFRBAAEhIKDlJFQURJTkVTU19JRExFEAESEgoOUkVBRElORVNTX0JVU1kQAhIXChNSRUFESU5FU1NfVU5DRVJUQUlOEANCCgoIX2hhcm5lc3NCEwoRX2FkYXB0ZXJfcmV2aXNpb25CFAoSX2FwcHJvdmFsX3JlcXVpcmVkIoIBCg9FeGVjdXRpb25SZXN1bHQSMwoGc3RhdHVzGAEgASgLMiEueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25TdGF0dXNIABIwCgdmYWlsdXJlGAIgASgOMh0ueG1zZy5zZXNzaW9ucy52MS5SZWFkRmFpbHVyZUgAQggKBnJlc3VsdCqHAQoORXhlY3V0aW9uU3RhdGUSHwobRVhFQ1VUSU9OX1NUQVRFX1VOU1BFQ0lGSUVEEAASGwoXRVhFQ1VUSU9OX1NUQVRFX1JVTk5JTkcQARIaChZFWEVDVVRJT05fU1RBVEVfRVhJVEVEEAISGwoXRVhFQ1VUSU9OX1NUQVRFX1VOS05PV04QAyqmAQoLV2luZG93QmFzaXMSHAoYV0lORE9XX0JBU0lTX1VOU1BFQ0lGSUVEEAASGgoWV0lORE9XX0JBU0lTX0VGRkVDVElWRRABEhsKF1dJTkRPV19CQVNJU19BRFZFUlRJU0VEEAISJgoiV0lORE9XX0JBU0lTX0NPREVYX05BVElWRV9CQVNFTElORRADEhgKFFdJTkRPV19CQVNJU19VTktOT1dOEAQq6wEKD09jY3VwYW5jeVNvdXJjZRIgChxPQ0NVUEFOQ1lfU09VUkNFX1VOU1BFQ0lGSUVEEAASJgoiT0NDVVBBTkNZX1NPVVJDRV9DTEFVREVfU1RBVFVTTElORRABEi0KKU9DQ1VQQU5DWV9TT1VSQ0VfQ0xBVURFX1NES19DT05URVhUX1VTQUdFEAISJgoiT0NDVVBBTkNZX1NPVVJDRV9DT0RFWF9UT0tFTl9VU0FHRRADEhwKGE9DQ1VQQU5DWV9TT1VSQ0VfQURBUFRFUhAEEhkKFU9DQ1VQQU5DWV9TT1VSQ0VfTk9ORRAFKqABChBPY2N1cGFuY3lTdXBwb3J0EiEKHU9DQ1VQQU5DWV9TVVBQT1JUX1VOU1BFQ0lGSUVEEAASHwobT0NDVVBBTkNZX1NVUFBPUlRfU1VQUE9SVEVEEAESIQodT0NDVVBBTkNZX1NVUFBPUlRfVU5TVVBQT1JURUQQAhIlCiFPQ0NVUEFOQ1lfU1VQUE9SVF9VTkFWQUlMQUJMRV9ZRVQQAyq+AgoYQ29tcGFjdFVuc3VwcG9ydGVkUmVhc29uEioKJkNPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX1VOU1BFQ0lGSUVEEAASKQolQ09NUEFDVF9VTlNVUFBPUlRFRF9SRUFTT05fTk9fQURBUFRFUhABEikKJUNPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX05PX0NPTlRST0wQAhI0CjBDT01QQUNUX1VOU1VQUE9SVEVEX1JFQVNPTl9JTkNPTVBBVElCTEVfUkVWSVNJT04QAxIzCi9DT01QQUNUX1VOU1VQUE9SVEVEX1JFQVNPTl9OT19FWENMVVNJVkVfQklORElORxAEEjUKMUNPTVBBQ1RfVU5TVVBQT1JURURfUkVBU09OX05PX0NPTVBMRVRJT05fRVZJREVOQ0UQBSqWAQoLUmVhZEZhaWx1cmUSHAoYUkVBRF9GQUlMVVJFX1VOU1BFQ0lGSUVEEAASGgoWUkVBRF9GQUlMVVJFX05PVF9GT1VORBABEhYKElJFQURfRkFJTFVSRV9TVEFMRRACEhwKGFJFQURfRkFJTFVSRV9VTlNVUFBPUlRFRBADEhcKE1JFQURfRkFJTFVSRV9ERU5JRUQQBDKoAQoIU2Vzc2lvbnMSSQoGTG9va3VwEhwueG1zZy5zZXNzaW9ucy52MS5TZXNzaW9uUmVmGiEueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZXN1bHQSUQoMR2V0RXhlY3V0aW9uEh4ueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZWYaIS54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlc3VsdGIGcHJvdG8z");
 
 /**
  * @generated from message xmsg.sessions.v1.SessionRef
@@ -113,6 +113,11 @@ export type ContextStatus = Message<"xmsg.sessions.v1.ContextStatus"> & {
    * @generated from field: xmsg.sessions.v1.CompactCapability compact = 3;
    */
   compact?: CompactCapability | undefined;
+
+  /**
+   * @generated from field: optional xmsg.sessions.v1.ContextOccupancy occupancy = 4;
+   */
+  occupancy?: ContextOccupancy | undefined;
 };
 
 /**
@@ -121,6 +126,91 @@ export type ContextStatus = Message<"xmsg.sessions.v1.ContextStatus"> & {
  */
 export const ContextStatusSchema: GenMessage<ContextStatus> = /*@__PURE__*/
   messageDesc(file_xmsg_sessions_v1_session, 3);
+
+/**
+ * @generated from message xmsg.sessions.v1.ContextOccupancy
+ */
+export type ContextOccupancy = Message<"xmsg.sessions.v1.ContextOccupancy"> & {
+  /**
+   * Absent = unknown (never 0 for unknown).
+   *
+   * @generated from field: optional uint64 used_tokens = 1;
+   */
+  usedTokens?: bigint | undefined;
+
+  /**
+   * The denominator actually used (or model context window for Codex).
+   *
+   * @generated from field: optional uint64 window_tokens = 2;
+   */
+  windowTokens?: bigint | undefined;
+
+  /**
+   * used/window, or provider/native-equivalent ratio in [0.0, 1.0].
+   *
+   * @generated from field: optional double used_ratio = 3;
+   */
+  usedRatio?: number | undefined;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.WindowBasis basis = 4;
+   */
+  basis: WindowBasis;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.OccupancySource source = 5;
+   */
+  source: OccupancySource;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.OccupancySupport support = 6;
+   */
+  support: OccupancySupport;
+
+  /**
+   * @generated from field: optional string unsupported_reason = 7;
+   */
+  unsupportedReason?: string | undefined;
+
+  /**
+   * @generated from field: optional int64 observed_at = 8;
+   */
+  observedAt?: bigint | undefined;
+
+  /**
+   * @generated from field: optional int64 received_at = 9;
+   */
+  receivedAt?: bigint | undefined;
+
+  /**
+   * @generated from field: bool stale = 10;
+   */
+  stale: boolean;
+
+  /**
+   * @generated from field: optional uint64 context_epoch = 11;
+   */
+  contextEpoch?: bigint | undefined;
+
+  /**
+   * Secondary provider/native-equivalent ratio (e.g. Codex 12k baseline or Claude effective auto-compact window).
+   *
+   * @generated from field: optional double native_used_ratio = 12;
+   */
+  nativeUsedRatio?: number | undefined;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.WindowBasis native_basis = 13;
+   */
+  nativeBasis: WindowBasis;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.ContextOccupancy.
+ * Use `create(ContextOccupancySchema)` to create a new message.
+ */
+export const ContextOccupancySchema: GenMessage<ContextOccupancy> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_session, 4);
 
 /**
  * @generated from message xmsg.sessions.v1.ContextMarkerRef
@@ -142,7 +232,7 @@ export type ContextMarkerRef = Message<"xmsg.sessions.v1.ContextMarkerRef"> & {
  * Use `create(ContextMarkerRefSchema)` to create a new message.
  */
 export const ContextMarkerRefSchema: GenMessage<ContextMarkerRef> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_session, 4);
+  messageDesc(file_xmsg_sessions_v1_session, 5);
 
 /**
  * @generated from message xmsg.sessions.v1.CompactCapability
@@ -191,7 +281,7 @@ export type CompactCapability = Message<"xmsg.sessions.v1.CompactCapability"> & 
  * Use `create(CompactCapabilitySchema)` to create a new message.
  */
 export const CompactCapabilitySchema: GenMessage<CompactCapability> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_session, 5);
+  messageDesc(file_xmsg_sessions_v1_session, 6);
 
 /**
  * @generated from enum xmsg.sessions.v1.CompactCapability.Support
@@ -217,7 +307,7 @@ export enum CompactCapability_Support {
  * Describes the enum xmsg.sessions.v1.CompactCapability.Support.
  */
 export const CompactCapability_SupportSchema: GenEnum<CompactCapability_Support> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_session, 5, 0);
+  enumDesc(file_xmsg_sessions_v1_session, 6, 0);
 
 /**
  * @generated from enum xmsg.sessions.v1.CompactCapability.Readiness
@@ -248,7 +338,7 @@ export enum CompactCapability_Readiness {
  * Describes the enum xmsg.sessions.v1.CompactCapability.Readiness.
  */
 export const CompactCapability_ReadinessSchema: GenEnum<CompactCapability_Readiness> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_session, 5, 1);
+  enumDesc(file_xmsg_sessions_v1_session, 6, 1);
 
 /**
  * @generated from message xmsg.sessions.v1.ExecutionResult
@@ -277,7 +367,7 @@ export type ExecutionResult = Message<"xmsg.sessions.v1.ExecutionResult"> & {
  * Use `create(ExecutionResultSchema)` to create a new message.
  */
 export const ExecutionResultSchema: GenMessage<ExecutionResult> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_session, 6);
+  messageDesc(file_xmsg_sessions_v1_session, 7);
 
 /**
  * @generated from enum xmsg.sessions.v1.ExecutionState
@@ -309,6 +399,114 @@ export enum ExecutionState {
  */
 export const ExecutionStateSchema: GenEnum<ExecutionState> = /*@__PURE__*/
   enumDesc(file_xmsg_sessions_v1_session, 0);
+
+/**
+ * @generated from enum xmsg.sessions.v1.WindowBasis
+ */
+export enum WindowBasis {
+  /**
+   * @generated from enum value: WINDOW_BASIS_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: WINDOW_BASIS_EFFECTIVE = 1;
+   */
+  EFFECTIVE = 1,
+
+  /**
+   * @generated from enum value: WINDOW_BASIS_ADVERTISED = 2;
+   */
+  ADVERTISED = 2,
+
+  /**
+   * @generated from enum value: WINDOW_BASIS_CODEX_NATIVE_BASELINE = 3;
+   */
+  CODEX_NATIVE_BASELINE = 3,
+
+  /**
+   * @generated from enum value: WINDOW_BASIS_UNKNOWN = 4;
+   */
+  UNKNOWN = 4,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.WindowBasis.
+ */
+export const WindowBasisSchema: GenEnum<WindowBasis> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_session, 1);
+
+/**
+ * @generated from enum xmsg.sessions.v1.OccupancySource
+ */
+export enum OccupancySource {
+  /**
+   * @generated from enum value: OCCUPANCY_SOURCE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SOURCE_CLAUDE_STATUSLINE = 1;
+   */
+  CLAUDE_STATUSLINE = 1,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SOURCE_CLAUDE_SDK_CONTEXT_USAGE = 2;
+   */
+  CLAUDE_SDK_CONTEXT_USAGE = 2,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SOURCE_CODEX_TOKEN_USAGE = 3;
+   */
+  CODEX_TOKEN_USAGE = 3,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SOURCE_ADAPTER = 4;
+   */
+  ADAPTER = 4,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SOURCE_NONE = 5;
+   */
+  NONE = 5,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.OccupancySource.
+ */
+export const OccupancySourceSchema: GenEnum<OccupancySource> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_session, 2);
+
+/**
+ * @generated from enum xmsg.sessions.v1.OccupancySupport
+ */
+export enum OccupancySupport {
+  /**
+   * @generated from enum value: OCCUPANCY_SUPPORT_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SUPPORT_SUPPORTED = 1;
+   */
+  SUPPORTED = 1,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SUPPORT_UNSUPPORTED = 2;
+   */
+  UNSUPPORTED = 2,
+
+  /**
+   * @generated from enum value: OCCUPANCY_SUPPORT_UNAVAILABLE_YET = 3;
+   */
+  UNAVAILABLE_YET = 3,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.OccupancySupport.
+ */
+export const OccupancySupportSchema: GenEnum<OccupancySupport> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_session, 3);
 
 /**
  * @generated from enum xmsg.sessions.v1.CompactUnsupportedReason
@@ -343,28 +541,13 @@ export enum CompactUnsupportedReason {
    * @generated from enum value: COMPACT_UNSUPPORTED_REASON_NO_COMPLETION_EVIDENCE = 5;
    */
   NO_COMPLETION_EVIDENCE = 5,
-
-  /**
-   * @generated from enum value: COMPACT_UNSUPPORTED_REASON_DISABLED_BY_CONFIG = 6;
-   */
-  DISABLED_BY_CONFIG = 6,
-
-  /**
-   * @generated from enum value: COMPACT_UNSUPPORTED_REASON_NOT_MANAGED = 7;
-   */
-  NOT_MANAGED = 7,
-
-  /**
-   * @generated from enum value: COMPACT_UNSUPPORTED_REASON_METHOD_NOT_ADVERTISED = 8;
-   */
-  METHOD_NOT_ADVERTISED = 8,
 }
 
 /**
  * Describes the enum xmsg.sessions.v1.CompactUnsupportedReason.
  */
 export const CompactUnsupportedReasonSchema: GenEnum<CompactUnsupportedReason> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_session, 1);
+  enumDesc(file_xmsg_sessions_v1_session, 4);
 
 /**
  * @generated from enum xmsg.sessions.v1.ReadFailure
@@ -400,7 +583,7 @@ export enum ReadFailure {
  * Describes the enum xmsg.sessions.v1.ReadFailure.
  */
 export const ReadFailureSchema: GenEnum<ReadFailure> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_session, 2);
+  enumDesc(file_xmsg_sessions_v1_session, 5);
 
 /**
  * @generated from service xmsg.sessions.v1.Sessions

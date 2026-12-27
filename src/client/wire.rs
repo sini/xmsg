@@ -159,6 +159,23 @@ pub enum AgentFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<crate::session_context::ContextFields>,
     },
+    Usage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_thread: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codex_turn: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_key: Option<String>,
+        occupancy: crate::client::session_controls::ContextOccupancy,
+    },
     Attach {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,

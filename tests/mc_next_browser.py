@@ -6266,8 +6266,8 @@ def cell_perf_150_sessions(run):
             flush=True,
         )
         # Next Requests, older-page reconnect recovery, and no_listener/unsupported attention share this bundle.
-        assert js_bytes <= 208 * 1024, f"JS bundle too large: {js_bytes}"
-        assert css_bytes <= 20 * 1024, f"CSS bundle too large: {css_bytes}"
+        assert js_bytes <= 212 * 1024, f"JS bundle too large: {js_bytes}"
+        assert css_bytes <= 21 * 1024, f"CSS bundle too large: {css_bytes}"
         assert host_options == 5, f"expected All hosts + 4 hosts, got {host_options}"
         assert active_dom >= 90, active_dom
         assert 1 <= burst_renders <= 10, f"expected coalesced renders in [1, 10] for 50 deltas, got {burst_renders}"
@@ -8154,6 +8154,46 @@ def cell_real_descriptor_activity_and_cards(run):
         context.close()
 
 
+def cell_context_occupancy(run: Run):
+    """Context occupancy shows raw advertised % first, native % second, stale hatched, and unknown '—' (never 0%)."""
+    run.fx.attest = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        conv = page.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")
+        expect(conv).to_be_visible()
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: WS1 in run.fx.exec_subs, timeout=8)
+        # 1. UnavailableYet / absent -> '—', never 0% bar.
+        row = exec_row("lead-session", 1, LEAD, None, bound(LEAD, run.fx.lead_incarnation))
+        row["context_occupancy"] = {
+            "basis": "unknown", "source": "none", "support": "unavailable_yet", "stale": False,
+        }
+        run.fx.exec[WS1]["sessions"] = [row]
+        run.fx.push_exec(WS1)
+        expect(conv.locator('[data-context-occupancy="unknown"]')).to_have_text("—", timeout=5000)
+
+        # 2. Supported -> raw first (26%), native second (21%) in detail, 26% in list.
+        row["context_occupancy"] = {
+            "used_tokens": 52000, "window_tokens": 200000, "used_ratio": 0.26,
+            "basis": "advertised", "source": "codex_token_usage", "support": "supported",
+            "observed_at": NOW_MS, "received_at": NOW_MS, "stale": False,
+            "native_used_ratio": 40000.0 / 188000.0, "native_basis": "codex_native_baseline",
+        }
+        run.fx.push_exec(WS1)
+        detail_occ = conv.locator('[data-context-occupancy="supported"]')
+        expect(detail_occ).to_be_visible(timeout=5000)
+        expect(detail_occ).to_contain_text("26% · native 21%")
+        row_occ = page.locator(f"[data-session='{conv_key(WS1, LEAD)}'] [data-context-occupancy='supported']")
+        expect(row_occ).to_contain_text("26%")
+
+        # 3. Stale -> marked stale.
+        row["context_occupancy"]["stale"] = True
+        run.fx.push_exec(WS1)
+        expect(conv.locator('[data-context-occupancy="stale"]')).to_be_visible(timeout=5000)
+    finally:
+        context.close()
+
+
 CELLS = {
     "close-classification": cell_close_classification,
     "real-descriptor-activity-and-cards": cell_real_descriptor_activity_and_cards,
@@ -8349,8 +8389,9 @@ CELLS = {
     "decision-history-reconnect": cell_decision_history_reconnect,
     "decision-history-fanout": cell_decision_history_fanout,
     "attention-no-listener": cell_attention_no_listener_snapshot_and_delta,
+    "context-occupancy": cell_context_occupancy,
 }
-WEBKIT_CELLS = ("compact", "viewport-bodies", "stream-filter-live-and-divider", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("compact", "context-occupancy", "viewport-bodies", "stream-filter-live-and-divider", "transcript-tail-underfill", "long-follow", "close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers", "attention-no-listener",
@@ -8365,6 +8406,8 @@ MUTANTS = [
      'if (verb === "compact" && reasons.compact && pendingVerb !== verb) return null;', ""),
     ("compact-lookup", "compact", "client.ts",
      'if (op.target.command.verb === "compact" &&', 'if (false &&'),
+    ("occupancy-hides-native", "context-occupancy", "app.tsx",
+     "!compact && nativePct !== undefined", "false"),
     ("missing-body-shrinks", "viewport-bodies", "mc-next.css",
      ".mc-pending, .mc-msg:has([data-missing-body])", ".mc-pending"),
     ("close-4400-non-terminal", "close-classification", "client.ts",

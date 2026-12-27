@@ -51,6 +51,31 @@ enum ActivitySubcommand {
     },
 }
 
+#[derive(clap::Args, Debug)]
+struct UsageArgs {
+    #[command(subcommand)]
+    command: UsageSubcommand,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum UsageSubcommand {
+    /// Fail-open bounded stdin passthrough tap for provider context usage
+    Tap {
+        /// Usage source: claude-statusline
+        #[arg(long, default_value = "claude-statusline")]
+        source: String,
+        /// Explicit session ID (otherwise attributed by agent.sock peer)
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Explicit Codex session path/ID
+        #[arg(long)]
+        codex_session: Option<String>,
+        /// Override agent.sock path
+        #[arg(long, env = "XMSG_AGENT_SOCK")]
+        sock: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Inspect or request context compaction on one local executor generation
@@ -66,6 +91,9 @@ enum Commands {
 
     /// Session activity hook helpers
     Activity(ActivityArgs),
+
+    /// Bounded usage tap helpers
+    Usage(UsageArgs),
 
     /// List mesh recipients and node status
     List(operator::ListArgs),
@@ -1023,6 +1051,68 @@ fn main_from_args(
                     print!("{stdout_str}");
                 }
                 std::process::exit(code);
+            }
+        },
+        Commands::Usage(args) => match args.command {
+            UsageSubcommand::Tap {
+                source,
+                session_id,
+                codex_session,
+                sock,
+            } => {
+                use std::io::Write as _;
+                let _ = source;
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let cfg = xmsg::usage::UsageConfig {
+                    collect: true,
+                    claude_statusline: true,
+                    codex_token_count: true,
+                    adapter_reported: true,
+                };
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                let _ = xmsg::usage::tap_passthrough(
+                    &cfg,
+                    stdin.lock(),
+                    stdout.lock(),
+                    Some(&tx),
+                    1,
+                    now_secs,
+                    xmsg::usage::TapBudgets::default(),
+                );
+                if let Ok(report) = rx.try_recv() {
+                    let occ = xmsg::usage::occupancy_from_report(
+                        &report,
+                        now_secs.saturating_mul(1000),
+                        None,
+                    );
+                    let agent_sock = sock.or_else(|| xmsg::agent::default_agent_sock_path().ok());
+                    if let Some(path) = agent_sock {
+                        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
+                            let _ = stream
+                                .set_write_timeout(Some(std::time::Duration::from_millis(100)));
+                            let _ = stream
+                                .set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                            let frame = xmsg::agent::AgentFrame::Usage {
+                                schema_version: Some(xmsg::surface::MCP_SCHEMA_VERSION),
+                                session_id,
+                                codex_session,
+                                codex_thread: None,
+                                codex_turn: None,
+                                generation: None,
+                                sample_key: report.fields.context_sample_key,
+                                occupancy: occ,
+                            };
+                            if let Ok(line) = serde_json::to_string(&frame) {
+                                let _ = writeln!(stream, "{line}");
+                            }
+                        }
+                    }
+                }
             }
         },
         Commands::Send(args) => {

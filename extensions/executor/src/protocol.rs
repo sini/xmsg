@@ -1197,7 +1197,7 @@ impl BriefDeliveryFailureReason {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1506,7 +1506,7 @@ pub struct ReconnectReport {
     pub source: ObservationSource,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ListReport {
     pub observed_at: i64,
@@ -1515,7 +1515,7 @@ pub struct ListReport {
     pub templates: Vec<TemplateSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SessionSummary {
     pub team_id: String,

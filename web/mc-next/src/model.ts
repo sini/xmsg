@@ -6,7 +6,7 @@
  */
 import { bodyTextKey, exactReplyKey, selectReceiptBody, transcriptKey } from "../../mc-roster/src/projection.ts";
 import type { ChannelMessageRow, RosterStore } from "../../mc-roster/src/projection.ts";
-import type { EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
+import type { ContextOccupancy, EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { transcriptPageTarget, transcriptSessionId } from "../../mc-roster/src/harness-pages.ts";
 import { listAgents } from "../../mc-roster/src/conversations.ts";
 import type { Agent } from "../../mc-roster/src/conversations.ts";
@@ -456,6 +456,14 @@ export function attestedGeneration(row: ExecutorSessionRow, entry: EndpointEntry
   if (b.state_epoch !== a.state_epoch) return undefined;
   if (b.incarnation !== a.incarnation) return undefined;
   return b.incarnation;
+}
+
+export function contextOccupancyFor(store: RosterStore, conv: Conversation): ContextOccupancy | undefined {
+  const rows = store.executors.get(conv.node)?.sessions;
+  if (!rows) return undefined;
+  const row = rows.find((r: ExecutorSessionRow) => attestedGeneration(r, conv.entry) === conv.generation)
+    ?? rows.find((r: ExecutorSessionRow) => r.session_id === conv.id && r.generation === conv.generation);
+  return row?.context_occupancy;
 }
 
 /** An inline decision needs a displayed action subject. */

@@ -536,6 +536,25 @@ pub(crate) const SCHEMA_N: &str = r#"
         BEGIN
             DELETE FROM no_listener_remote_pins WHERE label=OLD.label;
         END;
+
+        CREATE TABLE IF NOT EXISTS session_context_occupancy (
+            session_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            support TEXT NOT NULL,
+            source TEXT NOT NULL,
+            basis TEXT NOT NULL,
+            used_tokens INTEGER,
+            window_tokens INTEGER,
+            used_ratio REAL,
+            observed_at INTEGER,
+            received_at INTEGER,
+            context_epoch INTEGER,
+            unsupported_reason TEXT,
+            native_used_ratio REAL,
+            native_basis TEXT NOT NULL DEFAULT 'unknown',
+            sample_key TEXT,
+            PRIMARY KEY (session_id, generation)
+        );
         "#;
 
 /// Opens a database at schema N without dropping existing data.

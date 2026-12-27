@@ -80,6 +80,9 @@ impl Target {
                 serde_json::from_value(status["context"].clone())
                     .map_err(|_| "invalid executor context")?;
             context.apply_progress(&execution, progress);
+            context.occupancy = progress
+                .occupancy
+                .map(crate::session_reads::to_wire_occupancy);
         }
         let state = match status["state"].as_str() {
             Some("running" | "background" | "working") => ExecutionState::Running,
@@ -279,8 +282,9 @@ impl Session {
                 .as_ref()
                 .and_then(|c| c.context_epoch)
                 .map_or_else(|| "unverified".into(), |n| n.to_string());
+            let occ = format_occupancy(status.context.as_ref().and_then(|c| c.occupancy.as_ref()));
             println!(
-                "{} context epoch {epoch}, compact {}",
+                "{} context epoch {epoch}, {occ}, compact {}",
                 target.execution,
                 capability(&status)
             );
@@ -295,6 +299,64 @@ impl Session {
             println!("{result}");
         }
         Ok(())
+    }
+}
+
+pub(crate) fn format_occupancy(occ: Option<&wire::ContextOccupancy>) -> String {
+    let Some(occ) = occ else {
+        return "context unknown".to_string();
+    };
+    let support = wire::OccupancySupport::try_from(occ.support)
+        .unwrap_or(wire::OccupancySupport::UnavailableYet);
+    match support {
+        wire::OccupancySupport::Unsupported => match occ.unsupported_reason.as_deref() {
+            Some(reason) if !reason.trim().is_empty() => format!("context unsupported ({reason})"),
+            _ => "context unsupported".to_string(),
+        },
+        wire::OccupancySupport::UnavailableYet | wire::OccupancySupport::Unspecified => {
+            "context unknown".to_string()
+        }
+        wire::OccupancySupport::Supported => {
+            let pct = occ
+                .used_ratio
+                .map(|r| format!("{}%", (r.clamp(0.0, 1.0) * 100.0).round() as u64))
+                .unwrap_or_else(|| "unknown".to_string());
+            let win = occ
+                .window_tokens
+                .map(|w| {
+                    if w >= 1000 && w % 1000 == 0 {
+                        format!(" of {}k", w / 1000)
+                    } else {
+                        format!(" of {w}")
+                    }
+                })
+                .unwrap_or_default();
+            let basis = match wire::WindowBasis::try_from(occ.basis)
+                .unwrap_or(wire::WindowBasis::Unknown)
+            {
+                wire::WindowBasis::Effective => " effective",
+                wire::WindowBasis::Advertised => " advertised",
+                wire::WindowBasis::CodexNativeBaseline => " codex-native",
+                _ => "",
+            };
+            let stale = if occ.stale { " stale" } else { "" };
+            let native = occ
+                .native_used_ratio
+                .map(|r| {
+                    let npct = (r.clamp(0.0, 1.0) * 100.0).round() as u64;
+                    let nbasis = match wire::WindowBasis::try_from(occ.native_basis)
+                        .unwrap_or(wire::WindowBasis::Unknown)
+                    {
+                        wire::WindowBasis::Effective => " effective",
+                        wire::WindowBasis::CodexNativeBaseline => " codex-native",
+                        wire::WindowBasis::Advertised => " advertised",
+                        _ => "",
+                    };
+                    format!(" (native {npct}%{nbasis})")
+                })
+                .unwrap_or_default();
+            format!("context {pct}{win}{basis}{native}{stale}")
+        }
     }
 }
 
@@ -406,6 +468,7 @@ mod tests {
                 ..Default::default()
             }),
             last_marker: None,
+            occupancy: None,
         });
         assert!(compact(&status, &mut fake, |_| false).is_err());
         assert_eq!(fake.commits, 0);

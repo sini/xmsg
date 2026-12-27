@@ -19,9 +19,10 @@ def session_schema():
     s.DESCRIPTOR.CopyToProto(file)
     status = next(m for m in file.message_type if m.name == "ExecutionStatus")
     remove(status.field, "context")
-    for name in ("ContextStatus", "ContextMarkerRef", "CompactCapability"):
+    for name in ("ContextStatus", "ContextMarkerRef", "CompactCapability", "ContextOccupancy"):
         remove(file.message_type, name)
-    remove(file.enum_type, "CompactUnsupportedReason")
+    for name in ("CompactUnsupportedReason", "WindowBasis", "OccupancySource", "OccupancySupport"):
+        remove(file.enum_type, name)
     assert sha256(file.SerializeToString(deterministic=True)).hexdigest() == (
         "507953412f93a3f541ea8d4c0691081006cf6bf5e47b82496ae141963bbc7f5f"
     )

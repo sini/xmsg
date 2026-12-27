@@ -36,6 +36,28 @@ acknowledgement (`{}`) records `Submitted` (completion unknown, epoch unchanged)
 and only an observed `contextCompaction` turn with `turn/completed`
 (`status=completed`) advances the epoch to `Completed`.
 
+### Context occupancy visibility
+
+`xmsg` exposes read-only context occupancy (`ContextOccupancy`) alongside `ContextStatus`
+with explicit provenance (`WindowBasis`: `effective`, `advertised`, `codex_native_baseline`)
+and support state (`supported`, `unsupported`, `unavailable_yet`):
+
+- **Claude Code:** Reads the `statusLine` tap (`xmsg usage tap --source claude-statusline`),
+  reporting unadjusted `current_usage` tokens over `context_window_size` as the primary
+  `advertised` ratio and `context_window.used_percentage` as the secondary `effective`
+  auto-compact ratio (falling back to `effective` alone with raw token fields absent when
+  only `used_percentage` is available). When `current_usage` is `null` before the first
+  turn, occupancy stays `unavailable_yet` (never coerced to `0%`).
+- **Codex:** Reads `thread/tokenUsage/updated` (or `token_count` `last_token_usage`, never
+  cumulative `total_token_usage`) against `modelContextWindow`, reporting unadjusted tokens
+  over the advertised model window (`advertised`) as primary and the `12,000`-token
+  baseline (`codex_native_baseline`) as the secondary `native_used_ratio`.
+- **Antigravity (`agy`):** Reports `unsupported`.
+- **Staleness and compaction epochs:** Samples older than 15 minutes (`900s`) are marked
+  `stale: true` rather than dropped or zeroed. When a verified compaction advances
+  `context_epoch`, prior-epoch occupancy samples are invalidated to `unavailable_yet`
+  until a fresh post-compaction sample arrives.
+
 ## Instances and fork claims (`X~n`)
 
 An instance is a live or [parked](/glossary/#parked) conversation in an agent

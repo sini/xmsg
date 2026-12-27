@@ -4439,6 +4439,14 @@ mod readonly_attribution_tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::{UnixListener, UnixStream};
 
+        fn strip_occupancy(mut res: Option<Output>) -> Option<Output> {
+            if let Some(Output::Status(ref mut s)) = res {
+                if let Some(ref mut c) = s.context {
+                    c.occupancy = None;
+                }
+            }
+            res
+        }
         fn expected(execution: &ExecutionRef, state: ExecutionState) -> Option<Output> {
             Some(Output::Status(ExecutionStatus {
                 execution: Some(execution.clone()),
@@ -4464,11 +4472,11 @@ mod readonly_attribution_tests {
                 turn_id: None,
             };
             assert_eq!(
-                reader.lookup(&session).unwrap().result,
+                strip_occupancy(reader.lookup(&session).unwrap().result),
                 expected(&exact, state)
             );
             assert_eq!(
-                reader.get_execution(&exact).unwrap().result,
+                strip_occupancy(reader.get_execution(&exact).unwrap().result),
                 expected(&exact, state)
             );
             let stale = ExecutionRef {
@@ -4559,12 +4567,12 @@ mod readonly_attribution_tests {
         );
         std::fs::remove_file(fixture.config.proc_root.join("100/fd/4")).unwrap();
         assert_eq!(
-            reader.get_execution(&successor).unwrap().result,
+            strip_occupancy(reader.get_execution(&successor).unwrap().result),
             expected(&successor, ExecutionState::Unknown)
         );
         crate::storage::park_codex_root(&local.db.lock().unwrap(), A).unwrap();
         assert_eq!(
-            reader.get_execution(&successor).unwrap().result,
+            strip_occupancy(reader.get_execution(&successor).unwrap().result),
             expected(&successor, ExecutionState::Exited)
         );
 
@@ -4631,7 +4639,7 @@ mod readonly_attribution_tests {
             serde_json::json!({"action":"activity","request_id":"working","session":"native-label","address":address,"state":"working"}),
         ).await;
         assert_eq!(
-            reader.get_execution(&polled).unwrap().result,
+            strip_occupancy(reader.get_execution(&polled).unwrap().result),
             expected(&polled, ExecutionState::Running)
         );
 
@@ -4656,14 +4664,16 @@ mod readonly_attribution_tests {
             ExecutionState::Unknown,
         );
         assert_eq!(
-            reader.get_execution(&polled).unwrap().result,
+            strip_occupancy(reader.get_execution(&polled).unwrap().result),
             expected(&polled, ExecutionState::Exited)
         );
         assert_eq!(
-            reader
-                .lookup(polled.session.as_ref().unwrap())
-                .unwrap()
-                .result,
+            strip_occupancy(
+                reader
+                    .lookup(polled.session.as_ref().unwrap())
+                    .unwrap()
+                    .result
+            ),
             expected(&polled, ExecutionState::Exited)
         );
         server.abort();

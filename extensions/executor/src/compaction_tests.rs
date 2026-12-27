@@ -1160,3 +1160,51 @@ fn compact_codex_first_pass_submitted_capability_and_thread_read() {
     assert_eq!(epoch(&j2), 2);
     drop(dir);
 }
+
+#[test]
+fn codex_thread_token_usage_recorded_and_invalidated_across_compaction_epoch() {
+    use xmsg::client::session_controls::{OccupancySupport, WindowBasis};
+    let (_dir, _cfg, mut j) = setup();
+    let n = native(&j);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let frame = serde_json::json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": n.native_session_id,
+            "turnId": "t-occ",
+            "tokenUsage": {
+                "total": {"inputTokens": 500000, "outputTokens": 50000},
+                "last": {"totalTokens": 52000},
+                "modelContextWindow": 200000
+            }
+        }
+    });
+    assert!(history::record_codex_thread_token_usage(&mut j, &n, &frame, now_ms, now_ms).unwrap());
+    let p1 = history::progress(&j.db, "s", 1).unwrap().unwrap();
+    let occ1 = p1.occupancy.unwrap();
+    assert_eq!(occ1.support, OccupancySupport::Supported);
+    assert_eq!(occ1.basis, WindowBasis::Advertised);
+    assert!((occ1.used_ratio.unwrap() - 0.26).abs() < 1e-9);
+    assert_eq!(occ1.native_basis, WindowBasis::CodexNativeBaseline);
+    assert_eq!(occ1.context_epoch, Some(1));
+
+    // Compaction advances epoch to 2 -> prior-epoch occupancy is invalidated to UnavailableYet.
+    let _ = history::observe(
+        &mut j,
+        &n,
+        history::Evidence::Automatic(history::Boundary {
+            native_id: "c-occ".into(),
+            position: 1,
+            at_ms: now_ms,
+        }),
+    )
+    .unwrap();
+    let p2 = history::progress(&j.db, "s", 1).unwrap().unwrap();
+    assert_eq!(p2.epoch.get(), 2);
+    let occ2 = p2.occupancy.unwrap();
+    assert_eq!(occ2.support, OccupancySupport::UnavailableYet);
+    assert_eq!(occ2.used_ratio, None);
+}

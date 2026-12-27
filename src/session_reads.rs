@@ -41,6 +41,7 @@ pub(crate) struct Observation {
     pub(crate) generation: u64,
     pub(crate) state: ExecutionState,
     pub(crate) context: Option<crate::client::session_controls::ContextProgress>,
+    pub(crate) occupancy: Option<crate::client::session_controls::ContextOccupancy>,
 }
 
 type Observed = Result<Option<Result<Observation, ReadFailure>>, Unavailable>;
@@ -237,9 +238,13 @@ impl<'a> Sessions<'a> {
             turn_id: None,
         };
         let mut context = wire::ContextStatus::unsupported();
-        if let Some(progress) = observed.context {
+        if let Some(progress) = observed.context.as_ref() {
             context.apply_progress(&execution, progress);
         }
+        let occ = observed
+            .occupancy
+            .or_else(|| observed.context.and_then(|c| c.occupancy));
+        context.occupancy = occ.map(to_wire_occupancy);
         Ok(ExecutionResult {
             result: Some(Output::Status(ExecutionStatus {
                 execution: Some(execution),
@@ -248,6 +253,93 @@ impl<'a> Sessions<'a> {
             })),
         })
     }
+}
+
+pub(crate) fn to_wire_occupancy(
+    occ: crate::client::session_controls::ContextOccupancy,
+) -> wire::ContextOccupancy {
+    use crate::client::session_controls::{OccupancySource, OccupancySupport, WindowBasis};
+    wire::ContextOccupancy {
+        used_tokens: occ.used_tokens,
+        window_tokens: occ.window_tokens,
+        used_ratio: occ.used_ratio,
+        basis: match occ.basis {
+            WindowBasis::Effective => wire::WindowBasis::Effective.into(),
+            WindowBasis::Advertised => wire::WindowBasis::Advertised.into(),
+            WindowBasis::CodexNativeBaseline => wire::WindowBasis::CodexNativeBaseline.into(),
+            WindowBasis::Unknown => wire::WindowBasis::Unknown.into(),
+        },
+        source: match occ.source {
+            OccupancySource::ClaudeStatusline => wire::OccupancySource::ClaudeStatusline.into(),
+            OccupancySource::ClaudeSdkContextUsage => {
+                wire::OccupancySource::ClaudeSdkContextUsage.into()
+            }
+            OccupancySource::CodexTokenUsage => wire::OccupancySource::CodexTokenUsage.into(),
+            OccupancySource::Adapter => wire::OccupancySource::Adapter.into(),
+            OccupancySource::None => wire::OccupancySource::None.into(),
+        },
+        support: match occ.support {
+            OccupancySupport::Supported => wire::OccupancySupport::Supported.into(),
+            OccupancySupport::Unsupported => wire::OccupancySupport::Unsupported.into(),
+            OccupancySupport::UnavailableYet => wire::OccupancySupport::UnavailableYet.into(),
+        },
+        unsupported_reason: occ.unsupported_reason,
+        observed_at: occ.observed_at,
+        received_at: occ.received_at,
+        stale: occ.stale,
+        context_epoch: occ.context_epoch,
+        native_used_ratio: occ.native_used_ratio,
+        native_basis: match occ.native_basis {
+            WindowBasis::Effective => wire::WindowBasis::Effective.into(),
+            WindowBasis::Advertised => wire::WindowBasis::Advertised.into(),
+            WindowBasis::CodexNativeBaseline => wire::WindowBasis::CodexNativeBaseline.into(),
+            WindowBasis::Unknown => wire::WindowBasis::Unknown.into(),
+        },
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn resolve_session_generation(
+    db_arc: &std::sync::Arc<std::sync::Mutex<Connection>>,
+    sessions_dirs: &[std::path::PathBuf],
+    proc_root: &std::path::Path,
+    id: &str,
+) -> Option<u64> {
+    if let Ok(conn) = db_arc.lock() {
+        if let Ok(Some(gen_i64)) = conn
+            .query_row(
+                "SELECT generation FROM codex_roots WHERE root_id = ?1",
+                [id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+        {
+            if let Ok(g) = u64::try_from(gen_i64) {
+                if g > 0 {
+                    return Some(g);
+                }
+            }
+        }
+    }
+    let entries: Vec<_> = crate::registry::read_session_entries(sessions_dirs)
+        .into_iter()
+        .filter(|entry| entry.session_id == id)
+        .collect();
+    if entries.len() == 1 {
+        let entry = &entries[0];
+        let live_start = crate::process::starttime(proc_root, entry.pid).ok();
+        let recorded = (!entry.proc_start.trim().is_empty()).then_some(entry.proc_start.as_str());
+        if let Some(witness) = live_start.as_deref().or(recorded) {
+            return incarnation_generation(entry.pid, witness, "");
+        }
+    }
+    None
 }
 
 fn failure(reason: ReadFailure) -> ExecutionResult {
@@ -478,10 +570,22 @@ impl Provider for Codex {
             return Ok(Some(Err(ReadFailure::Stale)));
         }
 
+        let occupancy = db(local)
+            .ok()
+            .and_then(|conn| {
+                crate::usage::load_context_occupancy(&conn, id, generation, now_ms())
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                crate::client::session_controls::ContextOccupancy::unavailable_yet(None, None)
+            });
+
         Ok(Some(Ok(Observation {
             generation,
             state,
             context: None,
+            occupancy: Some(occupancy),
         })))
     }
 }
@@ -563,6 +667,11 @@ impl Provider for DeclaredPoll {
             context: None,
             generation: 1,
             state,
+            occupancy: Some(
+                crate::client::session_controls::ContextOccupancy::unsupported(
+                    "declared poll does not expose context occupancy",
+                ),
+            ),
         })))
     }
 }
@@ -592,6 +701,11 @@ impl Provider for Agy {
                 generation,
                 state,
                 context: None,
+                occupancy: Some(
+                    crate::client::session_controls::ContextOccupancy::unsupported(
+                        "agy does not expose context occupancy",
+                    ),
+                ),
             })));
         }
 
@@ -635,10 +749,21 @@ impl Provider for Claude {
             let Some(generation) = incarnation_generation(entry.pid, witness, "") else {
                 return Ok(Some(Err(ReadFailure::Unsupported)));
             };
+            let occupancy = db(local)
+                .ok()
+                .and_then(|conn| {
+                    crate::usage::load_context_occupancy(&conn, id, generation, now_ms())
+                        .ok()
+                        .flatten()
+                })
+                .unwrap_or_else(|| {
+                    crate::client::session_controls::ContextOccupancy::unavailable_yet(None, None)
+                });
             return Ok(Some(Ok(Observation {
                 generation,
                 state,
                 context: None,
+                occupancy: Some(occupancy),
             })));
         }
 
@@ -694,12 +819,20 @@ mod tests {
             generation,
             turn_id: None,
         };
+        let strip_occupancy = |mut res: Option<Output>| {
+            if let Some(Output::Status(ref mut s)) = res {
+                if let Some(ref mut c) = s.context {
+                    c.occupancy = None;
+                }
+            }
+            res
+        };
         assert_eq!(
-            reader.lookup(&session).unwrap().result,
+            strip_occupancy(reader.lookup(&session).unwrap().result),
             expected(&exact, state)
         );
         assert_eq!(
-            reader.get_execution(&exact).unwrap().result,
+            strip_occupancy(reader.get_execution(&exact).unwrap().result),
             expected(&exact, state)
         );
         let stale = ExecutionRef {
@@ -1174,5 +1307,116 @@ mod tests {
         );
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn occupancy_per_provider_and_cli_formatting() {
+        use crate::client::session_controls::{
+            ContextOccupancy, OccupancySource, OccupancySupport, WindowBasis,
+        };
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let agy_config = crate::agy::AgyConfig {
+            proc_root: proc_root.clone(),
+            ..crate::agy::AgyConfig::default()
+        };
+        let agy_store = crate::agy::new_agy_store();
+        // 1. Agy -> Unsupported.
+        let agy_info = crate::agy::AgySessionInfo::new("agy-occ".into(), 4242, "100".into(), None);
+        agy_store
+            .write()
+            .unwrap()
+            .insert(agy_info.session_key.clone(), agy_info);
+        // 2. Codex -> UnavailableYet before sample, Supported after record.
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, registered_at, active, revoked, restart_pending)
+                 VALUES ('codex-occ', '/tmp/codex', 4343, '200', 1, 'codex', 1000, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let reader = Sessions {
+            local: LocalView {
+                node_name: "test-node",
+                db: &db,
+                sessions_dirs: std::slice::from_ref(&sessions_dir),
+                agy_config: &agy_config,
+                agy_store: &agy_store,
+            },
+        };
+        let read_occ = |id: &str| -> wire::ContextOccupancy {
+            let res = reader
+                .lookup(&SessionRef {
+                    node: "test-node".into(),
+                    session_id: id.into(),
+                })
+                .unwrap()
+                .result
+                .unwrap();
+            let Output::Status(st) = res else {
+                panic!("expected status");
+            };
+            st.context.unwrap().occupancy.unwrap()
+        };
+        let agy_occ = read_occ("agy-occ");
+        assert_eq!(agy_occ.support, wire::OccupancySupport::Unsupported as i32);
+        assert_eq!(agy_occ.used_ratio, None);
+        assert!(crate::session_cli::format_occupancy(Some(&agy_occ)).contains("unsupported"));
+
+        let codex_before = read_occ("codex-occ");
+        assert_eq!(
+            codex_before.support,
+            wire::OccupancySupport::UnavailableYet as i32
+        );
+        assert_eq!(codex_before.used_ratio, None);
+        assert_eq!(
+            crate::session_cli::format_occupancy(Some(&codex_before)),
+            "context unknown"
+        );
+
+        let now_ms = super::now_ms();
+        {
+            let conn = db.lock().unwrap();
+            crate::usage::record_context_occupancy(
+                &conn,
+                "codex-occ",
+                1,
+                &ContextOccupancy {
+                    used_tokens: Some(52_000),
+                    window_tokens: Some(200_000),
+                    used_ratio: Some(0.26),
+                    basis: WindowBasis::Advertised,
+                    source: OccupancySource::CodexTokenUsage,
+                    support: OccupancySupport::Supported,
+                    unsupported_reason: None,
+                    observed_at: Some(now_ms),
+                    received_at: Some(now_ms),
+                    stale: false,
+                    context_epoch: None,
+                    native_used_ratio: Some(40_000.0 / 188_000.0),
+                    native_basis: WindowBasis::CodexNativeBaseline,
+                },
+            )
+            .unwrap();
+        }
+        let codex_after = read_occ("codex-occ");
+        assert_eq!(
+            codex_after.support,
+            wire::OccupancySupport::Supported as i32
+        );
+        assert!(!codex_after.stale);
+        let formatted = crate::session_cli::format_occupancy(Some(&codex_after));
+        assert_eq!(
+            formatted,
+            "context 26% of 200k advertised (native 21% codex-native)"
+        );
     }
 }
