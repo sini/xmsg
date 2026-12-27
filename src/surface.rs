@@ -581,7 +581,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
             if local_match || !peer_matches.is_empty() || !routed.is_empty() {
                 (local_match, peer_matches)
             } else {
-                return Ok(no_route_list_result(n, query.tag.is_some()));
+                return Err(unknown_node_in_view(state, n));
             }
         }
         (Some(n), _) => return Ok(no_route_list_result(n, query.tag.is_some())),
