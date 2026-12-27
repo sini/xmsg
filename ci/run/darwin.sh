@@ -2,8 +2,8 @@
 set -euo pipefail
 
 case "${1:-}" in
-  darwin | darwin-lock-probe) ;;
-  *) echo 'expected darwin or darwin-lock-probe' >&2; exit 2 ;;
+  darwin | darwin-nix | darwin-native | darwin-lock-probe) ;;
+  *) echo 'expected darwin, darwin-nix, darwin-native, or darwin-lock-probe' >&2; exit 2 ;;
 esac
 if [[ $(uname -s) != Darwin ]]; then
   echo 'The Darwin checks require a native macOS host.' >&2
@@ -23,7 +23,7 @@ wait_for_daemon() {
   timeout -k 2 "$budget" bash -c 'until "$@"; do sleep 0.2; done' bash "$@"
 }
 
-if [[ $1 == darwin ]]; then
+if [[ $1 == darwin || $1 == darwin-nix ]]; then
   if (exit 23) | tee /dev/null; then
     echo 'failed pipeline passed' >&2
     exit 1
@@ -49,6 +49,9 @@ if [[ $1 == darwin ]]; then
   nix build -L --no-link --print-out-paths \
     "./ci#checks.$sys."{package,xmsg-executor,clippy,shared-client,codex-hook,pre-xl1-compat,tests,ca-health}
 fi
+if [[ $1 == darwin-nix ]]; then
+  exit 0
+fi
 
 # Both control sets edit production source. Keep them out of the caller's checkout.
 scripts=$PWD/ci/run
@@ -56,7 +59,11 @@ git ls-files -z | tar -cf - --null -T - | tar -C "$scratch" -xf -
 cd "$scratch"
 export CODEX_HOME="$scratch/codex-home"
 mkdir -p "$CODEX_HOME"
-if [[ $1 == darwin ]]; then
+if [[ -z "${CARGO_TARGET_DIR:-}" && "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/xmsg-darwin-target"
+  mkdir -p "$CARGO_TARGET_DIR"
+fi
+if [[ $1 == darwin || $1 == darwin-native ]]; then
   # Native TMPDIR exercises the /var symlink outside the Nix build directory.
   cargo test --locked --no-fail-fast
   python3 -I "$scripts/darwin-controls.py"

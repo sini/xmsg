@@ -23,7 +23,7 @@ LINUX = (
         "tailnet-mutants e2e-mutants executor executor-mutants oci"
     ).split()
 )
-DARWIN = ["darwin", "executor"]
+DARWIN = ["darwin-nix", "darwin-native", "executor"]
 PLATFORM = f"{platform.machine()}-{SYSTEM.lower()}"
 SHA = git("rev-parse", "HEAD")
 TREE = git("rev-parse", "HEAD^{tree}")
@@ -36,7 +36,7 @@ def command(name):
         return ["bash", "ci/run/release.sh", name]
     if name in ("executor", "executor-mutants"):
         return ["bash", "ci/run/executor.sh", name]
-    if name in ("darwin", "darwin-lock-probe"):
+    if name in ("darwin", "darwin-nix", "darwin-native", "darwin-lock-probe"):
         return ["bash", "ci/run/darwin.sh", name]
     return ["bash", "ci/run/linux.sh", name]
 
@@ -85,6 +85,8 @@ def main(args):
         LINUX
         + [
             "darwin",
+            "darwin-nix",
+            "darwin-native",
             "client-build-probe",
             "darwin-lock-probe",
             "stage",
@@ -95,7 +97,8 @@ def main(args):
     if unknown:
         raise SystemExit(f"unknown checks: {sorted(unknown)}")
     if SYSTEM == "Darwin" and set(checks) - set(
-        DARWIN + ["stage", "verify-stage", "darwin-lock-probe", "fmt", "lint"]
+        DARWIN
+        + ["darwin-nix", "darwin-native", "stage", "verify-stage", "darwin-lock-probe", "fmt", "lint"]
     ):
         raise SystemExit("Linux checks require a Linux host")
     if not receipt:

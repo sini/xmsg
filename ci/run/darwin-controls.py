@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import json
+import os
 import subprocess
 
 # Native rebuilds took 281–364 s before one exceeded 600 s on a throttled runner.
@@ -111,9 +112,10 @@ controls.append((
 
 
 def run(witness):
+    env = {**os.environ, "CARGO_PROFILE_TEST_DEBUG": "0"}
     build = subprocess.run(
         ["cargo", "test", "--locked", "--lib", "--no-run", "--message-format=json-render-diagnostics"],
-        stdout=subprocess.PIPE, text=True, timeout=BUILD_TIMEOUT, check=True,
+        stdout=subprocess.PIPE, text=True, env=env, timeout=BUILD_TIMEOUT, check=True,
     )
     (binary,) = (
         event["executable"] for line in build.stdout.splitlines()

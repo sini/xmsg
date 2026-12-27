@@ -53,9 +53,15 @@ def schedule(workflow, docs):
         assert job["needs"] == build
         assert f"needs.{build}.outputs.sha == github.sha" in job["if"]
         assert "github.event_name == 'push'" in job["if"]
-    assert sorted(list(commands(load("macos")["jobs"]["darwin"]))[0].split()) == sorted(
-        ci.DARWIN
-    )
+    macos_jobs = load("macos")["jobs"]
+    darwin_cmds = [
+        tok
+        for job_name in ("darwin", "darwin-native")
+        for cmd in commands(macos_jobs[job_name])
+        for tok in cmd.split()
+        if tok != "darwin-lock-probe"
+    ]
+    assert sorted(darwin_cmds) == sorted(ci.DARWIN)
 
 
 def receipts():
