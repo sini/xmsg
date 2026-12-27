@@ -5757,3 +5757,163 @@ async fn test_routed_list_leaf_answer_that_is_not_a_listing_reads_error() {
         "{listed}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_routed_list_pre_927_leaf_asker_omits_label_fields() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: LISTING,
+        leaf_route_allow: LISTING,
+        ..TRIO
+    })
+    .await;
+
+    let reg = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "label",
+            "label": "origin-labeled",
+            "operation_id": "op-origin-labeled",
+        }),
+    )
+    .await;
+    assert_eq!(reg["status"], "ok", "{reg}");
+
+    // Frozen pre-#927 FedListEntry / FedListWrapper (deny_unknown_fields, no label_source/revision/shadowed).
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenPre927Entry {
+        id: String,
+        kind: String,
+        #[serde(default)]
+        harness: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        status: String,
+        #[serde(default)]
+        user: Option<String>,
+        registered_at: i64,
+        #[serde(default)]
+        last_seen: Option<i64>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        context: Option<serde_json::Value>,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct FrozenPre927Wrapper {
+        v: u32,
+        entries: Vec<FrozenPre927Entry>,
+        #[serde(default)]
+        truncated: bool,
+    }
+
+    let leaf_routed_get = |uri: &str| {
+        let connector =
+            make_tls_connector(&trio.leaf.cert_der, &trio.leaf.key_der, &trio.hub.pin).unwrap();
+        let fed_addr = trio.hub.fed_addr;
+        let target_node = trio.origin_node.clone();
+        let uri = uri.to_string();
+        async move {
+            let tcp = tokio::net::TcpStream::connect(fed_addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("route-hub".to_string()).unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+                    .await
+                    .unwrap();
+            tokio::spawn(conn);
+            let req = hyper::Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header(xmsg::fed::ROUTED_NODE_HEADER, target_node)
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            use http_body_util::BodyExt;
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+
+    // 1. Leaf asker with v=4 (pre-#927) -> label_* fields omitted, frozen parser succeeds.
+    let v4 = leaf_routed_get("/fed/v2/routed/sessions?v=4").await;
+    let parsed_v4: FrozenPre927Wrapper = serde_json::from_value(v4.clone())
+        .unwrap_or_else(|e| panic!("pre-#927 v=4 leaf asker rejected routed list: {e}: {v4}"));
+    assert!(
+        parsed_v4
+            .entries
+            .iter()
+            .any(|e| e.label.as_deref() == Some("origin-labeled")),
+        "expected labeled origin recipient in routed list: {v4}"
+    );
+
+    // 2. Leaf asker omitting v (defaults to v=3) -> label_* fields omitted, frozen parser succeeds.
+    let no_v = leaf_routed_get("/fed/v2/routed/sessions").await;
+    let parsed_no_v: FrozenPre927Wrapper = serde_json::from_value(no_v.clone())
+        .unwrap_or_else(|e| panic!("pre-#927 no-v leaf asker rejected routed list: {e}: {no_v}"));
+    assert!(
+        parsed_no_v
+            .entries
+            .iter()
+            .any(|e| e.label.as_deref() == Some("origin-labeled")),
+        "{no_v}"
+    );
+
+    // 3. Current leaf asker with v=5 -> receives label_source / label_revision / label_shadowed.
+    let v5 = leaf_routed_get("/fed/v2/routed/sessions?v=5").await;
+    assert_eq!(v5["v"], 5, "{v5}");
+    let labeled = v5["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["label"] == "origin-labeled")
+        .unwrap_or_else(|| panic!("expected labeled origin recipient in v=5 routed list: {v5}"));
+    assert!(labeled.get("label_source").is_some(), "{v5}");
+    assert!(labeled.get("label_revision").is_some(), "{v5}");
+    assert!(labeled.get("label_shadowed").is_some(), "{v5}");
+
+    // 4. Hub relaying from an old v=4 destination (no label fields) to a new v=5 asker works cleanly.
+    trio.pull.abort();
+    leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=0&routed_list=1", None).await;
+    let asked = spawn_list(&trio.origin, &trio.leaf_node);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let item = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None).await;
+    assert_eq!(item["kind"], "list", "{item}");
+    let query = item["query"].as_str().unwrap();
+    let old_leaf_answer = serde_json::json!({
+        "status": "ok",
+        "v": 4,
+        "entries": [{
+            "id": ROUTE_LEAF_SESSION,
+            "kind": "instance",
+            "harness": "claude",
+            "label": "leaf-label",
+            "status": "live",
+            "user": trio.leaf_node,
+            "registered_at": 100
+        }],
+        "truncated": false
+    });
+    let posted = leaf_to_hub_raw(
+        &trio,
+        "POST",
+        &format!("/fed/v2/list/{query}"),
+        old_leaf_answer.to_string(),
+    )
+    .await;
+    assert_eq!(posted["status"], "ok", "{posted}");
+    let listed = asked.await.unwrap();
+    assert_eq!(listed["status"], "ok", "{listed}");
+    assert_eq!(
+        node_status(&listed, &trio.leaf_node)["status"],
+        "ok",
+        "{listed}"
+    );
+    assert_eq!(listed["recipients"][0]["label"], "leaf-label", "{listed}");
+}
