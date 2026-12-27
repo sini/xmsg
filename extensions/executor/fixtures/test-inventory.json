@@ -461,6 +461,7 @@
   "membership::tests::service_names_are_stable_opaque_and_fit_existing_sdk_limit",
   "membership::tests::stale_execution_content_sends_no_ack_or_row",
   "multiplexer::managed_codex::tests::codex_config_overrides_extracts_mcp_env_flags_only",
+  "multiplexer::managed_codex::tests::compact_reader_clears_nonblocking_on_accepted_stream",
   "multiplexer::managed_codex::tests::managed_backends_share_home_and_stop_independently",
   "multiplexer::managed_codex::tests::managed_codex_accepts_large_mcp_server_status_frame_above_one_mib",
   "multiplexer::managed_codex::tests::managed_codex_compact_commit_path_through_kept_ws",

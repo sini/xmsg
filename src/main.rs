@@ -1093,10 +1093,13 @@ fn main_from_args(
                     let agent_sock = sock.or_else(|| xmsg::agent::default_agent_sock_path().ok());
                     if let Some(path) = agent_sock {
                         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
-                            let _ = stream
-                                .set_write_timeout(Some(std::time::Duration::from_millis(100)));
-                            let _ = stream
-                                .set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_millis(100);
+                            let _ = stream.set_write_timeout(Some(
+                                deadline
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    .max(std::time::Duration::from_millis(1)),
+                            ));
                             let frame = xmsg::agent::AgentFrame::Usage {
                                 schema_version: Some(xmsg::surface::MCP_SCHEMA_VERSION),
                                 session_id,
@@ -1110,9 +1113,15 @@ fn main_from_args(
                             if let Ok(line) = serde_json::to_string(&frame) {
                                 if writeln!(stream, "{line}").is_ok() {
                                     let _ = stream.flush();
-                                    let mut reader = std::io::BufReader::new(&stream);
-                                    let mut reply = String::new();
-                                    let _ = std::io::BufRead::read_line(&mut reader, &mut reply);
+                                    let remaining = deadline
+                                        .saturating_duration_since(std::time::Instant::now());
+                                    if !remaining.is_zero() {
+                                        let _ = stream.set_read_timeout(Some(remaining));
+                                        let mut reader = std::io::BufReader::new(&stream);
+                                        let mut reply = String::new();
+                                        let _ =
+                                            std::io::BufRead::read_line(&mut reader, &mut reply);
+                                    }
                                 }
                             }
                         }

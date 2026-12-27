@@ -449,31 +449,19 @@ pub(super) fn run(
                     )
                 });
                 if authorized {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                    let mut line = String::new();
-                    let ok = {
-                        use std::io::BufRead;
-                        std::io::BufReader::new(&stream).read_line(&mut line)
-                    }
-                    .is_ok_and(|n| n > 0)
-                        && serde_json::from_str::<serde_json::Value>(&line)
-                            .ok()
-                            .and_then(|v| v["thread_id"].as_str().map(str::to_owned))
-                            .filter(|tid| !tid.is_empty())
-                            .is_some_and(|tid| {
-                                let rpc_id = next_rpc_id;
-                                next_rpc_id += 1;
-                                client
-                                    .send_compact_start(
-                                        rpc_id,
-                                        &tid,
-                                        directory,
-                                        &mut recorder,
-                                        Instant::now() + Duration::from_secs(5),
-                                    )
-                                    .is_ok()
-                            });
+                    let ok = read_compact_thread_id(&mut stream).is_some_and(|tid| {
+                        let rpc_id = next_rpc_id;
+                        next_rpc_id += 1;
+                        client
+                            .send_compact_start(
+                                rpc_id,
+                                &tid,
+                                directory,
+                                &mut recorder,
+                                Instant::now() + Duration::from_secs(5),
+                            )
+                            .is_ok()
+                    });
                     let _ = writeln!(stream, "{}", serde_json::json!({"ack": ok}));
                     if !ok {
                         ws = None;
@@ -526,6 +514,22 @@ pub(super) fn run(
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+fn read_compact_thread_id(stream: &mut UnixStream) -> Option<String> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let mut line = String::new();
+    {
+        use std::io::BufRead;
+        std::io::BufReader::new(&*stream).read_line(&mut line).ok()
+    }
+    .filter(|&n| n > 0)?;
+    serde_json::from_str::<serde_json::Value>(&line)
+        .ok()
+        .and_then(|v| v["thread_id"].as_str().map(str::to_owned))
+        .filter(|tid| !tid.is_empty())
 }
 
 fn authorize_compact_peer(
@@ -1941,6 +1945,38 @@ else:
                 Some(start.wrapping_add(1))
             ));
         }
+    }
+
+    #[test]
+    fn compact_reader_clears_nonblocking_on_accepted_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join(COMPACT_SOCKET);
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            writeln!(stream, r#"{{"thread_id":"thr-nb"}}"#).unwrap();
+        });
+
+        let mut accepted = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        // Simulate macOS/BSD accept() inheriting O_NONBLOCK from the listener.
+        accepted.set_nonblocking(true).unwrap();
+
+        assert_eq!(
+            read_compact_thread_id(&mut accepted).as_deref(),
+            Some("thr-nb")
+        );
+        client.join().unwrap();
     }
 }
 
