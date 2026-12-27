@@ -311,11 +311,10 @@ pub(crate) fn observe_claude(
         if frame["type"] == CLAUDE_BOUNDARY_TYPE
             && frame["subtype"] == CLAUDE_BOUNDARY_SUBTYPE
             && frame["session_id"] == *sid
+            && frame["compact_metadata"]["trigger"] == "manual"
         {
-            if frame["compact_metadata"]["trigger"] == "manual" {
-                boundary_frame = Some(frame);
-                break;
-            }
+            boundary_frame = Some(frame);
+            break;
         }
     }
     let Some(boundary) = boundary_frame else {
