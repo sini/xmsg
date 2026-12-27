@@ -294,6 +294,7 @@
   "launch_environment::tests::environment_is_fixed_and_has_no_arbitrary_provider_or_model_passthrough",
   "launch_environment::tests::owned_alternate_home_is_refused_and_canonical_alias_is_allowed",
   "launch_environment::tests::pass_env_rejects_loader_overrides_invalid_names_and_unbounded_lists",
+  "journal::compaction::tests::codex_thread_token_usage_recorded_and_invalidated_across_compaction_epoch",
   "journal::compaction::tests::compact_auto_does_not_complete_manual_or_revalidate_a_stale_intent",
   "journal::compaction::tests::compact_codex_first_pass_submitted_capability_and_thread_read",
   "journal::compaction::tests::compact_codex_mock_requires_owned_item_and_terminal_turn",
