@@ -1677,19 +1677,27 @@ impl BusyJournal {
     }
 }
 
-fn drain_managed_codex_telemetry(
+pub(crate) fn drain_managed_codex_telemetry(
     journal: &mut Journal,
     identity: &ExecutionIdentity,
     directory: &Path,
 ) -> Result<(), SupervisorError> {
     let path = directory.join(managed_codex::TELEMETRY_FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() || meta.len() == 0 {
-        return Ok(());
+    let ingest_path = directory.join(format!("{}.ingest", managed_codex::TELEMETRY_FILE));
+    let ingest_exists = std::fs::symlink_metadata(&ingest_path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() > 0);
+    if !ingest_exists {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return Ok(());
+        };
+        if meta.file_type().is_symlink() || meta.len() == 0 {
+            return Ok(());
+        }
+        if std::fs::rename(&path, &ingest_path).is_err() {
+            return Ok(());
+        }
     }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(raw) = std::fs::read_to_string(&ingest_path) else {
         return Ok(());
     };
     let mut thread_id: Option<String> = None;
@@ -1708,17 +1716,14 @@ fn drain_managed_codex_telemetry(
             }
         }
     }
-    if thread_id.is_none() && frames.is_empty() {
-        return Ok(());
+    if !frames.is_empty() || thread_id.is_some() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        journal.ingest_managed_codex_telemetry(identity, thread_id.as_deref(), &frames, now_ms)?;
     }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
-    journal.ingest_managed_codex_telemetry(identity, thread_id.as_deref(), &frames, now_ms)?;
-    if let Ok(file) = OpenOptions::new().write(true).open(&path) {
-        let _ = file.set_len(0);
-    }
+    let _ = std::fs::remove_file(&ingest_path);
     Ok(())
 }
 
