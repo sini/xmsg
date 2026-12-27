@@ -214,6 +214,8 @@ struct TerminalExec {
     managed_codex_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_codex_supervisor_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_codex_supervisor_start: Option<u64>,
 }
 
 /// One multiplexer's operations on the sessions this executor launches.
@@ -1312,6 +1314,10 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 .as_ref()
                 .filter(|bus| bus.managed_codex.is_some())
                 .map(|_| std::process::id()),
+            managed_codex_supervisor_start: terminal_bus
+                .as_ref()
+                .filter(|bus| bus.managed_codex.is_some())
+                .and_then(|_| crate::supervisor::process_start(std::process::id())),
             environment: environment
                 .into_iter()
                 .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
