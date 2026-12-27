@@ -423,7 +423,12 @@ the `{}` ack records `Submitted` (`thread_id`, `ack_at_ms`) without advancing
 that reaches `turn/completed` (`status=completed`) advances to `Completed`
 (epoch + 1, one marker); any other outcome (interrupted, non-compaction turn,
 timeout, stream loss, or lost ack) stays `Unknown` and reconciles only via
-`Lookup` (including `thread/read` `includeTurns=true`).
+`Lookup` (including `thread/read` `includeTurns=true`). For tmux-managed Codex
+sessions, the kept app-server WS runtime exposes `codex-compact.sock` (`0600`)
+only while the WS connection is live (`no_commit_path` when down); it accepts
+only the attested supervising executor process (UID, PID, and process
+starttime) via `sup.sock` and executes one `thread/compact/start` command per
+gated admission.
 
 In the first-pass Claude adapter (pinned against `claude-agent-acp` `0.108.0` and
 Claude Code `2.1.354`), Capability requires an executor-managed `claude-acp`

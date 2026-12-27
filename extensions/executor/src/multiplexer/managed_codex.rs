@@ -441,10 +441,12 @@ pub(super) fn run(
         if let (Some(client), Some(listener)) = (ws.as_mut(), compact_listener.as_ref()) {
             if let Ok((mut stream, _)) = listener.accept() {
                 let authorized = crate::unix::peer(&stream).is_ok_and(|peer| {
-                    peer.uid == xmsg::client::current_uid()
-                        && handoff
-                            .managed_codex_supervisor_pid
-                            .is_none_or(|sup_pid| peer.pid == Some(sup_pid))
+                    authorize_compact_peer(
+                        peer.uid,
+                        peer.pid,
+                        handoff.managed_codex_supervisor_pid,
+                        handoff.managed_codex_supervisor_start,
+                    )
                 });
                 if authorized {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
@@ -524,6 +526,25 @@ pub(super) fn run(
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+fn authorize_compact_peer(
+    peer_uid: u32,
+    peer_pid: Option<u32>,
+    expected_pid: Option<u32>,
+    expected_start: Option<u64>,
+) -> bool {
+    if peer_uid != xmsg::client::current_uid() {
+        return false;
+    }
+    let Some(sup_pid) = expected_pid else {
+        return true;
+    };
+    if peer_pid != Some(sup_pid) {
+        return false;
+    }
+    expected_start
+        .is_none_or(|sup_start| crate::supervisor::process_start(sup_pid) == Some(sup_start))
 }
 
 fn bind_compact_listener(directory: &Path) -> Option<std::os::unix::net::UnixListener> {
@@ -905,6 +926,7 @@ mod tests {
                 ],
                 managed_codex_timeout_ms: Some(20_000),
                 managed_codex_supervisor_pid: None,
+                managed_codex_supervisor_start: None,
             };
             let thread_directory = workspace.clone();
             (
@@ -1137,6 +1159,7 @@ else:
             ],
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1173,6 +1196,7 @@ else:
             ],
             managed_codex_timeout_ms: Some(300),
             managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
         };
         let err = run(handoff, &runtime, 300).unwrap_err();
         assert!(matches!(err, SupervisorError::BackendUnavailable));
@@ -1210,6 +1234,7 @@ else:
             ],
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1248,6 +1273,7 @@ else:
             ],
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
         };
         let err = run(handoff, &runtime, 20_000).unwrap_err();
         match err {
@@ -1890,6 +1916,31 @@ else:
         assert_eq!(lost.effect, Effect::Unknown);
         assert_eq!(compact_calls.load(Ordering::SeqCst), 2);
         srv.join().unwrap();
+
+        // 6. Same-UID non-supervisor peer (wrong PID) and reused PID (wrong starttime) are refused.
+        let my_uid = xmsg::client::current_uid();
+        let my_pid = std::process::id();
+        let my_start = crate::supervisor::process_start(my_pid);
+        assert!(authorize_compact_peer(
+            my_uid,
+            Some(my_pid),
+            Some(my_pid),
+            my_start
+        ));
+        assert!(!authorize_compact_peer(
+            my_uid,
+            Some(my_pid + 1),
+            Some(my_pid),
+            my_start
+        ));
+        if let Some(start) = my_start {
+            assert!(!authorize_compact_peer(
+                my_uid,
+                Some(my_pid),
+                Some(my_pid),
+                Some(start.wrapping_add(1))
+            ));
+        }
     }
 }
 
