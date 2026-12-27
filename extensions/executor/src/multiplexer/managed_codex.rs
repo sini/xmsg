@@ -138,6 +138,138 @@ fn pinned_socket(directory: &Path) -> Result<PathBuf, SupervisorError> {
     }
 }
 
+pub(crate) const TELEMETRY_FILE: &str = "codex-telemetry.ndjson";
+const MAX_TELEMETRY_BYTES: u64 = 256 * 1024;
+const MAX_SEEN_SAMPLE_KEYS: usize = 1024;
+
+#[derive(Default)]
+pub(crate) struct TelemetryRecorder {
+    seen_keys: std::collections::HashSet<String>,
+    current_turn_id: Option<String>,
+    thread_recorded: Option<String>,
+}
+
+impl TelemetryRecorder {
+    pub(crate) fn observe_frame(
+        &mut self,
+        directory: &Path,
+        frame: &serde_json::Value,
+        observed_at_ms: i64,
+    ) {
+        let Some(method) = frame.get("method").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let params = &frame["params"];
+        match method {
+            "turn/started" => {
+                if let Some(turn_id) = params
+                    .pointer("/turn/id")
+                    .or_else(|| params.get("turnId"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.current_turn_id = Some(turn_id.to_owned());
+                }
+            }
+            "thread/started" => {
+                let Some(thread_id) = params
+                    .pointer("/thread/id")
+                    .or_else(|| params.get("threadId"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                if self.thread_recorded.as_deref() == Some(thread_id) {
+                    return;
+                }
+                self.thread_recorded = Some(thread_id.to_owned());
+                let line = serde_json::json!({
+                    "kind": "thread_started",
+                    "thread_id": thread_id,
+                    "observed_at_ms": observed_at_ms,
+                });
+                append_telemetry_line(directory, &line);
+            }
+            "thread/tokenUsage/updated" => {
+                let Some(thread_id) = params
+                    .get("threadId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                let turn_id = params
+                    .get("turnId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if let Some(ref active_turn) = self.current_turn_id {
+                    if !turn_id.is_empty() && turn_id != active_turn {
+                        return;
+                    }
+                }
+                let Some(total_tokens) = params
+                    .pointer("/tokenUsage/last/totalTokens")
+                    .and_then(serde_json::Value::as_u64)
+                else {
+                    return;
+                };
+                let sample_key = format!("{thread_id}:{turn_id}:{total_tokens}");
+                if !self.seen_keys.insert(sample_key) {
+                    return;
+                }
+                if self.seen_keys.len() > MAX_SEEN_SAMPLE_KEYS {
+                    self.seen_keys.clear();
+                }
+                let sanitized = serde_json::json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "tokenUsage": params["tokenUsage"],
+                    }
+                });
+                let line = serde_json::json!({
+                    "kind": "token_usage",
+                    "thread_id": thread_id,
+                    "observed_at_ms": observed_at_ms,
+                    "frame": sanitized,
+                });
+                append_telemetry_line(directory, &line);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn append_telemetry_line(directory: &Path, line: &serde_json::Value) {
+    let path = directory.join(TELEMETRY_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || meta.len() >= MAX_TELEMETRY_BYTES {
+            return;
+        }
+    }
+    let Ok(mut encoded) = serde_json::to_vec(line) else {
+        return;
+    };
+    encoded.push(b'\n');
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = file.write_all(&encoded);
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 pub(super) fn run(
     handoff: TerminalExec,
     directory: &Path,
@@ -184,14 +316,31 @@ pub(super) fn run(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    if codex_home_has_xmsg_mcp(&handoff.environment) {
-        if let Err(err) = wait_for_xmsg_mcp_ready(connected_stream, &mut backend.0, deadline) {
-            write_backend_failure(directory, &err);
-            return Err(err);
+    let mut recorder = TelemetryRecorder::default();
+    let mut ws = match connect_ws_client(connected_stream, deadline) {
+        Ok(mut client) => {
+            if codex_home_has_xmsg_mcp(&handoff.environment) {
+                if let Err(err) = wait_for_xmsg_mcp_ready(
+                    &mut client,
+                    &mut backend.0,
+                    deadline,
+                    directory,
+                    &mut recorder,
+                ) {
+                    write_backend_failure(directory, &err);
+                    return Err(err);
+                }
+            }
+            Some(client)
         }
-    } else {
-        drop(connected_stream);
-    }
+        Err(err) => {
+            if codex_home_has_xmsg_mcp(&handoff.environment) {
+                write_backend_failure(directory, &err);
+                return Err(err);
+            }
+            None
+        }
+    };
     let mut record = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -210,6 +359,9 @@ pub(super) fn run(
         .args(handoff.arguments.iter().filter(|arg| *arg != "--no-daemon"))
         .current_dir(handoff.workspace);
     let mut tui = OwnedChild(tui.spawn()?);
+    let mut reconnect_backoff =
+        xmsg::backoff::Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
+    let mut next_reconnect_at = Instant::now();
     loop {
         if let Some(status) = tui.0.try_wait()? {
             backend.stop()?;
@@ -218,8 +370,53 @@ pub(super) fn run(
         if backend.0.try_wait()?.is_some() {
             return Err(SupervisorError::BackendUnavailable);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if let Some(client) = ws.as_mut() {
+            match client.try_read_text(Duration::from_millis(50)) {
+                Ok(Some(frame)) => {
+                    reconnect_backoff.reset();
+                    recorder.observe_frame(directory, &frame, now_unix_ms());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    ws = None;
+                    next_reconnect_at = Instant::now() + reconnect_backoff.delay();
+                }
+            }
+        } else {
+            if Instant::now() >= next_reconnect_at {
+                let reconnect_deadline = Instant::now() + Duration::from_millis(250);
+                if let Ok(stream) = UnixStream::connect(&socket) {
+                    if let Ok(client) = connect_ws_client(stream, reconnect_deadline) {
+                        reconnect_backoff.reset();
+                        ws = Some(client);
+                    } else {
+                        next_reconnect_at = Instant::now() + reconnect_backoff.delay();
+                    }
+                } else {
+                    next_reconnect_at = Instant::now() + reconnect_backoff.delay();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
+}
+
+fn connect_ws_client(
+    stream: UnixStream,
+    deadline: Instant,
+) -> Result<WsUnixClient, SupervisorError> {
+    let mut ws = WsUnixClient::handshake(stream, deadline)?;
+    let init = ws.request(
+        1,
+        "initialize",
+        serde_json::json!({"clientInfo": {"name": "xmsg-executor", "version": "0.1.0"}}),
+        deadline,
+    )?;
+    if init.get("result").is_none() {
+        return Err(SupervisorError::BackendUnavailable);
+    }
+    ws.notify("initialized", serde_json::json!({}))?;
+    Ok(ws)
 }
 
 fn codex_home_has_xmsg_mcp(environment: &[(String, String)]) -> bool {
@@ -244,31 +441,23 @@ fn codex_home_has_xmsg_mcp(environment: &[(String, String)]) -> bool {
 }
 
 fn wait_for_xmsg_mcp_ready(
-    stream: UnixStream,
+    ws: &mut WsUnixClient,
     backend: &mut Child,
     deadline: Instant,
+    directory: &Path,
+    recorder: &mut TelemetryRecorder,
 ) -> Result<(), SupervisorError> {
-    let mut ws = WsUnixClient::handshake(stream, deadline)?;
-    let init = ws.request(
-        1,
-        "initialize",
-        serde_json::json!({"clientInfo": {"name": "xmsg-executor", "version": "0.1.0"}}),
-        deadline,
-    )?;
-    if init.get("result").is_none() {
-        return Err(SupervisorError::BackendUnavailable);
-    }
-    ws.notify("initialized", serde_json::json!({}))?;
     let mut next_id = 2u64;
     loop {
         if backend.try_wait()?.is_some() || Instant::now() >= deadline {
             return Err(SupervisorError::BackendUnavailable);
         }
-        let res = ws.request(
+        let res = ws.request_with(
             next_id,
             "mcpServerStatus/list",
             serde_json::json!({"serverName":"xmsg","detail":"toolsAndAuthOnly"}),
             deadline,
+            |note| recorder.observe_frame(directory, note, now_unix_ms()),
         )?;
         next_id += 1;
         if let Some(servers) = res.pointer("/result/data").and_then(|v| v.as_array()) {
@@ -457,12 +646,44 @@ impl WsUnixClient {
         self.write_text(&bytes)
     }
 
+    fn try_read_text(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<serde_json::Value>, SupervisorError> {
+        let _ = self.stream.set_read_timeout(Some(timeout));
+        if self.buf.is_empty() {
+            let mut first = [0u8; 4096];
+            match self.stream.read(&mut first) {
+                Ok(0) => return Err(SupervisorError::BackendUnavailable),
+                Ok(n) => self.buf.extend_from_slice(&first[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Ok(None);
+                }
+                Err(_) => return Err(SupervisorError::BackendUnavailable),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(2)));
+        self.read_text(deadline).map(Some)
+    }
+
     fn request(
         &mut self,
         id: u64,
         method: &str,
         params: serde_json::Value,
         deadline: Instant,
+    ) -> Result<serde_json::Value, SupervisorError> {
+        self.request_with(id, method, params, deadline, |_| {})
+    }
+
+    fn request_with<F: FnMut(&serde_json::Value)>(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+        deadline: Instant,
+        mut on_notification: F,
     ) -> Result<serde_json::Value, SupervisorError> {
         let msg =
             serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -473,6 +694,7 @@ impl WsUnixClient {
             if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 return Ok(value);
             }
+            on_notification(&value);
         }
     }
 }
@@ -878,6 +1100,238 @@ else:
             read_backend_failure(&runtime),
             Some(SupervisorError::FrameTooLarge { limit, .. }) if limit == MAX_WS_TEXT_FRAME_BYTES
         ));
+    }
+
+    #[test]
+    fn managed_codex_reports_disabled_by_config_and_context_occupancy() {
+        use crate::{
+            capability::{
+                ProfileContract, ProtectionReport, ProtectionState, QualificationKey,
+                ResolvedDispatch, ReviewMode, TrustProfile,
+            },
+            control::tests::{config, grant},
+            execution::{journal_reports, ExecutionIdentity},
+            journal::Journal,
+            multiplexer::drain_managed_codex_telemetry,
+            protocol::{
+                EnvironmentBackend, EnvironmentDescriptor, Harness, Model, MultiplexerKind,
+                ResourceBudget, Target, TerminalAttach, Verb, WorkspaceSpec,
+            },
+        };
+        use xmsg::client::session_controls::{
+            CompactUnsupportedKind, OccupancySource, OccupancySupport,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. TelemetryRecorder dedupes, rejects late old-turn samples, and forwards tokenUsage.
+        let mut rec = TelemetryRecorder::default();
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "thread/started",
+                "params": {"thread": {"id": "thr-tmux-1"}}
+            }),
+            1000,
+        );
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": {"turn": {"id": "turn-2"}}
+            }),
+            1005,
+        );
+        // Late sample from old turn-1 must be rejected.
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "thr-tmux-1",
+                    "turnId": "turn-1",
+                    "tokenUsage": {"last": {"totalTokens": 9999}, "modelContextWindow": 200000}
+                }
+            }),
+            1006,
+        );
+        let valid_usage = serde_json::json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "thr-tmux-1",
+                "turnId": "turn-2",
+                "tokenUsage": {"last": {"totalTokens": 42000}, "modelContextWindow": 200000}
+            }
+        });
+        rec.observe_frame(&runtime, &valid_usage, 1010);
+        // Duplicate sample_key must not be appended twice.
+        let size_before = std::fs::metadata(runtime.join(TELEMETRY_FILE))
+            .unwrap()
+            .len();
+        rec.observe_frame(&runtime, &valid_usage, 1011);
+        let size_after = std::fs::metadata(runtime.join(TELEMETRY_FILE))
+            .unwrap()
+            .len();
+        assert_eq!(size_before, size_after);
+
+        // 2. Journal setup with tmux-managed Codex (compact_codex_enabled = false).
+        let db_path = dir.path().join("exec.sqlite");
+        let cfg = config([grant(Verb::Status, "sess-tmux", 1)].into_iter().collect());
+        assert!(!cfg.compact_codex_enabled);
+        let mut j = Journal::open(&db_path, &cfg).unwrap();
+        let model = Model {
+            name: "gpt-5.4".into(),
+            provider: "openai".into(),
+        };
+        let resolved = ResolvedDispatch {
+            program_mode: None,
+            harness: Harness::Codex,
+            model: model.clone(),
+            environment: EnvironmentDescriptor {
+                id: "env".into(),
+                executor: "local".into(),
+                host: "cortex".into(),
+                backend: EnvironmentBackend::Multiplexer {
+                    adapter: MultiplexerKind::Tmux,
+                },
+                project: "proj".into(),
+                profile: "safe".into(),
+            },
+            profile: ProfileContract {
+                mode: TrustProfile::Safe,
+                owner_selection_required: false,
+                protections: ProtectionReport {
+                    hard_denials: ProtectionState::Unknown {
+                        reason: "test".into(),
+                    },
+                    approval_checkpoints: ProtectionState::Unknown {
+                        reason: "test".into(),
+                    },
+                },
+            },
+            qualification: QualificationKey {
+                pin_id: "codex-0.169.1".into(),
+                adapter_version: "0.169.1".into(),
+                runtime_version: "0.169.1".into(),
+                protocol_version: 1,
+                profile: TrustProfile::Safe,
+                native_mode: "default".into(),
+                review_mode: ReviewMode::ApprovalChannelOnly,
+                protocol_schema: "fixture-schema".into(),
+                model,
+                effective_config_digest: "a".repeat(64),
+            },
+            workspace: WorkspaceSpec {
+                repo_identity: "repo".into(),
+                base_revision: "b".repeat(40),
+                destination_selector: "owned".into(),
+                context_refs: vec![],
+                patch_ref: None,
+            },
+            required_capabilities: vec![],
+            budget: ResourceBudget {
+                worker_slots: 1,
+                reviewer_slots: 0,
+                max_wall_ms: 60000,
+                max_content_bytes: 1024 * 1024,
+                max_prompt_turns: Some(4),
+            },
+        };
+        let id = ExecutionIdentity {
+            session_id: "sess-tmux".into(),
+            generation: 1,
+            launch_nonce: "nonce-1".into(),
+            protocol_version: 1,
+            build_version: "1".into(),
+            policy_revision: 1,
+        };
+        j.db.execute(
+            "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(1,'owner','req-yo25-3','\"dispatch\"','{}',1,'{}',?1,'sess-tmux')",
+            rusqlite::params![serde_json::to_string(&resolved).unwrap()],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES('sess-tmux','team',1,NULL,'running','safe')",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,cursor,diagnostic_pid) VALUES('sess-tmux',1,1,?1,'svc','spawn_intent',0,1234)",
+            rusqlite::params![serde_json::to_string(&id).unwrap()],
+        )
+        .unwrap();
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Tmux,
+            session: "xmsg-sess-tmux".into(),
+            pane: "%0".into(),
+            pid: std::process::id(),
+            socket: Some(dir.path().join("tmux.sock")),
+            command: "tmux attach".into(),
+        };
+        j.record_terminal(&id, &attach, None, None).unwrap();
+        j.db.execute(
+            "UPDATE executions SET state='running' WHERE session_id='sess-tmux' AND generation=1",
+            [],
+        )
+        .unwrap();
+
+        // Pre-telemetry (at launch): status must already show DisabledByConfig (not NoAdapter / None).
+        let (launch_status, _) = journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "sess-tmux".into(),
+            },
+            1005,
+        )
+        .unwrap();
+        let launch_progress = launch_status
+            .context
+            .expect("expected launch context progress");
+        assert_eq!(launch_progress.epoch.get(), 1);
+        assert_eq!(launch_progress.marker_id, None);
+        assert_eq!(
+            launch_progress
+                .compact
+                .expect("expected launch compact")
+                .unsupported_reason,
+            Some(CompactUnsupportedKind::DisabledByConfig)
+        );
+
+        // 3. Drain telemetry into Journal and verify file is truncated.
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        assert_eq!(
+            std::fs::metadata(runtime.join(TELEMETRY_FILE))
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 4. Status must show epoch=1 (baseline, marker_id=None), DisabledByConfig (NOT NoAdapter), and ContextOccupancy!
+        let (status, _) = journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "sess-tmux".into(),
+            },
+            1020,
+        )
+        .unwrap();
+        let progress = status.context.expect("expected context progress");
+        assert_eq!(progress.epoch.get(), 1);
+        assert_eq!(progress.marker_id, None);
+        let compact = progress.compact.expect("expected compact discovery");
+        assert!(!compact.supported);
+        assert_eq!(
+            compact.unsupported_reason,
+            Some(CompactUnsupportedKind::DisabledByConfig)
+        );
+        let occ = progress.occupancy.expect("expected ContextOccupancy");
+        assert_eq!(occ.support, OccupancySupport::Supported);
+        assert_eq!(occ.source, OccupancySource::CodexTokenUsage);
+        assert_eq!(occ.used_tokens, Some(42000));
+        assert_eq!(occ.window_tokens, Some(200000));
     }
 }
 

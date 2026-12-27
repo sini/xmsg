@@ -1557,6 +1557,12 @@ fn supervise(
             exited = Some(adapter.exit_status(attach));
             adapter.stop(attach)?;
         }
+        if terminal_bus
+            .as_ref()
+            .is_some_and(|b| b.managed_codex.is_some())
+        {
+            let _ = busy.later(drain_managed_codex_telemetry(journal, identity, directory))?;
+        }
         if let Some(status) = exited {
             let round = Instant::now();
             if busy
@@ -1669,6 +1675,51 @@ impl BusyJournal {
             Err(error) => Err(error),
         }
     }
+}
+
+fn drain_managed_codex_telemetry(
+    journal: &mut Journal,
+    identity: &ExecutionIdentity,
+    directory: &Path,
+) -> Result<(), SupervisorError> {
+    let path = directory.join(managed_codex::TELEMETRY_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || meta.len() == 0 {
+        return Ok(());
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut thread_id: Option<String> = None;
+    let mut frames: Vec<(i64, serde_json::Value)> = Vec::new();
+    for line in raw.lines() {
+        let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if thread_id.is_none() {
+            thread_id = item["thread_id"].as_str().map(str::to_owned);
+        }
+        if item["kind"] == "token_usage" {
+            let observed = item["observed_at_ms"].as_i64().unwrap_or(0);
+            if let Some(frame) = item.get("frame").cloned() {
+                frames.push((observed, frame));
+            }
+        }
+    }
+    if thread_id.is_none() && frames.is_empty() {
+        return Ok(());
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    journal.ingest_managed_codex_telemetry(identity, thread_id.as_deref(), &frames, now_ms)?;
+    if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+        let _ = file.set_len(0);
+    }
+    Ok(())
 }
 
 /// Answers one supervisor request. Returns true once a stop has ended the pane.
