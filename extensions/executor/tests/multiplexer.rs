@@ -226,6 +226,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             stall_leads: Default::default(),
             stall_notice_limits: Default::default(),
             approval: None,
+            compact_codex_enabled: false,
             revision: 1,
             local_host: "fixture-host".into(),
             grants: vec![Grant {
