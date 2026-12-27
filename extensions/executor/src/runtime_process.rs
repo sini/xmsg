@@ -42,7 +42,7 @@ pub(crate) enum Backend {
 
 /// Where a runtime's startup got to, kept in its execution directory for `serve` to read if the
 /// ready report never comes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartupMarker {
     pub(crate) phase: StartupPhase,
@@ -54,6 +54,8 @@ pub(crate) struct StartupMarker {
     pub(crate) onboarding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope_failure: Option<crate::supervisor::SystemdScopeFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unsupported_native_mode: Option<String>,
 }
 pub(crate) use crate::protocol::StartupPhase;
 pub(crate) const STARTUP_MARKER: &str = "startup.json";
@@ -172,6 +174,7 @@ fn run_session(
         timed_out: false,
         onboarding: false,
         scope_failure: None,
+        unsupported_native_mode: None,
     };
     marker.write(&directory)?;
     // An owner-trust fixture runs the production policy, which derives its own records.
@@ -488,14 +491,31 @@ fn run_session(
             if model_declared && matches!(operation, crate::acp::Command::SetModel { .. }) {
                 continue;
             }
-            let id = initialize_command(
+            let id = match initialize_command(
                 &mut journal,
                 &manifest,
                 &mut driver,
                 &mut input,
                 operation,
                 ready_by,
-            )?;
+            ) {
+                Ok(id) => id,
+                Err(SupervisorError::UnsupportedNativeMode) => {
+                    let detail = format!(
+                        "native_mode '{}' is not supported by {}; allowed: {}",
+                        program.native_mode,
+                        program.pin_id,
+                        crate::acp::allowed_approval_modes(driver.harness()).join(", "),
+                    );
+                    marker.unsupported_native_mode = Some(detail.clone());
+                    marker.write(&directory)?;
+                    return Err(SupervisorError::Configure {
+                        phase: "configure",
+                        detail,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
             finish_initialization_in_phase(
                 &mut reader,
                 &mut driver,
@@ -1039,9 +1059,10 @@ fn initialize_command(
     if Instant::now() >= expires {
         return Err(ErrorCode::DeadlineExpired.into());
     }
-    let frame = driver
-        .begin(command)
-        .map_err(|_| SupervisorError::Protocol)?;
+    let frame = driver.begin(command).map_err(|err| match err {
+        crate::acp::Error::Mode => SupervisorError::UnsupportedNativeMode,
+        _ => SupervisorError::Protocol,
+    })?;
     let Frame::Request(request) = &frame else {
         return Err(SupervisorError::Protocol);
     };

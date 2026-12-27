@@ -31,6 +31,7 @@ fn serve_waits_past_the_startup_deadline_only_for_a_reported_onboarding_screen()
         timed_out: false,
         onboarding: false,
         scope_failure: None,
+        unsupported_native_mode: None,
     };
     marker.write(dir.path()).unwrap();
     assert_eq!(hello_extension(&timed_out(), dir.path(), cap), None);
@@ -12542,4 +12543,106 @@ fn s11_f2_dummy_group_exits_when_parent_dies_and_drop_kills_group() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn configure_unsupported_native_mode_produces_typed_startup_failure() {
+    let pin = crate::capability::builtin_pins()
+        .unwrap()
+        .pins
+        .into_iter()
+        .find(|p| p.pin.id == "codex-acp-v1")
+        .unwrap()
+        .pin;
+    let adapter = crate::acp::Adapter::for_pin(&pin).unwrap();
+    let mut driver = crate::acp::Driver::new(adapter);
+    let init = driver
+        .begin(crate::acp::Command::Initialize {
+            client_name: "executor".into(),
+        })
+        .unwrap();
+    let crate::framing::Frame::Request(init_req) = init else {
+        panic!("expected Initialize request");
+    };
+    driver
+        .observe(crate::framing::Frame::Success(crate::framing::Success {
+            jsonrpc: "2.0".into(),
+            id: init_req.id,
+            result: serde_json::json!({"protocolVersion": 1, "agentCapabilities": {}}),
+        }))
+        .unwrap();
+    let new_sess = driver
+        .begin(crate::acp::Command::NewSession {
+            cwd: "/w".into(),
+            mcp_servers: vec![],
+        })
+        .unwrap();
+    let crate::framing::Frame::Request(sess_req) = new_sess else {
+        panic!("expected NewSession request");
+    };
+    driver
+        .observe(crate::framing::Frame::Success(crate::framing::Success {
+            jsonrpc: "2.0".into(),
+            id: sess_req.id,
+            result: serde_json::json!({"sessionId": "thread-1"}),
+        }))
+        .unwrap();
+    let err = driver
+        .begin(crate::acp::Command::SetMode {
+            native_session_id: "thread-1".into(),
+            mode_id: "agent".into(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, crate::acp::Error::Mode));
+
+    let mapped = match err {
+        crate::acp::Error::Mode => SupervisorError::UnsupportedNativeMode,
+        _ => SupervisorError::Protocol,
+    };
+    assert!(matches!(mapped, SupervisorError::UnsupportedNativeMode));
+
+    let dir = tempfile::tempdir().unwrap();
+    let detail = format!(
+        "native_mode 'agent' is not supported by codex-acp-v1; allowed: {}",
+        crate::acp::allowed_approval_modes(driver.harness()).join(", ")
+    );
+    let marker = crate::runtime_process::StartupMarker {
+        phase: crate::protocol::StartupPhase::Configure,
+        adapter_exited: false,
+        adapter_status: None,
+        timed_out: false,
+        onboarding: false,
+        scope_failure: None,
+        unsupported_native_mode: Some(detail.clone()),
+    };
+    marker.write(dir.path()).unwrap();
+
+    let mut exited = std::process::Command::new("false").spawn().unwrap();
+    let _ = exited.wait();
+    let failure = super::startup_failure(
+        &Err(SupervisorError::Configure {
+            phase: "configure",
+            detail: detail.clone(),
+        }),
+        &mut exited,
+        dir.path(),
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+    );
+    assert_eq!(
+        failure.code,
+        crate::protocol::StartupFailureCode::UnsupportedNativeMode
+    );
+    assert_eq!(
+        failure.phase,
+        Some(crate::protocol::StartupPhase::Configure)
+    );
+    assert_eq!(
+        failure.reason.as_deref(),
+        Some("native_mode 'agent' is not supported by codex-acp-v1; allowed: read-only, workspace-write")
+    );
+    assert_eq!(
+        serde_json::to_value(&failure).unwrap()["code"],
+        "unsupported_native_mode"
+    );
 }

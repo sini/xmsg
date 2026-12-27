@@ -1351,6 +1351,8 @@ pub enum StartupFailureCode {
     RuntimeExited,
     /// The runtime answered, but not with a valid ready report.
     BootstrapProtocolError,
+    /// Configured `native_mode` is not supported by the pinned adapter.
+    UnsupportedNativeMode,
 }
 
 /// The startup steps a runtime records, in order.

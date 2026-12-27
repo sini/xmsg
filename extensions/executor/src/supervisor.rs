@@ -44,6 +44,8 @@ pub(crate) enum SupervisorError {
     Protocol,
     #[error("configure failed at {phase}: {detail}")]
     Configure { phase: &'static str, detail: String },
+    #[error("unsupported native_mode")]
+    UnsupportedNativeMode,
     #[error("unsafe owner runtime directory")]
     Directory,
     #[error("runtime socket path would be {bytes} bytes, over the {capacity}-byte {platform} Unix socket path limit (sun_path, including its terminating NUL); use a shorter runtime_root")]
@@ -905,11 +907,19 @@ fn startup_failure(
     };
     let marker = crate::runtime_process::StartupMarker::read(directory);
     let timed_out = matches!(startup, Err(SupervisorError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
-        || marker.is_some_and(|m| m.timed_out);
+        || marker.as_ref().is_some_and(|m| m.timed_out);
+    let unsupported_native_mode = marker
+        .as_ref()
+        .and_then(|m| m.unsupported_native_mode.clone());
     let (code, exit_status) = if timed_out {
         (Code::StartupTimeout, None)
-    } else if let Some(m) = marker.filter(|m| m.adapter_exited) {
-        (Code::AdapterExited, m.adapter_status)
+    } else if unsupported_native_mode.is_some() {
+        (Code::UnsupportedNativeMode, exited.flatten())
+    } else if marker.as_ref().is_some_and(|m| m.adapter_exited) {
+        (
+            Code::AdapterExited,
+            marker.as_ref().and_then(|m| m.adapter_status),
+        )
     } else if startup.is_ok() {
         (Code::BootstrapProtocolError, None)
     } else {
@@ -919,11 +929,11 @@ fn startup_failure(
         }
     };
     let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    let reason = match startup {
+    let reason = unsupported_native_mode.or_else(|| match startup {
         Err(err @ SupervisorError::FrameTooLarge { .. }) => Some(err.to_string()),
         _ => crate::multiplexer::managed_codex::read_backend_failure(directory)
             .map(|err| err.to_string()),
-    };
+    });
     crate::protocol::StartupFailure {
         code,
         exit_status,

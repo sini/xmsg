@@ -25,7 +25,3 @@ pub(super) fn session_meta(
     }
     json!({"claudeCode":{"options": Value::Object(options)}})
 }
-
-pub(super) fn approval_mode(mode: &str) -> bool {
-    mode == "default"
-}

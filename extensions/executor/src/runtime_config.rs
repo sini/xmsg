@@ -314,6 +314,34 @@ impl RuntimeConfig {
                     "programs[{index}].pin_id: expected a qualified pin"
                 ));
             };
+            let allows_unsafe = self.owner_trust
+                && self
+                    .control
+                    .profiles
+                    .iter()
+                    .any(|p| p.mode == crate::capability::TrustProfile::Unsafe);
+            let has_headless_safe_default = self.control.defaults.iter().any(|d| {
+                d.resolved.qualification.pin_id == program.pin_id
+                    && d.resolved.environment.backend
+                        == crate::protocol::EnvironmentBackend::Headless
+                    && d.resolved.profile.mode != crate::capability::TrustProfile::Unsafe
+            });
+            let has_any_default = self
+                .control
+                .defaults
+                .iter()
+                .any(|d| d.resolved.qualification.pin_id == program.pin_id);
+            let allowed = crate::acp::allowed_approval_modes(&pin.pin.harness);
+            if (has_headless_safe_default || (!has_any_default && !allows_unsafe))
+                && !allowed.contains(&program.native_mode.as_str())
+            {
+                return Some(format!(
+                    "programs[{index}].native_mode: native_mode '{}' is not supported by {}; allowed: {}",
+                    program.native_mode,
+                    program.pin_id,
+                    allowed.join(", "),
+                ));
+            }
             let foreign: &[&str] = match pin.pin.harness {
                 Harness::Codex => &[
                     "--permission-mode",
@@ -863,9 +891,6 @@ impl RuntimeConfig {
         }
 
         self.launch_environment.validate_config()?;
-        if let Some(reason) = self.program_mode_refusal() {
-            return Err(reason);
-        }
         if let Some(reason) = self.multiplexer_refusal() {
             return Err(format!("multiplexers / control.defaults: {reason}"));
         }
@@ -889,6 +914,9 @@ impl RuntimeConfig {
                 .map_err(|_| "bus: invalid node or socket paths")?;
         }
         self.control.validate_config(!self.owner_trust)?;
+        if let Some(reason) = self.program_mode_refusal() {
+            return Err(reason);
+        }
         if let Some(reason) = self.demo_refusal() {
             return Err(reason);
         }
@@ -2012,5 +2040,22 @@ mod tests {
         // XMSG_EXECUTOR_LAUNCH remains refused in launch_environment.pass_env.
         config.launch_environment.pass_env = vec!["XMSG_EXECUTOR_LAUNCH".into()];
         assert!(config.launch_environment.validate_config().is_err());
+    }
+
+    #[test]
+    fn program_native_mode_is_validated_against_adapter_at_config_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = minimal(dir.path());
+        config.programs[0].pin_id = "codex-acp-v1".into();
+        config.programs[0].native_mode = "agent".into();
+        assert_eq!(
+            config.program_mode_refusal().as_deref(),
+            Some("programs[0].native_mode: native_mode 'agent' is not supported by codex-acp-v1; allowed: read-only, workspace-write")
+        );
+        assert_eq!(config.validate(), Err(ErrorCode::InvalidConfiguration));
+
+        config.programs[0].native_mode = "workspace-write".into();
+        assert_eq!(config.program_mode_refusal(), None);
+        assert!(config.validate().is_ok());
     }
 }

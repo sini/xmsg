@@ -179,6 +179,9 @@ impl Driver {
     pub fn approval_mode_observed(&self) -> bool {
         self.mode_observed
     }
+    pub(crate) fn harness(&self) -> &Harness {
+        self.adapter.harness()
+    }
     pub fn observed_model_id(&self) -> Option<&str> {
         self.requested_model.as_ref()?;
         self.observed_model.as_deref()

@@ -57,6 +57,15 @@ pub struct Adapter {
     claude_auto_without_bypass: bool,
     claude_session_mcp: bool,
 }
+pub(crate) fn allowed_approval_modes(harness: &Harness) -> &'static [&'static str] {
+    match harness {
+        Harness::Claude => &["default"],
+        Harness::Codex => &["read-only", "workspace-write"],
+        Harness::Agy => &["default"],
+        Harness::Demo => &["review"],
+    }
+}
+
 impl Adapter {
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
         let matches = pin.protocol_version == 1
@@ -151,12 +160,7 @@ impl Adapter {
         if self.owner_mode.as_deref() == Some(mode) {
             return true;
         }
-        match self.harness {
-            Harness::Claude => claude::approval_mode(mode),
-            Harness::Codex => codex::approval_mode(mode),
-            Harness::Agy => agy::approval_mode(mode),
-            Harness::Demo => mode == "review",
-        }
+        allowed_approval_modes(&self.harness).contains(&mode)
     }
     pub(crate) fn session_params(
         &self,
