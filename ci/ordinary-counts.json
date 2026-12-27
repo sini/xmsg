@@ -301,6 +301,7 @@
       {"tests": 1, "desc": "new mcp list falls back when old daemon rejects label_details"},
       {"tests": 2, "desc": "transient ENOBUFS/EAGAIN/EADDRNOTAVAIL retry for TCP connect and bind with final ECONNREFUSED/EADDRINUSE"},
       {"tests": 1, "desc": "retry_transient_io strict elapsed bound and zero-budget paused-clock test"},
+      {"tests": 1, "desc": "short-lived xmsg usage tap reads reply line and persists occupancy"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

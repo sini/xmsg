@@ -1108,7 +1108,12 @@ fn main_from_args(
                                 occupancy: occ,
                             };
                             if let Ok(line) = serde_json::to_string(&frame) {
-                                let _ = writeln!(stream, "{line}");
+                                if writeln!(stream, "{line}").is_ok() {
+                                    let _ = stream.flush();
+                                    let mut reader = std::io::BufReader::new(&stream);
+                                    let mut reply = String::new();
+                                    let _ = std::io::BufRead::read_line(&mut reader, &mut reply);
+                                }
                             }
                         }
                     }
