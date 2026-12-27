@@ -81,11 +81,17 @@ where
         match op().await {
             Ok(val) => return Ok(val),
             Err(err) if is_transient(&err) => {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
+                let delay = backoff.delay();
+                let Some(next_attempt) = tokio::time::Instant::now().checked_add(delay) else {
+                    return Err(err);
+                };
+                if next_attempt >= deadline {
                     return Err(err);
                 }
-                tokio::time::sleep(backoff.delay().min(remaining)).await;
+                tokio::time::sleep(delay).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
             }
             Err(err) => return Err(err),
         }
@@ -209,5 +215,73 @@ mod tests {
             assert_eq!(err.raw_os_error(), Some(fatal));
             assert_eq!(fatal_attempts.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_transient_io_enforces_strict_elapsed_bound_and_zero_budget() {
+        // 1. Zero budget: single attempt, no sleep, returns transient error immediately.
+        let start = tokio::time::Instant::now();
+        let zero_attempts = AtomicUsize::new(0);
+        let err =
+            retry_transient_io::<(), _, _>(Duration::ZERO, is_transient_connect_error, || {
+                zero_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Err(std::io::Error::from_raw_os_error(libc::EAGAIN)) }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+        assert_eq!(zero_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // 2. Definitive error: single attempt, no sleep even with non-zero budget.
+        let def_attempts = AtomicUsize::new(0);
+        let def_start = tokio::time::Instant::now();
+        let err = retry_transient_io::<(), _, _>(
+            Duration::from_millis(50),
+            is_transient_connect_error,
+            || {
+                def_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED)) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert_eq!(def_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(def_start.elapsed(), Duration::ZERO);
+
+        // 3. Strict elapsed bound: budget=15ms never sleeps to deadline or starts an attempt at >= deadline.
+        let bound_start = tokio::time::Instant::now();
+        let bound_attempts = AtomicUsize::new(0);
+        let err = retry_transient_io::<(), _, _>(
+            Duration::from_millis(15),
+            is_transient_connect_error,
+            || {
+                bound_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOBUFS));
+        assert_eq!(bound_attempts.load(Ordering::Relaxed), 2);
+        assert!(bound_start.elapsed() < Duration::from_millis(15));
+
+        // 4. Caller deadline via tokio::time::timeout interrupts a slow op/backoff cleanly.
+        let caller_attempts = AtomicUsize::new(0);
+        let timed = tokio::time::timeout(
+            Duration::from_millis(5),
+            retry_transient_io::<(), _, _>(
+                Duration::from_millis(500),
+                is_transient_connect_error,
+                || {
+                    caller_attempts.fetch_add(1, Ordering::Relaxed);
+                    async { Err(std::io::Error::from_raw_os_error(libc::EAGAIN)) }
+                },
+            ),
+        )
+        .await;
+        assert!(timed.is_err());
+        assert_eq!(caller_attempts.load(Ordering::Relaxed), 1);
     }
 }
