@@ -614,6 +614,7 @@
   "runtime_config::tests::check_config_refuses_explicit_settings_combined_with_beads_dir_in_worktree",
   "runtime_config::tests::claude_session_mcp_default_off_and_config_refusals",
   "runtime_config::tests::configuration_is_strict_and_keeps_programs_owner_selected",
+  "runtime_config::tests::deployed_owner_unsafe_configs_validate_and_pass_runtime_approval_mode",
   "runtime_config::tests::every_adapter_allowed_approval_mode_passes_config_validation",
   "runtime_config::tests::executable_pin_checks_actual_bytes_without_execution",
   "runtime_config::tests::owner_policy_layer_refuses_claude_auto_without_bypass_on_a_terminal_template",

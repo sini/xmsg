@@ -2093,4 +2093,139 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn deployed_owner_unsafe_configs_validate_and_pass_runtime_approval_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = builtin_pins().unwrap();
+
+        let make_default = |team_id: &str,
+                            pin_id: &str,
+                            harness: &str,
+                            backend: serde_json::Value,
+                            profile_mode: &str,
+                            native_mode: &str| {
+            serde_json::json!({
+                "team_id": team_id,
+                "profile_id": format!("{team_id}-prof"),
+                "resolved": {
+                    "harness": harness,
+                    "model": { "provider": "fixture", "name": "model" },
+                    "environment": {
+                        "id": "env",
+                        "executor": "local",
+                        "host": "localhost",
+                        "backend": backend,
+                        "project": "repo",
+                        "profile": format!("{team_id}-prof")
+                    },
+                    "profile": {
+                        "mode": profile_mode,
+                        "owner_selection_required": false,
+                        "protections": {
+                            "hard_denials": { "state": "unknown", "reason": "fixture" },
+                            "approval_checkpoints": { "state": "unknown", "reason": "fixture" }
+                        }
+                    },
+                    "qualification": {
+                        "pin_id": pin_id,
+                        "adapter_version": "1",
+                        "runtime_version": "1",
+                        "protocol_version": 1,
+                        "profile": profile_mode,
+                        "native_mode": native_mode,
+                        "review_mode": "approval_channel_only",
+                        "protocol_schema": "acp-v1",
+                        "model": { "provider": "fixture", "name": "model" },
+                        "effective_config_digest": "a".repeat(64)
+                    },
+                    "workspace": {
+                        "repo_identity": "repo",
+                        "base_revision": "a".repeat(40),
+                        "destination_selector": "dest",
+                        "context_refs": []
+                    },
+                    "required_capabilities": [],
+                    "budget": {
+                        "worker_slots": 1,
+                        "reviewer_slots": 0,
+                        "max_wall_ms": 60000,
+                        "max_content_bytes": 65536,
+                        "max_prompt_turns": 1
+                    }
+                },
+                "lifecycle_verbs": ["send"]
+            })
+        };
+
+        // cortex / blade shape: owner_trust=true, codex-acp-v1 native_mode="agent-full-access"
+        // with headless Unsafe owner default (+ multiplexer Safe default).
+        let mut cortex = minimal(dir.path());
+        cortex.owner_trust = true;
+        cortex.programs[0].pin_id = "codex-acp-v1".into();
+        cortex.programs[0].native_mode = "agent-full-access".into();
+        cortex.control.defaults = serde_json::from_value(serde_json::json!([
+            make_default(
+                "owner",
+                "codex-acp-v1",
+                "codex",
+                serde_json::json!("headless"),
+                "unsafe",
+                "agent-full-access"
+            ),
+            make_default(
+                "codex-tmux",
+                "codex-acp-v1",
+                "codex",
+                serde_json::json!({ "multiplexer": { "adapter": "tmux" } }),
+                "safe",
+                "agent"
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(cortex.program_mode_refusal(), None);
+        let codex_pin = pins
+            .pins
+            .iter()
+            .find(|p| p.pin.id == "codex-acp-v1")
+            .unwrap();
+        let codex_adapter = crate::runtime_process::launch_adapter(
+            &codex_pin.pin,
+            &cortex,
+            &cortex.control.defaults[0].resolved,
+            &cortex.programs[0],
+        )
+        .unwrap();
+        assert!(codex_adapter.approval_mode("agent-full-access"));
+
+        // bitstream shape: owner_trust=true, claude-acp-v1 native_mode="auto"
+        // with headless Unsafe owner default.
+        let mut bitstream = minimal(dir.path());
+        bitstream.owner_trust = true;
+        bitstream.programs[0].pin_id = "claude-acp-v1".into();
+        bitstream.programs[0].native_mode = "auto".into();
+        bitstream.control.defaults = serde_json::from_value(serde_json::json!([make_default(
+            "owner",
+            "claude-acp-v1",
+            "claude",
+            serde_json::json!("headless"),
+            "unsafe",
+            "auto"
+        )]))
+        .unwrap();
+        assert_eq!(bitstream.program_mode_refusal(), None);
+        let claude_pin = pins
+            .pins
+            .iter()
+            .find(|p| p.pin.id == "claude-acp-v1")
+            .unwrap();
+        let claude_adapter = crate::runtime_process::launch_adapter(
+            &claude_pin.pin,
+            &bitstream,
+            &bitstream.control.defaults[0].resolved,
+            &bitstream.programs[0],
+        )
+        .unwrap();
+        assert!(claude_adapter.approval_mode("auto"));
+    }
 }
