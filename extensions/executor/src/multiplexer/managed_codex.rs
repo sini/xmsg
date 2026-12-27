@@ -1300,14 +1300,50 @@ else:
             Some(CompactUnsupportedKind::DisabledByConfig)
         );
 
-        // 3. Drain telemetry into Journal and verify file is truncated.
+        // 3. Drain telemetry into Journal (rotated to .ingest and deleted); an append
+        // after rotation lands in a fresh TELEMETRY_FILE and is ingested on the next drain.
         drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
-        assert_eq!(
-            std::fs::metadata(runtime.join(TELEMETRY_FILE))
-                .unwrap()
-                .len(),
-            0
+        assert!(!runtime.join(TELEMETRY_FILE).exists());
+        assert!(!runtime.join(format!("{TELEMETRY_FILE}.ingest")).exists());
+
+        // Simulate concurrent append after rotation: write a sample to .ingest and a newer
+        // sample to TELEMETRY_FILE, then verify both are preserved and ingested in order.
+        let rotated_usage = serde_json::json!({
+            "kind": "token_usage",
+            "thread_id": "thr-tmux-1",
+            "observed_at_ms": 1012,
+            "frame": {
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "thr-tmux-1",
+                    "turnId": "turn-2",
+                    "tokenUsage": {"last": {"totalTokens": 45000}, "modelContextWindow": 200000}
+                }
+            }
+        });
+        std::fs::write(
+            runtime.join(format!("{TELEMETRY_FILE}.ingest")),
+            format!("{rotated_usage}\n"),
+        )
+        .unwrap();
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "thr-tmux-1",
+                    "turnId": "turn-2",
+                    "tokenUsage": {"last": {"totalTokens": 50000}, "modelContextWindow": 200000}
+                }
+            }),
+            1015,
         );
+        // First drain ingests .ingest (45000) without touching the new TELEMETRY_FILE (50000).
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        assert!(runtime.join(TELEMETRY_FILE).exists());
+        // Second drain rotates and ingests 50000.
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        assert!(!runtime.join(TELEMETRY_FILE).exists());
 
         // 4. Status must show epoch=1 (baseline, marker_id=None), DisabledByConfig (NOT NoAdapter), and ContextOccupancy!
         let (status, _) = journal_reports(
@@ -1330,7 +1366,7 @@ else:
         let occ = progress.occupancy.expect("expected ContextOccupancy");
         assert_eq!(occ.support, OccupancySupport::Supported);
         assert_eq!(occ.source, OccupancySource::CodexTokenUsage);
-        assert_eq!(occ.used_tokens, Some(42000));
+        assert_eq!(occ.used_tokens, Some(50000));
         assert_eq!(occ.window_tokens, Some(200000));
     }
 }
