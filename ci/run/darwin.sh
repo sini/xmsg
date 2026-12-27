@@ -62,6 +62,13 @@ mkdir -p "$CODEX_HOME"
 if [[ -z "${CARGO_TARGET_DIR:-}" && "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
   export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/xmsg-darwin-target"
   mkdir -p "$CARGO_TARGET_DIR"
+  target_kb=$(du -sk "$CARGO_TARGET_DIR" | awk '{print $1}')
+  echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR size_mib=$((target_kb / 1024))"
+  if (( target_kb > 40 * 1024 * 1024 )); then
+    echo "CARGO_TARGET_DIR exceeded 40 GiB (${target_kb} KiB); clearing"
+    rm -rf "$CARGO_TARGET_DIR"
+    mkdir -p "$CARGO_TARGET_DIR"
+  fi
 fi
 if [[ $1 == darwin || $1 == darwin-native ]]; then
   # Native TMPDIR exercises the /var symlink outside the Nix build directory.

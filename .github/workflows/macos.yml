@@ -51,6 +51,7 @@ jobs:
 
   darwin-native:
     if: github.event_name != 'workflow_dispatch' || !inputs.lock_probe
+    needs: [darwin]
     runs-on: ${{ fromJSON(vars.XMSG_MACOS_RUNS_ON || '"macos-latest"') }}
     timeout-minutes: 240
     steps:
