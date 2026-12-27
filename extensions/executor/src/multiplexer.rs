@@ -212,6 +212,8 @@ struct TerminalExec {
     environment: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_codex_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_codex_supervisor_pid: Option<u32>,
 }
 
 /// One multiplexer's operations on the sessions this executor launches.
@@ -1306,6 +1308,10 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                     )
                     .unwrap_or(u64::MAX)
                 }),
+            managed_codex_supervisor_pid: terminal_bus
+                .as_ref()
+                .filter(|bus| bus.managed_codex.is_some())
+                .map(|_| std::process::id()),
             environment: environment
                 .into_iter()
                 .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -1633,7 +1639,8 @@ fn supervise(
                 xmsg::client::caller_attribution::with_fd_inheritance_gate(|| listener.accept())
             {
                 let io = Instant::now() + Duration::from_secs(2);
-                if let Ok(true) = control(journal, identity, adapter, attach, stream, io) {
+                if let Ok(true) = control(journal, identity, adapter, attach, directory, stream, io)
+                {
                     return Ok(Ended::Stopped);
                 }
             }
@@ -1701,7 +1708,9 @@ pub(crate) fn drain_managed_codex_telemetry(
         return Ok(());
     };
     let mut thread_id: Option<String> = None;
+    let mut commit_path_live: Option<bool> = None;
     let mut frames: Vec<(i64, serde_json::Value)> = Vec::new();
+    let mut compact_frames: Vec<serde_json::Value> = Vec::new();
     for line in raw.lines() {
         let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -1709,19 +1718,36 @@ pub(crate) fn drain_managed_codex_telemetry(
         if thread_id.is_none() {
             thread_id = item["thread_id"].as_str().map(str::to_owned);
         }
-        if item["kind"] == "token_usage" {
+        if item["kind"] == "commit_path" {
+            commit_path_live = item["live"].as_bool();
+        } else if item["kind"] == "token_usage" {
             let observed = item["observed_at_ms"].as_i64().unwrap_or(0);
             if let Some(frame) = item.get("frame").cloned() {
                 frames.push((observed, frame));
             }
+        } else if item["kind"] == "compact_frame" {
+            if let Some(frame) = item.get("frame").cloned() {
+                compact_frames.push(frame);
+            }
         }
     }
-    if !frames.is_empty() || thread_id.is_some() {
+    if !frames.is_empty()
+        || !compact_frames.is_empty()
+        || thread_id.is_some()
+        || commit_path_live.is_some()
+    {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0);
-        journal.ingest_managed_codex_telemetry(identity, thread_id.as_deref(), &frames, now_ms)?;
+        journal.ingest_managed_codex_telemetry(
+            identity,
+            thread_id.as_deref(),
+            commit_path_live,
+            &frames,
+            &compact_frames,
+            now_ms,
+        )?;
     }
     let _ = std::fs::remove_file(&ingest_path);
     Ok(())
@@ -1733,6 +1759,7 @@ fn control(
     identity: &ExecutionIdentity,
     adapter: &dyn MultiplexerAdapter,
     attach: &TerminalAttach,
+    directory: &Path,
     mut stream: UnixStream,
     deadline: Instant,
 ) -> Result<bool, SupervisorError> {
@@ -1754,6 +1781,9 @@ fn control(
         identity: asked, ..
     }
     | SupervisorRequest::ReadChoice {
+        identity: asked, ..
+    }
+    | SupervisorRequest::Compact {
         identity: asked, ..
     }) = &request;
     if asked != identity {
@@ -1778,6 +1808,34 @@ fn control(
         SupervisorRequest::SubmitNative { .. }
         | SupervisorRequest::SubmitDecision { .. }
         | SupervisorRequest::ReadChoice { .. } => return Err(ErrorCode::NotSupported.into()),
+        SupervisorRequest::Compact {
+            thread_id, digest, ..
+        } => {
+            let compact_sock = directory.join(managed_codex::COMPACT_SOCKET);
+            let mut cs = UnixStream::connect(&compact_sock)
+                .map_err(|_| SupervisorError::BackendUnavailable)?;
+            let _ = cs.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = cs.set_write_timeout(Some(Duration::from_secs(1)));
+            let req = serde_json::json!({"thread_id": thread_id, "digest": digest});
+            writeln!(cs, "{req}").map_err(|_| SupervisorError::BackendUnavailable)?;
+            let mut line = String::new();
+            let n = {
+                use std::io::BufRead;
+                std::io::BufReader::new(&cs).read_line(&mut line)
+            }
+            .map_err(|_| SupervisorError::BackendUnavailable)?;
+            if n == 0 {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            let ack = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|v| v["ack"].as_bool())
+                .unwrap_or(false);
+            if !ack {
+                return Err(SupervisorError::BackendUnavailable);
+            }
+            false
+        }
     };
     // A stop has happened whether or not its caller is still there to read the reply.
     let replied = crate::supervisor::frame_until(&mut stream, &reply, deadline);

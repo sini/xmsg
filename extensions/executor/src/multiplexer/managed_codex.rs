@@ -139,6 +139,7 @@ fn pinned_socket(directory: &Path) -> Result<PathBuf, SupervisorError> {
 }
 
 pub(crate) const TELEMETRY_FILE: &str = "codex-telemetry.ndjson";
+pub(crate) const COMPACT_SOCKET: &str = "codex-compact.sock";
 const MAX_TELEMETRY_BYTES: u64 = 256 * 1024;
 const MAX_SEEN_SAMPLE_KEYS: usize = 1024;
 
@@ -147,9 +148,28 @@ pub(crate) struct TelemetryRecorder {
     seen_keys: std::collections::HashSet<String>,
     current_turn_id: Option<String>,
     thread_recorded: Option<String>,
+    commit_path_live: Option<bool>,
 }
 
 impl TelemetryRecorder {
+    pub(crate) fn set_commit_path_live(
+        &mut self,
+        directory: &Path,
+        live: bool,
+        observed_at_ms: i64,
+    ) {
+        if self.commit_path_live == Some(live) {
+            return;
+        }
+        self.commit_path_live = Some(live);
+        let line = serde_json::json!({
+            "kind": "commit_path",
+            "live": live,
+            "observed_at_ms": observed_at_ms,
+        });
+        append_telemetry_line(directory, &line);
+    }
+
     pub(crate) fn observe_frame(
         &mut self,
         directory: &Path,
@@ -170,6 +190,16 @@ impl TelemetryRecorder {
                 {
                     self.current_turn_id = Some(turn_id.to_owned());
                 }
+                let mut forwarded = frame.clone();
+                if forwarded.get("emittedAtMs").is_none() {
+                    forwarded["emittedAtMs"] = serde_json::json!(observed_at_ms);
+                }
+                let line = serde_json::json!({
+                    "kind": "compact_frame",
+                    "observed_at_ms": observed_at_ms,
+                    "frame": forwarded,
+                });
+                append_telemetry_line(directory, &line);
             }
             "thread/started" => {
                 let Some(thread_id) = params
@@ -236,6 +266,30 @@ impl TelemetryRecorder {
                     "frame": sanitized,
                 });
                 append_telemetry_line(directory, &line);
+            }
+            "item/started" | "item/completed" | "turn/completed" => {
+                let is_compact_item = matches!(method, "item/started" | "item/completed")
+                    && params
+                        .pointer("/item/type")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("contextCompaction");
+                let is_completed_turn = method == "turn/completed"
+                    && params
+                        .pointer("/turn/status")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("completed");
+                if is_compact_item || is_completed_turn {
+                    let mut forwarded = frame.clone();
+                    if forwarded.get("emittedAtMs").is_none() {
+                        forwarded["emittedAtMs"] = serde_json::json!(observed_at_ms);
+                    }
+                    let line = serde_json::json!({
+                        "kind": "compact_frame",
+                        "observed_at_ms": observed_at_ms,
+                        "frame": forwarded,
+                    });
+                    append_telemetry_line(directory, &line);
+                }
             }
             _ => {}
         }
@@ -362,13 +416,74 @@ pub(super) fn run(
     let mut reconnect_backoff =
         xmsg::backoff::Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
     let mut next_reconnect_at = Instant::now();
+    let mut compact_listener: Option<std::os::unix::net::UnixListener> = None;
+    let mut next_rpc_id = 10_000u64;
+    if ws.is_some() {
+        compact_listener = bind_compact_listener(directory);
+        recorder.set_commit_path_live(directory, compact_listener.is_some(), now_unix_ms());
+    } else {
+        recorder.set_commit_path_live(directory, false, now_unix_ms());
+    }
     loop {
         if let Some(status) = tui.0.try_wait()? {
+            drop(compact_listener);
+            let _ = std::fs::remove_file(directory.join(COMPACT_SOCKET));
+            recorder.set_commit_path_live(directory, false, now_unix_ms());
             backend.stop()?;
             return Ok(status.code().unwrap_or(1));
         }
         if backend.0.try_wait()?.is_some() {
+            drop(compact_listener);
+            let _ = std::fs::remove_file(directory.join(COMPACT_SOCKET));
+            recorder.set_commit_path_live(directory, false, now_unix_ms());
             return Err(SupervisorError::BackendUnavailable);
+        }
+        if let (Some(client), Some(listener)) = (ws.as_mut(), compact_listener.as_ref()) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let authorized = crate::unix::peer(&stream).is_ok_and(|peer| {
+                    peer.uid == xmsg::client::current_uid()
+                        && handoff
+                            .managed_codex_supervisor_pid
+                            .is_none_or(|sup_pid| peer.pid == Some(sup_pid))
+                });
+                if authorized {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let mut line = String::new();
+                    let ok = {
+                        use std::io::BufRead;
+                        std::io::BufReader::new(&stream).read_line(&mut line)
+                    }
+                    .is_ok_and(|n| n > 0)
+                        && serde_json::from_str::<serde_json::Value>(&line)
+                            .ok()
+                            .and_then(|v| v["thread_id"].as_str().map(str::to_owned))
+                            .filter(|tid| !tid.is_empty())
+                            .is_some_and(|tid| {
+                                let rpc_id = next_rpc_id;
+                                next_rpc_id += 1;
+                                client
+                                    .send_compact_start(
+                                        rpc_id,
+                                        &tid,
+                                        directory,
+                                        &mut recorder,
+                                        Instant::now() + Duration::from_secs(5),
+                                    )
+                                    .is_ok()
+                            });
+                    let _ = writeln!(stream, "{}", serde_json::json!({"ack": ok}));
+                    if !ok {
+                        ws = None;
+                        drop(compact_listener);
+                        compact_listener = None;
+                        let _ = std::fs::remove_file(directory.join(COMPACT_SOCKET));
+                        recorder.set_commit_path_live(directory, false, now_unix_ms());
+                        next_reconnect_at = Instant::now() + reconnect_backoff.delay();
+                        continue;
+                    }
+                }
+            }
         }
         if let Some(client) = ws.as_mut() {
             match client.try_read_text(Duration::from_millis(50)) {
@@ -379,6 +494,10 @@ pub(super) fn run(
                 Ok(None) => {}
                 Err(_) => {
                     ws = None;
+                    drop(compact_listener);
+                    compact_listener = None;
+                    let _ = std::fs::remove_file(directory.join(COMPACT_SOCKET));
+                    recorder.set_commit_path_live(directory, false, now_unix_ms());
                     next_reconnect_at = Instant::now() + reconnect_backoff.delay();
                 }
             }
@@ -389,6 +508,12 @@ pub(super) fn run(
                     if let Ok(client) = connect_ws_client(stream, reconnect_deadline) {
                         reconnect_backoff.reset();
                         ws = Some(client);
+                        compact_listener = bind_compact_listener(directory);
+                        recorder.set_commit_path_live(
+                            directory,
+                            compact_listener.is_some(),
+                            now_unix_ms(),
+                        );
                     } else {
                         next_reconnect_at = Instant::now() + reconnect_backoff.delay();
                     }
@@ -399,6 +524,16 @@ pub(super) fn run(
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+fn bind_compact_listener(directory: &Path) -> Option<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = directory.join(COMPACT_SOCKET);
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).ok()?;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let _ = listener.set_nonblocking(true);
+    Some(listener)
 }
 
 fn connect_ws_client(
@@ -667,6 +802,28 @@ impl WsUnixClient {
         self.read_text(deadline).map(Some)
     }
 
+    fn send_compact_start(
+        &mut self,
+        id: u64,
+        thread_id: &str,
+        directory: &Path,
+        recorder: &mut TelemetryRecorder,
+        deadline: Instant,
+    ) -> Result<(), SupervisorError> {
+        let _ = self.stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let res = self.request_with(
+            id,
+            crate::journal::compaction::history::CODEX_COMPACT_METHOD,
+            serde_json::json!({"threadId": thread_id}),
+            deadline,
+            |note| recorder.observe_frame(directory, note, now_unix_ms()),
+        )?;
+        if res.get("error").is_some() || res.get("result").is_none() {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        Ok(())
+    }
+
     fn request(
         &mut self,
         id: u64,
@@ -747,6 +904,7 @@ mod tests {
                     ("XMSG_EXECUTOR_LAUNCH".into(), nonce.into()),
                 ],
                 managed_codex_timeout_ms: Some(20_000),
+                managed_codex_supervisor_pid: None,
             };
             let thread_directory = workspace.clone();
             (
@@ -978,6 +1136,7 @@ else:
                 ),
             ],
             managed_codex_timeout_ms: Some(20_000),
+            managed_codex_supervisor_pid: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1013,6 +1172,7 @@ else:
                 ),
             ],
             managed_codex_timeout_ms: Some(300),
+            managed_codex_supervisor_pid: None,
         };
         let err = run(handoff, &runtime, 300).unwrap_err();
         assert!(matches!(err, SupervisorError::BackendUnavailable));
@@ -1049,6 +1209,7 @@ else:
                 ),
             ],
             managed_codex_timeout_ms: Some(20_000),
+            managed_codex_supervisor_pid: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1086,6 +1247,7 @@ else:
                 ),
             ],
             managed_codex_timeout_ms: Some(20_000),
+            managed_codex_supervisor_pid: None,
         };
         let err = run(handoff, &runtime, 20_000).unwrap_err();
         match err {
@@ -1368,6 +1530,366 @@ else:
         assert_eq!(occ.source, OccupancySource::CodexTokenUsage);
         assert_eq!(occ.used_tokens, Some(50000));
         assert_eq!(occ.window_tokens, Some(200000));
+    }
+
+    #[test]
+    fn managed_codex_compact_commit_path_through_kept_ws() {
+        use crate::{
+            capability::{
+                ProfileContract, ProtectionReport, ProtectionState, QualificationKey,
+                ResolvedDispatch, ReviewMode, TrustProfile,
+            },
+            control::tests::{config, grant},
+            execution::{journal_reports, ExecutionIdentity},
+            journal::Journal,
+            multiplexer::drain_managed_codex_telemetry,
+            protocol::{
+                EnvironmentBackend, EnvironmentDescriptor, Harness, Model, MultiplexerKind,
+                ResourceBudget, Target, TerminalAttach, Verb, WorkspaceSpec,
+            },
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use xmsg::client::session_controls::{
+            Command, CommandAction, CommandResult, CompactCommandArgs, CompactUnsupportedKind,
+            CompactionOutcome, Effect, ExecutionRef,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let db_path = dir.path().join("exec.sqlite");
+        let mut cfg = config(
+            [
+                grant(Verb::Status, "sess-compact", 1),
+                grant(Verb::Compact, "sess-compact", 1),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        cfg.compact_codex_enabled = true;
+        cfg.approval = None;
+        let mut j = Journal::open(&db_path, &cfg).unwrap();
+        let model = Model {
+            name: "gpt-5.4".into(),
+            provider: "openai".into(),
+        };
+        let resolved = ResolvedDispatch {
+            program_mode: None,
+            harness: Harness::Codex,
+            model: model.clone(),
+            environment: EnvironmentDescriptor {
+                id: "env".into(),
+                executor: "local".into(),
+                host: "cortex".into(),
+                backend: EnvironmentBackend::Multiplexer {
+                    adapter: MultiplexerKind::Tmux,
+                },
+                project: "proj".into(),
+                profile: "safe".into(),
+            },
+            profile: ProfileContract {
+                mode: TrustProfile::Safe,
+                owner_selection_required: false,
+                protections: ProtectionReport {
+                    hard_denials: ProtectionState::Unknown {
+                        reason: "test".into(),
+                    },
+                    approval_checkpoints: ProtectionState::Unknown {
+                        reason: "test".into(),
+                    },
+                },
+            },
+            qualification: QualificationKey {
+                pin_id: "codex-0.169.1".into(),
+                adapter_version: "0.169.1".into(),
+                runtime_version: "0.169.1".into(),
+                protocol_version: 1,
+                profile: TrustProfile::Safe,
+                native_mode: "default".into(),
+                review_mode: ReviewMode::ApprovalChannelOnly,
+                protocol_schema: "fixture-schema".into(),
+                model,
+                effective_config_digest: "a".repeat(64),
+            },
+            workspace: WorkspaceSpec {
+                repo_identity: "repo".into(),
+                base_revision: "b".repeat(40),
+                destination_selector: "owned".into(),
+                context_refs: vec![],
+                patch_ref: None,
+            },
+            required_capabilities: vec![],
+            budget: ResourceBudget {
+                worker_slots: 1,
+                reviewer_slots: 0,
+                max_wall_ms: 60000,
+                max_content_bytes: 1024 * 1024,
+                max_prompt_turns: Some(4),
+            },
+        };
+        let id = ExecutionIdentity {
+            session_id: "sess-compact".into(),
+            generation: 1,
+            launch_nonce: "nonce-c".into(),
+            protocol_version: 1,
+            build_version: "1".into(),
+            policy_revision: 1,
+        };
+        j.db.execute(
+            "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(1,'owner','req-c','\"dispatch\"','{}',1,'{}',?1,'sess-compact')",
+            rusqlite::params![serde_json::to_string(&resolved).unwrap()],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES('sess-compact','team',1,NULL,'running','safe')",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,cursor,diagnostic_pid) VALUES('sess-compact',1,1,?1,'svc','spawn_intent',0,1234)",
+            rusqlite::params![serde_json::to_string(&id).unwrap()],
+        )
+        .unwrap();
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Tmux,
+            session: "xmsg-sess-compact".into(),
+            pane: "%0".into(),
+            pid: std::process::id(),
+            socket: Some(dir.path().join("tmux.sock")),
+            command: "tmux attach".into(),
+        };
+        j.record_terminal(&id, &attach, None, None).unwrap();
+        j.db.execute(
+            "UPDATE executions SET state='running' WHERE session_id='sess-compact' AND generation=1",
+            [],
+        )
+        .unwrap();
+
+        let mut rec = TelemetryRecorder::default();
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({"method": "thread/started", "params": {"thread": {"id": "thr-c-1"}}}),
+            1000,
+        );
+        // 1. Connection down -> NoCommitPath (never Supported).
+        rec.set_commit_path_live(&runtime, false, 1001);
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        let (down_status, _) = journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "sess-compact".into(),
+            },
+            1002,
+        )
+        .unwrap();
+        let down_compact = down_status.context.unwrap().compact.unwrap();
+        assert!(!down_compact.supported);
+        assert_eq!(
+            down_compact.unsupported_reason,
+            Some(CompactUnsupportedKind::NoCommitPath)
+        );
+
+        let principal =
+            crate::auth::TrustedPrincipal::fixture_attested("worker", "fixture", "first");
+        struct FixedClock(i64);
+        impl crate::control::WallClock for FixedClock {
+            fn now(&self) -> i64 {
+                self.0
+            }
+        }
+        let clock = FixedClock(1005);
+        let mk_cmd_epoch = |op: &str, epoch: u64| Command {
+            operation_id: op.into(),
+            action: CommandAction::Compact(Box::new(CompactCommandArgs {
+                execution: ExecutionRef {
+                    node: cfg.local_host.clone(),
+                    session_id: "sess-compact".into(),
+                    generation: 1,
+                    turn_id: None,
+                },
+                expected_context_epoch: epoch,
+                capability_revision: vec![1],
+                reason: "manual".into(),
+            })),
+        };
+        let mk_cmd = |op: &str| mk_cmd_epoch(op, 1);
+        // Prepare while connection down -> Refused(NoCommitPath).
+        match j
+            .prepare_session_control(&principal, mk_cmd("op-down"), &clock)
+            .unwrap()
+        {
+            CommandResult::Compaction(receipt) => {
+                assert_eq!(receipt.effect, Effect::Refused);
+                assert_eq!(
+                    receipt.outcome,
+                    CompactionOutcome::Unsupported(CompactUnsupportedKind::NoCommitPath)
+                );
+            }
+            other => panic!("expected Compaction refusal, got {other:?}"),
+        }
+
+        // 2. Connection up -> Supported.
+        rec.set_commit_path_live(&runtime, true, 1006);
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        let (up_status, _) = journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "sess-compact".into(),
+            },
+            1007,
+        )
+        .unwrap();
+        let up_compact = up_status.context.unwrap().compact.unwrap();
+        assert!(up_compact.supported);
+        assert_eq!(up_compact.unsupported_reason, None);
+
+        // 3. Busy session -> refused before any write.
+        j.db.execute(
+            "UPDATE sessions SET active_turn='turn-busy' WHERE id='sess-compact' AND generation=1",
+            [],
+        )
+        .unwrap();
+        assert!(j
+            .prepare_session_control(&principal, mk_cmd("op-busy"), &clock)
+            .is_err());
+        j.db.execute(
+            "UPDATE sessions SET active_turn=NULL WHERE id='sess-compact' AND generation=1",
+            [],
+        )
+        .unwrap();
+
+        // 4. Mock supervisor + kept WS sending exactly one thread/compact/start -> {} -> SUBMITTED -> contextCompaction -> COMPLETED.
+        let sup_sock =
+            crate::supervisor::supervisor_socket(&dir.path().join("rt"), "sess-compact", 1);
+        std::fs::create_dir_all(sup_sock.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sup_sock).unwrap();
+        let compact_calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = compact_calls.clone();
+        let id_srv = id.clone();
+        let srv = std::thread::spawn(move || {
+            for mode in ["ack", "lost"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let req: crate::supervisor::SupervisorRequest =
+                    crate::supervisor::read_frame_until(&stream, deadline).unwrap();
+                assert!(matches!(
+                    req,
+                    crate::supervisor::SupervisorRequest::Compact { ref thread_id, .. } if thread_id == "thr-c-1"
+                ));
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                if mode == "ack" {
+                    let hello = crate::supervisor::SupervisorHello {
+                        identity: id_srv.clone(),
+                        event_cursor: 0,
+                        diagnostic_pid: std::process::id(),
+                        stopped: false,
+                        running: true,
+                        events: vec![],
+                    };
+                    crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
+                } else {
+                    drop(stream);
+                }
+            }
+        });
+        let _rt_guard =
+            crate::journal::session_controls::TestRuntimeRootGuard::set(dir.path().join("rt"));
+
+        let CommandResult::Prepared(approval) = j
+            .prepare_session_control(&principal, mk_cmd("op-ok"), &clock)
+            .unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        let CommandResult::Compaction(sub) = j
+            .commit_session_control(&principal, approval, &clock)
+            .unwrap()
+        else {
+            panic!("expected Compaction");
+        };
+        assert_eq!(sub.effect, Effect::Submitted);
+        assert_eq!(compact_calls.load(Ordering::SeqCst), 1);
+
+        // Completion via observe_codex (contextCompaction turn).
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": {
+                    "threadId": "thr-c-1",
+                    "turn": {"id": "turn-c-1", "status": "inProgress"}
+                }
+            }),
+            1008,
+        );
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "thr-c-1",
+                    "turnId": "turn-c-1",
+                    "startedAtMs": 1009,
+                    "item": {"id": "cc-1", "type": "contextCompaction"}
+                }
+            }),
+            1009,
+        );
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "thr-c-1",
+                    "turnId": "turn-c-1",
+                    "completedAtMs": 1010,
+                    "item": {"id": "cc-1", "type": "contextCompaction"}
+                }
+            }),
+            1010,
+        );
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "thr-c-1",
+                    "turnId": "turn-c-1",
+                    "turn": {"id": "turn-c-1", "status": "completed"}
+                }
+            }),
+            1015,
+        );
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        let (done_status, _) = journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "sess-compact".into(),
+            },
+            1020,
+        )
+        .unwrap();
+        assert_eq!(done_status.context.unwrap().epoch.get(), 2);
+
+        // 5. Lost ack -> Unknown, no resend.
+        let CommandResult::Prepared(approval_lost) = j
+            .prepare_session_control(&principal, mk_cmd_epoch("op-lost", 2), &clock)
+            .unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        let CommandResult::Compaction(lost) = j
+            .commit_session_control(&principal, approval_lost, &clock)
+            .unwrap()
+        else {
+            panic!("expected Compaction");
+        };
+        assert_eq!(lost.effect, Effect::Unknown);
+        assert_eq!(compact_calls.load(Ordering::SeqCst), 2);
+        srv.join().unwrap();
     }
 }
 

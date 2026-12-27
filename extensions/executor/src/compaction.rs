@@ -439,6 +439,7 @@ pub(crate) fn acknowledge_submitted(
 pub(crate) fn discover_codex_capability(
     cfg: &OwnerConfig,
     is_managed_codex: bool,
+    commit_path_live: bool,
     method_advertised: bool,
     idle: bool,
     approval_required: bool,
@@ -466,6 +467,9 @@ pub(crate) fn discover_codex_capability(
     }
     if !cfg.compact_codex_enabled {
         return unsupported(CompactUnsupportedKind::DisabledByConfig);
+    }
+    if !commit_path_live {
+        return unsupported(CompactUnsupportedKind::NoCommitPath);
     }
     if !method_advertised {
         return unsupported(CompactUnsupportedKind::MethodNotAdvertised);

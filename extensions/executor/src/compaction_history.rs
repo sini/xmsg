@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS context_occupancy(
  used_tokens INTEGER, window_tokens INTEGER, used_ratio REAL,
  observed_at INTEGER, received_at INTEGER, unsupported_reason TEXT,
  native_used_ratio REAL, native_basis TEXT NOT NULL DEFAULT 'unknown',
+ PRIMARY KEY(session_id,generation));
+CREATE TABLE IF NOT EXISTS codex_commit_paths(
+ session_id TEXT NOT NULL,generation INTEGER NOT NULL,
+ live INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(session_id,generation));";
 
 pub(crate) fn progress(
@@ -290,6 +294,72 @@ pub(crate) fn record_codex_thread_token_usage(
     )?;
     tx.commit().map_err(metadata_error)?;
     Ok(true)
+}
+
+pub(crate) fn set_codex_commit_path_live(
+    j: &mut Journal,
+    session: &str,
+    generation: u64,
+    live: bool,
+    at_ms: i64,
+) -> Result<()> {
+    let tx = immediate(j)?;
+    tx.execute(
+        "INSERT INTO codex_commit_paths(session_id,generation,live,updated_at) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(session_id,generation) DO UPDATE SET live=excluded.live,updated_at=excluded.updated_at",
+        params![session, sql_u64(generation)?, i64::from(live), at_ms],
+    )
+    .map_err(metadata_error)?;
+    tx.commit().map_err(metadata_error)
+}
+
+pub(crate) fn is_codex_commit_path_live(db: &Connection, session: &str, generation: u64) -> bool {
+    let Ok(g) = sql_u64(generation) else {
+        return false;
+    };
+    db.query_row(
+        "SELECT live FROM codex_commit_paths WHERE session_id=?1 AND generation=?2",
+        params![session, g],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v == 1)
+}
+
+pub(crate) fn observe_open_codex_compaction(
+    j: &mut Journal,
+    native: &NativeBinding,
+    position: i64,
+    frames: &[serde_json::Value],
+) -> Result<Option<ContextCompacted>> {
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let open: Option<(String, Option<String>)> =
+        j.db.query_row(
+            "SELECT c.digest,
+                    (SELECT json_extract(f.value,'$.params.turnId')
+                     FROM json_each(?3) f
+                     WHERE json_extract(f.value,'$.method') IN ('item/completed','turn/completed')
+                     LIMIT 1)
+             FROM compactions c
+             WHERE c.session_id=?1 AND c.generation=?2 AND c.state='submitted'
+             LIMIT 1",
+            params![
+                &native.identity.session_id,
+                sql_u64(native.identity.generation)?,
+                serde_json::to_string(frames).map_err(storage)?,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    let Some((digest, turn_id)) = open else {
+        return Ok(None);
+    };
+    observe_codex(j, native, &digest, turn_id.as_deref(), position, frames)
 }
 
 fn key(native: &NativeBinding) -> Result<String> {

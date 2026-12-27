@@ -398,6 +398,9 @@ impl wire::ContextStatus {
                 Some(CompactUnsupportedKind::MethodNotAdvertised) => {
                     wire::CompactUnsupportedReason::MethodNotAdvertised
                 }
+                Some(CompactUnsupportedKind::NoCommitPath) => {
+                    wire::CompactUnsupportedReason::NoControl
+                }
             };
             let readiness = match c.readiness {
                 CompactReadiness::Idle => wire::compact_capability::Readiness::Idle,

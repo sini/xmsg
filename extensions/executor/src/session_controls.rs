@@ -346,6 +346,138 @@ fn compaction_receipt_to_result(
     )))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_RUNTIME_ROOT: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestRuntimeRootGuard;
+
+#[cfg(test)]
+impl TestRuntimeRootGuard {
+    pub(crate) fn set(root: std::path::PathBuf) -> Self {
+        TEST_RUNTIME_ROOT.with(|cell| *cell.borrow_mut() = Some(root));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRuntimeRootGuard {
+    fn drop(&mut self) {
+        TEST_RUNTIME_ROOT.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+fn resolve_runtime_root(
+    policy: Option<&std::sync::Arc<crate::runtime_policy::RuntimePolicy>>,
+) -> Option<std::path::PathBuf> {
+    if let Some(p) = policy {
+        return Some(p.configuration.paths.runtime_root.clone());
+    }
+    #[cfg(test)]
+    if let Some(root) = TEST_RUNTIME_ROOT.with(|cell| cell.borrow().clone()) {
+        return Some(root);
+    }
+    None
+}
+
+struct ManagedCodexCompactManager<'a> {
+    db: &'a rusqlite::Connection,
+    runtime_root: Option<std::path::PathBuf>,
+    identity: crate::execution::ExecutionIdentity,
+    thread_id: String,
+    now_ms: i64,
+    submit_ack: std::cell::Cell<bool>,
+}
+
+impl compaction::Manager for ManagedCodexCompactManager<'_> {
+    fn policy(
+        &self,
+        _: &TrustedPrincipal,
+        _: &crate::execution::ExecutionIdentity,
+    ) -> std::result::Result<compaction::Policy, ErrorCode> {
+        let cfg = config(self.db)?;
+        Ok(compaction::Policy {
+            gated: cfg.approval.is_some(),
+            lease_until_ms: self.now_ms.saturating_add(30_000),
+        })
+    }
+
+    fn observe(
+        &self,
+        identity: &crate::execution::ExecutionIdentity,
+    ) -> std::result::Result<compaction::Observation, ErrorCode> {
+        let running_idle: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM executions e
+                    JOIN sessions s ON s.id=e.session_id AND s.generation=e.generation
+                    WHERE e.session_id=?1 AND e.generation=?2 AND e.state='running'
+                      AND s.active_turn IS NULL
+                      AND NOT EXISTS(
+                          SELECT 1 FROM interrupts i
+                          WHERE i.session_id=e.session_id AND i.generation=e.generation AND i.state='open'
+                      )
+                )",
+                params![identity.session_id, i64::try_from(identity.generation).map_err(storage)?],
+                |r| r.get(0),
+            )
+            .map_err(metadata_error)?;
+        let epoch: u64 = self
+            .db
+            .query_row(
+                "SELECT epoch FROM context_epochs WHERE session_id=?1 AND generation=?2 AND continuous=1",
+                params![identity.session_id, i64::try_from(identity.generation).map_err(storage)?],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(metadata_error)?
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(1);
+        Ok(compaction::Observation {
+            revision: vec![1],
+            epoch,
+            idle: running_idle,
+        })
+    }
+
+    fn submit(&self, review: &compaction::Review) {
+        let Some(root) = self.runtime_root.as_deref() else {
+            return;
+        };
+        let Ok(digest) = review.digest() else {
+            return;
+        };
+        let sock = crate::supervisor::supervisor_socket(
+            root,
+            &self.identity.session_id,
+            self.identity.generation,
+        );
+        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let req = crate::supervisor::SupervisorRequest::Compact {
+            identity: self.identity.clone(),
+            thread_id: self.thread_id.clone(),
+            digest,
+        };
+        if crate::supervisor::frame_until(&mut stream, &req, deadline).is_err() {
+            return;
+        }
+        if crate::supervisor::read_frame_until::<crate::supervisor::SupervisorHello>(
+            &stream, deadline,
+        )
+        .is_ok()
+        {
+            self.submit_ack.set(true);
+        }
+    }
+}
+
 impl Journal {
     pub(crate) fn prepare_session_control(
         &mut self,
@@ -355,20 +487,68 @@ impl Journal {
     ) -> Result<CommandResult, ErrorCode> {
         if let CommandAction::Compact(ref args) = command.action {
             let cfg = config(&self.db)?;
-            if !cfg.compact_codex_enabled {
-                return Ok(CommandResult::Compaction(Box::new(
+            let unsupported = |kind: xmsg::client::session_controls::CompactUnsupportedKind| {
+                Ok(CommandResult::Compaction(Box::new(
                     xmsg::client::session_controls::CompactionReceipt {
-                        command,
+                        command: command.clone(),
                         actor: principal.id().to_string(),
                         effect: Effect::Refused,
                         outcome: xmsg::client::session_controls::CompactionOutcome::Unsupported(
-                            xmsg::client::session_controls::CompactUnsupportedKind::DisabledByConfig,
+                            kind,
                         ),
                     },
-                )));
+                )))
+            };
+            if !cfg.compact_codex_enabled {
+                return unsupported(
+                    xmsg::client::session_controls::CompactUnsupportedKind::DisabledByConfig,
+                );
             }
-            let _ = args;
-            return mapped(ErrorCode::NotSupported);
+            let session = &args.execution.session_id;
+            let generation = args.execution.generation;
+            let binding = crate::lifecycle::binding(&self.db, session, generation)?;
+            if binding.native_session_id.is_empty()
+                || !compaction::history::is_codex_commit_path_live(&self.db, session, generation)
+            {
+                return unsupported(
+                    xmsg::client::session_controls::CompactUnsupportedKind::NoCommitPath,
+                );
+            }
+            let now_ms = clock_ms(clock)?;
+            let compact_cmd = compaction::Command {
+                op: command.operation_id.clone(),
+                execution: args.execution.clone(),
+                epoch: args.expected_context_epoch,
+                revision: if args.capability_revision.is_empty() {
+                    vec![1]
+                } else {
+                    args.capability_revision.clone()
+                },
+                reason: if args.reason == "context_pressure" {
+                    compaction::Reason::ContextPressure
+                } else {
+                    compaction::Reason::Operator
+                },
+            };
+            let runtime_root = resolve_runtime_root(self.runtime_policy.as_ref());
+            let receipt = {
+                // Observe/policy read through the same SQLite file before compaction::prepare opens immediate tx.
+                let ro = rusqlite::Connection::open_with_flags(
+                    self.db.path().ok_or(ErrorCode::Storage)?,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(metadata_error)?;
+                let mgr = ManagedCodexCompactManager {
+                    db: &ro,
+                    runtime_root,
+                    identity: binding.identity,
+                    thread_id: binding.native_session_id,
+                    now_ms,
+                    submit_ack: std::cell::Cell::new(false),
+                };
+                compaction::prepare(self, principal, compact_cmd, &mgr, clock)?
+            };
+            return compaction_receipt_to_result(command, principal.id(), receipt);
         }
         let with_runtime = self.runtime_policy.is_some();
         let tx = self
@@ -456,6 +636,73 @@ impl Journal {
         supplied: Approval,
         clock: &dyn WallClock,
     ) -> Result<CommandResult, ErrorCode> {
+        if let CommandAction::Compact(ref args) = supplied.command.action {
+            let cfg = config(&self.db)?;
+            if !cfg.compact_codex_enabled {
+                return Ok(CommandResult::Compaction(Box::new(
+                    xmsg::client::session_controls::CompactionReceipt {
+                        command: supplied.command,
+                        actor: principal.id().to_string(),
+                        effect: Effect::Refused,
+                        outcome: xmsg::client::session_controls::CompactionOutcome::Unsupported(
+                            xmsg::client::session_controls::CompactUnsupportedKind::DisabledByConfig,
+                        ),
+                    },
+                )));
+            }
+            let session = &args.execution.session_id;
+            let generation = args.execution.generation;
+            let binding = crate::lifecycle::binding(&self.db, session, generation)?;
+            if binding.native_session_id.is_empty()
+                || !compaction::history::is_codex_commit_path_live(&self.db, session, generation)
+            {
+                return Ok(CommandResult::Compaction(Box::new(
+                    xmsg::client::session_controls::CompactionReceipt {
+                        command: supplied.command,
+                        actor: principal.id().to_string(),
+                        effect: Effect::Refused,
+                        outcome: xmsg::client::session_controls::CompactionOutcome::Unsupported(
+                            xmsg::client::session_controls::CompactUnsupportedKind::NoCommitPath,
+                        ),
+                    },
+                )));
+            }
+            let now_ms = clock_ms(clock)?;
+            let op = supplied.command.operation_id.clone();
+            let review = match compaction::lookup(self, principal, &op)? {
+                compaction::Receipt::Prepared(review) => *review,
+                other => {
+                    return compaction_receipt_to_result(supplied.command, principal.id(), other)
+                }
+            };
+            let runtime_root = resolve_runtime_root(self.runtime_policy.as_ref());
+            let ro = rusqlite::Connection::open_with_flags(
+                self.db.path().ok_or(ErrorCode::Storage)?,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(metadata_error)?;
+            let mgr = ManagedCodexCompactManager {
+                db: &ro,
+                runtime_root,
+                identity: binding.identity,
+                thread_id: binding.native_session_id.clone(),
+                now_ms,
+                submit_ack: std::cell::Cell::new(false),
+            };
+            let receipt = compaction::commit(self, principal, &review, &mgr, clock)?;
+            let final_receipt = if mgr.submit_ack.get() {
+                compaction::acknowledge_submitted(
+                    self,
+                    principal,
+                    &op,
+                    &binding.native_session_id,
+                    now_ms.max(1),
+                )?
+            } else {
+                receipt
+            };
+            return compaction_receipt_to_result(supplied.command, principal.id(), final_receipt);
+        }
         let (prepared, request) = {
             let tx = self.db.transaction().map_err(metadata_error)?;
             let configuration = config(&tx)?;

@@ -2508,7 +2508,8 @@ impl Session {
             | SupervisorRequest::ReadEvents { identity, .. }
             | SupervisorRequest::SubmitNative { identity, .. }
             | SupervisorRequest::SubmitDecision { identity, .. }
-            | SupervisorRequest::ReadChoice { identity, .. } => identity,
+            | SupervisorRequest::ReadChoice { identity, .. }
+            | SupervisorRequest::Compact { identity, .. } => identity,
         };
         if identity != &self.binding.identity {
             return Err(SupervisorError::Protocol);
@@ -2593,6 +2594,7 @@ impl Session {
                 return Ok(false);
             }
             SupervisorRequest::ReadChoice { .. } => return Ok(false),
+            SupervisorRequest::Compact { .. } => return Err(ErrorCode::NotSupported.into()),
             SupervisorRequest::Attach { bus, .. } => {
                 if let Some(new_bus) = bus {
                     if new_bus.validate().is_ok() {
