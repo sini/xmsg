@@ -79,10 +79,12 @@ impl Target {
             let progress: crate::client::session_controls::ContextProgress =
                 serde_json::from_value(status["context"].clone())
                     .map_err(|_| "invalid executor context")?;
-            context.apply_progress(&execution, progress);
-            context.occupancy = progress
+            let occupancy = progress
                 .occupancy
+                .clone()
                 .map(crate::session_reads::to_wire_occupancy);
+            context.apply_progress(&execution, progress);
+            context.occupancy = occupancy;
         }
         let state = match status["state"].as_str() {
             Some("running" | "background" | "working") => ExecutionState::Running,

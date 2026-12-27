@@ -239,7 +239,7 @@ impl<'a> Sessions<'a> {
         };
         let mut context = wire::ContextStatus::unsupported();
         if let Some(progress) = observed.context.as_ref() {
-            context.apply_progress(&execution, progress);
+            context.apply_progress(&execution, progress.clone());
         }
         let occ = observed
             .occupancy
