@@ -5506,14 +5506,8 @@ async fn test_routed_list_off_without_list_in_route() {
         "{tagged}"
     );
     let one = list_on(&trio.origin, Some(&trio.leaf_node)).await;
-    assert_eq!(one["status"], "ok", "{one}");
-    assert_eq!(node_status(&one, &trio.leaf_node)["status"], "no_route");
-    assert!(
-        node_status(&one, &trio.leaf_node)["detail"]
-            .as_str()
-            .is_some_and(|d| d.contains("no peer entry or route for")),
-        "{one}"
-    );
+    assert_ne!(one["status"], "ok", "{one}");
+    assert!(one.to_string().contains("unknown node"), "{one}");
 }
 
 /// One request from the leaf's identity to its hub, as an older or a hand-driven leaf.
@@ -5591,15 +5585,22 @@ async fn test_routed_list_unknown_nodes_and_older_leaf() {
         ..TRIO
     })
     .await;
-    // Not a route member: typed no_route with detail, nothing leaves this node.
+    // Bare host nickname not in view: unknown here, as before.
     let unknown = list_on(&trio.origin, Some("strangernode")).await;
-    assert_eq!(unknown["status"], "ok", "{unknown}");
-    assert_eq!(node_status(&unknown, "strangernode")["status"], "no_route");
+    assert_ne!(unknown["status"], "ok", "{unknown}");
     assert!(
-        node_status(&unknown, "strangernode")["detail"]
-            .as_str()
-            .is_some_and(|d| d.contains("no peer entry or route for strangernode")),
+        unknown.to_string().contains("unknown node 'strangernode'"),
         "{unknown}"
+    );
+    // Canonical node with no peer entry or route: typed no_route with detail, nothing leaves this node.
+    let no_route = list_on(&trio.origin, Some("sini.blade")).await;
+    assert_eq!(no_route["status"], "ok", "{no_route}");
+    assert_eq!(node_status(&no_route, "sini.blade")["status"], "no_route");
+    assert!(
+        node_status(&no_route, "sini.blade")["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("no peer entry or route for sini.blade")),
+        "{no_route}"
     );
     // A member the hub does not route to: the hub's view.
     let ghost = list_on(&trio.origin, Some("ghostnode")).await;
