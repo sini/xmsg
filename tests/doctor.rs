@@ -1192,7 +1192,7 @@ fn dialable_unreachable_peer_remains_warning() {
         check(&report, "peer.federation.dialable.example")["message"]
             .as_str()
             .unwrap()
-            .contains("TLS unreachable")
+            .contains("TCP unreachable")
     );
 }
 
