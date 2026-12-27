@@ -1165,9 +1165,7 @@ fn compact_codex_first_pass_submitted_capability_and_thread_read() {
 mod claude_compact;
 use claude_compact::{ClaudePeer, ClaudeScript};
 
-struct MockClaude {
-    peer: ClaudePeer,
-}
+struct MockClaude;
 
 impl Manager for MockClaude {
     fn policy(
@@ -1187,77 +1185,146 @@ impl Manager for MockClaude {
             idle: true,
         })
     }
-    fn submit(&self, _: &Review) {
-        self.peer.submit()
-    }
+    fn submit(&self, _: &Review) {}
 }
 
 #[test]
-fn compact_claude_mock_requires_manual_boundary_after_echo() {
+fn compact_claude_acp_mock_requires_manual_boundary_and_advertised_command() {
+    use crate::{
+        acp::{Adapter, Command, Driver, Error as AcpError, Event as AcpEvent},
+        capability::HarnessPin,
+        framing::Frame,
+        protocol::Harness,
+    };
     use xmsg::client::session_controls::{CompactReadiness, CompactUnsupportedKind};
 
     let (_dir0, mut cfg0, _) = setup();
     assert!(!cfg0.compact_claude_enabled);
     assert_eq!(
-        discover_claude_capability(&cfg0, true, true, true, true, vec![1]).unsupported_reason,
+        discover_claude_capability(&cfg0, true, true, true, true, true, vec![1]).unsupported_reason,
         Some(CompactUnsupportedKind::DisabledByConfig)
     );
     cfg0.compact_claude_enabled = true;
     assert_eq!(
-        discover_claude_capability(&cfg0, false, true, true, true, vec![1]).unsupported_reason,
+        discover_claude_capability(&cfg0, false, true, true, true, true, vec![1])
+            .unsupported_reason,
         Some(CompactUnsupportedKind::NotManaged)
     );
     assert_eq!(
-        discover_claude_capability(&cfg0, true, false, true, true, vec![1]).unsupported_reason,
+        discover_claude_capability(&cfg0, true, false, true, true, true, vec![1])
+            .unsupported_reason,
         Some(CompactUnsupportedKind::NoControl)
     );
-    let ready = discover_claude_capability(&cfg0, true, true, true, true, vec![1]);
+    assert_eq!(
+        discover_claude_capability(&cfg0, true, true, false, true, true, vec![1])
+            .unsupported_reason,
+        Some(CompactUnsupportedKind::MethodNotAdvertised)
+    );
+    let ready = discover_claude_capability(&cfg0, true, true, true, true, true, vec![1]);
     assert!(ready.supported);
     assert_eq!(ready.readiness, CompactReadiness::Idle);
 
+    let pin = HarnessPin {
+        id: "claude-acp-0.108.0".into(),
+        harness: Harness::Claude,
+        adapter: "claude-agent-acp".into(),
+        adapter_version: "0.108.0".into(),
+        runtime_version: "2.1.327".into(),
+        protocol_version: 1,
+        source_revision: Some("a6ba98ff3cf065d681abfe21042a8ce7ee292a09".into()),
+    };
+
     for script in [
         ClaudeScript::ManualBoundary,
-        ClaudeScript::ManualBoundaryWithHook,
-        ClaudeScript::SuccessNoBoundary,
+        ClaudeScript::NoopSuccess,
         ClaudeScript::AutoBoundary,
-        ClaudeScript::BoundaryBeforeSubmit,
-        ClaudeScript::LostEcho,
+        ClaudeScript::OtherSessionBoundary,
+        ClaudeScript::CompactNotAdvertised,
+        ClaudeScript::LostResponse,
     ] {
         let (_dir, _cfg, mut j) = setup();
-        let manager = MockClaude {
-            peer: ClaudePeer::new(script),
+        let peer = ClaudePeer::new(script);
+        let mut driver = Driver::new(Adapter::for_pin(&pin).unwrap());
+
+        let step = |driver: &mut Driver, cmd: Command| -> Vec<AcpEvent> {
+            let frame = driver.begin(cmd).unwrap();
+            peer.send_frame(&frame);
+            let raw = peer.read().unwrap();
+            let frame: Frame = serde_json::from_value(raw).unwrap();
+            driver.observe(frame).unwrap()
         };
+
+        step(
+            &mut driver,
+            Command::Initialize {
+                client_name: "xmsg-test".into(),
+            },
+        );
+        step(
+            &mut driver,
+            Command::NewSession {
+                cwd: "/tmp".into(),
+                mcp_servers: vec![],
+            },
+        );
+        // Consume available_commands_update emitted right after session/new.
+        let avail_raw = peer.read().unwrap();
+        let avail_frame: Frame = serde_json::from_value(avail_raw).unwrap();
+        driver.observe(avail_frame).unwrap();
+
+        step(
+            &mut driver,
+            Command::SetModel {
+                native_session_id: "thread".into(),
+                model_id: "sonnet".into(),
+            },
+        );
+        step(
+            &mut driver,
+            Command::SetMode {
+                native_session_id: "thread".into(),
+                mode_id: "default".into(),
+            },
+        );
+        let mode_raw = peer.read().unwrap();
+        driver
+            .observe(serde_json::from_value(mode_raw).unwrap())
+            .unwrap();
+
+        if script == ClaudeScript::CompactNotAdvertised {
+            assert!(!driver.compact_advertised());
+            assert_eq!(
+                driver.begin(Command::Compact {
+                    native_session_id: "thread".into(),
+                    turn_id: "compact-turn-1".into(),
+                }),
+                Err(AcpError::Unsupported)
+            );
+            assert_eq!(peer.finish(), 0);
+            continue;
+        }
+        assert!(driver.compact_advertised());
+
         let Receipt::Prepared(r) =
-            prepare(&mut j, &actor(), command("op-claude"), &manager, &NOW).unwrap()
+            prepare(&mut j, &actor(), command("op-claude"), &MockClaude, &NOW).unwrap()
         else {
             panic!()
         };
         let digest = r.digest().unwrap();
         decide(&mut j, &digest, &APPROVAL_CHANNEL_DECIDER, true, &NOW).unwrap();
         assert_eq!(
-            commit(&mut j, &actor(), &r, &manager, &NOW),
+            commit(&mut j, &actor(), &r, &MockClaude, &NOW),
             Ok(Receipt::Unknown)
         );
 
-        let mut frames = Vec::new();
-        if script == ClaudeScript::LostEcho {
-            assert!(manager.peer.read().is_none());
-            assert_eq!(manager.peer.finish().0, 1);
-            assert_eq!(lookup(&mut j, &actor(), "op-claude"), Ok(Receipt::Unknown));
-            assert_eq!(epoch(&j), 1);
-            continue;
-        }
-        // Read until the --replay-user-messages echo arrives.
-        let mut echoed = false;
-        while let Some(frame) = manager.peer.read() {
-            let is_echo = history::is_claude_compact_echo(&frame, "thread");
-            frames.push(frame);
-            if is_echo {
-                echoed = true;
-                break;
-            }
-        }
-        assert!(echoed, "{script:?}");
+        let prompt_frame = driver
+            .begin(Command::Compact {
+                native_session_id: "thread".into(),
+                turn_id: "compact-turn-1".into(),
+            })
+            .unwrap();
+        peer.send_frame(&prompt_frame);
+        // ACP emits no user echo for /compact; SUBMITTED is recorded on prompt acceptance.
         assert_eq!(
             acknowledge_submitted(&mut j, &actor(), "op-claude", "thread", 100005).unwrap(),
             Receipt::Submitted {
@@ -1265,23 +1332,49 @@ fn compact_claude_mock_requires_manual_boundary_after_echo() {
                 ack_at_ms: 100005
             }
         );
-        // Echo alone never advances context_epoch.
         assert_eq!(epoch(&j), 1);
 
-        manager.peer.release();
-        while let Some(frame) = manager.peer.read() {
-            frames.push(frame);
+        let mut frames = Vec::new();
+        while let Some(raw) = peer.read() {
+            frames.push(raw.clone());
+            let is_prompt_reply = raw.get("id").is_some() && raw.get("result").is_some();
+            let frame: Frame = serde_json::from_value(raw).unwrap();
+            driver.observe(frame).unwrap();
+            if is_prompt_reply {
+                break;
+            }
         }
-        assert_eq!(manager.peer.finish().0, 1);
+        assert_eq!(peer.finish(), 1);
+
+        if script == ClaudeScript::LostResponse {
+            assert!(frames.is_empty());
+            let n = native(&j);
+            assert_eq!(
+                history::observe_claude(&mut j, &n, &digest, 1, 100010, &frames).unwrap(),
+                None
+            );
+            assert_eq!(
+                lookup(&mut j, &actor(), "op-claude"),
+                Ok(Receipt::Submitted {
+                    thread_id: "thread".into(),
+                    ack_at_ms: 100005
+                })
+            );
+            assert_eq!(epoch(&j), 1);
+            continue;
+        }
 
         let n = native(&j);
         let marker = history::observe_claude(&mut j, &n, &digest, 1, 100010, &frames).unwrap();
-        let should_complete = matches!(
-            script,
-            ClaudeScript::ManualBoundary | ClaudeScript::ManualBoundaryWithHook
-        );
+        let should_complete = script == ClaudeScript::ManualBoundary;
         assert_eq!(marker.is_some(), should_complete, "{script:?}");
         if let Some(marker) = marker {
+            assert_eq!(
+                frames
+                    .iter()
+                    .find_map(|f| history::claude_acp_post_tokens(f, "thread")),
+                Some(4200)
+            );
             assert_eq!(
                 lookup(&mut j, &actor(), "op-claude"),
                 Ok(Receipt::Completed((&marker).into()))
@@ -1295,6 +1388,12 @@ fn compact_claude_mock_requires_manual_boundary_after_echo() {
             );
         } else {
             assert_eq!(
+                frames
+                    .iter()
+                    .find_map(|f| history::claude_acp_post_tokens(f, "thread")),
+                None
+            );
+            assert_eq!(
                 lookup(&mut j, &actor(), "op-claude"),
                 Ok(Receipt::Submitted {
                     thread_id: "thread".into(),
@@ -1304,4 +1403,52 @@ fn compact_claude_mock_requires_manual_boundary_after_echo() {
             assert_eq!(epoch(&j), 1);
         }
     }
+}
+
+#[test]
+fn compact_claude_acp_requires_latest_generation_command_inventory() {
+    let (_dir, _cfg, j) = setup();
+    let insert = |gen_id: i64, cursor: i64, sid: &str, cmds: &[&str]| {
+        let list: Vec<serde_json::Value> = cmds
+            .iter()
+            .map(|name| serde_json::json!({"name": name}))
+            .collect();
+        let ev = serde_json::json!({
+            "observed_at": 1,
+            "transport_epoch": "e",
+            "native_event": {
+                "event": "unknown_notification",
+                "method": "session/update",
+                "raw": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": list
+                    }
+                }
+            }
+        });
+        j.db.execute(
+            "INSERT INTO execution_events(session_id,generation,cursor,event) VALUES('s',?1,?2,?3)",
+            rusqlite::params![gen_id, cursor, ev.to_string()],
+        )
+        .unwrap();
+    };
+    // Stale previous generation (gen 1) must not advertise for gen 2.
+    insert(1, 1, "thread", &["help", "compact"]);
+    assert!(!claude_compact_advertised(&j.db, "s", 2, "thread"));
+
+    // Latest inventory in gen 2 without "compact" supersedes earlier one with "compact".
+    insert(2, 1, "thread", &["help", "compact"]);
+    assert!(claude_compact_advertised(&j.db, "s", 2, "thread"));
+    insert(2, 2, "thread", &["help"]);
+    assert!(!claude_compact_advertised(&j.db, "s", 2, "thread"));
+
+    // Wrong native_session_id must not advertise.
+    insert(2, 3, "other-session", &["help", "compact"]);
+    assert!(!claude_compact_advertised(&j.db, "s", 2, "thread"));
+
+    // Latest inventory for matching generation & native_session_id with "compact" advertises.
+    insert(2, 4, "thread", &["help", "compact"]);
+    assert!(claude_compact_advertised(&j.db, "s", 2, "thread"));
 }

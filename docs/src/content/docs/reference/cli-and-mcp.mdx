@@ -28,8 +28,9 @@ xmsg session compact build@3 --socket "$EXECUTOR_SOCKET"
 Status requires the scoped Status grant. It reports the context epoch or
 `unverified` and the compaction capability. **Managed (executor-spawned)
 sessions** are supported in first pass **behind default-off switches**
-(`compact_codex_enabled` for Codex; `compact_claude_enabled` for manager-owned
-Claude stream-json sessions); hand-started TUIs and all other harnesses remain
+(`compact_codex_enabled` for Codex; `compact_claude_enabled` for executor-managed
+`claude-acp` sessions advertising `"compact"`); hand-started TUIs, tmux TUIs,
+and all other harnesses remain
 unsupported. When unsupported, `xmsg session status` prints a typed reason
 (`disabled_by_config: compact_codex_enabled is false` or
 `compact_claude_enabled is false`, `not_managed`, `method_not_advertised`,
@@ -37,11 +38,11 @@ unsupported. When unsupported, `xmsg session status` prints a typed reason
 before preparing a request. It never sends a prompt or falls back to Replace.
 
 When enabled on a managed session, `xmsg session compact` distinguishes
-`Submitted` (Codex `{}` ack or Claude `--replay-user-messages` echo — delivery
+`Submitted` (Codex `{}` ack or Claude ACP `session/prompt` acceptance — delivery
 only, completion unknown, reconcile via Lookup), `Completed` (observed Codex
-`contextCompaction` turn with `status=completed` or Claude
-`system/compact_boundary` with `trigger=manual`, epoch + 1), and `Unknown` (do
-not resubmit).
+`contextCompaction` turn with `status=completed` or Claude ACP `compact` tool
+update with `status=completed` and `rawOutput.trigger=manual`, epoch + 1), and
+`Unknown` (do not resubmit).
 
 In the [planned review flow](/reference/executor-contracts/#context-compaction),
 a gated request needs a decision through the human approval channel.

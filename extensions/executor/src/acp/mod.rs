@@ -212,6 +212,10 @@ pub enum Command {
         turn_id: String,
         text: String,
     },
+    Compact {
+        native_session_id: String,
+        turn_id: String,
+    },
     Steer {
         native_session_id: String,
         turn_id: String,

@@ -410,7 +410,7 @@ background work without a structured ask do not become `awaiting_approval`.
 Compact action. **Managed (executor-spawned) sessions** have first-pass
 adapters **behind default-off switches** in `OwnerConfig`:
 `compact_codex_enabled` for Codex managed sessions, and
-`compact_claude_enabled` for manager-owned Claude stream-json sessions.
+`compact_claude_enabled` for executor-managed `claude-acp` sessions.
 Hand-started TUIs and all other harnesses remain unsupported (reported via typed
 reasons: `disabled_by_config`, `not_managed`, `method_not_advertised`,
 `no_control`, `no_adapter`).
@@ -425,16 +425,19 @@ that reaches `turn/completed` (`status=completed`) advances to `Completed`
 timeout, stream loss, or lost ack) stays `Unknown` and reconciles only via
 `Lookup` (including `thread/read` `includeTurns=true`).
 
-In the first-pass Claude adapter (pinned against Claude Code `2.1.354`, mock
-stream-json proven), Commit requires idle state plus the exclusive turn fence
-on a manager-owned stream-json process, sends the fixed compile-time constant
-`"/compact"` once, and records `Submitted` only when `--replay-user-messages`
-echoes it (echo proves delivery, not command acceptance). Only a matching
-`system/compact_boundary` (`compact_metadata.trigger == "manual"`, same
-`session_id`, first seen after submission and before any other user turn)
-advances to `Completed` (epoch + 1, one marker); a `success` result without a
-boundary (`"Not enough messages to compact."`), an `auto` boundary, a prior
-boundary, or a lost echo stays `Submitted`/`Unknown` and never resends.
+In the first-pass Claude adapter (pinned against `claude-agent-acp` `0.108.0` and
+Claude Code `2.1.354`), Capability requires an executor-managed `claude-acp`
+session whose latest `available_commands_update` lists `"compact"` (else
+`method_not_advertised`). Commit requires idle state plus the exclusive turn
+fence, sends one `session/prompt` whose content is the fixed compile-time
+constant `"/compact"`, and records `Submitted` on request acceptance (ACP emits
+no user echo for `/compact`). Only a matching `tool_call`/`tool_call_update`
+(`_meta.claudeCode.toolName == "compact"`, `status == "completed"`,
+`rawOutput.trigger == "manual"`, same `sessionId`, after our prompt and before
+`stopReason == "end_turn"` of that same prompt) advances to `Completed`
+(epoch + 1, one marker); a no-op `end_turn` without `rawOutput`, an `automatic`
+or `idle` boundary, another session's update, or a lost/non-`end_turn` response
+stays `Submitted`/`Unknown` and never resends.
 
 The manager requires a scoped `compact` grant and a separate `status` grant. Stop and
 Replace grants alone cannot authorize it. The review expires after 30
