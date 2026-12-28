@@ -30,8 +30,8 @@ To connect a coding harness (Claude Code, Codex, Antigravity, Pi, OpenCode, or H
 With `--fed-listen` enabled on each daemon, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
 
 1. Print each MacBook's `xmsg-spki1:` device ID with `xmsg pair id`.
-2. On the responder MacBook, open a `120`-second pairing window with `xmsg pair accept <peer-id>`. If `discovery.mdns` is enabled, this opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
-3. On the initiator MacBook, run `xmsg pair start <peer-id>` (with `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery), then verify the grant with `xmsg pair list --json`.
+2. On the responder MacBook, open a `120`-second pairing window with `xmsg pair accept <peer-id>` (pass `--profile owner-device` if both MacBooks belong to you and need remote `xmsg list --node` access; the default `--profile contact` grants `send` and `reply` only). If `discovery.mdns` is enabled, this opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
+3. On the initiator MacBook, run `xmsg pair start <peer-id>` (with the matching `--profile`, plus `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery), then verify the grant with `xmsg pair list --json`.
 
 ## 3. Tailscale fallback on macOS
 
@@ -44,9 +44,9 @@ If the two MacBooks are on different networks and you use Tailscale:
 
 Once paired (or joined to a shared hub), verify messaging from either MacBook using the [CLI & MCP Reference](/reference/cli-and-mcp/):
 
-- Check local and peer visibility: `xmsg list --json` (and `xmsg list --node <remote-node> --json` for a live remote listing).
+- Check local and peer visibility: `xmsg list --json` (and `xmsg list --node <remote-node> --json` when paired with `--profile owner-device`, or when a routed hub grant allows `list`).
 - If both MacBooks connect through a shared hub rather than directly, routed directory discovery (`list` / `xmsg list --node <member>`) requires `"list"` to be opted into the route's `allow` policy on the hub; see [Federation](/concepts/federation/).
-- Send and read messages with `xmsg send` and `xmsg inbox` / `xmsg read`.
+- Send messages with `xmsg send`, inspect message status or replies with `xmsg show` and `xmsg replies <message-id>`, and receive incoming messages through your connected harness or MCP tools.
 
 ## 5. Open Mission Control
 
