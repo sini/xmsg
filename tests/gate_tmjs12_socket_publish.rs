@@ -30,8 +30,8 @@ use xmsg::install_paths::{
 };
 use xmsg::runtime_lock::{
     bind_and_publish_socket, ensure_managed_runtime_dir, publish_control,
-    verify_runtime_dir_readonly, EndpointLock, OwnerRecord, PublishPrimitive, RuntimeLockError,
-    StateLock,
+    verify_and_restamp_runtime_marker, verify_runtime_dir_readonly, EndpointLock, OwnerRecord,
+    PublishPrimitive, RuntimeLockError, StateLock,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_xmsg");
@@ -765,4 +765,129 @@ async fn s8_one_byte_temp_name_exhaustion_refuses_without_binding_final() {
         !final_sock.exists(),
         "M-S8f: direct-bind fallback bound the final name 'z'!"
     );
+}
+
+#[test]
+fn dkvs5_repro_overlayfs_inode_change_refuses_restart_and_stale_unlink() {
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
+    let state = tmp.path().join("state");
+    for d in [&home, &xdg, &state] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db_path = state.join("xmsg.db");
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+
+    let start_daemon = || {
+        let mut cmd = spawn::command(bin);
+        cmd.scrub_agy_env()
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .env("XDG_STATE_HOME", &state)
+            .arg("serve")
+            .arg("--db-path")
+            .arg(&db_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    };
+
+    let wait_owner = |state_dir: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(rec)) = OwnerRecord::load(state_dir) {
+                if rec.runtime_dir.is_some() && rec.endpoints.contains_key("http") {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for owner.json");
+    };
+
+    // 1. Initial start + clean stop.
+    let mut cmd = start_daemon();
+    let mut child = spawn_ready(&mut cmd, &[]);
+    wait_owner(&state);
+    unsafe {
+        libc::kill(child.0.id() as i32, libc::SIGTERM);
+    }
+    let _ = child.0.wait();
+
+    // 2. Control: restart with unchanged owner.json succeeds.
+    let mut ctrl_cmd = start_daemon();
+    let mut control = spawn_ready(&mut ctrl_cmd, &[]);
+    wait_owner(&state);
+    unsafe {
+        libc::kill(control.0.id() as i32, libc::SIGTERM);
+    }
+    let _ = control.0.wait();
+
+    // 3. Simulate overlayfs dentry eviction changing runtime_dir st_ino in owner.json
+    //    while path, dev, uid, and identity.json remain intact.
+    let owner_path = state.join("owner.json");
+    let original_owner = fs::read_to_string(&owner_path).unwrap();
+    let mut mutated: serde_json::Value = serde_json::from_str(&original_owner).unwrap();
+    let orig_rt_ino = mutated["runtime_dir"]["ino"].as_u64().unwrap();
+    let rt_path = PathBuf::from(mutated["runtime_dir"]["path"].as_str().unwrap());
+    mutated["runtime_dir"]["ino"] = serde_json::json!(orig_rt_ino + 1);
+    fs::write(&owner_path, serde_json::to_vec_pretty(&mutated).unwrap()).unwrap();
+
+    // 3a. Daemon restart is refused with UnprovenRuntimeDir.
+    let out = start_daemon().output().unwrap();
+    assert!(
+        !out.status.success(),
+        "daemon restart must fail when runtime_dir ino changed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "existing runtime directory identity does not match durable owner.json record"
+        ),
+        "expected UnprovenRuntimeDir refusal, got: {stderr}"
+    );
+
+    // 3b. Running-daemon periodic marker check is also refused on runtime_dir ino mismatch.
+    let st_lock = StateLock::try_acquire(&state).unwrap();
+    let rec = OwnerRecord::load(&state).unwrap().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let ro_err =
+        verify_and_restamp_runtime_marker(&st_lock, rec.runtime_dir.as_ref().unwrap(), uid)
+            .expect_err("running-daemon runtime dir check must refuse on ino mismatch");
+    assert!(
+        matches!(ro_err, RuntimeLockError::UnprovenRuntimeDir { .. }),
+        "expected UnprovenRuntimeDir, got: {ro_err}"
+    );
+
+    // 4. Restore runtime_dir.ino, but simulate saved socket ino mismatch in owner.json:
+    //    stale socket unlink via bind_and_publish_socket refuses with UnprovenExistingSocket.
+    let mut sock_mutated: serde_json::Value = serde_json::from_str(&original_owner).unwrap();
+    let orig_agent_ino = sock_mutated["endpoints"]["agent"]["ino"].as_u64().unwrap();
+    let agent_sock = PathBuf::from(sock_mutated["endpoints"]["agent"]["path"].as_str().unwrap());
+    sock_mutated["endpoints"]["agent"]["ino"] = serde_json::json!(orig_agent_ino + 1);
+    fs::write(
+        &owner_path,
+        serde_json::to_vec_pretty(&sock_mutated).unwrap(),
+    )
+    .unwrap();
+
+    let mut owner_rec = OwnerRecord::load(&state).unwrap().unwrap();
+    let err = bind_and_publish_socket(
+        &st_lock,
+        None,
+        &state,
+        "agent",
+        &agent_sock,
+        BindingKind::Managed,
+        &mut owner_rec,
+        uid,
+    )
+    .expect_err("stale socket unlink must refuse when saved socket ino changed");
+    assert!(
+        matches!(err, RuntimeLockError::UnprovenExistingSocket { .. }),
+        "expected UnprovenExistingSocket, got: {err}"
+    );
+    assert!(rt_path.is_dir());
 }

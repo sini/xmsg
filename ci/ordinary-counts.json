@@ -305,6 +305,7 @@
       {"tests": 2, "desc": "doctor dial failure classification, no_route list status, and .invalid leaf polling tests"},
       {"tests": 1, "desc": "routed list omits #927 label fields for pre-#927 leaf askers"},
       {"tests": 1, "desc": "eac9136-shape gateway leaf routed send, reply, wake, and mailbox persistence vs r15 hub"},
+      {"tests": 1, "desc": "dkvs5 overlayfs st_ino mismatch reproduction on managed runtime dir and saved sockets"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
