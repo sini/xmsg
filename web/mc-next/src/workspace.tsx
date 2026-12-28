@@ -41,6 +41,7 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
       setLive({ rows: [] });
       if (!liveReady || !row) return;
       let active: { id: number; sub: string } | undefined;
+      let freshSub = true;
       let deadline: ReturnType<typeof setTimeout> | undefined;
       let retryTimer: ReturnType<typeof setTimeout> | undefined;
       let attempt = 0;
@@ -72,6 +73,7 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
         } });
         if (id === undefined) return;
         active = { id, sub };
+        freshSub = true;
         clearTimeout(deadline);
         deadline = setTimeout(() => {
           if (active?.id !== id || ended) return;
@@ -87,7 +89,10 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
           clearTimeout(deadline);
           deadline = undefined;
           attempt = 0;
-          setLive(prev => msg.available === "ok" ? { rows: appendLiveRows(prev.rows, msg.rows) }
+          const replace = freshSub;
+          freshSub = false;
+          setLive(prev => msg.available === "ok"
+            ? { rows: appendLiveRows(replace ? [] : prev.rows, msg.rows) }
             : { rows: [], status: `Live details unavailable · ${msg.available}` });
           return true;
         }
