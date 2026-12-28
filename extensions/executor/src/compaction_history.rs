@@ -439,10 +439,10 @@ pub(crate) const CODEX_ADAPTER_REVISION: &str = "codex-compact-v1";
 pub(crate) const CLAUDE_COMPACT_COMMAND: &str = "/compact";
 pub(crate) const CLAUDE_ADAPTER_REVISION: &str = "claude-compact-v1";
 /// Pinned against `claude-agent-acp` 0.108.0 (`v1/acp-agent.js`, `context-compaction.js`,
-/// `tool-calls/reporters/compaction.js`, `slash-commands.js`) and Claude Code 2.1.354
+/// `tool-calls/reporters/compaction.js`, `slash-commands.js`) and Claude Code 2.1.327
 /// (`reports/xmsg/claude-acp-compaction-scout-v0.md`).
 pub(crate) const CLAUDE_ACP_PINNED_VERSION: &str = "0.108.0";
-pub(crate) const CLAUDE_PINNED_VERSION: &str = "2.1.354";
+pub(crate) const CLAUDE_PINNED_VERSION: &str = "2.1.327";
 pub(crate) const CLAUDE_ACP_TOOL_NAME: &str = "compact";
 pub(crate) const CODEX_PINNED_SCHEMAS: &[(&str, &str, &str)] = &[
     (
@@ -717,6 +717,15 @@ pub(crate) fn observe_claude(
     let Some((boundary_id, at_ms)) = boundary_seen else {
         return Ok(None);
     };
+    {
+        let tx = immediate(j)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO compact_submissions(digest,thread_id,ack_at_ms) VALUES(?,?,?)",
+            params![digest, sid, at_ms.max(1)],
+        )
+        .map_err(metadata_error)?;
+        tx.commit().map_err(metadata_error)?;
+    }
     observe(j, native, Evidence::TerminalSuccess(digest))?;
     observe(
         j,
@@ -821,7 +830,7 @@ pub(crate) fn observe(
         tx.commit().map_err(metadata_error)?;
         return Err(ErrorCode::PendingMismatch);
     }
-    let cause = if let Some(d) = digest {
+    let (cause, execution) = if let Some(d) = digest {
         let (review, pending_state) = pending(&tx, d, native)?;
         let succeeded: bool = tx
             .query_row(
@@ -853,19 +862,22 @@ pub(crate) fn observe(
         tx.execute("DELETE FROM context_candidates WHERE digest=?", [d])
             .map_err(metadata_error)?;
         transition(&tx, &review, &pending_state, "completed")?;
-        Cause::Manual
+        (Cause::Manual, review.command.execution)
     } else {
-        Cause::Automatic
+        (
+            Cause::Automatic,
+            ExecutionRef {
+                node: config(&tx)?.local_host,
+                session_id: session.clone(),
+                generation,
+                turn_id: None,
+            },
+        )
     };
     let mut marker_id = [0; 16];
     getrandom::fill(&mut marker_id).map_err(storage)?;
     let marker = ContextCompacted {
-        execution: ExecutionRef {
-            node: config(&tx)?.local_host,
-            session_id: session.clone(),
-            generation,
-            turn_id: None,
-        },
+        execution,
         before,
         after: before.checked_add(1).ok_or(ErrorCode::ResourceLimit)?,
         marker_id,

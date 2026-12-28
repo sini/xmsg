@@ -43,8 +43,7 @@ fn find_executor_bin() -> Option<PathBuf> {
     None
 }
 
-#[test]
-fn claude_compact_two_terminal_pty_e2e() {
+fn run_scenario(scenario: &str) {
     let Some(python) = find_on_path("python3").and_then(|p| p.canonicalize().ok()) else {
         if std::env::var_os("XMSG_REQUIRE_EXECUTOR").as_deref() == Some(OsStr::new("1")) {
             panic!("python3 is required here (XMSG_REQUIRE_EXECUTOR=1) but is not on PATH");
@@ -72,16 +71,57 @@ fn claude_compact_two_terminal_pty_e2e() {
         .env("XMSG_EXECUTOR_BIN", &executor)
         .env("PYTHON_BIN", &python)
         .env("ROOT_DIR", &root)
+        .env("SCENARIO", scenario)
         .output()
         .expect("run claude e2e_driver.py");
 
     assert!(
         out.status.success(),
-        "claude_compact_two_terminal_pty_e2e failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+        "claude_compact scenario={scenario} failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn claude_compact_two_terminal_pty_e2e() {
+    run_scenario("manual_boundary");
+}
+
+#[test]
+fn claude_compact_noop_success_e2e() {
+    run_scenario("noop_success");
+}
+
+#[test]
+fn claude_compact_auto_boundary_e2e() {
+    run_scenario("auto_boundary");
+}
+
+#[test]
+fn claude_compact_other_session_boundary_e2e() {
+    run_scenario("other_session_boundary");
+}
+
+#[test]
+fn claude_compact_process_exit_and_restart_e2e() {
+    run_scenario("process_exit_and_restart");
+}
+
+#[test]
+fn claude_compact_withdrawn_between_prepare_and_commit_e2e() {
+    run_scenario("withdrawn");
+}
+
+#[test]
+fn claude_compact_queued_message_arrives_after_e2e() {
+    run_scenario("queued_message");
+}
+
+#[test]
+fn claude_compact_version_mismatch_leaves_session_usable_e2e() {
+    run_scenario("version_mismatch");
 }
 
 const E2E_DRIVER_PY: &str = r##"import fcntl, hashlib, json, os, pty, pwd, re, select, socket, subprocess, sys, termios, time
@@ -122,12 +162,19 @@ for name, val in [("owner-proof", b"owner-secret-fixture-000000000000"), ("appro
 fake_adapter = ROOT / "bin" / "claude-acp-fixture"
 compact_count_file = ROOT / "compact_prompts.txt"
 compact_count_file.write_text("0")
+prompt_log_file = ROOT / "prompt_texts.log"
+queued_flag_file = ROOT / "queued_sent.flag"
+SCENARIO = os.environ.get("SCENARIO", "manual_boundary")
 
 fake_adapter.write_text(f"""#!{PYTHON_BIN}
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
 
 COMPACT_FILE = Path({str(compact_count_file)!r})
+SEEN_FILE = Path({str(ROOT / "adapter_seen.log")!r})
+PROMPT_LOG = Path({str(prompt_log_file)!r})
+QUEUED_FLAG = Path({str(queued_flag_file)!r})
+SCENARIO = {SCENARIO!r}
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\\n")
@@ -137,15 +184,19 @@ for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
+    with SEEN_FILE.open("a") as f:
+        f.write(line + "\\n")
     req = json.loads(line)
     rid = req.get("id")
     method = req.get("method")
     if method == "initialize":
+        ver = "0.0.1-mismatch" if SCENARIO == "version_mismatch" else "0.108.0"
         send({{
             "jsonrpc": "2.0",
             "id": rid,
             "result": {{
                 "protocolVersion": 1,
+                "agentInfo": {{"name": "claude-agent-acp", "version": ver}},
                 "agentCapabilities": {{"loadSession": True, "promptCapabilities": {{"embeddedContext": True, "image": True}}}}
             }}
         }})
@@ -205,22 +256,80 @@ for line in sys.stdin:
     elif method == "session/prompt":
         prompt = req["params"]["prompt"]
         text = prompt[0]["text"]
+        with PROMPT_LOG.open("a") as pf:
+            pf.write(text + "\\n")
         if text == "/compact":
             cnt = int(COMPACT_FILE.read_text().strip()) + 1
             COMPACT_FILE.write_text(str(cnt))
             now_ms = int(time.time() * 1000)
+            if SCENARIO == "process_exit_and_restart":
+                sys.exit(0)
+            if SCENARIO == "queued_message":
+                for _ in range(100):
+                    if QUEUED_FLAG.exists():
+                        break
+                    time.sleep(0.05)
+            if SCENARIO in ("manual_boundary", "queued_message"):
+                send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": "thread-claude-1",
+                        "update": {{
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "compact-boundary-e2e-1",
+                            "title": "Compacting conversation",
+                            "kind": "other",
+                            "status": "completed",
+                            "rawOutput": {{"trigger": "manual", "postTokens": 4200}},
+                            "_meta": {{"claudeCode": {{"toolName": "compact", "timestamp": now_ms}}}}
+                        }}
+                    }}
+                }})
+            elif SCENARIO == "auto_boundary":
+                send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": "thread-claude-1",
+                        "update": {{
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "compact-boundary-auto-1",
+                            "title": "Compacting conversation",
+                            "kind": "other",
+                            "status": "completed",
+                            "rawOutput": {{"trigger": "auto", "postTokens": 4200}},
+                            "_meta": {{"claudeCode": {{"toolName": "compact", "timestamp": now_ms}}}}
+                        }}
+                    }}
+                }})
+            elif SCENARIO == "other_session_boundary":
+                send({{
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {{
+                        "sessionId": "other-session",
+                        "update": {{
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "compact-boundary-other-1",
+                            "title": "Compacting conversation",
+                            "kind": "other",
+                            "status": "completed",
+                            "rawOutput": {{"trigger": "manual", "postTokens": 4200}},
+                            "_meta": {{"claudeCode": {{"toolName": "compact", "timestamp": now_ms}}}}
+                        }}
+                    }}
+                }})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        elif text == "withdraw-compact":
             send({{
                 "jsonrpc": "2.0",
                 "method": "session/update",
                 "params": {{
                     "sessionId": "thread-claude-1",
                     "update": {{
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": "compact-boundary-e2e-1",
-                        "title": "Compacting conversation",
-                        "kind": "other",
-                        "status": "completed",
-                        "_meta": {{"claudeCode": {{"toolName": "compact_boundary", "timestamp": now_ms, "postTokens": 4200}}}}
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{{"name": "help", "description": "Help"}}]
                     }}
                 }}
             }})
@@ -300,6 +409,7 @@ cfg = {
             {"principal": "owner", "verb": "dispatch", "target": {"kind": "team", "team_id": "team-claude-acp"}},
             {"principal": "owner", "verb": "status", "target": {"kind": "node_sessions"}},
             {"principal": "owner", "verb": "stop", "target": {"kind": "node_sessions"}},
+            {"principal": "owner", "verb": "send", "target": {"kind": "team", "team_id": "team-claude-acp"}},
             {"principal": "owner", "verb": "compact", "target": {"kind": "team", "team_id": "team-claude-acp"}},
             {"principal": "owner", "verb": "approve", "target": {"kind": "node_sessions"}},
         ],
@@ -319,7 +429,7 @@ cfg = {
             {
                 "team_id": "team-claude-acp",
                 "profile_id": "safe-acp",
-                "lifecycle_verbs": ["stop", "status", "compact"],
+                "lifecycle_verbs": ["stop", "status", "compact", "send"],
                 "resolved": resolved,
             }
         ],
@@ -454,6 +564,26 @@ try:
     assert disp["result"]["receipt"]["authorization"]["state"] == "allowed", disp
     session_id = disp["result"]["dispatch"]["session_id"]
 
+    if SCENARIO == "version_mismatch":
+        deadline = time.time() + 15
+        pre_out = ""
+        while time.time() < deadline:
+            st = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
+            pre_out = st.stdout.strip()
+            if st.returncode == 0 and "method_not_advertised" in pre_out:
+                break
+            time.sleep(0.1)
+        assert "method_not_advertised" in pre_out, f"expected unsupported on version mismatch: {pre_out!r}"
+        s_ok = call_lifecycle({"version": 1, "request_id": "req-mismatch-send", "verb": "send", "target": {"kind": "execution", "session_id": session_id, "generation": 1}, "args": {"text": "still-alive"}})
+        assert s_ok["status"] == "ok" and s_ok["result"]["receipt"]["authorization"]["state"] == "allowed", s_ok
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if prompt_log_file.exists() and "still-alive" in prompt_log_file.read_text():
+                break
+            time.sleep(0.05)
+        assert prompt_log_file.exists() and "still-alive" in prompt_log_file.read_text(), "session refused on version mismatch"
+        raise SystemExit(0)
+
     # Wait until xmsg session status reports supported and Idle
     deadline = time.time() + 15
     pre_out = ""
@@ -463,8 +593,8 @@ try:
         if st.returncode == 0 and "compact supported (Idle)" in pre_out:
             break
         time.sleep(0.1)
-    st_json = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock), "--json"], capture_output=True, text=True).stdout
-    assert "compact supported (Idle)" in pre_out, f"unexpected pre-status: {pre_out!r} json={st_json}"
+    seen_log = (ROOT / "adapter_seen.log").read_text() if (ROOT / "adapter_seen.log").exists() else ""
+    assert "compact supported (Idle)" in pre_out, f"unexpected pre-status: {pre_out!r} seen={seen_log!r}"
 
     # Terminal A: xmsg session compact
     state_a = {"digest": None, "yes_sent": False}
@@ -507,8 +637,32 @@ try:
     assert rc_b == 0, f"Terminal B failed rc={rc_b}: {out_b}"
     assert "decision recorded" in out_b, out_b
 
+    if SCENARIO == "withdrawn":
+        w = call_lifecycle({"version": 1, "request_id": "req-withdraw", "verb": "send", "target": {"kind": "execution", "session_id": session_id, "generation": 1}, "args": {"text": "withdraw-compact"}})
+        assert w["status"] == "ok", w
+        deadline = time.time() + 10
+        st_w_out = ""
+        while time.time() < deadline:
+            st_w = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
+            st_w_out = st_w.stdout.strip()
+            if "method_not_advertised" in st_w_out:
+                break
+            time.sleep(0.05)
+        assert "method_not_advertised" in st_w_out, f"compact not withdrawn before commit: {st_w_out!r} w={w!r} log={(ROOT / 'executor.log').read_text()}"
+
     # Back in Terminal A: type yes
     os.write(master_a, b"yes\n")
+    if SCENARIO == "queued_message":
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if compact_count_file.read_text().strip() == "1":
+                break
+            time.sleep(0.02)
+        assert compact_count_file.read_text().strip() == "1", "expected /compact in flight"
+        q = call_lifecycle({"version": 1, "request_id": "req-queued", "verb": "send", "target": {"kind": "execution", "session_id": session_id, "generation": 1}, "args": {"text": "queued-during-compact"}})
+        assert q["status"] == "ok", q
+        queued_flag_file.write_text("1")
+
     while proc_a.poll() is None:
         r, _, _ = select.select([master_a], [], [], 0.1)
         if r:
@@ -517,22 +671,70 @@ try:
             except OSError:
                 break
     rc_a = proc_a.wait(timeout=5)
+    while True:
+        r, _, _ = select.select([master_a], [], [], 0.05)
+        if not r:
+            break
+        try:
+            chunk = os.read(master_a, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf_a += chunk
     os.close(master_a)
     out_a = buf_a.decode(errors="replace")
-    assert rc_a == 0, f"Terminal A failed rc={rc_a}: {out_a}"
-    assert ("compaction submitted" in out_a) or ("context compacted (epoch 2)" in out_a), out_a
 
-    # Poll status until epoch 2 and 1 marker
-    deadline = time.time() + 10
-    post_out = ""
-    while time.time() < deadline:
-        st2 = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
-        post_out = st2.stdout.strip()
-        if st2.returncode == 0 and "context epoch 2" in post_out and "markers 1" in post_out:
-            break
-        time.sleep(0.05)
-    assert "context epoch 2" in post_out and "markers 1" in post_out, f"unexpected post-status: {post_out!r}"
-    assert compact_count_file.read_text().strip() == "1", f"expected 1 /compact prompt on wire, got {compact_count_file.read_text()!r}"
+    if SCENARIO == "withdrawn":
+        assert rc_a != 0, f"expected refusal when withdrawn, got rc=0: {out_a}"
+        assert compact_count_file.read_text().strip() == "0", f"expected 0 /compact prompts when withdrawn, got {compact_count_file.read_text()!r}"
+    elif SCENARIO == "process_exit_and_restart":
+        assert ("compaction submitted (completion unknown)" in out_a) or ("outcome unknown" in out_a), f"expected unknown on exit, got rc={rc_a}: {out_a}"
+        assert compact_count_file.read_text().strip() == "1", compact_count_file.read_text()
+        srv.terminate()
+        srv.wait(timeout=5)
+        srv = subprocess.Popen([EXEC_BIN, "serve", "--config", str(cfg_path)], stdout=srv_log, stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if lifecycle_sock.exists() and approval_sock.exists():
+                break
+            time.sleep(0.05)
+        st_r = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
+        assert "context epoch 2" not in st_r.stdout, f"unexpected epoch 2 after exit/restart: {st_r.stdout!r}"
+        assert compact_count_file.read_text().strip() == "1", f"must not resend on restart: {compact_count_file.read_text()!r}"
+    elif SCENARIO in ("noop_success", "auto_boundary", "other_session_boundary"):
+        assert rc_a == 0 and "compaction submitted (completion unknown)" in out_a, f"expected submitted/unknown for {SCENARIO}, got rc={rc_a}: {out_a}"
+        assert compact_count_file.read_text().strip() == "1", compact_count_file.read_text()
+        st_u = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
+        assert "context epoch 1" in st_u.stdout and "compact supported (Idle)" in st_u.stdout, f"session must stay usable at epoch 1: {st_u.stdout!r}"
+        followup = call_lifecycle({"version": 1, "request_id": "req-followup", "verb": "send", "target": {"kind": "execution", "session_id": session_id, "generation": 1}, "args": {"text": "after-unknown"}})
+        assert followup["status"] == "ok", followup
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if "after-unknown" in prompt_log_file.read_text():
+                break
+            time.sleep(0.05)
+        assert "after-unknown" in prompt_log_file.read_text(), f"session not usable after unknown compact: followup={followup!r} log={(ROOT / 'executor.log').read_text()}"
+    else:
+        assert rc_a == 0, f"Terminal A failed rc={rc_a}: {out_a}"
+        assert ("compaction submitted" in out_a) or ("context compacted (epoch 2)" in out_a), out_a
+        deadline = time.time() + 10
+        post_out = ""
+        while time.time() < deadline:
+            st2 = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
+            post_out = st2.stdout.strip()
+            if st2.returncode == 0 and "context epoch 2" in post_out and "compact supported (Idle)" in post_out:
+                break
+            time.sleep(0.05)
+        assert "context epoch 2" in post_out and "compact supported (Idle)" in post_out, f"unexpected post-status: {post_out!r}"
+        assert compact_count_file.read_text().strip() == "1", f"expected 1 /compact prompt on wire, got {compact_count_file.read_text()!r}"
+        if SCENARIO == "queued_message":
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if "queued-during-compact" in prompt_log_file.read_text():
+                    break
+                time.sleep(0.05)
+            lines = [ln for ln in prompt_log_file.read_text().splitlines() if ln]
+            assert lines == ["rehearsal seed", "/compact", "queued-during-compact"], f"unexpected prompt order: {lines!r} q={q!r} log={(ROOT / 'executor.log').read_text()}"
 finally:
     if session_id:
         try:

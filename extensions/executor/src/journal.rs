@@ -2407,7 +2407,55 @@ pub(crate) fn admit_new(
             | Action::Resume(_)
             | Action::Replace(_)
     ) {
-        compaction::require_available(tx, &target)?;
+        let skip_require_available = if config.compact_claude_enabled {
+            match &target {
+                Target::Execution {
+                    session_id,
+                    generation,
+                }
+                | Target::Turn {
+                    session_id,
+                    generation,
+                    ..
+                } => {
+                    let is_claude = tx
+                        .query_row(
+                            "SELECT COALESCE(json_extract(resolved,'$.harness')='claude',0) FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1",
+                            [session_id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .optional()
+                        .map_err(metadata_error)?
+                        .unwrap_or(false);
+                    if is_claude {
+                        let active_turn: Option<String> = tx
+                            .query_row(
+                                "SELECT active_turn FROM sessions WHERE id=?1 AND generation=?2",
+                                params![session_id, sql_u64(*generation)?],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(metadata_error)?
+                            .flatten();
+                        let compact_active = active_turn
+                            .as_deref()
+                            .is_some_and(|turn| turn.starts_with("compact-"));
+                        // While a Claude compaction turn is active, only queued Send may be
+                        // admitted; once that turn ends (even with outcome Unknown), the
+                        // session is usable again while compaction itself remains fenced.
+                        !compact_active || matches!(request.action, Action::Send(_))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !skip_require_available {
+            compaction::require_available(tx, &target)?;
+        }
     }
     if let (
         Action::Replace(_),

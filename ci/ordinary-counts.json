@@ -313,6 +313,7 @@
       {"tests": 1, "desc": "managed Codex compaction end-to-end two-terminal PTY rehearsal"},
       {"tests": 3, "desc": "usage tap with a late, silent or full-backlog daemon"},
       {"tests": 1, "platforms": ["linux"], "desc": "usage tap waits for backlog space"},
+      {"tests": 8, "desc": "managed Claude compaction end-to-end two-terminal PTY rehearsals and oracles"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -323,6 +324,7 @@
     "tests/agy_spawn_fds.rs",
     "tests/ancestor_walk.rs",
     "tests/claude_adapter.rs",
+    "tests/claude_compact_e2e.rs",
     "tests/claude_lstart_macos.rs",
     "tests/codex_compact_e2e.rs",
     "tests/discovery_mdns.rs",
@@ -458,12 +460,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 139
+      "summaries": 140
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 139
+      "summaries": 140
     }
   }
 }

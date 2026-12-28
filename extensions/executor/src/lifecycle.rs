@@ -850,6 +850,18 @@ impl Journal {
             ],
         )
         .map_err(crate::journal::metadata_error)?;
+        if selected.harness == crate::protocol::Harness::Claude
+            && configuration.compact_claude_enabled
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO context_epochs(session_id,generation,epoch) VALUES(?1,?2,1)",
+                params![
+                    native.identity.session_id,
+                    integer(native.identity.generation)?
+                ],
+            )
+            .map_err(crate::journal::metadata_error)?;
+        }
         // ACP has answered and the runtime still owns the unreaped child.
         let gap = if let (None, Some(child)) = (prior, backend) {
             crate::execution::complete_headless_launch(&tx, &native.identity, id, now, || {
