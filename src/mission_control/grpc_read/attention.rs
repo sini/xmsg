@@ -2162,8 +2162,9 @@ mod tests {
     #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
     #[tokio::test]
     async fn attention_independent_runner_contract() {
-        let (dir, issuer, hub, store, native, _delegated, _viewer) = setup_fixture().await;
+        let (dir, issuer, hub, store, native, delegated, _viewer) = setup_fixture().await;
         let db_path = dir.path().join("independent_attention.sqlite");
+        let control_db = dir.path().join("control_attention.sqlite");
 
         async fn run_runner(
             mode: &str,
@@ -2229,12 +2230,18 @@ mod tests {
         );
         off_task.abort();
 
-        // 2. Enabled: Page + Watch crash-before-commit on att-B -> resume -> upsert att-A/att-B + clear att-A -> exact final set.
+        // 2. Enabled + denied + real second source + uninterrupted control DB.
         let source = Arc::new(MemoryAttentionSource::new("ep-py"));
         source.upsert(make_item(
             "att-1",
             "fixture.node",
             100,
+            DomainKind::BlockedInput,
+        ));
+        source.upsert(make_item(
+            "sec-1",
+            "second.node",
+            150,
             DomainKind::BlockedInput,
         ));
         let on_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2249,10 +2256,45 @@ mod tests {
 
         assert_eq!(
             run_runner(
+                "attention-denied",
+                on_addr,
+                &db_path,
+                serde_json::json!({ "bearer": delegated.handle, "node": "unauth.node" }),
+                &[0],
+            )
+            .await,
+            "DENIED_OK"
+        );
+
+        assert_eq!(
+            run_runner(
+                "attention-page",
+                on_addr,
+                &control_db,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node" }),
+                &[0],
+            )
+            .await,
+            "ATTENTION_PAGE_OK"
+        );
+
+        assert_eq!(
+            run_runner(
                 "attention-page",
                 on_addr,
                 &db_path,
                 serde_json::json!({ "bearer": native.handle, "node": "fixture.node" }),
+                &[0],
+            )
+            .await,
+            "ATTENTION_PAGE_OK"
+        );
+        assert_eq!(
+            run_runner(
+                "attention-page",
+                on_addr,
+                &db_path,
+                serde_json::json!({ "bearer": native.handle, "node": "second.node" }),
                 &[0],
             )
             .await,
@@ -2272,6 +2314,18 @@ mod tests {
             DomainKind::BlockedInput,
         ));
         source.clear("att-A", 220);
+
+        assert_eq!(
+            run_runner(
+                "attention-watch",
+                on_addr,
+                &control_db,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "stop_after": 3 }),
+                &[0],
+            )
+            .await,
+            "ATTENTION_WATCH_OK"
+        );
 
         let crash_out = run_runner(
             "attention-watch",
@@ -2300,7 +2354,29 @@ mod tests {
                 "attention-verify",
                 on_addr,
                 &db_path,
-                serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "expected": ["att-1", "att-B"] }),
+                serde_json::json!({
+                    "bearer": native.handle,
+                    "node": "fixture.node",
+                    "expected": ["att-1", "att-B"],
+                    "expected_changes": [["page", "att-1"], ["upsert", "att-A"], ["upsert", "att-B"], ["clear", "att-A"]],
+                    "control_db": control_db.to_string_lossy(),
+                }),
+                &[0],
+            )
+            .await,
+            "EXACT"
+        );
+        assert_eq!(
+            run_runner(
+                "attention-verify",
+                on_addr,
+                &db_path,
+                serde_json::json!({
+                    "bearer": native.handle,
+                    "node": "second.node",
+                    "expected": ["sec-1"],
+                    "expected_changes": [["page", "sec-1"]],
+                }),
                 &[0],
             )
             .await,

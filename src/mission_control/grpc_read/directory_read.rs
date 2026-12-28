@@ -1713,8 +1713,9 @@ mod tests {
     #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
     #[tokio::test]
     async fn directory_independent_runner_contract() {
-        let (dir, issuer, hub, store, native, _delegated) = setup_fixture().await;
+        let (dir, issuer, hub, store, native, delegated) = setup_fixture().await;
         let db_path = dir.path().join("independent_directory.sqlite");
+        let control_db = dir.path().join("control_directory.sqlite");
 
         async fn run_runner(
             mode: &str,
@@ -1794,6 +1795,28 @@ mod tests {
         ));
         assert_eq!(
             run_runner(
+                "directory-denied",
+                on_addr,
+                &db_path,
+                serde_json::json!({ "bearer": delegated.handle, "node": "fixture.node" }),
+                &[0],
+            )
+            .await,
+            "DENIED_OK"
+        );
+        assert_eq!(
+            run_runner(
+                "directory-page",
+                on_addr,
+                &control_db,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node" }),
+                &[0],
+            )
+            .await,
+            "DIRECTORY_PAGE_OK"
+        );
+        assert_eq!(
+            run_runner(
                 "directory-page",
                 on_addr,
                 &db_path,
@@ -1807,6 +1830,18 @@ mod tests {
         source.upsert(make_endpoint("ep-A", "fixture.node", 200, None));
         source.upsert(make_endpoint("ep-B", "fixture.node", 210, None));
         source.remove("ep-A@fixture.node", 220);
+
+        assert_eq!(
+            run_runner(
+                "directory-watch-deltas",
+                on_addr,
+                &control_db,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "stop_after": 3 }),
+                &[0],
+            )
+            .await,
+            "DIRECTORY_WATCH_OK"
+        );
 
         let crash_out = run_runner(
             "directory-watch-deltas",
@@ -1835,7 +1870,13 @@ mod tests {
                 "directory-verify",
                 on_addr,
                 &db_path,
-                serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "expected": ["ep-1@fixture.node", "ep-B@fixture.node"] }),
+                serde_json::json!({
+                    "bearer": native.handle,
+                    "node": "fixture.node",
+                    "expected": ["ep-1@fixture.node", "ep-B@fixture.node"],
+                    "expected_changes": [["page", "ep-1@fixture.node"], ["upsert", "ep-A@fixture.node"], ["upsert", "ep-B@fixture.node"], ["remove", "ep-A@fixture.node"]],
+                    "control_db": control_db.to_string_lossy(),
+                }),
                 &[0],
             )
             .await,
