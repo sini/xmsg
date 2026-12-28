@@ -8241,9 +8241,6 @@ pub(crate) async fn send_federated_message_with_mark(
     mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
     let current_peers = fed_state.current_peers();
-    if let Some(collision) = current_peers.check_alias_collision(peer_name) {
-        return Err(AppError::BadRequest(collision));
-    }
     let peer = current_peers
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
@@ -8591,9 +8588,6 @@ pub async fn poll_federated_replies(
         ));
     }
     let peers_snapshot = fed_state.current_peers();
-    if let Some(collision) = peers_snapshot.check_alias_collision(peer_name) {
-        return Err(AppError::BadRequest(collision));
-    }
     let peer = peers_snapshot
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;

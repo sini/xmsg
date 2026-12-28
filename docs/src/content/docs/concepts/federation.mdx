@@ -745,8 +745,8 @@ restarts (inbound connections never store an observed source IP), and plain `xms
 federated reply polling include actively granted manual peers. `remove` deletes the stored address and local `--name` alias once no active manual grant remains
 for that peer, `block` deletes both, and a new pairing without `--address` or `--name` clears
 any stale address or alias unless the peer still had an active non-expired manual grant. If a
-later `peers.json` or CA-enrolled entry collides with a local alias under a different key, `send`,
-`list --node`, and `replies` refuse and name both identities; the full `xmsg-spki1:...` device ID
+later `peers.json` or CA-enrolled entry collides with a local alias under a different key, `send`
+and `list --node` refuse and name both identities; the full `xmsg-spki1:...` device ID
 always resolves the ambiguity. Local `--name` aliases are private to your machine and are never
 matched for others. See
 [trust model](/concepts/trust-model/#manual-pairing-grants) and

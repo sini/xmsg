@@ -1364,14 +1364,15 @@ async fn oracle6_hub_never_resolves_local_aliases_and_expired_refused_locally() 
         "remote refusal must never leak a device ID: {rm_err}"
     );
 
-    // Oracle B: relayed `list --node mac-b` to hub.c (via default_route/hub) must not resolve hub's local mac-b.
+    // Oracle B: `list --node mac-b` on A must refuse as unknown node 'mac-b' and never expose D.
     let list_relayed = a.cli(&["list", "--node", "mac-b", "--json"]).await;
+    let list_err = String::from_utf8_lossy(&list_relayed.stderr);
     assert!(
         !list_relayed.status.success()
-            || !String::from_utf8_lossy(&list_relayed.stdout).contains(&id_d),
-        "list --node mac-b must never expose hub's local alias target {id_d}: out={} err={}",
-        String::from_utf8_lossy(&list_relayed.stdout),
-        String::from_utf8_lossy(&list_relayed.stderr)
+            && list_err.contains("unknown node 'mac-b'")
+            && !list_err.contains(&id_d),
+        "list --node mac-b must refuse as unknown node without {id_d}: out={} err={list_err}",
+        String::from_utf8_lossy(&list_relayed.stdout)
     );
 
     // Confirm dave received nothing.
@@ -1380,4 +1381,199 @@ async fn oracle6_hub_never_resolves_local_aliases_and_expired_refused_locally() 
         .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
         .unwrap();
     assert_eq!(msg_count, 0, "dave must receive nothing");
+}
+
+#[tokio::test]
+async fn oracle7_hub_relay_and_replies_to_peers_json_mac_b_succeed_while_local_alias_collides() {
+    let hub = Node::start("hub").await;
+    let d = Node::start("dave").await;
+    let id_hub = hub.pair_id().await;
+    let id_d = d.pair_id().await;
+
+    let pin_hub = format!(
+        "sha256:{}",
+        hex::encode(
+            xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_hub)
+                .unwrap()
+                .0
+        )
+    );
+
+    // Carol accepts relayed messages from hub.
+    let c_tmp = TempDir::new().unwrap();
+    fs::set_permissions(c_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let c_peers = serde_json::json!({
+        "peers": {
+            "hub": {
+                "address": hub.fed_addr(),
+                "pin": pin_hub,
+                "allow": ["send", "reply", "relayed"]
+            }
+        }
+    });
+    fs::write(c_tmp.path().join("peers.json"), c_peers.to_string()).unwrap();
+    let c = Node::start_in(c_tmp, "carol", None).await;
+    let id_c = c.pair_id().await;
+    let pin_c = format!(
+        "sha256:{}",
+        hex::encode(
+            xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_c)
+                .unwrap()
+                .0
+        )
+    );
+
+    // Alice uses hub as default_route.
+    let a_tmp = TempDir::new().unwrap();
+    fs::set_permissions(a_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let a_peers = serde_json::json!({
+        "peers": {
+            "hub": {
+                "address": hub.fed_addr(),
+                "pin": pin_hub,
+                "default_route": true,
+                "allow": ["forward", "list", "send", "reply"]
+            }
+        }
+    });
+    fs::write(a_tmp.path().join("peers.json"), a_peers.to_string()).unwrap();
+    let a = Node::start_in(a_tmp, "alice", None).await;
+    let id_a = a.pair_id().await;
+    let pin_a = format!(
+        "sha256:{}",
+        hex::encode(
+            xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_a)
+                .unwrap()
+                .0
+        )
+    );
+
+    // Register services on a, c, d.
+    let (_ar, mut aw) = register_svc(&a).await;
+    aw.flush().await.unwrap();
+    let (mut cr, mut cw) = register_svc(&c).await;
+    cw.flush().await.unwrap();
+    let (_dr, mut dw) = register_svc(&d).await;
+    dw.flush().await.unwrap();
+
+    // 1. Hub pairs with D under local --name mac-b FIRST.
+    pair_named(&hub, &d, &id_hub, &id_d, "hub-on-d", "mac-b", None).await;
+
+    // 2. Add peers.json entry "mac-b" = carol on hub, plus alice, and reload hub.
+    let hub_peers = serde_json::json!({
+        "peers": {
+            "alice": {
+                "address": a.fed_addr(),
+                "pin": pin_a,
+                "allow": ["forward", "list", "send", "reply"]
+            },
+            "mac-b": {
+                "address": c.fed_addr(),
+                "pin": pin_c,
+                "allow": ["send", "reply", "forward", "list"]
+            }
+        }
+    });
+    fs::write(hub.tmp.path().join("peers.json"), hub_peers.to_string()).unwrap();
+    if let Some(pid) = hub.child.0.as_ref().and_then(|ch| ch.id()) {
+        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Test A: A relays carol@mac-b through hub -> C receives it once, D receives nothing, no D ID on A.
+    let send_res = a
+        .cli(&[
+            "send",
+            "--from",
+            "alice",
+            "carol@mac-b",
+            "hello-c",
+            "--json",
+        ])
+        .await;
+    let send_out = String::from_utf8_lossy(&send_res.stdout);
+    let send_err = String::from_utf8_lossy(&send_res.stderr);
+    assert!(
+        !send_out.contains(&id_d) && !send_err.contains(&id_d),
+        "A saw D's ID: {send_out} {send_err}"
+    );
+    assert!(
+        send_res.status.success(),
+        "relayed send to mac-b failed: {send_out} {send_err}"
+    );
+    let send_json: Value = serde_json::from_str(&send_out).unwrap();
+    let msg_id = send_json["message_id"].as_str().unwrap().to_string();
+
+    let conn_c = rusqlite::Connection::open(c.tmp.path().join("node.db")).unwrap();
+    let c_count: i64 = conn_c
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(c_count, 1, "carol must receive message once");
+
+    let conn_d = rusqlite::Connection::open(d.tmp.path().join("node.db")).unwrap();
+    let d_count: i64 = conn_d
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(d_count, 0, "dave must receive nothing");
+
+    // Test B: reply from carol + `replies` on hub/alice still work, while local `send x@mac-b` on hub refuses.
+    let (_hr, mut hw) = register_svc(&hub).await;
+    hw.flush().await.unwrap();
+    poll_and_reply(&mut cr, &mut cw, "pong-from-c").await;
+    let rep_a: Value = serde_json::from_str(
+        &a.cli_ok(&["replies", &msg_id, "--wait", "2", "--json"])
+            .await,
+    )
+    .unwrap();
+    assert!(
+        rep_a
+            .as_array()
+            .is_some_and(|r| r.iter().any(|x| x["text"] == "pong-from-c")),
+        "alice must see carol's reply: {rep_a}"
+    );
+    let hub_send: Value = serde_json::from_str(
+        &hub.cli_ok(&[
+            "send",
+            "--from",
+            "hub",
+            &format!("carol@{id_c}"),
+            "hello-from-hub",
+            "--json",
+        ])
+        .await,
+    )
+    .unwrap();
+    let hub_msg_id = hub_send["message_id"].as_str().unwrap().to_string();
+    poll_and_reply(&mut cr, &mut cw, "pong-to-hub").await;
+    let hub_rep: Value = serde_json::from_str(
+        &hub.cli_ok(&["replies", &hub_msg_id, "--wait", "2", "--json"])
+            .await,
+    )
+    .unwrap();
+    assert!(
+        hub_rep
+            .as_array()
+            .is_some_and(|r| r.iter().any(|x| x["text"] == "pong-to-hub")),
+        "hub must see carol's reply via poll_federated_replies: {hub_rep}"
+    );
+
+    let local_hub_send = hub
+        .cli(&[
+            "send",
+            "--from",
+            "hub",
+            "carol@mac-b",
+            "local-ambig",
+            "--json",
+        ])
+        .await;
+    assert!(
+        !local_hub_send.status.success(),
+        "local send on hub must refuse colliding mac-b"
+    );
+    let local_err = String::from_utf8_lossy(&local_hub_send.stderr);
+    assert!(
+        local_err.contains("ambiguous peer name 'mac-b'") && local_err.contains(&id_d),
+        "local hub refusal must name both identities: {local_err}"
+    );
 }
