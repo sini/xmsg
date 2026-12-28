@@ -884,7 +884,7 @@ fn compaction_approval_channel_oracles() {
         while let Ok((mut stream, _)) = sup_listener.accept() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             let req: crate::supervisor::SupervisorRequest =
-                crate::supervisor::read_frame_until(&mut stream, deadline).unwrap();
+                crate::supervisor::read_frame_until(&stream, deadline).unwrap();
             if matches!(req, crate::supervisor::SupervisorRequest::Compact { .. }) {
                 compact_starts_srv.fetch_add(1, Ordering::SeqCst);
             }
