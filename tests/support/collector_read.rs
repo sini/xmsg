@@ -330,8 +330,8 @@ async fn collector_independent_history_crash_resume() {
     seed_native_session(&config, &state, &provider.issuer);
     let (mut collector, _web, port) = start_reads(root, &config, &state).await;
     let handle = machine(&config, &state, "authorized", "journal");
-    let denied = machine(&config, &state, "denied-reader", "other");
     let records: Value = serde_json::from_str(&admin(&config, &state, &["list"])).unwrap();
+    let denied = machine(&config, &state, "denied-reader", "other");
     let reader_id = records
         .as_array()
         .unwrap()

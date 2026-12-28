@@ -2158,4 +2158,154 @@ mod tests {
 
         on_task.abort();
     }
+
+    #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+    #[tokio::test]
+    async fn attention_independent_runner_contract() {
+        let (dir, issuer, hub, store, native, _delegated, _viewer) = setup_fixture().await;
+        let db_path = dir.path().join("independent_attention.sqlite");
+
+        async fn run_runner(
+            mode: &str,
+            addr: std::net::SocketAddr,
+            db_path: &std::path::Path,
+            input: serde_json::Value,
+            expected_codes: &[i32],
+        ) -> String {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut cmd = tokio::process::Command::new(
+                std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
+            );
+            cmd.arg(root.join("tests/support/independent_read_client.py"))
+                .arg(mode)
+                .arg(addr.to_string())
+                .arg(db_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.to_string().as_bytes())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out =
+                tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                    .await
+                    .expect("python client timed out")
+                    .unwrap();
+            assert!(
+                out.status
+                    .code()
+                    .is_some_and(|c| expected_codes.contains(&c)),
+                "python {mode} failed ({:?}): stdout={} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        // 1. Default-off UNIMPLEMENTED.
+        let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_addr = off_listener.local_addr().unwrap();
+        let off_task = tokio::spawn(super::super::serve(
+            off_listener,
+            issuer.clone(),
+            hub.clone(),
+            store.clone(),
+        ));
+        assert_eq!(
+            run_runner(
+                "attention-default-off",
+                off_addr,
+                &db_path,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node" }),
+                &[0],
+            )
+            .await,
+            "DEFAULT_OFF_OK"
+        );
+        off_task.abort();
+
+        // 2. Enabled: Page + Watch crash-before-commit on att-B -> resume -> upsert att-A/att-B + clear att-A -> exact final set.
+        let source = Arc::new(MemoryAttentionSource::new("ep-py"));
+        source.upsert(make_item(
+            "att-1",
+            "fixture.node",
+            100,
+            DomainKind::BlockedInput,
+        ));
+        let on_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let on_addr = on_listener.local_addr().unwrap();
+        let on_task = tokio::spawn(super::super::serve_with_attention(
+            on_listener,
+            issuer,
+            hub,
+            store,
+            source.clone(),
+        ));
+
+        assert_eq!(
+            run_runner(
+                "attention-page",
+                on_addr,
+                &db_path,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node" }),
+                &[0],
+            )
+            .await,
+            "ATTENTION_PAGE_OK"
+        );
+
+        source.upsert(make_item(
+            "att-A",
+            "fixture.node",
+            200,
+            DomainKind::BlockedInput,
+        ));
+        source.upsert(make_item(
+            "att-B",
+            "fixture.node",
+            210,
+            DomainKind::BlockedInput,
+        ));
+        source.clear("att-A", 220);
+
+        let crash_out = run_runner(
+            "attention-watch",
+            on_addr,
+            &db_path,
+            serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "crash_on_id": "att-B" }),
+            &[70],
+        )
+        .await;
+        assert_eq!(crash_out, "RECEIVED_BEFORE_COMMIT att-B");
+
+        assert_eq!(
+            run_runner(
+                "attention-watch",
+                on_addr,
+                &db_path,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "stop_after": 2 }),
+                &[0],
+            )
+            .await,
+            "ATTENTION_WATCH_OK"
+        );
+
+        assert_eq!(
+            run_runner(
+                "attention-verify",
+                on_addr,
+                &db_path,
+                serde_json::json!({ "bearer": native.handle, "node": "fixture.node", "expected": ["att-1", "att-B"] }),
+                &[0],
+            )
+            .await,
+            "EXACT"
+        );
+        on_task.abort();
+    }
 }

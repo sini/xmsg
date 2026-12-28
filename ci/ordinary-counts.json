@@ -307,6 +307,7 @@
       {"tests": 1, "desc": "eac9136-shape gateway leaf routed send, reply, wake, and mailbox persistence vs r15 hub"},
       {"tests": 5, "desc": "labels v2 uncovered clauses: rename same-key retry (HTTP + federated), stale candidate admission guard, and frozen 9830f495d HTTP/agent.sock send compat"},
       {"tests": 1, "desc": "independent Python read client runner contract for History.Bodies"},
+      {"tests": 4, "desc": "independent Python read client runner contracts for Transcripts, Attention, Directory, ObserveExport"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

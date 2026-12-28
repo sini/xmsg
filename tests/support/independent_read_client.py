@@ -9,8 +9,14 @@ import sqlite3
 import sys
 
 import grpc
+from xmsg.attention.v1 import attention_pb2 as a
+from xmsg.attention.v1.attention_pb2_grpc import AttentionStub
+from xmsg.directory.v1 import directory_pb2 as d
+from xmsg.directory.v1.directory_pb2_grpc import DirectoryStub
 from xmsg.history.v1 import history_pb2 as h
 from xmsg.history.v1.history_pb2_grpc import HistoryStub
+from xmsg.observe.v1 import observe_pb2 as o
+from xmsg.observe.v1.observe_pb2_grpc import ObserveExportStub
 
 
 class BearerAuth(grpc.UnaryUnaryClientInterceptor, grpc.UnaryStreamClientInterceptor):
@@ -61,6 +67,52 @@ def init_db(db: sqlite3.Connection) -> None:
             text BLOB NOT NULL,
             truncated INTEGER NOT NULL,
             PRIMARY KEY (source_id, scope_id, message_id, item_id)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transcript_rows (
+            source_id TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            incarnation TEXT NOT NULL,
+            offset INTEGER NOT NULL,
+            payload BLOB NOT NULL,
+            PRIMARY KEY (source_id, scope_id, incarnation, offset)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS attention_items (
+            source_id TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            oversized INTEGER NOT NULL,
+            PRIMARY KEY (source_id, scope_id, item_id)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS directory_endpoints (
+            source_id TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            endpoint_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            PRIMARY KEY (source_id, scope_id, endpoint_id)
+        )
+        """
+    )
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS export_events (
+            source_id TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            projection TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            truncated INTEGER NOT NULL,
+            PRIMARY KEY (source_id, scope_id, projection, event_id)
         )
         """
     )
@@ -451,6 +503,515 @@ def run_bodies(mode: str, address: str, db: sqlite3.Connection, payload: dict) -
         return
 
 
+def run_transcripts(mode: str, address: str, db: sqlite3.Connection, payload: dict) -> None:
+    bearer = payload["bearer"]
+    unauth_bearer = payload["unauth_bearer"]
+    node = payload["node"]
+    masked_node = payload["masked_node"]
+    unauth_node = payload["unauth_node"]
+    session = payload["session"]
+    incarnation = payload["incarnation"]
+    scope_id = f"session/{session}@{node}"
+
+    stub = HistoryStub(history_channel(address, bearer))
+    unauth_stub = HistoryStub(history_channel(address, unauth_bearer))
+    src = h.Source(source_id=node, scope_id=scope_id)
+
+    if mode == "transcripts-default-off":
+        caps = stub.Describe(h.Source(source_id=node, scope_id="node"), timeout=5)
+        assert h.OPERATION_TRANSCRIPT_PAGE not in caps.supported
+        assert h.OPERATION_WATCH_TRANSCRIPT not in caps.supported
+        for fn in (
+            lambda: stub.TranscriptPage(h.TranscriptPageRequest(source=src, limit=10), timeout=5),
+            lambda: list(stub.WatchTranscript(h.WatchTranscriptRequest(source=src), timeout=5)),
+        ):
+            try:
+                fn()
+                raise AssertionError("expected UNIMPLEMENTED")
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
+        print("DEFAULT_OFF_OK", flush=True)
+        return
+
+    if mode == "transcripts-page":
+        caps = stub.Describe(h.Source(source_id=node, scope_id="node"), timeout=5)
+        assert h.OPERATION_TRANSCRIPT_PAGE in caps.supported
+        assert h.OPERATION_WATCH_TRANSCRIPT in caps.supported
+        for call in (
+            lambda: unauth_stub.TranscriptPage(h.TranscriptPageRequest(source=src, limit=1), timeout=5),
+            lambda: unauth_stub.TranscriptPage(
+                h.TranscriptPageRequest(
+                    source=h.Source(source_id=unauth_node, scope_id=f"session/{session}@{unauth_node}"),
+                    limit=1,
+                ),
+                timeout=5,
+            ),
+            lambda: stub.TranscriptPage(
+                h.TranscriptPageRequest(
+                    source=h.Source(source_id=masked_node, scope_id=f"session/{session}@{masked_node}"),
+                    limit=1,
+                ),
+                timeout=5,
+            ),
+        ):
+            try:
+                call()
+                raise AssertionError("expected PERMISSION_DENIED")
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.PERMISSION_DENIED, exc.code()
+
+        cursor = load_cursor(db, "history", "TranscriptPage", node, scope_id)
+        crash_on_second = bool(payload.get("crash_on_second"))
+        pages = 0
+        while True:
+            page = stub.TranscriptPage(
+                h.TranscriptPageRequest(
+                    source=src,
+                    cursor=cursor,
+                    limit=1,
+                    order=h.TRANSCRIPT_ORDER_NEWEST_FIRST,
+                    live_before=h.TranscriptCheckpoint(incarnation=incarnation, offset=200),
+                ),
+                timeout=5,
+            )
+            assert page.status == h.TRANSCRIPT_STATUS_OK, page
+            pages += 1
+            if crash_on_second and pages == 2:
+                print("RECEIVED_BEFORE_COMMIT_PAGE2", flush=True)
+                sys.exit(70)
+            with db:
+                for idx, ev in enumerate(page.events):
+                    db.execute(
+                        "INSERT OR IGNORE INTO transcript_rows (source_id, scope_id, incarnation, offset, payload) VALUES (?, ?, ?, ?, ?)",
+                        (node, scope_id, incarnation, -(pages * 1000 + idx), ev.content.text.encode() if hasattr(ev.content, "text") else b"page"),
+                    )
+                if page.next_cursor:
+                    save_cursor(db, "history", "TranscriptPage", node, scope_id, page.next_cursor)
+            if not page.has_more or (payload.get("max_pages") and pages >= payload["max_pages"]):
+                break
+            assert page.next_cursor and page.next_cursor != cursor
+            cursor = page.next_cursor
+        print("TRANSCRIPTS_PAGE_OK", flush=True)
+        return
+
+    if mode == "transcripts-watch":
+        raw_cp = load_cursor(db, "history", "WatchTranscript", node, scope_id)
+        if raw_cp:
+            cp_obj = json.loads(raw_cp.decode())
+            after = h.TranscriptCheckpoint(incarnation=cp_obj["incarnation"], offset=cp_obj["offset"])
+        else:
+            after = h.TranscriptCheckpoint(incarnation=incarnation, offset=100)
+
+        crash_before_commit = bool(payload.get("crash_before_commit"))
+        expect_gap = bool(payload.get("expect_gap"))
+        stream = stub.WatchTranscript(
+            h.WatchTranscriptRequest(source=src, after=after, timestamps=True),
+            timeout=5,
+        )
+        for frame in stream:
+            kind = frame.WhichOneof("result")
+            if kind == "ready":
+                # Never advance checkpoint on Ready.
+                continue
+            if kind == "gap":
+                if expect_gap:
+                    print("TRANSCRIPTS_GAP_OK", flush=True)
+                    return
+                raise AssertionError(f"unexpected transcript gap {frame.gap}")
+            if kind == "row":
+                if crash_before_commit:
+                    print(f"RECEIVED_BEFORE_COMMIT {frame.row.checkpoint.offset}", flush=True)
+                    sys.exit(70)
+                cp_bytes = json.dumps(
+                    {"incarnation": frame.row.checkpoint.incarnation, "offset": frame.row.checkpoint.offset}
+                ).encode()
+                with db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO transcript_rows (source_id, scope_id, incarnation, offset, payload) VALUES (?, ?, ?, ?, ?)",
+                        (node, scope_id, frame.row.checkpoint.incarnation, frame.row.checkpoint.offset, b"watch"),
+                    )
+                    save_cursor(db, "history", "WatchTranscript", node, scope_id, cp_bytes)
+            else:
+                raise AssertionError(f"unexpected frame {kind}")
+        if expect_gap:
+            raise AssertionError("expected gap on incarnation change")
+        print("TRANSCRIPTS_WATCH_OK", flush=True)
+        return
+
+    if mode == "transcripts-revoked":
+        stream = stub.WatchTranscript(h.WatchTranscriptRequest(source=src), timeout=5)
+        first = next(stream)
+        assert first.WhichOneof("result") == "row"
+        try:
+            next(stream)
+            raise AssertionError("expected PERMISSION_DENIED after revocation")
+        except grpc.RpcError as exc:
+            assert exc.code() == grpc.StatusCode.PERMISSION_DENIED, exc.code()
+        print("REVOKED_OK", flush=True)
+        return
+
+
+def run_attention(mode: str, address: str, db: sqlite3.Connection, payload: dict) -> None:
+    bearer = payload["bearer"]
+    node = payload["node"]
+    second_node = payload.get("second_node", "second.node")
+    stub = AttentionStub(history_channel(address, bearer))
+    sel = a.Selection(source_id=node, scope_id="attention")
+
+    if mode == "attention-default-off":
+        caps = stub.Describe(sel, timeout=5)
+        assert a.OPERATION_PAGE not in caps.supported
+        assert a.OPERATION_WATCH not in caps.supported
+        for call in (
+            lambda: stub.Page(a.PageRequest(selection=sel, limit=10, order=a.ORDER_NEWEST_FIRST), timeout=5),
+            lambda: list(stub.Watch(a.WatchRequest(selection=sel), timeout=5)),
+        ):
+            try:
+                call()
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
+            else:
+                raise AssertionError("expected UNIMPLEMENTED")
+        print("DEFAULT_OFF_OK", flush=True)
+        return
+
+    if mode == "attention-page":
+        caps = stub.Describe(sel, timeout=5)
+        assert a.OPERATION_PAGE in caps.supported
+        assert a.OPERATION_WATCH in caps.supported
+        cursor = load_cursor(db, "attention", "Page", node, "attention")
+        watch_cursor = load_cursor(db, "attention", "Watch", node, "attention")
+        while True:
+            resp = stub.Page(
+                a.PageRequest(selection=sel, cursor=cursor, limit=2, order=a.ORDER_NEWEST_FIRST),
+                timeout=5,
+            )
+            assert resp.has_more == bool(resp.next_cursor)
+            with db:
+                for item in resp.items:
+                    db.execute(
+                        "INSERT OR REPLACE INTO attention_items (source_id, scope_id, item_id, oversized) VALUES (?, ?, ?, ?)",
+                        (node, "attention", item.id, 1 if item.oversized else 0),
+                    )
+                if not watch_cursor and resp.watch_cursor:
+                    watch_cursor = resp.watch_cursor
+                    save_cursor(db, "attention", "Watch", node, "attention", watch_cursor)
+                if resp.next_cursor:
+                    save_cursor(db, "attention", "Page", node, "attention", resp.next_cursor)
+            if not resp.has_more:
+                break
+            cursor = resp.next_cursor
+
+        # Keep a separate source checkpoint to prove sources never share progress.
+        with db:
+            save_cursor(db, "attention", "Watch", second_node, "attention", b"second-source-cursor")
+        assert load_cursor(db, "attention", "Watch", second_node, "attention") == b"second-source-cursor"
+        print("ATTENTION_PAGE_OK", flush=True)
+        return
+
+    if mode == "attention-watch":
+        cursor = load_cursor(db, "attention", "Watch", node, "attention")
+        crash_on_id = payload.get("crash_on_id")
+        stop_after = payload.get("stop_after")
+        applied = 0
+        stream = stub.Watch(a.WatchRequest(selection=sel, after=cursor), timeout=10)
+        try:
+            for frame in stream:
+                kind = frame.WhichOneof("result")
+                if kind == "ready":
+                    # Never advance checkpoint on Ready.
+                    continue
+                if kind == "gap":
+                    raise AssertionError(f"attention gap {frame.gap}")
+                if kind == "delta":
+                    dlt = frame.delta
+                    dk = dlt.WhichOneof("change")
+                    item_id = dlt.upsert.id if dk == "upsert" else dlt.clear.id
+                    if crash_on_id and item_id == crash_on_id:
+                        print(f"RECEIVED_BEFORE_COMMIT {item_id}", flush=True)
+                        sys.exit(70)
+                    with db:
+                        if dk == "upsert":
+                            db.execute(
+                                "INSERT OR REPLACE INTO attention_items (source_id, scope_id, item_id, oversized) VALUES (?, ?, ?, ?)",
+                                (node, "attention", dlt.upsert.id, 1 if dlt.upsert.oversized else 0),
+                            )
+                        elif dk == "clear":
+                            db.execute(
+                                "DELETE FROM attention_items WHERE source_id=? AND scope_id=? AND item_id=?",
+                                (node, "attention", dlt.clear.id),
+                            )
+                        if dlt.resume_cursor:
+                            save_cursor(db, "attention", "Watch", node, "attention", dlt.resume_cursor)
+                    applied += 1
+                    if stop_after is not None and applied >= stop_after:
+                        break
+        finally:
+            stream.cancel()
+        assert load_cursor(db, "attention", "Watch", second_node, "attention") == b"second-source-cursor"
+        print("ATTENTION_WATCH_OK", flush=True)
+        return
+
+    if mode == "attention-verify":
+        expected = payload["expected"]
+        rows = db.execute(
+            "SELECT item_id FROM attention_items WHERE source_id=? AND scope_id=? ORDER BY item_id",
+            (node, "attention"),
+        ).fetchall()
+        assert [r[0] for r in rows] == sorted(expected), ([r[0] for r in rows], expected)
+        print("EXACT", flush=True)
+        return
+
+
+def run_directory(mode: str, address: str, db: sqlite3.Connection, payload: dict) -> None:
+    bearer = payload["bearer"]
+    node = payload["node"]
+    stub = DirectoryStub(history_channel(address, bearer))
+    sel = d.Selection(source_id=node, scope_id="directory")
+
+    if mode == "directory-default-off":
+        caps = stub.Describe(d.Selection(source_id=node, scope_id="node"), timeout=5)
+        assert d.OPERATION_PAGE not in caps.supported
+        assert d.OPERATION_WATCH_DELTAS not in caps.supported
+        for call in (
+            lambda: stub.Page(d.PageRequest(selection=sel, limit=10, order=d.ORDER_NEWEST_FIRST), timeout=5),
+            lambda: list(stub.WatchDeltas(d.WatchRequest(selection=sel), timeout=5)),
+        ):
+            try:
+                call()
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
+            else:
+                raise AssertionError("expected UNIMPLEMENTED")
+        print("DEFAULT_OFF_OK", flush=True)
+        return
+
+    if mode == "directory-page":
+        caps = stub.Describe(d.Selection(source_id=node, scope_id="node"), timeout=5)
+        assert d.OPERATION_PAGE in caps.supported
+        assert d.OPERATION_WATCH_DELTAS in caps.supported
+        staged = []
+        cursor = b""
+        watch_cursor = b""
+        while True:
+            resp = stub.Page(d.PageRequest(selection=sel, cursor=cursor, limit=2, order=d.ORDER_NEWEST_FIRST), timeout=5)
+            assert resp.has_more == bool(resp.next_cursor)
+            if not watch_cursor and resp.watch_cursor:
+                watch_cursor = resp.watch_cursor
+            for ep in resp.endpoints:
+                staged.append((ep.id, ep.label))
+            if not resp.has_more:
+                break
+            cursor = resp.next_cursor
+        with db:
+            db.execute("DELETE FROM directory_endpoints WHERE source_id=? AND scope_id=?", (node, "directory"))
+            for ep_id, label in staged:
+                db.execute(
+                    "INSERT INTO directory_endpoints (source_id, scope_id, endpoint_id, label) VALUES (?, ?, ?, ?)",
+                    (node, "directory", ep_id, label),
+                )
+            save_cursor(db, "directory", "WatchDeltas", node, "directory", watch_cursor)
+        print("DIRECTORY_PAGE_OK", flush=True)
+        return
+
+    if mode == "directory-watch-deltas":
+        cursor = load_cursor(db, "directory", "WatchDeltas", node, "directory")
+        crash_on_id = payload.get("crash_on_id")
+        stop_after = payload.get("stop_after")
+        applied = 0
+        stream = stub.WatchDeltas(d.WatchRequest(selection=sel, after=cursor), timeout=10)
+        try:
+            for frame in stream:
+                kind = frame.WhichOneof("result")
+                if kind == "ready":
+                    continue
+                if kind == "gap":
+                    raise AssertionError(f"directory gap {frame.gap}")
+                if kind == "delta":
+                    dlt = frame.delta
+                    dk = dlt.WhichOneof("change")
+                    ep_id = (
+                        dlt.upsert.id
+                        if dk == "upsert"
+                        else (dlt.remove.id if dk == "remove" else dlt.node.node)
+                    )
+                    if crash_on_id and ep_id == crash_on_id:
+                        print(f"RECEIVED_BEFORE_COMMIT {ep_id}", flush=True)
+                        sys.exit(70)
+                    with db:
+                        if dk == "upsert":
+                            db.execute(
+                                "INSERT OR REPLACE INTO directory_endpoints (source_id, scope_id, endpoint_id, label) VALUES (?, ?, ?, ?)",
+                                (node, "directory", dlt.upsert.id, dlt.upsert.label),
+                            )
+                        elif dk == "remove":
+                            db.execute(
+                                "DELETE FROM directory_endpoints WHERE source_id=? AND scope_id=? AND endpoint_id=?",
+                                (node, "directory", dlt.remove.id),
+                            )
+                        if dlt.resume_cursor:
+                            save_cursor(db, "directory", "WatchDeltas", node, "directory", dlt.resume_cursor)
+                    applied += 1
+                    if stop_after is not None and applied >= stop_after:
+                        break
+        finally:
+            stream.cancel()
+        print("DIRECTORY_WATCH_OK", flush=True)
+        return
+
+    if mode == "directory-verify":
+        expected = payload["expected"]
+        rows = db.execute(
+            "SELECT endpoint_id FROM directory_endpoints WHERE source_id=? AND scope_id=? ORDER BY endpoint_id",
+            (node, "directory"),
+        ).fetchall()
+        assert [r[0] for r in rows] == sorted(expected), ([r[0] for r in rows], expected)
+        print("EXACT", flush=True)
+        return
+
+
+def run_export(mode: str, address: str, db: sqlite3.Connection, payload: dict) -> None:
+    bearer = payload["bearer"]
+    unauth_bearer = payload["unauth_bearer"]
+    node = payload["node"]
+    masked_node = payload["masked_node"]
+    unauth_node = payload["unauth_node"]
+    stub = ObserveExportStub(history_channel(address, bearer))
+    unauth_stub = ObserveExportStub(history_channel(address, unauth_bearer))
+    src = o.ExportSource(source_id=node, scope_id="node")
+    proj = o.ExportProjection(labels=True, include_transcript_page=False, include_session_metadata=False)
+    proj_key = "labels=1"
+
+    if mode == "export-default-off":
+        caps = stub.Describe(src, timeout=5)
+        assert len(caps.supported) == 0
+        for call in (
+            lambda: stub.ExportSnapshot(o.ExportSnapshotRequest(source=src, projection=proj), timeout=5),
+            lambda: stub.ExportPage(o.ExportPageRequest(source=src, limit=10, projection=proj), timeout=5),
+            lambda: list(stub.WatchExport(o.WatchExportRequest(source=src, projection=proj), timeout=5)),
+        ):
+            try:
+                call()
+                raise AssertionError("expected UNIMPLEMENTED")
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.UNIMPLEMENTED, exc.code()
+        print("DEFAULT_OFF_OK", flush=True)
+        return
+
+    if mode == "export-page":
+        caps = stub.Describe(src, timeout=5)
+        assert set(caps.supported) == {
+            o.EXPORT_OPERATION_SNAPSHOT,
+            o.EXPORT_OPERATION_PAGE,
+            o.EXPORT_OPERATION_WATCH,
+        }
+        for call in (
+            lambda: unauth_stub.Describe(src, timeout=5),
+            lambda: unauth_stub.ExportPage(
+                o.ExportPageRequest(source=o.ExportSource(source_id=unauth_node, scope_id="node"), limit=1),
+                timeout=5,
+            ),
+            lambda: stub.ExportSnapshot(
+                o.ExportSnapshotRequest(source=o.ExportSource(source_id=masked_node, scope_id="node")),
+                timeout=5,
+            ),
+        ):
+            try:
+                call()
+                raise AssertionError("expected PERMISSION_DENIED")
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.PERMISSION_DENIED, exc.code()
+
+        watermark = load_cursor(db, "observe_export", "Snapshot", node, "node", projection=proj_key)
+        if not watermark:
+            snap = stub.ExportSnapshot(o.ExportSnapshotRequest(source=src, projection=proj), timeout=5)
+            assert snap.status == o.EXPORT_STATUS_OK
+            watermark = snap.watermark_token
+            with db:
+                save_cursor(db, "observe_export", "Snapshot", node, "node", watermark, projection=proj_key)
+                save_cursor(db, "observe_export", "WatchExport", node, "node", watermark, projection=proj_key)
+
+        cursor = load_cursor(db, "observe_export", "ExportPage", node, "node", projection=proj_key)
+        crash_on_visible = bool(payload.get("crash_on_visible"))
+        partial_batches = 0
+        while True:
+            page = stub.ExportPage(
+                o.ExportPageRequest(
+                    source=src,
+                    cursor=cursor,
+                    limit=5,
+                    order=o.EXPORT_ORDER_NEWEST_FIRST,
+                    live_before=watermark,
+                    projection=proj,
+                ),
+                timeout=5,
+            )
+            if page.status == o.EXPORT_STATUS_PARTIAL_PROGRESS:
+                assert len(page.events) == 0 and page.has_more and page.next_cursor != cursor
+                partial_batches += 1
+                with db:
+                    save_cursor(db, "observe_export", "ExportPage", node, "node", page.next_cursor, projection=proj_key)
+                cursor = page.next_cursor
+            elif page.status == o.EXPORT_STATUS_OK:
+                if crash_on_visible and page.events:
+                    print("RECEIVED_BEFORE_COMMIT_EXPORT_PAGE", flush=True)
+                    sys.exit(70)
+                with db:
+                    for ev in page.events:
+                        db.execute(
+                            "INSERT OR IGNORE INTO export_events (source_id, scope_id, projection, event_id, truncated) VALUES (?, ?, ?, ?, ?)",
+                            (node, "node", proj_key, ev.message_id or str(ev.seq), 1 if ev.truncated else 0),
+                        )
+                    if page.next_cursor:
+                        save_cursor(db, "observe_export", "ExportPage", node, "node", page.next_cursor, projection=proj_key)
+                if not page.has_more:
+                    break
+                cursor = page.next_cursor
+            else:
+                raise AssertionError(f"unexpected status {page}")
+        print(f"EXPORT_PAGE_OK partial={partial_batches}", flush=True)
+        return
+
+    if mode == "export-watch":
+        after = load_cursor(db, "observe_export", "WatchExport", node, "node", projection=proj_key)
+        crash_before_commit = bool(payload.get("crash_before_commit"))
+        stream = stub.WatchExport(o.WatchExportRequest(source=src, after=after, projection=proj), timeout=5)
+        for frame in stream:
+            kind = frame.WhichOneof("result")
+            if kind == "ready_token":
+                # Ready watermark must not advance applied cursor.
+                continue
+            if kind == "gap":
+                raise AssertionError(f"export gap {frame.gap}")
+            if kind == "row":
+                if crash_before_commit:
+                    print("RECEIVED_BEFORE_COMMIT_EXPORT_WATCH", flush=True)
+                    sys.exit(70)
+                with db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO export_events (source_id, scope_id, projection, event_id, truncated) VALUES (?, ?, ?, ?, ?)",
+                        (node, "node", proj_key, frame.row.event.message_id or str(frame.row.event.seq), 1 if frame.row.event.truncated else 0),
+                    )
+                    if frame.row.resume_token:
+                        save_cursor(db, "observe_export", "WatchExport", node, "node", frame.row.resume_token, projection=proj_key)
+            else:
+                raise AssertionError(f"unexpected frame {kind}")
+        print("EXPORT_WATCH_OK", flush=True)
+        return
+
+    if mode == "export-revoked":
+        stream = stub.WatchExport(o.WatchExportRequest(source=src, projection=proj), timeout=5)
+        first = next(stream)
+        assert first.WhichOneof("result") == "row"
+        try:
+            next(stream)
+            raise AssertionError("expected PERMISSION_DENIED after revocation")
+        except grpc.RpcError as exc:
+            assert exc.code() == grpc.StatusCode.PERMISSION_DENIED, exc.code()
+        print("REVOKED_OK", flush=True)
+        return
+
+
 def main() -> None:
     mode = sys.argv[1]
     address = sys.argv[2]
@@ -461,6 +1022,22 @@ def main() -> None:
     if mode.startswith("bodies-"):
         payload = json.loads(sys.stdin.read())
         run_bodies(mode, address, db, payload)
+        return
+    if mode.startswith("transcripts-"):
+        payload = json.loads(sys.stdin.read())
+        run_transcripts(mode, address, db, payload)
+        return
+    if mode.startswith("attention-"):
+        payload = json.loads(sys.stdin.read())
+        run_attention(mode, address, db, payload)
+        return
+    if mode.startswith("directory-"):
+        payload = json.loads(sys.stdin.read())
+        run_directory(mode, address, db, payload)
+        return
+    if mode.startswith("export-"):
+        payload = json.loads(sys.stdin.read())
+        run_export(mode, address, db, payload)
         return
 
     bearer = sys.stdin.readline().strip()

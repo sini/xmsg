@@ -1568,4 +1568,174 @@ mod tests {
             ledger[2]
         );
     }
+
+    #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+    #[tokio::test]
+    async fn history_transcripts_independent_runner_contract() {
+        let (dir, issuer, hub, store, native, delegated) = setup_fixture().await;
+        let db_path = dir.path().join("independent_transcripts.sqlite");
+
+        async fn run_runner(
+            mode: &str,
+            addr: std::net::SocketAddr,
+            db_path: &std::path::Path,
+            input: serde_json::Value,
+            expected_codes: &[i32],
+        ) -> String {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut cmd = tokio::process::Command::new(
+                std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
+            );
+            cmd.arg(root.join("tests/support/independent_read_client.py"))
+                .arg(mode)
+                .arg(addr.to_string())
+                .arg(db_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.to_string().as_bytes())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out =
+                tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                    .await
+                    .expect("python client timed out")
+                    .unwrap();
+            assert!(
+                out.status
+                    .code()
+                    .is_some_and(|c| expected_codes.contains(&c)),
+                "python {mode} failed ({:?}): stdout={} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        let base_input = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "bearer": native.handle,
+                "unauth_bearer": delegated.handle,
+                "node": "fixture.node",
+                "masked_node": "masked.node",
+                "unauth_node": "unauth.node",
+                "session": SESSION_ID,
+                "incarnation": INCARNATION,
+            });
+            if let (Some(dst), Some(src)) = (v.as_object_mut(), extra.as_object()) {
+                for (k, val) in src {
+                    dst.insert(k.clone(), val.clone());
+                }
+            }
+            v
+        };
+
+        // 1. Default-off UNIMPLEMENTED.
+        let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_addr = off_listener.local_addr().unwrap();
+        let off_task = tokio::spawn(super::super::serve(
+            off_listener,
+            issuer.clone(),
+            hub.clone(),
+            store.clone(),
+        ));
+        assert_eq!(
+            run_runner(
+                "transcripts-default-off",
+                off_addr,
+                &db_path,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "DEFAULT_OFF_OK"
+        );
+        off_task.abort();
+
+        // 2. Enabled: TranscriptPage crash-before-commit on page 2 -> resume; WatchTranscript crash-before-commit -> resume.
+        let on_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let on_addr = on_listener.local_addr().unwrap();
+        let on_task = tokio::spawn(super::super::serve_with_transcripts(
+            on_listener,
+            issuer.clone(),
+            hub.clone(),
+            store.clone(),
+            Arc::new(StubTranscriptSource::ok(3)),
+        ));
+        let crash_out = run_runner(
+            "transcripts-page",
+            on_addr,
+            &db_path,
+            base_input(serde_json::json!({"crash_on_second": true})),
+            &[70],
+        )
+        .await;
+        assert_eq!(crash_out, "RECEIVED_BEFORE_COMMIT_PAGE2");
+        assert_eq!(
+            run_runner(
+                "transcripts-page",
+                on_addr,
+                &db_path,
+                base_input(serde_json::json!({"max_pages": 1})),
+                &[0],
+            )
+            .await,
+            "TRANSCRIPTS_PAGE_OK"
+        );
+        let watch_crash = run_runner(
+            "transcripts-watch",
+            on_addr,
+            &db_path,
+            base_input(serde_json::json!({"crash_before_commit": true})),
+            &[70],
+        )
+        .await;
+        assert!(watch_crash.starts_with("RECEIVED_BEFORE_COMMIT "));
+        assert_eq!(
+            run_runner(
+                "transcripts-watch",
+                on_addr,
+                &db_path,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "TRANSCRIPTS_WATCH_OK"
+        );
+        on_task.abort();
+
+        // 3. Open-stream revocation stops release.
+        let rev_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rev_addr = rev_listener.local_addr().unwrap();
+        let rev_task = tokio::spawn(super::super::serve_with_transcripts(
+            rev_listener,
+            issuer.clone(),
+            hub,
+            store,
+            Arc::new(StubTranscriptSource {
+                calls: AtomicUsize::new(0),
+                unsupported: AtomicBool::new(false),
+                rows: 2,
+                revoke_after_first: Some(issuer),
+                revoke_handle: Some(native.record.record_id.clone()),
+            }),
+        ));
+        assert_eq!(
+            run_runner(
+                "transcripts-revoked",
+                rev_addr,
+                &db_path,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "REVOKED_OK"
+        );
+        rev_task.abort();
+    }
 }
