@@ -758,9 +758,10 @@ def make_handler(state: FixtureState):
                                 continue
                             if action["kind"] == "silent":
                                 continue
+                            rows = action["rows"] if action["kind"] == "rows" else state.live_rows
                             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
                             ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"], "generation": msg["scope"]["generation"],
-                                                           "cursor": len(state.live_rows), "available": "ok", "rows": state.live_rows}))
+                                                           "cursor": rows[-1]["cursor"] if rows else 0, "available": "ok", "rows": rows}))
                         elif msg.get("type") == "subscribe":
                             sub = msg["sub"]
                             kind = msg["scope"]["kind"]
@@ -2707,6 +2708,7 @@ def main():
 
                     # Classic live_view recovery: transient error + missed-rows gap + 8s silence retry,
                     # leaving #live cancels retry, and refusal stays final with 1 subscribe.
+                    state.live_rows = [{"cursor": 5, "kind": "message", "text": "Old cursor 5 row"}]
                     state.live_view_plan = [{"kind": "error", "code": "unavailable"}]
                     ctx = browser.new_context(viewport={"width": 1280, "height": 800})
                     page = ctx.new_page()
@@ -2714,11 +2716,18 @@ def main():
                     page.goto(f"{origin}/#live/laptop-a/session-7/1", wait_until="domcontentloaded")
                     panel = page.locator("[data-live-session='session-7']")
                     expect(panel.locator(".mc-warn")).to_have_text("unavailable; retrying…", timeout=5000)
-                    expect(panel.locator(".mc-live-row")).to_have_count(len(state.live_rows), timeout=6000)
+                    expect(panel.get_by_text("Old cursor 5 row")).to_be_visible(timeout=6000)
                     live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
+                    state.live_view_plan = [{"kind": "rows", "rows": [
+                        {"cursor": 1, "kind": "message", "text": "Replayed cursor 1 row"},
+                        {"cursor": 2, "kind": "message", "text": "Replayed cursor 2 row"},
+                    ]}]
                     ws_send_text(state.ws_conns[-1], json.dumps({"v": 1, "type": "gap", "sub": live_subs[-1]["sub"], "reason": "cursor_expired", "unknown_loss": True, "reset": True}))
                     expect(panel.locator(".mc-warn")).to_have_text("missed rows (cursor_expired); retrying…", timeout=5000)
-                    expect(panel.locator(".mc-live-row")).to_have_count(len(state.live_rows), timeout=6000)
+                    expect(panel.get_by_text("Old cursor 5 row")).to_be_visible()
+                    expect(panel.get_by_text("Replayed cursor 1 row")).to_be_visible(timeout=6000)
+                    expect(panel.get_by_text("Replayed cursor 2 row")).to_be_visible()
+                    expect(panel.get_by_text("Old cursor 5 row")).to_have_count(0)
                     # Leaving #live during backoff cancels retry and unsubscribes.
                     state.live_view_plan = [{"kind": "error", "code": "unavailable"}]
                     live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]

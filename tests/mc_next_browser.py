@@ -7353,6 +7353,13 @@ def cell_workspace_live_recovery(run):
                 return
             if action["kind"] == "silent":
                 return
+            if action["kind"] == "rows":
+                ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"],
+                    "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
+                ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"],
+                    "generation": msg["scope"]["generation"], "cursor": action["rows"][-1]["cursor"],
+                    "available": "ok", "rows": action["rows"]}))
+                return
         return orig_reply(conn, msg)
 
     fx.reply = custom_reply
@@ -7375,12 +7382,27 @@ def cell_workspace_live_recovery(run):
         assert any(m.get("sub") == first_sub["sub"] for m in frames_of(fx, "unsubscribe"))
 
         # 2. Missed-rows gap ('cursor_expired') unsubscribes and retries, then recovers.
+        # Also verify resubscribe with restarted cursors (old up to 5 -> transient error -> replay 1, 2)
+        # keeps old rows while retrying, then replaces them with the new replay.
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "live_rows", "sub": live_subs[-1]["sub"], "generation": 7,
+            "cursor": 5, "available": "ok",
+            "rows": [{"cursor": 5, "kind": "turn", "text": "Old cursor 5 row"}],
+        }))
+        expect(workspace.get_by_text("Old cursor 5 row")).to_be_visible(timeout=5000)
+        live_plan.append({"kind": "rows", "rows": [
+            {"cursor": 1, "kind": "turn", "text": "Replayed cursor 1 row"},
+            {"cursor": 2, "kind": "turn", "text": "Replayed cursor 2 row"},
+        ]})
         ws_send_text(fx.conns[-1], json.dumps({
             "v": 1, "type": "gap", "sub": live_subs[-1]["sub"],
             "reason": "cursor_expired", "unknown_loss": True, "reset": True,
         }))
         expect(workspace.get_by_text("Live details missed rows. Retrying…")).to_be_visible(timeout=5000)
-        expect(workspace.get_by_text("Adapter activity")).to_be_visible(timeout=6000)
+        expect(workspace.get_by_text("Old cursor 5 row")).to_be_visible()
+        expect(workspace.get_by_text("Replayed cursor 1 row")).to_be_visible(timeout=6000)
+        expect(workspace.get_by_text("Replayed cursor 2 row")).to_be_visible()
+        expect(workspace.get_by_text("Old cursor 5 row")).to_have_count(0)
         live_subs = [m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view"]
         assert len(live_subs) == 3
 

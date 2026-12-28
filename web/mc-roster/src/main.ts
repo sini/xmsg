@@ -1091,6 +1091,7 @@ class MissionControlClient {
       available: null,
       ended: null,
       retrying,
+      fresh: true,
     };
     this.liveDeadlineTimer = window.setTimeout(() => {
       this.liveDeadlineTimer = undefined;

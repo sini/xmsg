@@ -51,6 +51,7 @@ export interface LiveState {
   available: string | null;
   ended: string | null;
   retrying?: string | null;
+  fresh?: boolean;
 }
 
 export interface SubRecord {
@@ -765,7 +766,9 @@ export class RosterStore {
       case "live_rows": {
         const live = this.live;
         if (!live || live.sub !== msg.sub || live.generation !== msg.generation || live.ended) return false;
-        live.rows = appendLiveRows(live.rows, msg.rows);
+        const base = live.fresh ? [] : live.rows;
+        live.fresh = false;
+        live.rows = appendLiveRows(base, msg.rows);
         live.available = msg.available;
         live.retrying = null;
         return true;
