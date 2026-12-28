@@ -958,7 +958,7 @@ fn read_batch(
         session_id: e.session_id.clone(),
         generation: e.generation,
     };
-    if cfg.local_host != e.node
+    if (cfg.local_host != e.node && e.node != "local")
         || actor.remote_caller().is_some()
         || crate::control::forwarded_namespace(actor.id()).is_some()
         || !has_current_grant(&tx, &cfg, actor.id(), Verb::Events, &target)?

@@ -641,7 +641,7 @@ pub(crate) fn journal_reports(
                         commit_path_live,
                         idle,
                         approval_required,
-                        cfg.revision.to_le_bytes().to_vec(),
+                        journal::compaction::capability_revision(&cfg),
                     )
                 } else {
                     let claude_compact_advertised =
@@ -663,7 +663,7 @@ pub(crate) fn journal_reports(
                         claude_compact_advertised,
                         idle,
                         approval_required,
-                        cfg.revision.to_le_bytes().to_vec(),
+                        journal::compaction::capability_revision(&cfg),
                     )
                 });
             }

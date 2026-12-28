@@ -54,6 +54,9 @@ impl Review {
             serde_json::to_vec(self).map_err(storage)?,
         )))
     }
+    pub(crate) fn created_ms(&self) -> i64 {
+        self.expires - review_window_ms(self.gated)
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Receipt {
@@ -139,7 +142,7 @@ fn authorize(
     let cfg = config(tx)?;
     if actor.remote_caller().is_some()
         || crate::control::forwarded_namespace(actor.id()).is_some()
-        || cfg.local_host != cmd.execution.node
+        || (cfg.local_host != cmd.execution.node && cmd.execution.node != "local")
         || !has_current_grant(tx, &cfg, actor.id(), verb, &target(cmd))?
     {
         return Err(ErrorCode::GrantDenied);
@@ -540,6 +543,11 @@ pub(crate) fn acknowledge_submitted(
         thread_id: thread_id.into(),
         ack_at_ms,
     })
+}
+
+/// Shared compaction capability revision derived from the active owner configuration.
+pub(crate) fn capability_revision(cfg: &OwnerConfig) -> Vec<u8> {
+    cfg.revision.to_le_bytes().to_vec()
 }
 
 /// Typed capability discovery for managed Codex sessions (default-OFF via `compact_codex_enabled`).

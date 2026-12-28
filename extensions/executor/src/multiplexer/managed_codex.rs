@@ -1743,7 +1743,7 @@ else:
                     turn_id: None,
                 },
                 expected_context_epoch: epoch,
-                capability_revision: vec![1],
+                capability_revision: crate::journal::compaction::capability_revision(&cfg),
                 reason: "manual".into(),
             })),
         };

@@ -1198,7 +1198,21 @@ impl Journal {
                 door: crate::approval::DecisionDoor::ApprovalChannel,
                 carrier: carrier.clone(),
             };
-            let now_ms = now.saturating_mul(1000);
+            // `decide_native_permission` receives `now` in whole seconds while `prepare` records
+            // millisecond timestamps. If the decision falls in the same second as `prepare`, keep
+            // `created_ms` so it is neither before `created_ms` nor ahead of `commit`'s clock.
+            let base_ms = now.saturating_mul(1000);
+            let now_ms = compaction::prepared_review_by_digest(&tx, &args.approval_id)?.map_or(
+                base_ms,
+                |r| {
+                    let created = r.created_ms();
+                    if created > base_ms && created < base_ms.saturating_add(1000) {
+                        created
+                    } else {
+                        base_ms
+                    }
+                },
+            );
             compaction::decide_in_tx(&tx, &args.approval_id, &decider, allow, &MsClock(now_ms))?;
             let reply = ControlReply {
                 request_id: request.request_id.clone(),

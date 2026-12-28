@@ -308,6 +308,7 @@
       {"tests": 4, "desc": "labels v2 uncovered clauses: HTTP rename same-key retry, stale candidate admission guard, and frozen 9830f495d HTTP/agent.sock send compat"},
       {"tests": 7, "desc": "persisted manual peer address store, lifecycle, validation, and pinned-peer tests"},
       {"tests": 1, "desc": "session CLI ExecutorControls socket recovery and refusal tests"},
+      {"tests": 1, "desc": "managed Codex compaction end-to-end two-terminal PTY rehearsal"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -319,6 +320,7 @@
     "tests/ancestor_walk.rs",
     "tests/claude_adapter.rs",
     "tests/claude_lstart_macos.rs",
+    "tests/codex_compact_e2e.rs",
     "tests/discovery_mdns.rs",
     "tests/doctor.rs",
     "tests/doctor_liveness.rs",
@@ -450,12 +452,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 136
+      "summaries": 137
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 136
+      "summaries": 137
     }
   }
 }

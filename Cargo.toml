@@ -132,6 +132,11 @@ path = "tests/claude_lstart_macos.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "codex_compact_e2e"
+path = "tests/codex_compact_e2e.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "discovery_mdns"
 path = "tests/discovery_mdns.rs"
 required-features = ["daemon"]
