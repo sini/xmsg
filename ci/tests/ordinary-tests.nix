@@ -34,17 +34,20 @@
             cargoArtifacts = artifacts;
             XMSG_EXECUTOR_BIN = "${inputs.xmsg.packages.${system}.xmsg-executor}/bin/xmsg-executor";
             XMSG_REQUIRE_EXECUTOR = "1";
+            XMSG_EXECUTOR_REQUIRE_TMUX = "1";
             nativeBuildInputs =
               if linux then
                 [
                   reader
                   pkgs.protobuf
                   pkgs.git
+                  pkgs.tmux
                 ]
               else
                 [
                   pkgs.python3
                   pkgs.git
+                  pkgs.tmux
                 ];
           }
         )).overrideAttrs
