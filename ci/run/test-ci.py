@@ -159,4 +159,11 @@ for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha"
         continue
     raise AssertionError(f"scheduler accepted {mutation}")
 receipts()
+summary_mod = __import__("importlib").import_module("mutant-summary")
+for bad in ("skipped", "cancelled", "failure", ""):
+    summary, md = summary_mod.summarize(bad, "success", "a" * 40, "schedule", "https://example.invalid/1")
+    assert not summary["passed"], bad
+    assert "All scheduled mutant jobs passed." not in md, bad
+summary, md = summary_mod.summarize("success", "success", "a" * 40, "schedule", "https://example.invalid/1")
+assert summary["passed"] and "All scheduled mutant jobs passed." in md
 print("PASS workflow coverage, publish dependencies and receipt controls")
