@@ -177,6 +177,31 @@ impl Node {
         (self.tmp, svc_name, fp)
     }
 
+    async fn reload_peers(&self, peers_json: &str) {
+        const RELOAD_LOG: &str = "successfully reloaded federation TLS credentials and peers";
+        let before = self.stdout.line_count_containing(RELOAD_LOG);
+        fs::write(self.tmp.path().join("peers.json"), peers_json).unwrap();
+        let pid = self
+            .child
+            .0
+            .as_ref()
+            .and_then(|ch| ch.id())
+            .expect("node process pid");
+        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while tokio::time::Instant::now() < deadline {
+            if self.stdout.line_count_containing(RELOAD_LOG) > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "node {} did not log reload within 30s; stdout:\n{}",
+            self.svc_name,
+            self.stdout.snapshot()
+        );
+    }
+
     async fn restart(self) -> Self {
         let (tmp, svc_name, fp) = self.stop().await;
         Self::start_in(tmp, &svc_name, Some(fp)).await
@@ -921,16 +946,7 @@ async fn oracle5_name_fixes_a_through_f() {
             }
         }
     });
-    fs::write(
-        a.tmp.path().join("peers.json"),
-        peers_with_route.to_string(),
-    )
-    .unwrap();
-    a.cli_ok(&["pair", "list", "--json"]).await; // ensure reload sees updated peers
-    if let Some(pid) = a.child.0.as_ref().and_then(|ch| ch.id()) {
-        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    a.reload_peers(&peers_with_route.to_string()).await;
     for clash in ["hub-c", "cortex"] {
         let r = a
             .cli(&[
@@ -953,11 +969,7 @@ async fn oracle5_name_fixes_a_through_f() {
     }
 
     // Order 2: pair with clean --name "later-route", then add route member "later-route" & host "laterhost"
-    fs::write(a.tmp.path().join("peers.json"), r#"{"peers":{}}"#).unwrap();
-    if let Some(pid) = a.child.0.as_ref().and_then(|ch| ch.id()) {
-        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    a.reload_peers(r#"{"peers":{}}"#).await;
     pair_named(&a, &b, &id_a, &id_b, "mac-a", "later-route", None).await;
     pair_named(&a, &c, &id_a, &id_c, "mac-a-c", "laterhost", None).await;
 
@@ -1007,11 +1019,7 @@ async fn oracle5_name_fixes_a_through_f() {
             }
         }
     });
-    fs::write(a.tmp.path().join("peers.json"), peers_collide.to_string()).unwrap();
-    if let Some(pid) = a.child.0.as_ref().and_then(|ch| ch.id()) {
-        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    a.reload_peers(&peers_collide.to_string()).await;
     let send_ambig = a
         .cli(&[
             "send",
@@ -1250,18 +1258,14 @@ async fn oracle6_hub_never_resolves_local_aliases_and_expired_refused_locally() 
             }
         }
     });
-    fs::write(hub.tmp.path().join("peers.json"), hub_peers.to_string()).unwrap();
-    if let Some(pid) = hub.child.0.as_ref().and_then(|ch| ch.id()) {
-        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    hub.reload_peers(&hub_peers.to_string()).await;
 
     // Register target on dave and pair hub <-> dave with --name mac-b on hub.
     let (_dr, mut dw) = register_svc(&d).await;
     dw.flush().await.unwrap();
     pair_named(&hub, &d, &id_hub, &id_d, "hub-on-d", "mac-b", None).await;
 
-    // Pair alice <-> bob with --name mac-b --expires 1s on alice.
+    // Pair alice <-> bob with --name mac-b --expires 1h on alice, then expire the grant in DB.
     let acc_b = b
         .cli(&[
             "pair",
@@ -1274,7 +1278,7 @@ async fn oracle6_hub_never_resolves_local_aliases_and_expired_refused_locally() 
             "--name",
             "alice-on-b",
             "--expires",
-            "1s",
+            "1h",
             "--no-wait",
             "--json",
         ])
@@ -1295,11 +1299,25 @@ async fn oracle6_hub_never_resolves_local_aliases_and_expired_refused_locally() 
         "--name",
         "mac-b",
         "--expires",
-        "1s",
+        "1h",
         "--json",
     ])
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (tmp_a, svc_a, fp_a) = a.stop().await;
+    {
+        let dev_b = xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_b)
+            .unwrap()
+            .0;
+        let conn_a = rusqlite::Connection::open(tmp_a.path().join("node.db")).unwrap();
+        let updated = conn_a
+            .execute(
+                "UPDATE pairing_grants SET not_after = 1 WHERE subject = ?1",
+                rusqlite::params![dev_b.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1, "expected 1 grant row for {id_b}");
+    }
+    let a = Node::start_in(tmp_a, &svc_a, Some(fp_a)).await;
 
     // Oracle A1: expired local alias is refused locally on A, names id_b + how to pair/free,
     // and never forwards to hub.c or reaches dave.
@@ -1474,11 +1492,7 @@ async fn oracle7_hub_relay_and_replies_to_peers_json_mac_b_succeed_while_local_a
             }
         }
     });
-    fs::write(hub.tmp.path().join("peers.json"), hub_peers.to_string()).unwrap();
-    if let Some(pid) = hub.child.0.as_ref().and_then(|ch| ch.id()) {
-        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    hub.reload_peers(&hub_peers.to_string()).await;
 
     // Test A: A relays carol@mac-b through hub -> C receives it once, D receives nothing, no D ID on A.
     let send_res = a

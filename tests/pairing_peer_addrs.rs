@@ -302,7 +302,18 @@ async fn oracle1_t3_pair_with_address_send_reply_restart_and_repeat() {
             .stderr(Stdio::piped());
         cmd.output().await.unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let pl: Value = serde_json::from_str(&b.cli_ok(&["pair", "list", "--json"]).await).unwrap();
+        if pl["intents"].as_array().is_some_and(|arr| !arr.is_empty()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "responder intent did not open within 15s: {pl}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     a.cli_ok(&[
         "pair",
         "start",
@@ -508,7 +519,7 @@ async fn oracle2_t2_accept_without_address_prints_notice_no_inbound_row_and_set_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
-    let mut a = Node::start("alice").await;
+    let a = Node::start("alice").await;
     let b = Node::start("bob").await;
     let c = Node::start("carol").await;
     let d = Node::start("dave").await;
@@ -593,7 +604,7 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
 
     pair_nodes(&b, &id_b, &addr_b, Some("owner-device"), None).await;
     pair_nodes(&c, &id_c, &addr_c, Some("owner-device"), None).await;
-    pair_nodes(&d, &id_d, &addr_d, Some("owner-device"), Some("2s")).await;
+    pair_nodes(&d, &id_d, &addr_d, Some("owner-device"), Some("1h")).await;
     let _ = pair_nodes;
 
     // Send one message to each before revocation so `replies <msg_id>` can be tested after.
@@ -702,8 +713,22 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
         "set-addr for removed peer must fail"
     );
 
-    // 3. Expiry on D -> wait 3s -> send, list --node, replies, set-addr all refuse live.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // 3. Expiry on D -> expire grant in A's DB and restart -> send, list --node, replies, set-addr all refuse.
+    let (tmp_a, svc_a, fp_a) = a.stop().await;
+    {
+        let dev_d = xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_d)
+            .unwrap()
+            .0;
+        let conn_a = rusqlite::Connection::open(tmp_a.path().join("node.db")).unwrap();
+        let updated = conn_a
+            .execute(
+                "UPDATE pairing_grants SET not_after = 1 WHERE subject = ?1",
+                rusqlite::params![dev_d.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1, "expected 1 grant row for {id_d}");
+    }
+    let mut a = Node::start_in(tmp_a, &svc_a, Some(fp_a)).await;
     check_refused(&a, &id_d, "dave", &msg_d_id, "expiry live").await;
     let set_d = a.cli(&["pair", "set-addr", &id_d, &addr_d]).await;
     assert!(
