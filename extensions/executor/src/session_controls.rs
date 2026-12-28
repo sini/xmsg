@@ -437,8 +437,9 @@ impl compaction::Manager for ManagedCodexCompactManager<'_> {
             .map_err(metadata_error)?
             .and_then(|v| u64::try_from(v).ok())
             .unwrap_or(1);
+        let cfg = config(self.db)?;
         Ok(compaction::Observation {
-            revision: vec![1],
+            revision: compaction::capability_revision(&cfg),
             epoch,
             idle: running_idle,
         })
@@ -519,11 +520,7 @@ impl Journal {
                 op: command.operation_id.clone(),
                 execution: args.execution.clone(),
                 epoch: args.expected_context_epoch,
-                revision: if args.capability_revision.is_empty() {
-                    vec![1]
-                } else {
-                    args.capability_revision.clone()
-                },
+                revision: args.capability_revision.clone(),
                 reason: if args.reason == "context_pressure" {
                     compaction::Reason::ContextPressure
                 } else {

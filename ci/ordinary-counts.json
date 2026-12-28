@@ -310,6 +310,7 @@
       {"tests": 19, "desc": "node-managed Ed25519 federation identity, renewal, confirmed reset, and crash recovery tests"},
       {"tests": 8, "desc": "local paired-peer alias store upgrade, T3, T4, validation, race, and lifecycle tests"},
       {"tests": 1, "desc": "session CLI ExecutorControls socket recovery and refusal tests"},
+      {"tests": 1, "desc": "managed Codex compaction end-to-end two-terminal PTY rehearsal"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -321,6 +322,7 @@
     "tests/ancestor_walk.rs",
     "tests/claude_adapter.rs",
     "tests/claude_lstart_macos.rs",
+    "tests/codex_compact_e2e.rs",
     "tests/discovery_mdns.rs",
     "tests/doctor.rs",
     "tests/doctor_liveness.rs",
@@ -455,11 +457,13 @@
       "failed": 0,
       "ignored": 16,
       "summaries": 138
+      "summaries": 137
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
       "summaries": 138
+      "summaries": 137
     }
   }
 }
