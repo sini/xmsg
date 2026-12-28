@@ -1,6 +1,6 @@
 ---
 title: Enrollment CA
-description: Planned OIDC enrollment for xmsg host identities, with an in-process CA, browser sign-in and automatic renewal.
+description: Opt-in OIDC enrollment for xmsg host identities, with an in-process CA, browser sign-in and automatic renewal.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -12,7 +12,7 @@ import Status from '../../../components/Status.astro';
 The enrollment CA runs inside `xmsg serve`; it does not require a separate CA
 service. Local fixture checks do not establish live Google or Kanidm compatibility.
 Real-provider acceptance and deployment remain operator-run work. V1 supports
-`loopback` and `paste`. The optional device flow below is planned; Google device
+`loopback` and `paste`. The optional device flow below is opt-in (off by default); Google device
 support remains **unverified** until an owner-run real-provider acceptance check.
 </Aside>
 
@@ -57,7 +57,7 @@ The CA never issues the hub's own canonical name or a concrete peer's reserved
 name. Its root is separate from fleet and Kubernetes roots. Pod identities remain
 with their cluster issuer.
 
-**Planned name-ownership checks:** browser, pasted-redirect and device-code issuance, and
+**Name-ownership checks:** browser, pasted-redirect and device-code issuance, and
 renewal, recheck the proposed identity after waiting for store access and before issuing the
 certificate. An earlier device approval does not reserve a name. A foreign or ambiguous name
 is refused; normal renewal of the same bound identity remains supported.
@@ -66,11 +66,11 @@ Before upgrading a hub that uses mixed host/user and namespace/service-account p
 check for ambiguous aliases, **even if enrollment is disabled**. Another allowed full URI
 must not be able to derive the requested name. The configuration may load while those dynamic
 identities are refused. Reserve pods with concrete CA leaf entries or partition the patterns;
-see the [upgrade check and example](/concepts/hubs-and-leaves/#planned-reserve-pod-names-before-upgrading).
+see the [upgrade check and example](/concepts/hubs-and-leaves/#reserve-pod-names-before-upgrading).
 
 ## Initialize and configure the hub
 
-Run these planned commands as the UID that will run the CA. Paths are examples;
+Run these commands as the UID that will run the CA. Paths are examples;
 `hub.crt` and `hub.key` are the hub's existing federation credentials.
 
 ```sh
@@ -156,7 +156,7 @@ explicit user rule:
 This policy admits Alice's enrolled names and gives them a durable mailbox without
 one concrete peer entry per machine. Add separate rules for other policy users;
 issuing a certificate and admitting it to the bus are separate decisions. For a
-mixed fleet/enrollment hub, see [bundle isolation](/concepts/hubs-and-leaves/#planned-enrolled-nodes-and-bounded-hub-mailboxes).
+mixed fleet/enrollment hub, see [bundle isolation](/concepts/hubs-and-leaves/#enrolled-nodes-and-bounded-hub-mailboxes).
 
 ```sh
 xmsg serve --db-path ./hub.db \
@@ -248,11 +248,11 @@ a dial-out laptop; it does not advertise a publicly dialable address. The daemon
 still needs its peers file and federation listener. The hub's `leaf: true` rule
 is what gives this pattern-admitted node a mailbox.
 
-## Planned: device sign-in from a remote terminal
+## Device sign-in from a remote terminal (opt-in)
 
 Device enrollment requires a CA operator for **every request**, after the provider
 sign-in. It is disabled by default. Existing loopback and paste flows keep their
-behavior. The commands in this section illustrate the planned interface; they
+behavior. The commands in this section use the live-daemon interface; they
 have not yet been verified against the final device implementation.
 
 ### Enable a supported provider
@@ -381,7 +381,7 @@ It rechecks wall time every 30 seconds while waiting, so a deadline crossed duri
 suspend is picked up within one check after wake. If the CA returns
 `reenroll_required`, automatic renewal stops and logs the reason. Use a new state
 directory for fresh enrollment.
-**Planned renewal ownership check:** renewal preserves the trust domain in the CA-signed
+**Renewal ownership check:** renewal preserves the trust domain in the CA-signed
 certificate, even if the policy's domain has changed. Its exact canonical
 `/host/<host>/user/<user>` path must match the stored user and host; a namespace/service-account
 URI that derives the same alias is refused. Renewal then holds a fresh full-URI ownership
@@ -588,7 +588,7 @@ new fingerprint and switch its state directory. Do not copy `root.key` to client
 or reuse the fleet/cluster CA key. Enrollment-root compromise affects its admitted
 users and the patterns bound to that bundle, not unrelated fleet bundles.
 
-## Planned: read-only CA application diagnostics
+## Read-only CA application diagnostics
 
 As the CA's Unix user, run `xmsg doctor --json`. Its local view reports actual parsed
 enrollment configuration, expiry of the **loaded public root**, policy-reload degradation,

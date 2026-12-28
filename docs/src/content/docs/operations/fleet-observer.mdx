@@ -41,13 +41,13 @@ doctor` reports an entry whose `allow` is `["observe"]` as `observe-only, not
 dialled` (`INFO`). Bare-name send resolution and queue handoff claim lookup
 skip these entries.
 
-Planned for the next release, use a reserved placeholder such as
+Use a reserved placeholder such as
 `collector.invalid:7788` for a non-leaf collector that only dials in.
 `xmsg list` and `/v1/recipients` report it as `inbound-only (not dialed)`
 without probing it or marking tag coverage incomplete. Observe-only entries
 with ordinary addresses stay out of the list.
 
-Planned for the next release, leaf inbox and control polls skip peers whose
+Leaf inbox and control polls skip peers whose
 only permission is `observe`, including after a peer reload. Setting
 `dial: outbound` or `default_route: true` cannot turn an observe-only collector
 into a messaging hub. Keep the entry for reverse observation. The leaf still
@@ -139,7 +139,7 @@ programs.xmsg.messageBodies = {
 
 The collector peer still needs `observeTranscript = true`, as shown below.
 
-### Planned harness transcript sources
+### Harness transcript sources
 
 Pass `--harness-transcript-config` (or `XMSG_HARNESS_TRANSCRIPT_CONFIG`) to the
 source daemon with a JSON file for the stores this node may read.
@@ -315,7 +315,7 @@ configures its outbound hub connection and grants the end collector separately:
 ```
 
 For a [Helm leaf sidecar](/operations/helm-and-kubernetes/#leaf-sidecar)
-(planned chart support), pass the leaf's `fleet.reverseObserveFor` result to
+(using `fleet.reverseObserveFor`), pass the leaf's `fleet.reverseObserveFor` result to
 `leaf.reverseObserve` and the non-dialable `fleet.peersRenderedFor` entries
 with exactly `allow = [ "observe" ]` to `leaf.observePeers`. Leave the dialled
 hubs in `leaf.hubs`. Replacing the ConfigMap after rendering bypasses the
@@ -491,7 +491,7 @@ programs.xmsg.observeCollector = {
 This staged option requires a build with `--features mc-contracts` and
 `protoc`. Existing configurations keep their current behavior. In an isolated
 test environment, add `--messaging-grpc-listen 127.0.0.1:9430` to a daemon
-already configured for federation. For parallel tests, the planned
+already configured for federation. For parallel tests,
 `--messaging-grpc-listen 127.0.0.1:0` reports the OS-assigned address on stderr.
 Use the address following `messaging-grpc ` in the send configuration below.
 Read it again after each restart. This listener uses the daemon's federation
@@ -669,7 +669,7 @@ executor owner trust or configure a trusted caller bridge, and grant the
 corresponding `status`, `dispatch`, and `stop` access. The collector withholds
 commands until it verifies an allowed executor observation.
 
-### Planned browser send
+### Browser send (opt-in)
 
 <Status id="mission-control.browser-send" />
 
@@ -677,7 +677,7 @@ To let Mission Control send a message to an observed Claude conversation from th
 `mission_control.send` to exactly one transport. Without it, the collector refuses a send at
 prepare with `unavailable` and does not offer `send` in its hello. A `send` with both transports,
 or with neither, is refused when the configuration is read. See
-[browser send](/mission-control/#planned-browser-send) for who can send and what it reaches.
+[browser send](/mission-control/#browser-send-opt-in) for who can send and what it reaches.
 
 On a host, point the collector at the daemon's HTTP socket:
 
@@ -788,7 +788,7 @@ through a loopback HTTPS reverse proxy, a cross-site HTTPS OIDC IdP, and a real
 `xmsg observe-collector` polling a mTLS source node; `mission-control.web`
 remains planned until the two-MacBook live gate completes.
 
-### Planned viewer access
+### Viewer access
 
 `viewer_allowlist` matches verified email addresses. `viewer_groups` matches
 exact group names from the verified ID token. The issuer requests the
@@ -975,7 +975,7 @@ explicit scope it needs, such as `{"kind":"attention"}` for an attention
 poller. See the [owner CLI](/reference/cli-and-mcp/#mission-control-owner-cli)
 for minting and revocation.
 
-For the planned session and stream transports, a reverse proxy passes WebSocket
+For the session and stream transports, a reverse proxy passes WebSocket
 upgrades and streaming responses through without buffering. Preserve
 `Origin`, `Sec-Fetch-Site`, `Cookie`, and `Authorization` unchanged. Keep
 the proxy's idle timeout above the session's heartbeat interval and its request
@@ -1050,7 +1050,7 @@ stored rows. See the [wire contract](/reference/http-and-sockets/#node-observati
 
 ## Observation polling
 
-Planned: set the top-level `observe_poll_ms` in `collector.json` to set the minimum
+Set the top-level `observe_poll_ms` in `collector.json` to set the minimum
 spacing between observation requests to each source. It defaults to `2000` milliseconds.
 The collector refuses to start with a value below `1000`. The 30-second snapshot
 refresh target still applies. Scheduled observation and remote executor reads
@@ -1350,7 +1350,7 @@ one way to configure it, not a requirement.
    hub, and collector, and remove the `xmsg activity hook` entries. Delivery
    hooks remain untouched.
 
-### Open the planned terminal view
+### Open the terminal view
 
 Use the collector's exact public origin and the configured native client
 ID. Keep the command on a terminal you control while approving the code.
@@ -1390,7 +1390,7 @@ each is off by default.
    `observe` in the same entry; a right without it is a load error. Only
    `executor_observe` permits `list`, `status` and `result`. The node route
    accepts `dispatch` and `stop` only from an `execute` peer and requires the
-   collector's original Unix-ms `requested_at` for either effect. Planned:
+   collector's original Unix-ms `requested_at` for either effect.
    `execute` also covers `interrupt` and `replace`, and `requested_at` is
    required on all four effects. A
    `targets` list limits the route to named session IDs. It refuses both
@@ -1408,7 +1408,7 @@ each is off by default.
    `status` on `{"kind": "node_sessions"}`. A `stop` grant on that target
    can stop sessions launched by other principals (see
    [Executor contracts](/reference/executor-contracts/#remote-principal)).
-   Planned: an `interrupt` grant on that target can interrupt any session's
+   An `interrupt` grant on that target can interrupt any session's
    turn. Restart has no `node_sessions` route: it needs `replace` in the
    template's `lifecycle_verbs`, on sessions the same owner identity launched
    remotely.
@@ -1451,14 +1451,14 @@ sees for this collector's polls. A node appears in `executor` or in
 `remote_executors`, never both. `approval_socket` and
 `approval_credential_file` belong on the executor node.
 
-Planned: remote executor `poll_ms` defaults to `5000`. The collector refuses to start
+Remote executor `poll_ms` defaults to `5000`. The collector refuses to start
 with a value below `1000`. These polls share the node's per-peer observe budget and
 the collector's source read slot with observation. Size both poll intervals for their
 combined request rate. Five consecutive cycles skipped for local slot contention
 mark the executor unreachable. The view still shows the age of the last observation
 until a fresh poll succeeds.
 
-Planned: set `live_view: true` for a direct remote node to offer the owner browser's
+Set `live_view: true` for a direct remote node to offer the owner browser's
 live view. The peer needs `observe` and `live_view`. The executor must grant
 `events` to the verified owner as `remote:<peer>/<iss>#<sub>`, where `<peer>`
 is the collector's federation identity. For sessions launched by another
@@ -1469,7 +1469,7 @@ node allows two in-flight pages and 60 pages per minute. The collector retains
 the Events read audit for seven days. The local view keeps its 1,000 ms default.
 
 Set `commands: ["dispatch", "stop"]` on an observed direct source to
-offer those actions to owner browsers. Planned: `"interrupt"` and `"replace"`
+offer those actions to owner browsers. `"interrupt"` and `"replace"`
 add Interrupt turn and Restart. The configured `actor` remains
 the identity used for background observations. The executor lists sessions the poll actor may view with `status` and
 templates that actor may dispatch. Use the owner's identity as the poll
@@ -1555,7 +1555,7 @@ the session in its targets, and a public verdict with an open activation interva
 Selection is off by default. With no selection config every session is private, and owner and
 granted paths are unchanged.
 
-**Planned community message bodies.** The sending node must enable body
+**Community message bodies (opt-in).** The sending node must enable body
 capture. A body can record consent from a live Codex or Antigravity
 generation, a live Claude generation on Linux, or a local service with a
 verified process and registration. `register.sock` and leaf service
@@ -1589,7 +1589,7 @@ From Home Manager, set `programs.xmsg.observePublic` to the same object.
 - `rules` is a subset of `repo` and `label`; the default is `["repo"]`. Per-generation overrides
   work in every mode, so `"rules": []` means explicit selection only.
 - `repo`: the session's attested working directory is at or below a `public_roots` entry.
-- `label`: under the planned registration rules only an owner pin or verified launch label matches a `name_patterns` glob (`*` only), **and** the session
+- `label`: only an owner pin or verified launch label matches a `name_patterns` glob (`*` only), **and** the session
   is inside `label_boundary`: its working directory is under `label_boundary.roots`, or the
   executor launched it under a listed profile `(id, revision)`.
   For a Teams worker, the owner can set [launch_label](/reference/executor-contracts/#worker-launch-labels)
@@ -1683,7 +1683,7 @@ xmsg observe public clear SESSION_ID GENERATION
 
 Each override names one exact recorded generation; there is no node-wide or session-wide form,
 and a generation the node has not recorded is refused. Overrides are ordered, audited records with
-their source (`cli` here, `mc` for the planned Mission Control actions) and the caller's
+their source (`cli` here, `mc` for Mission Control actions) and the caller's
 `(uid, pid, exe)`. Each source's latest record is its override, and `clear` removes only that
 source's own. A force-private from either source wins over a force-public from the other. The
 activation is backfill when any current force-public says so.

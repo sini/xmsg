@@ -119,10 +119,10 @@ next start. IDs and opted-in
 labels are metadata entrusted to the collector; a compromised trusted node or
 collector can disclose them. See the [grant example](/operations/fleet-observer/#grant-a-collector-access).
 
-Planned harness transcript pages use the same peer opt-in and an explicit
+Harness transcript pages use the same peer opt-in and an explicit
 source-store configuration. The source and collector audit the read using
 metadata only. The collector does not persist or replay the projected page.
-See [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources).
+See [harness transcript sources](/operations/fleet-observer/#harness-transcript-sources).
 
 ## Reading the evidence
 
@@ -173,7 +173,7 @@ Once validated in this process, retained metadata may remain visible as stale
 during a temporary outage. Denial and scope changes mask old history before purge. For owners, Mission Control's **Channel** tab merges live fleet exchange metadata (`from`, `to`, `message_id`, `reply_id`, `thread_id`, `kind`, `outcome`, and timestamps) by `message_id` and surfaces `source_gap` rows explicitly. It does not carry message bodies in this metadata (`body: not_recorded` or `retained at node`); an owner can fetch one on request with **Show message** from a node that captures bodies. Body detail and transcript views (<Status id="fleet-observer.body-transcript-views" />) remain unimplemented. See [operations](/operations/fleet-observer/) and the
 [wire reference](/reference/http-and-sockets/#node-observation-export).
 
-The planned **Graph** tab uses the same owner-visible live exchange
+The **Graph** tab uses the same owner-visible live exchange
 metadata to count directed endpoint traffic in the most recent 15 minutes.
 A merged exchange counts once. The graph and its text table show counts
 and endpoint addresses. Reported counterparts can appear before they have
@@ -264,7 +264,7 @@ into a revocable local session. A native client obtains its own credential
 through a browser-approved device grant. Both use the same owner principal
 and have independent credential records and expiration times.
 
-### Planned viewer sessions
+### Viewer sessions
 
 The viewer class uses the same browser sign-in with a dedicated read scope.
 The collector applies that scope before sending metadata to the browser.
@@ -275,7 +275,7 @@ their replay cursors.
 
 <Status id="mission-control.http" />
 
-The planned session transports show one scoped view of fleet metadata and
+The session transports show one scoped view of fleet metadata and
 open attention items. The view starts Unknown until a complete snapshot
 arrives. A synchronized connection is Live when its nodes deliver live
 updates. It is Delayed when at least one node delivers in batches.
@@ -287,7 +287,7 @@ the last applied observation are shown separately from connection state.
 See [issuer setup](/operations/fleet-observer/#mission-control-issuer) and
 the [wire reference](/reference/http-and-sockets/#mission-control-issuer-routes).
 
-### Planned community observers
+### Community observers (opt-in)
 
 <Status id="mission-control.community" />
 
@@ -296,14 +296,14 @@ for giving a public audience read-only insight into chosen work. It signs in
 through a community-only identity provider, never the owner's issuer, and holds
 a fixed read-only capability set rather than a grant. It is off by default.
 Which sessions it may see is decided at the source node, not by the collector;
-that selection and the public projection are planned separately. See
-[community observers](/mission-control/#planned-community-observers).
+that selection and the public projection are configured separately (`community.enable`, default `false`). See
+[community observers](/mission-control/#community-observers-opt-in).
 
-The planned public roster uses a field allowlist separate from the owner
+The public roster uses a field allowlist separate from the owner
 view. A node appears only while it has a visible public endpoint. A source
 withdrawal removes the endpoint and its event metadata on the next poll.
 
-Planned public message bodies require a source-side consent stamp from capture
+Public message bodies (opt-in) require a source-side consent stamp from capture
 time and a still-public session generation at read time. Nodes must opt in to
 capture and grant the observer both `observe_public` and `observe_transcript`.
 Bodies from imported history and remote copies are unavailable.
