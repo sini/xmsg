@@ -162,6 +162,7 @@ export default defineConfig({
 						{ label: 'Mission Control in Kubernetes (planned)', slug: 'operations/mission-control-kubernetes' },
 						{ label: 'macOS', slug: 'getting-started/macos' },
 						{ label: 'macOS Staging', slug: 'getting-started/macos-staging' },
+						{ label: 'Two Clean MacBooks (planned)', slug: 'getting-started/macos-two-macbooks' },
 						{ label: 'Arch Linux', slug: 'getting-started/arch' },
 						{ label: 'Ubuntu', slug: 'getting-started/ubuntu' },
 						{ label: 'Fedora', slug: 'getting-started/fedora' },

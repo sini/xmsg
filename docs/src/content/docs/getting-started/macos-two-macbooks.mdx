@@ -1,0 +1,53 @@
+---
+title: Two Clean MacBooks
+description: Planned quickstart for connecting two clean non-Nix MacBooks using the public macOS install, manual pairing, routed/direct list and send, Mission Control, and Tailscale fallback.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Status from '../../../components/Status.astro';
+
+<Status id="xmsg.macos-staging" />
+
+<Aside type="caution" title="Not yet verified on two clean MacBooks">
+This quickstart is planned and has **not been verified end-to-end on two clean non-Nix MacBooks** yet. Several prerequisites below remain unverified or unavailable on this release:
+
+- **No approved public release or Homebrew tap pin yet:** [macOS Staging](/getting-started/macos-staging/) has no published run/artifact pin yet, and the Cargo instructions on [macOS](/getting-started/macos/) are **not verified on this release**.
+- **GUI Tailscale is unsupported for `discovery.tailnet`:** The App Store and standalone GUI Tailscale (`IPNExtension`) variants do not expose `/var/run/tailscaled.socket`.
+- **Executor caller attribution is unavailable on unqualified Macs:** Ordinary messaging works, while [executor caller attribution](/reference/executor-contracts/#daemon-caller-attribution-bridge) requires native qualification of the specific OS, kernel, and runtime.
+</Aside>
+
+## 1. Install and start `xmsg` on each MacBook
+
+Choose one of the two documented non-Nix paths on **both** MacBooks (neither is a public zero-pin release yet):
+
+- **Homebrew staging (when an approved staging run pin is published):** follow [macOS Staging](/getting-started/macos-staging/) to run `verify_staging.py preflight`, install via the disposable local tap, prepare the LaunchAgent, and start the service with `brew services start`.
+- **Cargo from source (unverified on this release):** follow [macOS](/getting-started/macos/) to install with `cargo install --locked --git ... xmsg`, run `xmsg serve` (or load the `launchd` LaunchAgent), and check `xmsg list --json` and `xmsg doctor --json`.
+
+To connect a coding harness (Claude Code, Codex, Antigravity, Pi, OpenCode, or Hermes), follow the [macOS harness notes](/getting-started/macos/#connect-claude-code) or the [macOS Staging harness table](/getting-started/macos-staging/).
+
+## 2. Pair the two MacBooks
+
+With `--fed-listen` enabled on each daemon, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
+
+1. Print each MacBook's `xmsg-spki1:` device ID with `xmsg pair id`.
+2. On the responder MacBook, open a `120`-second pairing window with `xmsg pair accept <peer-id>`. If `discovery.mdns` is enabled, this opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
+3. On the initiator MacBook, run `xmsg pair start <peer-id>` (with `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery), then verify the grant with `xmsg pair list --json`.
+
+## 3. Tailscale fallback on macOS
+
+If the two MacBooks are on different networks and you use Tailscale:
+
+- **Unsupported:** Do **not** rely on the macOS App Store or standalone GUI Tailscale (`IPNExtension`) for `discovery.tailnet` — it is unsupported and reports unavailable because it exposes no unprivileged `/var/run/tailscaled.socket`.
+- **Supported fallbacks:** Follow [Tailnet discovery on macOS](/getting-started/macos/#tailnet-discovery-on-macos) and use a CLI/Homebrew `tailscaled` daemon exposing `/var/run/tailscaled.socket` (or `tailscale.socket`), configure explicit static peer addresses, or use LAN mDNS when on the same network.
+
+## 4. List, send, and routed hub discovery
+
+Once paired (or joined to a shared hub), verify messaging from either MacBook using the [CLI & MCP Reference](/reference/cli-and-mcp/):
+
+- Check local and peer visibility: `xmsg list --json` (and `xmsg list --node <remote-node> --json` for a live remote listing).
+- If both MacBooks connect through a shared hub rather than directly, routed directory discovery (`list` / `xmsg list --node <member>`) requires `"list"` to be opted into the route's `allow` policy on the hub; see [Federation](/concepts/federation/).
+- Send and read messages with `xmsg send` and `xmsg inbox` / `xmsg read`.
+
+## 5. Open Mission Control
+
+To open the Mission Control web UI against a configured collector, run `xmsg mission-control --origin <collector-origin> --client-id <native-id>` as documented in the [CLI & MCP Reference](/reference/cli-and-mcp/) and [Operate Agents from Mission Control](/operations/operate-agents-from-mission-control/).
