@@ -413,6 +413,20 @@ pub fn activate(
     receipts: &VerifiedReceipts,
     now: i64,
 ) -> Result<(Activated, u64), StoreError> {
+    activate_with_addr(conn, issuer, intent_id, receipts, now, None)
+}
+
+/// Activates the locally issued grant of `intent` and updates `pairing_peer_addrs` in the same
+/// transaction: `Some((addr, source))` upserts the address; `None` clears any stale address
+/// unless the peer already holds another active, non-removed, non-expired manual grant.
+pub fn activate_with_addr(
+    conn: &Connection,
+    issuer: &DeviceId,
+    intent_id: &[u8; 16],
+    receipts: &VerifiedReceipts,
+    now: i64,
+    explicit_addr: Option<(&str, &str)>,
+) -> Result<(Activated, u64), StoreError> {
     let tx = immediate(conn)?;
     let row = tx
         .query_row(
@@ -565,6 +579,40 @@ pub fn activate(
         "UPDATE pairing_intents SET state = 'consumed' WHERE intent_id = ?1",
         [&intent_id[..]],
     )?;
+    if let Some((addr, source)) = explicit_addr {
+        if addr.trim().is_empty() {
+            return Err(StoreError::Invalid("peer address must be non-empty"));
+        }
+        tx.execute(
+            "INSERT INTO pairing_peer_addrs (device_id, addr, updated_at, source)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(device_id) DO UPDATE SET
+               addr = excluded.addr,
+               updated_at = excluded.updated_at,
+               source = excluded.source",
+            params![&peer[..], addr, now, source],
+        )?;
+    } else {
+        let had_other_active: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pairing_grants g
+                WHERE g.subject = ?1
+                  AND g.grant_id != ?2
+                  AND g.provenance = 'manual_authenticated_oob'
+                  AND g.active = 1
+                  AND NOT EXISTS (SELECT 1 FROM pairing_removed_grants r WHERE r.grant_id = g.grant_id)
+                  AND (g.not_after IS NULL OR ?3 < g.not_after)
+            )",
+            params![&peer[..], &grant_id[..], now],
+            |r| r.get(0),
+        )?;
+        if !had_other_active {
+            tx.execute(
+                "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
+                [&peer[..]],
+            )?;
+        }
+    }
     let revision = bump(&tx)?;
     tx.commit()?;
     Ok((Activated::New, revision))
@@ -612,6 +660,26 @@ pub fn remove_with_marks(
         "INSERT OR IGNORE INTO pairing_removed_grants (grant_id, removed_at) VALUES (?1, ?2)",
         params![&grant_id[..], now],
     )?;
+    if let Some(ref dev) = subject {
+        let has_other_active: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pairing_grants g
+                WHERE g.subject = ?1
+                  AND g.provenance = 'manual_authenticated_oob'
+                  AND g.active = 1
+                  AND NOT EXISTS (SELECT 1 FROM pairing_removed_grants r WHERE r.grant_id = g.grant_id)
+                  AND (g.not_after IS NULL OR ?2 < g.not_after)
+            )",
+            params![&dev[..], now],
+            |r| r.get(0),
+        )?;
+        if !has_other_active {
+            tx.execute(
+                "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
+                [&dev[..]],
+            )?;
+        }
+    }
     let revision = bump(&tx)?;
     let mark_scope = MarkScope::Grant {
         device: subject,
@@ -701,6 +769,10 @@ pub fn block_device_with_marks(
     )?;
     tx.execute(
         "UPDATE pairing_intents SET state = 'cancelled' WHERE peer_id = ?1 AND state = 'open'",
+        [&device[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
         [&device[..]],
     )?;
     let revision = bump(&tx)?;

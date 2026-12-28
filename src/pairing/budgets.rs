@@ -67,6 +67,8 @@ pub enum PairingError {
     TargetsRequired(String),
     #[error("pairing.invalid_device_id: {0}")]
     InvalidDeviceId(String),
+    #[error("pairing.invalid_address: {0}")]
+    InvalidAddress(String),
     #[error("pairing.not_found: {0}")]
     NotFound(String),
     #[error("pairing.internal: {0}")]
@@ -95,6 +97,7 @@ impl PairingError {
             Self::ReloadFailed { .. } => "pairing.reload_failed",
             Self::TargetsRequired(_) => "pairing.targets_required",
             Self::InvalidDeviceId(_) => "pairing.invalid_device_id",
+            Self::InvalidAddress(_) => "pairing.invalid_address",
             Self::NotFound(_) => "pairing.not_found",
             Self::Internal(_) => "pairing.internal",
         }

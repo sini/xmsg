@@ -266,8 +266,11 @@ addresses. These rules hold once the pairing ceremony and its local controls arr
   initiator-only nodes have no inbound receive path (`pairing.receive_path` doctor warning).
 - **Persisted peer addresses (planned / unreleased).** Dial addresses recorded via `--address`
   on `pair start`/`pair accept` or `xmsg pair set-addr` are stored only for peers with an active
-  manual grant; observed inbound connection IPs are never persisted. Block, removal, and expiry
-  always win over any stored address, including when dialing by full device ID.
+  manual grant; observed inbound connection IPs are never persisted. `block` deletes the stored
+  address, `remove` deletes it once no active non-expired manual grant remains for that peer, and
+  re-pairing without `--address` clears any stale address unless the peer still had an active
+  manual grant (an expired grant counts as not active). Block, removal, and expiry always win
+  over any stored address, including when dialing by full device ID.
 
 ### Authority generations
 
