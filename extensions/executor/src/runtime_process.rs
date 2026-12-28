@@ -6076,4 +6076,166 @@ mod tests {
         let _ = session.backend.kill();
         let _ = session.backend.wait();
     }
+
+    #[test]
+    fn claude_compact_unknown_and_readopt_preserve_marker_until_flush_or_exit() {
+        // Part A: live compaction -> mark_execution(id, false) ("unknown") -> readopt_running:
+        //         compact-* marker stays set and non-Send verbs stay refused with AlreadyRunning;
+        //         then the runtime's own flush clears it.
+        let (_dir, db_path, mut session, _digest, _fixture) =
+            claude_compact_test_session_with(true);
+        let (principal, payload, target, receipt): (String, String, String, String) = _fixture
+            .as_ref()
+            .unwrap()
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT a.principal, a.payload, a.target, c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE admissions SET principal=?1, payload=?2, target=?3 WHERE id=1",
+                rusqlite::params![principal, payload, target],
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "INSERT INTO caller_receipts(admission_id, receipt) VALUES(1, ?1)",
+                [receipt],
+            )
+            .unwrap();
+        let stored_cfg = crate::journal::config(&session.journal.db).unwrap();
+        let default_resolved = stored_cfg.defaults[0].resolved.clone();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE admissions SET resolved=?1 WHERE id=1",
+                [serde_json::to_string(&default_resolved).unwrap()],
+            )
+            .unwrap();
+        let digest = "d".repeat(64);
+        session
+            .compact(
+                "native".into(),
+                digest,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        let req_id = session.active_compact.as_ref().unwrap().request_id.clone();
+
+        session
+            .journal
+            .mark_execution(&session.binding.identity, false)
+            .unwrap();
+        session
+            .journal
+            .readopt_running(&session.binding.identity, 12345, 0, 1_700_000_010)
+            .unwrap();
+
+        let after_readopt_turn: Option<String> = session
+            .journal
+            .db
+            .query_row("SELECT active_turn FROM sessions WHERE id='s'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            after_readopt_turn
+                .as_deref()
+                .is_some_and(|t| t.starts_with("compact-")),
+            "mark_execution(..., false) + readopt_running erased live compact marker: {after_readopt_turn:?}"
+        );
+        let mut admit_cfg = stored_cfg.clone();
+        admit_cfg.grants.push(crate::auth::Grant {
+            principal: "owner".into(),
+            verb: crate::protocol::Verb::Interrupt,
+            target: crate::auth::GrantTarget::NodeSessions {},
+        });
+        let interrupt_req = crate::protocol::ControlRequest {
+            version: crate::protocol::CONTROL_VERSION,
+            request_id: "req-int-readopt".into(),
+            target: Some(crate::protocol::Target::Session {
+                session_id: "s".into(),
+            }),
+            action: crate::protocol::Action::Interrupt(Default::default()),
+            deadline: None,
+        };
+        {
+            let tx = session.journal.db.transaction().unwrap();
+            let res = crate::journal::admit_new(
+                &tx,
+                &admit_cfg,
+                "owner",
+                &interrupt_req,
+                1_700_000_010,
+                true,
+                true,
+            );
+            assert_eq!(
+                res.err(),
+                Some(ErrorCode::AlreadyRunning),
+                "non-Send verb must remain refused after unknown + readopt_running"
+            );
+        }
+
+        // Now finish the turn while the journal is busy so the runtime's own flush clears it.
+        let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        session
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: req_id,
+                result: serde_json::json!({"stopReason": "end_turn"}),
+            }))
+            .unwrap();
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        session
+            .schedule(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let cleared_turn: Option<String> = session
+            .journal
+            .db
+            .query_row("SELECT active_turn FROM sessions WHERE id='s'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cleared_turn, None);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+
+        // Part B: unknown (mark_execution(id, false)) followed by mark_exited clears it.
+        let (_dir2, _db_path2, mut s2, d2) = claude_compact_test_session();
+        s2.compact("native".into(), d2, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        s2.journal
+            .mark_execution(&s2.binding.identity, false)
+            .unwrap();
+        s2.journal
+            .mark_exited(&s2.binding.identity, 0, 1_700_000_020)
+            .unwrap();
+        let (exited_turn, exited_state): (Option<String>, String) = s2
+            .journal
+            .db
+            .query_row(
+                "SELECT active_turn, state FROM sessions WHERE id='s'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(exited_turn, None);
+        assert_eq!(exited_state, "ended");
+        let _ = s2.backend.kill();
+        let _ = s2.backend.wait();
+    }
 }

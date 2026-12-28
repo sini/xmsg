@@ -863,5 +863,6 @@
   "runtime_process::tests::claude_compact_refuses_stop_revoked_or_active_turn_and_keeps_driver_idle",
   "runtime_process::tests::claude_observe_end_of_turn_leaves_session_alive_on_busy_or_refused_observation",
   "runtime_process::tests::claude_compact_busy_journal_clears_active_turn_and_settles_on_next_pass",
-  "runtime_process::tests::claude_compact_non_busy_evidence_error_keeps_session_alive_and_takes_next_turn"
+  "runtime_process::tests::claude_compact_non_busy_evidence_error_keeps_session_alive_and_takes_next_turn",
+  "runtime_process::tests::claude_compact_unknown_and_readopt_preserve_marker_until_flush_or_exit"
 ]
