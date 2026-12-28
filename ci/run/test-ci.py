@@ -30,7 +30,7 @@ def schedule(workflow, docs):
     jobs = workflow["jobs"]
     assert "pull_request" not in workflow["on"]
     assert "github.run_id" not in workflow["concurrency"]["group"]
-    assert "push" in workflow["concurrency"]["cancel-in-progress"]
+    assert workflow["concurrency"]["cancel-in-progress"] == "false"
     assert "pull_request" not in docs["on"]
     assert docs["concurrency"]["group"] != workflow["concurrency"]["group"]
     assert "needs" not in docs["jobs"]["docs"]
@@ -137,7 +137,15 @@ def receipts():
 
 workflow = load("ci")
 schedule(workflow, load("docs-pages"))
-for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha", "ungated-mutants"):
+for mutation in (
+    "missing",
+    "duplicate",
+    "ungated",
+    "blocked-pages",
+    "wrong-sha",
+    "ungated-mutants",
+    "cancels-active-main",
+):
     changed = load("ci")
     docs = load("docs-pages")
     checks = changed["jobs"]["linux"]["strategy"]["matrix"]["include"]
@@ -151,6 +159,8 @@ for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha"
         docs["jobs"]["pages"]["needs"] = ["docs", "darwin"]
     elif mutation == "ungated-mutants":
         changed["jobs"]["linux-mutants"]["if"] = "github.event_name != 'schedule'"
+    elif mutation == "cancels-active-main":
+        changed["concurrency"]["cancel-in-progress"] = "true"
     else:
         docs["jobs"]["pages"]["if"] = "github.event_name == 'push'"
     try:

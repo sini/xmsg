@@ -54,9 +54,9 @@ The product workflow runs the non-mutant checks on main push or manual dispatch
 (`fmt`, `lint`, `clippy`, `msrv`, `deps`, `package`, `shared-client`,
 `shared-client-compat`, `tests`, `executor-contracts`, `executor`,
 `pairing-acceptance`, `image` + `publish-oci`, and `darwin` without
-`darwin-controls.py` mutant arms). A newer main push supersedes an older main
-push via `cancel-in-progress`. Concurrency applies to workflow runs. Different
-Linux groups can run in parallel, and each group has its own time limit. One
+`darwin-controls.py` mutant arms). An active main-push run always finishes;
+only a queued/pending superseded run is replaced (`cancel-in-progress: false`).
+Concurrency applies to workflow runs. Different Linux groups can run in parallel, and each group has its own time limit. One
 native Darwin job runs the Nix, host and executor checks.
 
 The Linux source mutant arms (`executor-mutants`, `mc-command-mutants`,
