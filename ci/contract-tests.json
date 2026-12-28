@@ -39,6 +39,7 @@
       "direct::mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline_prune",
       "direct::missing_target_releases_pending_payload",
       "direct::no_replay_when_legacy_acceptance_cannot_prove_intent",
+      "direct::ordinary_keyed_send_refused_by_peer_preserves_idempotency_conflict_and_message_id",
       "direct::peer_must_still_be_enrolled",
       "direct::restart_cannot_deliver_to_replacement",
       "direct::typed_owner_reaches_exact_target_and_lookup_never_resubmits",

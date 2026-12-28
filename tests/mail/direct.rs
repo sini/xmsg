@@ -1761,3 +1761,97 @@ async fn watched_send_refusal_reports_recovery_and_ordinary_retry_delivers() {
             .unwrap();
     assert_eq!(reply_text, "ordinary reply arrives");
 }
+
+#[tokio::test]
+async fn ordinary_keyed_send_refused_by_peer_preserves_idempotency_conflict_and_message_id() {
+    let (b, _b_addr, creds) = setup().await;
+    let sender = "11111111-1111-4111-8111-111111111111";
+    // Node-a is NOT allowed to send to TARGET on peer-b initially -> peer-b returns 403 (OpDenied).
+    let mut back = config(&b.pin);
+    back.name = "peer-b".into();
+    back.address = b.fed_addr.to_string();
+    let a = create_test_node("node-a", sender, "lead", vec![back], Some(creds)).await;
+
+    let b_fs = b.state.fed_state.as_ref().unwrap();
+    b_fs.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(
+            &json!({"node-a": {"address": a.fed_addr.to_string(), "pin": a.pin, "allow": ["reply"]}})
+                .to_string(),
+        )
+        .unwrap(),
+    ));
+
+    let sock1 = a.agent_sock_path.clone();
+    let err1 = tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &sock1,
+            &json!({
+                "action": "send",
+                "to": format!("{TARGET}@peer-b"),
+                "text": "first body",
+                "idempotency_key": "k-ord-deny",
+                "awaits_reply": false
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err1.contains("denied"), "expected OpDenied, got: {err1}");
+
+    let orig_msg_id: String =
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT message_id FROM idempotency_keys WHERE key = 'k-ord-deny'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("failed ordinary send must keep idempotency row and message_id");
+
+    // (a) Same key with a different body must be Conflict.
+    let sock2 = a.agent_sock_path.clone();
+    let err2 = tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &sock2,
+            &json!({
+                "action": "send",
+                "to": format!("{TARGET}@peer-b"),
+                "text": "different body",
+                "idempotency_key": "k-ord-deny",
+                "awaits_reply": false
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err2.contains("conflict"), "expected Conflict, got: {err2}");
+
+    // (b) Once peer-b allows sends, retrying with the same key and body delivers under the ORIGINAL message_id.
+    b_fs.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(
+            &json!({"node-a": {"address": a.fed_addr.to_string(), "pin": a.pin, "allow": ["send", "reply"]}})
+                .to_string(),
+        )
+        .unwrap(),
+    ));
+    let sock3 = a.agent_sock_path.clone();
+    let ok3 = tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &sock3,
+            &json!({
+                "action": "send",
+                "to": format!("{TARGET}@peer-b"),
+                "text": "first body",
+                "idempotency_key": "k-ord-deny",
+                "awaits_reply": false
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("retry with same key and body must succeed");
+    assert_eq!(ok3["outcome"], "delivered", "{ok3}");
+    assert_eq!(ok3["message_id"], orig_msg_id);
+}
