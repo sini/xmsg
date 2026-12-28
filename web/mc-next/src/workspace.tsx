@@ -4,6 +4,7 @@ import { parseLiveHash, parseRoute } from "../../mc-roster/src/route.ts";
 import { renderPaneSnapshot } from "../../mc-roster/src/pane-snapshot.ts";
 import type { LiveRow, ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { appendLiveRows } from "../../mc-roster/src/projection.ts";
+import { reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
 import { attestedGeneration, exactConversationHash, type Conversation } from "./model.ts";
 import type { Client } from "./client.ts";
 
@@ -81,20 +82,29 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
       let next: ReturnType<typeof setTimeout> | undefined;
       let deadline: ReturnType<typeof setTimeout> | undefined;
       let refused = false;
+      let attempt = 0;
       const pause = () => {
         clearTimeout(next);
+        next = undefined;
         clearTimeout(deadline);
+        deadline = undefined;
         pending = undefined;
       };
-      const retry = () => { next = setTimeout(refresh, 5000); };
+      const schedule = (delay: number) => {
+        clearTimeout(next);
+        next = setTimeout(refresh, delay);
+      };
+      const retryBackoff = () => {
+        schedule(reconnectDelay(attempt++));
+      };
       const refresh = () => {
-        if (document.hidden || refused) return;
+        if (document.hidden || refused || pending !== undefined) return;
         pending = client.workspaceFrame({ type: "pane_view", ...target });
         if (pending === undefined) return;
         deadline = setTimeout(() => {
           pending = undefined;
           setPane("Pane read timed out. Retrying…");
-          retry();
+          retryBackoff();
         }, 8000);
       };
       const syncVisibility = () => {
@@ -104,14 +114,20 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
       const receive = (msg: ServerMessage) => {
         if (pending === undefined || (msg.type !== "pane_view" && msg.type !== "error") || msg.re !== pending) return false;
         clearTimeout(deadline);
+        deadline = undefined;
         pending = undefined;
         if (document.hidden || !client.canWatchPane(node)) return true;
         if (msg.type === "pane_view" && msg.node === target.node && msg.session_id === target.session_id &&
             msg.generation === target.generation) {
+          attempt = 0;
           setPane({ text: msg.text, truncated: msg.truncated });
-          retry();
+          schedule(5000);
+        } else if (msg.type === "error" && (msg.code === "unavailable" || msg.code === "rate_limited")) {
+          setPane("Pane read temporarily unavailable. Retrying…");
+          retryBackoff();
         } else {
           refused = true;
+          pause();
           setPane("Pane unavailable for this execution or sign-in.");
         }
         return true;
