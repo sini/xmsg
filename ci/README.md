@@ -64,7 +64,8 @@ The Linux source mutant arms (`executor-mutants`, `mc-command-mutants`,
 `darwin-controls.py` (`XMSG_DARWIN_MUTANTS=1`) run only on the nightly schedule
 (`0 7 * * *` UTC) or via `workflow_dispatch` with `mutants: true`. Nightly runs
 upload a `mutant-summary-<sha>` artifact (`summary.md` and `summary.json`) for
-issue/bead triage and do not gate landing.
+issue/bead triage and do not gate landing; any nightly mutant failure or
+skipped/cancelled arm is a defect to fix, not a waived acceptance.
 
 Docs and architecture pages under `docs/` have a separate build and Pages
 deployment. A docs-only push skips product CI. Pages requires the strict site

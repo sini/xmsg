@@ -160,64 +160,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Write nightly mutant summary
         env:
           LINUX_RESULT: ${{ needs.linux-mutants.result }}
           DARWIN_RESULT: ${{ needs.darwin.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          mkdir -p .artifacts/mutant-summary
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-
-          linux_result = os.environ["LINUX_RESULT"]
-          darwin_result = os.environ["DARWIN_RESULT"]
-          sha = os.environ["GITHUB_SHA"]
-          event = os.environ["GITHUB_EVENT_NAME"]
-          run_url = os.environ["RUN_URL"]
-          failed = [
-              name for name, res in (("linux-mutants", linux_result), ("darwin", darwin_result))
-              if res not in ("success", "skipped")
-          ]
-          summary = {
-              "commit": sha,
-              "event": event,
-              "run_url": run_url,
-              "linux_mutants": linux_result,
-              "darwin": darwin_result,
-              "failed_jobs": failed,
-          }
-          Path(".artifacts/mutant-summary/summary.json").write_text(
-              json.dumps(summary, indent=2) + "\n"
-          )
-          lines = [
-              "# Mutant Suite Summary",
-              "",
-              f"- Commit: `{sha}`",
-              f"- Event: `{event}`",
-              f"- Run: {run_url}",
-              f"- `linux-mutants`: `{linux_result}`",
-              f"- `darwin` (with `darwin-controls.py`): `{darwin_result}`",
-              "",
-          ]
-          if failed:
-              lines += [
-                  "## Suggested Issue / Bead Input",
-                  "",
-                  f"Title: `ci: nightly mutant failure on {sha[:12]} ({', '.join(failed)})`",
-                  "",
-                  f"Command: `br create --type bug --title \"ci: nightly mutant failure on {sha[:12]}\" --description \"Run {run_url} failed in: {', '.join(failed)}\"`",
-              ]
-          else:
-              lines.append("All scheduled mutant jobs passed.")
-          md = "\n".join(lines) + "\n"
-          Path(".artifacts/mutant-summary/summary.md").write_text(md)
-          if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-              with open(step_summary, "a") as fh:
-                  fh.write(md)
-          PY
+        run: python3 ci/run/mutant-summary.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
         with:
           name: mutant-summary-${{ github.sha }}
           path: .artifacts/mutant-summary
