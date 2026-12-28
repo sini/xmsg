@@ -387,6 +387,7 @@ in
       expr = {
         exec = linux.systemd.user.services.xmsg.Service.ExecStart;
         triggers = linux.systemd.user.services.xmsg.Unit.X-Restart-Triggers;
+        switchMethod = linux.systemd.user.services.xmsg.Unit.X-SwitchMethod;
         warnSuggest = (hmEval "x86_64-linux" { systemd.user.startServices = "suggest"; }).warnings;
         warnSdSwitch = (hmEval "x86_64-linux" { systemd.user.startServices = "sd-switch"; }).warnings;
         launchd = linux.launchd.agents ? xmsg;
@@ -403,6 +404,7 @@ in
           "${xmsg.packages.x86_64-linux.default}"
           "${pinLiteralPeers}"
         ];
+        switchMethod = "restart";
         warnSuggest = [
           "programs.xmsg.server.enable: systemd.user.startServices is not \"sd-switch\", so a home-manager switch will not restart xmsg.service."
         ];
@@ -1540,6 +1542,7 @@ in
           linux = {
             exec = linuxOc.systemd.user.services.xmsg-observe-collector.Service.ExecStart;
             triggers = linuxOc.systemd.user.services.xmsg-observe-collector.Unit.X-Restart-Triggers;
+            switchMethod = linuxOc.systemd.user.services.xmsg-observe-collector.Unit.X-SwitchMethod;
             restart = linuxOc.systemd.user.services.xmsg-observe-collector.Service.Restart;
             umask = linuxOc.systemd.user.services.xmsg-observe-collector.Service.UMask;
             wantedBy = linuxOc.systemd.user.services.xmsg-observe-collector.Install.WantedBy;
@@ -1623,6 +1626,7 @@ in
               "${xmsg.packages.x86_64-linux.default}"
               "${linuxConfigFile}"
             ];
+            switchMethod = "restart";
             restart = "on-failure";
             umask = "0077";
             wantedBy = [ "default.target" ];
