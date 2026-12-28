@@ -1315,7 +1315,8 @@ else:
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join("runtime");
+        let root = dir.path().canonicalize().unwrap();
+        let runtime = root.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -1370,7 +1371,7 @@ else:
         assert_eq!(size_before, size_after);
 
         // 2. Journal setup with tmux-managed Codex (compact_codex_enabled = false).
-        let db_path = dir.path().join("exec.sqlite");
+        let db_path = root.join("exec.sqlite");
         let cfg = config([grant(Verb::Status, "sess-tmux", 1)].into_iter().collect());
         assert!(!cfg.compact_codex_enabled);
         let mut j = Journal::open(&db_path, &cfg).unwrap();
@@ -1460,7 +1461,7 @@ else:
             session: "xmsg-sess-tmux".into(),
             pane: "%0".into(),
             pid: std::process::id(),
-            socket: Some(dir.path().join("tmux.sock")),
+            socket: Some(root.join("tmux.sock")),
             command: "tmux attach".into(),
         };
         j.record_terminal(&id, &attach, None, None).unwrap();
@@ -1586,11 +1587,12 @@ else:
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join("runtime");
+        let root = dir.path().canonicalize().unwrap();
+        let runtime = root.join("runtime");
         std::fs::create_dir_all(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let db_path = dir.path().join("exec.sqlite");
+        let db_path = root.join("exec.sqlite");
         let mut cfg = config(
             [
                 grant(Verb::Status, "sess-compact", 1),
@@ -1688,7 +1690,7 @@ else:
             session: "xmsg-sess-compact".into(),
             pane: "%0".into(),
             pid: std::process::id(),
-            socket: Some(dir.path().join("tmux.sock")),
+            socket: Some(root.join("tmux.sock")),
             command: "tmux attach".into(),
         };
         j.record_terminal(&id, &attach, None, None).unwrap();
@@ -1792,8 +1794,7 @@ else:
         .unwrap();
 
         // 4. Mock supervisor + kept WS sending exactly one thread/compact/start -> {} -> SUBMITTED -> contextCompaction -> COMPLETED.
-        let sup_sock =
-            crate::supervisor::supervisor_socket(&dir.path().join("rt"), "sess-compact", 1);
+        let sup_sock = crate::supervisor::supervisor_socket(&root.join("rt"), "sess-compact", 1);
         std::fs::create_dir_all(sup_sock.parent().unwrap()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&sup_sock).unwrap();
         let compact_calls = Arc::new(AtomicUsize::new(0));
@@ -1826,7 +1827,7 @@ else:
             }
         });
         let _rt_guard =
-            crate::journal::session_controls::TestRuntimeRootGuard::set(dir.path().join("rt"));
+            crate::journal::session_controls::TestRuntimeRootGuard::set(root.join("rt"));
 
         let CommandResult::Prepared(approval) = j
             .prepare_session_control(&principal, mk_cmd("op-ok"), &clock)
