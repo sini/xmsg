@@ -1896,6 +1896,8 @@ export class RosterRenderer {
     if (live.ended) {
       const why = live.ended === "generation_changed" ? "ended: the session moved to a new generation" : `ended: ${live.ended}`;
       box.appendChild(el("p", "mc-warn", why));
+    } else if (live.retrying) {
+      box.appendChild(el("p", "mc-warn", live.retrying));
     } else if (live.available && live.available !== "ok") {
       box.appendChild(el("p", "mc-warn", `executor ${live.available}`));
     } else if (live.available === null) {

@@ -2,6 +2,7 @@ import { ATTENTION_CAPABILITIES } from "./attention_schema.ts";
 import { accountLifecycle, nextReturn } from "./account.ts";
 import { ExecutorRetry } from "./executor-retry.ts";
 import { probeUpgradeAuth, SessionClient } from "./session-client.ts";
+import { isTransientClientError, isTransientLiveGap, reconnectDelay } from "./socket-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
@@ -140,6 +141,9 @@ class MissionControlClient {
   private readonly requestBudgets = new Map<string, { deadline: number; timer: number }>();
   private requestLookupTimer?: number;
   private requestLookupDelay = 2_000;
+  private liveDeadlineTimer?: number;
+  private liveRetryTimer?: number;
+  private liveAttempt = 0;
 
   constructor(private readonly liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -1036,30 +1040,13 @@ class MissionControlClient {
     }
     const old = this.store.live;
     if (old && !(m && old.node === m.node && old.sessionId === m.session && old.generation === m.generation)) {
-      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: old.sub });
+      this.stopLiveTimers();
+      this.liveAttempt = 0;
+      if (old.subscribeId >= 0) this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: old.sub });
       this.store.live = null;
     }
     if (m && !this.store.live && this.store.capabilities.includes("live_view")) {
-      const id = this.nextId++;
-      // A fresh sub id per view, so a frame still in flight for an earlier view never matches.
-      const sub = `live-${id}`;
-      this.store.live = {
-        sub,
-        node: m.node,
-        sessionId: m.session,
-        generation: m.generation,
-        subscribeId: id,
-        rows: [],
-        available: null,
-        ended: null,
-      };
-      this.sendJson({
-        v: 1,
-        type: "subscribe",
-        id,
-        sub,
-        scope: { kind: "live_view", node: m.node, session_id: m.session, generation: m.generation },
-      });
+      this.subscribeLive(m.node, m.session, m.generation);
       if (this.store.selectedNode !== m.node) this.selectNode(m.node);
     } else if (m && !this.store.live && this.store.wsOpen) {
       // Not offered: this record does not hold live_view, or the node has it switched off.
@@ -1076,6 +1063,108 @@ class MissionControlClient {
       if (this.store.selectedNode !== m.node) this.selectNode(m.node);
     }
     this.renderNow();
+  }
+
+  private stopLiveTimers(): void {
+    window.clearTimeout(this.liveDeadlineTimer);
+    this.liveDeadlineTimer = undefined;
+    window.clearTimeout(this.liveRetryTimer);
+    this.liveRetryTimer = undefined;
+  }
+
+  private subscribeLive(node: string, sessionId: string, generation: number): void {
+    this.stopLiveTimers();
+    const id = this.nextId++;
+    // A fresh sub id per view, so a frame still in flight for an earlier view never matches.
+    const sub = `live-${id}`;
+    const prevRows = this.store.live && this.store.live.node === node &&
+      this.store.live.sessionId === sessionId && this.store.live.generation === generation
+      ? this.store.live.rows : [];
+    const retrying = this.store.live?.retrying ?? null;
+    this.store.live = {
+      sub,
+      node,
+      sessionId,
+      generation,
+      subscribeId: id,
+      rows: prevRows,
+      available: null,
+      ended: null,
+      retrying,
+    };
+    this.liveDeadlineTimer = window.setTimeout(() => {
+      this.liveDeadlineTimer = undefined;
+      const live = this.store.live;
+      if (!live || live.subscribeId !== id || live.ended) return;
+      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: live.sub });
+      live.subscribeId = -1;
+      live.sub = "live-retrying";
+      live.retrying = "did not answer; retrying…";
+      this.scheduleLiveRetry(live);
+      this.renderNow();
+    }, 8_000);
+    this.sendJson({
+      v: 1,
+      type: "subscribe",
+      id,
+      sub,
+      scope: { kind: "live_view", node, session_id: sessionId, generation },
+    });
+  }
+
+  private scheduleLiveRetry(live: NonNullable<RosterStore["live"]>): void {
+    window.clearTimeout(this.liveRetryTimer);
+    const { node, sessionId, generation } = live;
+    this.liveRetryTimer = window.setTimeout(() => {
+      this.liveRetryTimer = undefined;
+      const cur = this.store.live;
+      if (!cur || cur.ended || !this.store.wsOpen || !this.store.capabilities.includes("live_view")) return;
+      if (cur.node !== node || cur.sessionId !== sessionId || cur.generation !== generation) return;
+      this.subscribeLive(node, sessionId, generation);
+      this.renderNow();
+    }, reconnectDelay(this.liveAttempt++));
+  }
+
+  private receiveLive(msg: ServerMessage): boolean {
+    const live = this.store.live;
+    if (!live || live.ended) return false;
+    if (msg.type === "live_rows" && msg.sub === live.sub && msg.generation === live.generation) {
+      window.clearTimeout(this.liveDeadlineTimer);
+      this.liveDeadlineTimer = undefined;
+      this.liveAttempt = 0;
+      return false;
+    }
+    if (msg.type === "error" && msg.re === live.subscribeId) {
+      this.stopLiveTimers();
+      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: live.sub });
+      live.subscribeId = -1;
+      live.sub = "live-retrying";
+      if (isTransientClientError(msg.code)) {
+        live.retrying = `${msg.code}; retrying…`;
+        this.scheduleLiveRetry(live);
+      } else {
+        live.retrying = null;
+        live.ended = msg.code;
+      }
+      this.renderNow();
+      return true;
+    }
+    if (msg.type === "gap" && msg.sub === live.sub) {
+      this.stopLiveTimers();
+      this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: live.sub });
+      live.subscribeId = -1;
+      live.sub = "live-retrying";
+      if (isTransientLiveGap(msg.reason)) {
+        live.retrying = `missed rows (${msg.reason}); retrying…`;
+        this.scheduleLiveRetry(live);
+      } else {
+        live.retrying = null;
+        live.ended = msg.reason;
+      }
+      this.renderNow();
+      return true;
+    }
+    return false;
   }
 
   private manualReconnect(): void {
@@ -1625,6 +1714,7 @@ class MissionControlClient {
           this.renderNow();
           return;
         }
+        if (this.receiveLive(msg)) return;
         if (this.receivePane(msg)) return;
         if (this.receiveSend(msg)) return;
         if (this.receiveChoice(msg)) return;
@@ -1883,6 +1973,8 @@ class MissionControlClient {
       },
       onClose: (code, reason) => {
         this.store.wsOpen = false;
+        this.stopLiveTimers();
+        this.liveAttempt = 0;
         this.store.cancelHistory();
         this.stopSendPolls();
         this.pendingSends.clear();

@@ -121,6 +121,7 @@ class FixtureState:
         self.grant_commands = False
         self.prepared_commands = {}
         self.grant_live_view = False
+        self.live_view_plan = []
         self.pane_view_node = None
         self.pane_view_nodes = []
         self.graph_extended = False
@@ -750,6 +751,13 @@ def make_handler(state: FixtureState):
                                 "has_more": False,
                             }))
                         elif msg.get("type") == "subscribe" and msg["scope"]["kind"] == "live_view":
+                            action = state.live_view_plan.pop(0) if state.live_view_plan else {"kind": "ok"}
+                            if action["kind"] == "error":
+                                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                             "code": action["code"], "fatal": False}))
+                                continue
+                            if action["kind"] == "silent":
+                                continue
                             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
                             ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"], "generation": msg["scope"]["generation"],
                                                            "cursor": len(state.live_rows), "available": "ok", "rows": state.live_rows}))
@@ -2695,6 +2703,39 @@ def main():
                     page.wait_for_timeout(300)
                     assert (page.content()).count(never_token) == 0, "a row arrived after the generation fence"
                     assert live_rows.count() == len(state.live_rows)
+                    ctx.close()
+
+                    # Classic live_view recovery: transient error + missed-rows gap + 8s silence retry,
+                    # leaving #live cancels retry, and refusal stays final with 1 subscribe.
+                    state.live_view_plan = [{"kind": "error", "code": "unavailable"}]
+                    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+                    page = ctx.new_page()
+                    page.on("pageerror", lambda e: page_errors.append(str(e)))
+                    page.goto(f"{origin}/#live/laptop-a/session-7/1", wait_until="domcontentloaded")
+                    panel = page.locator("[data-live-session='session-7']")
+                    expect(panel.locator(".mc-warn")).to_have_text("unavailable; retrying…", timeout=5000)
+                    expect(panel.locator(".mc-live-row")).to_have_count(len(state.live_rows), timeout=6000)
+                    live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
+                    ws_send_text(state.ws_conns[-1], json.dumps({"v": 1, "type": "gap", "sub": live_subs[-1]["sub"], "reason": "cursor_expired", "unknown_loss": True, "reset": True}))
+                    expect(panel.locator(".mc-warn")).to_have_text("missed rows (cursor_expired); retrying…", timeout=5000)
+                    expect(panel.locator(".mc-live-row")).to_have_count(len(state.live_rows), timeout=6000)
+                    # Leaving #live during backoff cancels retry and unsubscribes.
+                    state.live_view_plan = [{"kind": "error", "code": "unavailable"}]
+                    live_subs = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
+                    ws_send_text(state.ws_conns[-1], json.dumps({"v": 1, "type": "gap", "sub": live_subs[-1]["sub"], "reason": "cursor_expired", "unknown_loss": True, "reset": True}))
+                    expect(panel.locator(".mc-warn")).to_have_text("missed rows (cursor_expired); retrying…", timeout=5000)
+                    page.evaluate("() => { location.hash = '#/roster'; }")
+                    page.wait_for_timeout(1200)
+                    after_leave = [f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"]
+                    assert len(after_leave) == len(live_subs), (len(after_leave), len(live_subs))
+                    # Refusal stays final with 1 subscribe and no retry.
+                    state.live_view_plan = [{"kind": "error", "code": "not_found_or_denied"}]
+                    before_refusal = len([f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"])
+                    page.evaluate("() => { location.hash = '#live/laptop-a/session-7/1'; }")
+                    expect(panel.locator(".mc-warn")).to_have_text("ended: not_found_or_denied", timeout=5000)
+                    page.wait_for_timeout(1500)
+                    after_refusal = len([f for f in state.client_frames if f.get("type") == "subscribe" and f["scope"]["kind"] == "live_view"])
+                    assert after_refusal == before_refusal + 1, (before_refusal, after_refusal)
                     ctx.close()
                     state.live_rows = []
                     state.grant_live_view = False

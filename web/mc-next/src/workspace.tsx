@@ -4,7 +4,7 @@ import { parseLiveHash, parseRoute } from "../../mc-roster/src/route.ts";
 import { renderPaneSnapshot } from "../../mc-roster/src/pane-snapshot.ts";
 import type { LiveRow, ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { appendLiveRows } from "../../mc-roster/src/projection.ts";
-import { reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
+import { isTransientClientError, isTransientLiveGap, reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
 import { attestedGeneration, exactConversationHash, type Conversation } from "./model.ts";
 import type { Client } from "./client.ts";
 
@@ -40,37 +40,91 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
     useEffect(() => {
       setLive({ rows: [] });
       if (!liveReady || !row) return;
-      const sub = crypto.randomUUID().replaceAll("-", "");
-      const id = client.workspaceFrame({ type: "subscribe", sub, scope: {
-        kind: "live_view", node, session_id: row.session_id, generation: row.generation,
-      } });
-      if (id === undefined) return;
-      const deadline = setTimeout(() => {
-        setLive({ rows: [], status: "Live details did not answer." });
-      }, 8000);
+      let active: { id: number; sub: string } | undefined;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let attempt = 0;
       let ended = false;
+      const clearTimers = () => {
+        clearTimeout(deadline);
+        deadline = undefined;
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      };
+      const unsubscribeActive = () => {
+        if (!active) return;
+        const old = active;
+        active = undefined;
+        client.workspaceFrame({ type: "unsubscribe", sub: old.sub });
+      };
+      const scheduleRetry = () => {
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          if (!ended) subscribe();
+        }, reconnectDelay(attempt++));
+      };
+      const subscribe = () => {
+        if (ended || active) return;
+        const sub = crypto.randomUUID().replaceAll("-", "");
+        const id = client.workspaceFrame({ type: "subscribe", sub, scope: {
+          kind: "live_view", node, session_id: row.session_id, generation: row.generation,
+        } });
+        if (id === undefined) return;
+        active = { id, sub };
+        clearTimeout(deadline);
+        deadline = setTimeout(() => {
+          if (active?.id !== id || ended) return;
+          unsubscribeActive();
+          setLive(prev => ({ rows: prev.rows, status: "Live details did not answer. Retrying…" }));
+          scheduleRetry();
+        }, 8000);
+      };
       const receive = (msg: ServerMessage) => {
-        if (msg.type === "live_rows" && msg.sub === sub && msg.generation === row.generation) {
+        if (!active) return false;
+        if (msg.type === "live_rows" && msg.sub === active.sub && msg.generation === row.generation) {
           if (ended) return true;
           clearTimeout(deadline);
+          deadline = undefined;
+          attempt = 0;
           setLive(prev => msg.available === "ok" ? { rows: appendLiveRows(prev.rows, msg.rows) }
             : { rows: [], status: `Live details unavailable · ${msg.available}` });
           return true;
         }
-        if ((msg.type === "error" && msg.re === id) || (msg.type === "gap" && msg.sub === sub)) {
-          clearTimeout(deadline);
-          ended = true;
-          setLive({ rows: [], fenced: msg.type === "gap", status: msg.type === "gap" && msg.reason === "generation_changed"
-            ? "This execution moved to a new generation." : "Live details unavailable." });
+        if (msg.type === "error" && msg.re === active.id) {
+          clearTimers();
+          unsubscribeActive();
+          if (isTransientClientError(msg.code)) {
+            setLive(prev => ({ rows: prev.rows, status: "Live details temporarily unavailable. Retrying…" }));
+            scheduleRetry();
+          } else {
+            ended = true;
+            setLive({ rows: [], status: "Live details unavailable." });
+          }
+          return true;
+        }
+        if (msg.type === "gap" && msg.sub === active.sub) {
+          clearTimers();
+          unsubscribeActive();
+          if (isTransientLiveGap(msg.reason)) {
+            setLive(prev => ({ rows: prev.rows, status: "Live details missed rows. Retrying…" }));
+            scheduleRetry();
+          } else {
+            ended = true;
+            setLive({ rows: [], fenced: true, status: msg.reason === "generation_changed"
+              ? "This execution moved to a new generation." : "Live details unavailable." });
+          }
           return true;
         }
         return false;
       };
       client.receiveWorkspace = receive;
+      subscribe();
       return () => {
         if (client.receiveWorkspace === receive) client.receiveWorkspace = undefined;
-        clearTimeout(deadline);
-        client.workspaceFrame({ type: "unsubscribe", sub });
+        ended = true;
+        clearTimers();
+        unsubscribeActive();
       };
     }, [client, client.epoch, liveReady, node, row?.session_id, row?.generation]);
     const paneReady = ready && !live.fenced;
@@ -122,7 +176,7 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
           attempt = 0;
           setPane({ text: msg.text, truncated: msg.truncated });
           schedule(5000);
-        } else if (msg.type === "error" && (msg.code === "unavailable" || msg.code === "rate_limited")) {
+        } else if (msg.type === "error" && isTransientClientError(msg.code)) {
           setPane("Pane read temporarily unavailable. Retrying…");
           retryBackoff();
         } else {

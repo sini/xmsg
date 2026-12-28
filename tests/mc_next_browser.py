@@ -976,6 +976,8 @@ class Fixture:
                     "outcome": "admitted", "message": {"id": SENT_MID, "address": LEAD}}))
             elif self.lookup_outcome == "error":
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": "not_found", "fatal": False}))
+            elif self.lookup_outcome == "unavailable":
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": "unavailable", "fatal": False}))
             else:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "receipt", "re": msg["id"], "request_id": msg["request_id"],
                                                "receipt_id": "receipt_" + msg["request_id"], "at": NOW_MS + 500,
@@ -7329,6 +7331,124 @@ def cell_next_workspace(run):
     finally:
         page.close()
 
+
+def cell_workspace_live_recovery(run):
+    fx = run.fx
+    row = exec_row("build-session", 7, BUILD, binding=bound(BUILD))
+    row8 = exec_row("build-session", 8, BUILD, binding=bound(BUILD))
+    fx.exec[BOX]["sessions"] = [row]
+    fx.workspace_live = True
+    fx.workspace_pane = True
+    fx.workspace_pane_node = BOX
+    fx.workspace_pane_held = None
+    live_plan = [{"kind": "error", "code": "unavailable"}]
+    orig_reply = fx.reply
+
+    def custom_reply(conn, msg):
+        if msg.get("type") == "subscribe" and msg.get("scope", {}).get("kind") == "live_view":
+            action = live_plan.pop(0) if live_plan else {"kind": "ok"}
+            if action["kind"] == "error":
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                               "code": action["code"], "fatal": False}))
+                return
+            if action["kind"] == "silent":
+                return
+        return orig_reply(conn, msg)
+
+    fx.reply = custom_reply
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        # 1. Transient error ('unavailable') retries, ignores late frames for old sub, and recovers.
+        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/7")
+        workspace = page.locator("[data-next-workspace]")
+        expect(workspace.get_by_text("Live details temporarily unavailable. Retrying…")).to_be_visible(timeout=5000)
+        first_sub = next(m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view")
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "live_rows", "sub": first_sub["sub"], "generation": 7,
+            "cursor": 99, "available": "ok", "rows": [{"cursor": 99, "kind": "turn", "text": "Late stale row"}],
+        }))
+        expect(workspace.get_by_text("Adapter activity")).to_be_visible(timeout=6000)
+        expect(workspace.get_by_text("Late stale row")).to_have_count(0)
+        live_subs = [m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view"]
+        assert len(live_subs) == 2
+        assert any(m.get("sub") == first_sub["sub"] for m in frames_of(fx, "unsubscribe"))
+
+        # 2. Missed-rows gap ('cursor_expired') unsubscribes and retries, then recovers.
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "gap", "sub": live_subs[-1]["sub"],
+            "reason": "cursor_expired", "unknown_loss": True, "reset": True,
+        }))
+        expect(workspace.get_by_text("Live details missed rows. Retrying…")).to_be_visible(timeout=5000)
+        expect(workspace.get_by_text("Adapter activity")).to_be_visible(timeout=6000)
+        live_subs = [m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view"]
+        assert len(live_subs) == 3
+
+        # 3. 8s silence retries and recovers (or cancels cleanly on generation change during backoff).
+        live_plan.append({"kind": "silent"})
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "error", "re": live_subs[-1]["id"],
+            "code": "unavailable", "fatal": False,
+        }))
+        expect(workspace.get_by_text("Live details did not answer. Retrying…")).to_be_visible(timeout=12000)
+        expect(workspace.get_by_text("Adapter activity")).to_be_visible(timeout=6000)
+
+        # 4. Generation change during backoff cancels retry and leaves no open subscription.
+        live_plan.append({"kind": "error", "code": "unavailable"})
+        live_subs = [m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view"]
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "gap", "sub": live_subs[-1]["sub"],
+            "reason": "cursor_expired", "unknown_loss": True, "reset": True,
+        }))
+        expect(workspace.get_by_text("Live details missed rows. Retrying…")).to_be_visible(timeout=5000)
+        fx.exec[BOX]["sessions"] = [row8]
+        fx.push_exec(BOX)
+        page.evaluate("h => location.hash = h", f"#live/{BOX}/build-session/8")
+        expect(workspace).to_contain_text("Generation 8", timeout=5000)
+        expect(workspace.get_by_text("Adapter activity")).to_be_visible(timeout=5000)
+        gen7_subs = [m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view" and m["scope"]["generation"] == 7]
+        gen7_unsubs = {m["sub"] for m in frames_of(fx, "unsubscribe")}
+        assert all(m["sub"] in gen7_unsubs for m in gen7_subs), (gen7_subs, gen7_unsubs)
+
+        # 5. Terminal refusal sends exactly one subscribe and no retries.
+        live_plan.append({"kind": "error", "code": "not_found_or_denied"})
+        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/7")
+        fx.exec[BOX]["sessions"] = [row]
+        fx.push_exec(BOX)
+        expect(workspace.get_by_text("Live details unavailable.")).to_be_visible(timeout=5000)
+        before_count = len([m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view"])
+        page.wait_for_timeout(1600)
+        after_count = len([m for m in frames_of(fx, "subscribe") if m["scope"]["kind"] == "live_view"])
+        assert before_count == after_count, (before_count, after_count)
+    finally:
+        context.close()
+
+
+def cell_flag_lookup_transient_recovers(run):
+    run.fx.decide_mode = "hold"
+    run.fx.lookup_outcome = "unavailable"
+    context, page = open_live_approval(run)
+    try:
+        open_review(page)
+        card(page, "decide").locator("[data-decide='approve']").click()
+        expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
+        rid = frames_of(run.fx, "prepare")[0]["request_id"]
+        assert len(frames_of(run.fx, "commit")) == 1
+        run.fx.held = []
+        ws_send_close(run.fx.conns[-1], 1011, "server restart")
+        page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD))
+        expect(status_of(page)).to_have_attribute("data-decide-status", "effect_unknown", timeout=10000)
+        # Transient lookup error must NOT mark the decision reconciled; it stays eligible for retry.
+        expect(status_of(page)).to_contain_text("checking its original receipt", timeout=5000)
+        run.fx.lookup_outcome = "admitted"
+        expect(status_of(page)).to_have_attribute("data-decide-status", "admitted", timeout=6000)
+        lookups = frames_of(run.fx, "lookup")
+        assert len(lookups) >= 2 and all(f["request_id"] == rid for f in lookups), lookups
+        assert len(frames_of(run.fx, "prepare")) == 1
+        assert len(frames_of(run.fx, "commit")) == 1
+    finally:
+        context.close()
+
 def cell_workspace_pane_access(run):
     fx = run.fx
     row = exec_row("build-session", 7, BUILD, binding=bound(BUILD))
@@ -8312,6 +8432,7 @@ CELLS = {
     "lazy-workspace-cold-link": cell_lazy_workspace_cold_link,
     "next-account": cell_next_account,
     "next-workspace": cell_next_workspace,
+    "workspace-live-recovery": cell_workspace_live_recovery,
     "workspace-pane-access": cell_workspace_pane_access,
     "workspace-pane-visibility": cell_workspace_pane_visibility,
     "workspace-pane-retry": cell_workspace_pane_retry,
@@ -8450,6 +8571,7 @@ CELLS = {
     "flag-mismatched-receipt": cell_flag_mismatched_receipt,
     "flag-next-approval": cell_flag_next_approval,
     "flag-drop-unknown": cell_flag_drop_unknown,
+    "flag-lookup-transient-recovers": cell_flag_lookup_transient_recovers,
     "flag-outcomes": cell_flag_outcomes,
     "flag-revoke": cell_flag_revoke,
     "classic-label": cell_classic_label,
