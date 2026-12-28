@@ -7445,6 +7445,112 @@ def cell_workspace_pane_visibility(run):
         context.close()
 
 
+def cell_workspace_pane_retry(run):
+    fx = run.fx
+    fx.exec[BOX]["sessions"] = [exec_row("build-session", 7, BUILD, binding=bound(BUILD))]
+    fx.workspace_pane = True
+    fx.workspace_pane_nodes = [BOX]
+    fx.workspace_pane_held = []
+    context = run.browser.new_context(viewport=run.viewport)
+    context.add_init_script("""(() => {
+        let hidden = false;
+        Object.defineProperty(document, 'hidden', { get: () => hidden });
+        Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
+        window.setPaneTabHidden = value => {
+            hidden = value;
+            document.dispatchEvent(new Event('visibilitychange'));
+        };
+        const send = WebSocket.prototype.send;
+        window.paneRequests = 0;
+        WebSocket.prototype.send = function (frame) {
+            if (JSON.parse(frame).type === 'pane_view') window.paneRequests++;
+            return send.call(this, frame);
+        };
+    })()""")
+    page = context.new_page()
+    page.clock.install()
+
+    def hide(hidden):
+        page.evaluate("hidden => window.setPaneTabHidden(hidden)", hidden)
+
+    def held_pane():
+        with fx.cond:
+            assert fx.cond.wait_for(lambda: bool(fx.workspace_pane_held), timeout=8)
+            return fx.workspace_pane_held.pop(0)
+
+    def send_err(conn, req_id, code):
+        ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": req_id, "code": code, "fatal": False}))
+
+    try:
+        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/7")
+        workspace = page.locator("[data-next-workspace]")
+        expect(workspace).to_contain_text("Generation 7")
+        workspace.get_by_role("button", name="Watch pane").click()
+
+        # Oracle 1: good read, then unavailable (clears stale snapshot, says retrying), then good read without clicking.
+        conn, f1 = held_pane()
+        f1["text"] = "Initial pane text"
+        ws_send_text(conn, json.dumps(f1))
+        expect(workspace.locator("pre")).to_have_text("Initial pane text")
+
+        page.clock.run_for(5000)
+        conn, f2 = held_pane()
+        send_err(conn, f2["re"], "unavailable")
+        expect(workspace.locator("pre")).to_have_count(0)
+        expect(workspace.get_by_text("Pane read temporarily unavailable. Retrying", exact=False)).to_be_visible()
+
+        page.clock.run_for(1200)
+        conn, f3 = held_pane()
+        assert not fx.workspace_pane_held, "overlapping pane_view requests"
+        f3["text"] = "Recovered pane text"
+        ws_send_text(conn, json.dumps(f3))
+        expect(workspace.locator("pre")).to_have_text("Recovered pane text")
+
+        # Oracle 3: repeated unavailable + rate_limited -> growing gaps, capped <= 30_000 ms, no overlap.
+        page.clock.run_for(5000)
+        gaps = []
+        for idx, code in enumerate(["unavailable", "rate_limited", "unavailable", "unavailable", "unavailable", "unavailable"]):
+            conn, fn = held_pane()
+            assert not fx.workspace_pane_held, "overlapping pane_view requests"
+            send_err(conn, fn["re"], code)
+            max_wait = min(30_000, 1000 * (2 ** idx))
+            step = 100
+            waited = 0
+            before = page.evaluate("window.paneRequests")
+            while waited < max_wait + 200:
+                page.clock.run_for(step)
+                waited += step
+                if page.evaluate("window.paneRequests") > before:
+                    break
+            assert page.evaluate("window.paneRequests") == before + 1, f"expected 1 retry within {max_wait} ms, got {page.evaluate('window.paneRequests') - before}"
+            gaps.append(waited)
+        assert gaps[0] <= 1100 and gaps[-1] <= 30_200 and gaps[3] > gaps[0], f"unexpected backoff gaps: {gaps}"
+
+        # Oracle 4: hidden tab during backoff -> no request until visible again.
+        conn, fh = held_pane()
+        send_err(conn, fh["re"], "unavailable")
+        hide(True)
+        before_hidden = page.evaluate("window.paneRequests")
+        page.clock.run_for(35_000)
+        assert page.evaluate("window.paneRequests") == before_hidden, "hidden tab retried during backoff"
+        hide(False)
+        conn, fg = held_pane()
+        fg["text"] = "Visible again"
+        ws_send_text(conn, json.dumps(fg))
+        expect(workspace.locator("pre")).to_have_text("Visible again")
+
+        # Oracle 2: not_found_or_denied -> exactly 1 request and none after longest backoff.
+        page.clock.run_for(5000)
+        conn, fd = held_pane()
+        before_denied = page.evaluate("window.paneRequests")
+        send_err(conn, fd["re"], "not_found_or_denied")
+        expect(workspace.get_by_text("Pane unavailable for this execution or sign-in.", exact=False)).to_be_visible()
+        page.clock.run_for(35_000)
+        assert page.evaluate("window.paneRequests") == before_denied, "retried after not_found_or_denied"
+    finally:
+        context.close()
+
+
 
 def cell_next_account(run):
     run.fx.account_fixture = True
@@ -8208,6 +8314,7 @@ CELLS = {
     "next-workspace": cell_next_workspace,
     "workspace-pane-access": cell_workspace_pane_access,
     "workspace-pane-visibility": cell_workspace_pane_visibility,
+    "workspace-pane-retry": cell_workspace_pane_retry,
     "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
     "live-transient-refusal-recovers": cell_live_transient_refusal_recovers,
