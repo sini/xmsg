@@ -1154,7 +1154,7 @@ impl Journal {
                     None => {}
                 }
             }
-            if request.deadline.is_some_and(|d| d <= now) {
+            if matches!(request.deadline, Some(d) if d <= now) {
                 return Err(ErrorCode::DeadlineExpired);
             }
             if args.expires_at <= now {
