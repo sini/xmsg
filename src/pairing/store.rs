@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS pairing_peer_addrs (
 );
 CREATE TABLE IF NOT EXISTS pairing_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    authority_revision INTEGER NOT NULL
+    authority_revision INTEGER NOT NULL,
+    device_id BLOB CHECK (device_id IS NULL OR length(device_id) = 32)
 );
 INSERT OR IGNORE INTO pairing_meta (singleton, authority_revision) VALUES (1, 0);
 ";
@@ -1541,4 +1542,138 @@ pub(crate) mod endpoints {
         Ok(db.query_row("SELECT publication FROM endpoint_publications WHERE issuer=? AND audience=? AND generation=?",
             params![issuer,audience,generation as i64],|r|r.get(0))?)
     }
+}
+
+pub fn ensure_pairing_meta_device_id_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has_col: bool = conn.query_row(
+        "SELECT COUNT(*)>0 FROM pragma_table_info('pairing_meta') WHERE name='device_id'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_col {
+        conn.execute(
+            "ALTER TABLE pairing_meta ADD COLUMN device_id BLOB CHECK (device_id IS NULL OR length(device_id) = 32)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn pairing_meta_device_id(conn: &Connection) -> Result<Option<DeviceId>, StoreError> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT device_id FROM pairing_meta WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    match blob {
+        None => Ok(None),
+        Some(bytes) => {
+            let dev: DeviceId = bytes
+                .try_into()
+                .map_err(|_| StoreError::Invalid("pairing_meta.device_id length"))?;
+            Ok(Some(dev))
+        }
+    }
+}
+
+pub fn set_pairing_meta_device_id(
+    conn: &Connection,
+    device_id: &DeviceId,
+) -> Result<(), StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO pairing_meta (singleton, authority_revision) VALUES (1, 0)",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE pairing_meta SET device_id = ?1 WHERE singleton = 1",
+        params![&device_id[..]],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn has_any_pairing_authority_history(conn: &Connection) -> Result<bool, StoreError> {
+    let any: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pairing_grants)
+             OR EXISTS(SELECT 1 FROM pairing_removed_grants)
+             OR EXISTS(SELECT 1 FROM pairing_device_blocks)",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(any)
+}
+
+pub fn has_any_active_manual_grant(conn: &Connection, now: i64) -> Result<bool, StoreError> {
+    let any: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM pairing_grants g
+            WHERE g.provenance = 'manual_authenticated_oob'
+              AND g.active = 1
+              AND NOT EXISTS (SELECT 1 FROM pairing_removed_grants r WHERE r.grant_id = g.grant_id)
+              AND (g.not_after IS NULL OR ?1 < g.not_after)
+        )",
+        params![now],
+        |r| r.get(0),
+    )?;
+    Ok(any)
+}
+
+/// Atomically clears all grants (plus address/alias tables if present), preserves
+/// `pairing_device_blocks` and `pairing_removed_grants`, and records `new_device_id`.
+pub fn reset_identity(
+    conn: &Connection,
+    expected_old: Option<&DeviceId>,
+    new_device_id: &DeviceId,
+) -> Result<u64, StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO pairing_meta (singleton, authority_revision) VALUES (1, 0)",
+        [],
+    )?;
+    let current_blob: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT device_id FROM pairing_meta WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(bytes) = current_blob {
+        let cur: DeviceId = bytes
+            .try_into()
+            .map_err(|_| StoreError::Invalid("pairing_meta.device_id length"))?;
+        if expected_old != Some(&cur) {
+            return Err(StoreError::Binding("old device ID mismatch"));
+        }
+    } else if expected_old.is_some() {
+        return Err(StoreError::Binding("no recorded device ID"));
+    }
+
+    tx.execute("DELETE FROM pairing_grants", [])?;
+    tx.execute("DELETE FROM pairing_intents", [])?;
+    for table in [
+        "pairing_peer_addrs",
+        "pairing_aliases",
+        "pairing_alias_reservations",
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            params![table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+    }
+    tx.execute(
+        "UPDATE pairing_meta SET device_id = ?1 WHERE singleton = 1",
+        params![&new_device_id[..]],
+    )?;
+    let rev = bump(&tx)?;
+    tx.commit()?;
+    Ok(rev)
 }

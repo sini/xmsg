@@ -404,7 +404,8 @@ async fn test_oracle_3_reply_only_mcp() {
     let mut default_config = McpConfig::new(
         vec![PathBuf::from("/tmp/nonexistent-sessions")],
         "http://127.0.0.1:7787".to_string(),
-    );
+    )
+    .with_agent_sock(PathBuf::from("/tmp/nonexistent-xmsg-agent.sock"));
     default_config.reply_only = false;
     let normal_list_req = serde_json::json!({
         "jsonrpc": "2.0",

@@ -271,6 +271,14 @@ addresses. These rules hold once the pairing ceremony and its local controls arr
   re-pairing without `--address` clears any stale address unless the peer still had an active
   manual grant (an expired grant counts as not active). Block, removal, and expiry always win
   over any stored address, including when dialing by full device ID.
+- **Durable node-managed federation identity (planned / unreleased).** When `xmsg serve --fed-listen <ADDR>`
+  runs without `--fed-cert`/`--fed-key` and without CA enrollment, the node creates an Ed25519
+  `fed.key` (`0600`) and 365-day `fed.crt` (`0644`) on first run only under `fed-key.lock`, records
+  its `xmsg-spki1:` device ID in `xmsg.db`, and renews `fed.crt` from the same key within 30 days
+  of expiry. If `fed.key` is missing, unreadable, non-`0600`, or mismatched after identity is
+  established, the local bus stays up with federation off and `doctor` / `pair id` direct the
+  operator to restore `fed.key` or run confirmed `xmsg pair reset` (which clears grants while
+  preserving `pairing_device_blocks` and `pairing_removed_grants`).
 
 ### Authority generations
 

@@ -2829,20 +2829,103 @@ async fn run_serve(
     let mut bg_tasks = ServeBackground::default();
     let mailbox_ttl = args.reply_ttl;
 
-    if (args.peers_file.is_some() || args.federation_listeners.fed_listen.is_some())
+    if args.fed_cert.is_some() != args.fed_key.is_some() {
+        return Err("Federation requires both --fed-cert and --fed-key together"
+            .to_string()
+            .into());
+    }
+    if args.peers_file.is_some()
+        && args.federation_listeners.fed_listen.is_none()
         && (args.fed_cert.is_none() || args.fed_key.is_none())
     {
         return Err(
-            "Federation requires both --fed-cert and --fed-key when --peers-file or --fed-listen is provided"
+            "Federation requires both --fed-cert and --fed-key when --peers-file is provided without --fed-listen"
                 .to_string()
                 .into(),
         );
     }
-    if args.federation_listeners.fed_listen.is_some() && args.peers_file.is_none() {
-        return Err("--fed-listen requires --peers-file".to_string().into());
+
+    let manage_identity = fed_listen_addr.is_some() || args.peers_file.is_some();
+    let local_host_hint = xmsg::node::local_node_name();
+    let identity_outcome = if manage_identity {
+        let conn = db.lock().map_err(|_| "database lock poisoned")?;
+        let res = xmsg::fed_identity::load_or_init_identity(
+            &canon_state_root,
+            &conn,
+            args.fed_cert.as_deref(),
+            args.fed_key.as_deref(),
+            args.enroll_state.is_some(),
+            &local_host_hint,
+            time::OffsetDateTime::now_utc(),
+            &Default::default(),
+        );
+        match res {
+            Ok(outcome) => Some(outcome),
+            Err(e) if args.fed_cert.is_some() && args.fed_key.is_some() => {
+                return Err(format!("federation identity initialization failed: {e}").into());
+            }
+            Err(e) => {
+                tracing::error!("federation identity initialization failed: {e}");
+                Some(xmsg::fed_identity::IdentityOutcome {
+                    credentials: None,
+                    status_error: Some(e),
+                    management: xmsg::fed_identity::IdentityManagement::Managed,
+                    recorded_device_id: None,
+                })
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref outcome) = identity_outcome {
+        if let Some(ref err) = outcome.status_error {
+            tracing::error!("{err}");
+        }
     }
 
-    let fed_listener = if let Some(addr) = fed_listen_addr {
+    let (cert_der, cert_chain_der, key_der, effective_cert_path, effective_key_path) =
+        match identity_outcome
+            .as_ref()
+            .and_then(|o| o.credentials.as_ref())
+        {
+            Some(creds) => (
+                creds.cert_der.clone(),
+                creds.cert_chain_der.clone(),
+                creds.key_der.clone(),
+                Some(creds.cert_path.clone()),
+                Some(creds.key_path.clone()),
+            ),
+            None => {
+                if !manage_identity {
+                    if let (Some(cert_path), Some(key_path)) = (&args.fed_cert, &args.fed_key) {
+                        let cert_pem = std::fs::read(cert_path).map_err(|e| {
+                            format!("failed to read fed cert at {}: {e}", cert_path.display())
+                        })?;
+                        let key_pem = std::fs::read(key_path).map_err(|e| {
+                            format!("failed to read fed key at {}: {e}", key_path.display())
+                        })?;
+                        let (c_der, c_chain) = xmsg::fed_identity::parse_cert_pem(&cert_pem)
+                            .map_err(|e| format!("failed to parse fed cert: {e}"))?;
+                        let k_der = xmsg::fed_identity::parse_key_pem_der(&key_pem)
+                            .map_err(|e| format!("failed to parse fed key: {e}"))?;
+                        (
+                            c_der,
+                            c_chain,
+                            k_der,
+                            Some(cert_path.clone()),
+                            Some(key_path.clone()),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), None, None)
+                    }
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), None, None)
+                }
+            }
+        };
+
+    let fed_listener = if let (Some(addr), false) = (fed_listen_addr, cert_der.is_empty()) {
         let listener = match activated.fed.take() {
             Some(listener) => listener,
             None => xmsg::backoff::bind_tcp_with_retry(addr)
@@ -2857,31 +2940,6 @@ async fn run_serve(
     } else {
         None
     };
-
-    let (cert_der, cert_chain_der, key_der) =
-        if let (Some(cert_path), Some(key_path)) = (&args.fed_cert, &args.fed_key) {
-            let cert_pem = std::fs::read(cert_path)
-                .map_err(|e| format!("failed to read fed cert at {}: {e}", cert_path.display()))?;
-            let key_pem = std::fs::read(key_path)
-                .map_err(|e| format!("failed to read fed key at {}: {e}", key_path.display()))?;
-
-            use rustls::pki_types::pem::PemObject;
-            let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-                rustls::pki_types::CertificateDer::pem_slice_iter(&cert_pem)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| format!("failed to parse cert pem: {e}"))?;
-            if certs.is_empty() {
-                return Err("cert file contains 0 certificates".to_string().into());
-            }
-            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
-                .map_err(|e| format!("failed to parse key pem: {e}"))?;
-            let cert_der = certs[0].to_vec();
-            let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.to_vec()).collect();
-            let key_der = key.secret_der().to_vec();
-            (cert_der, cert_chain_der, key_der)
-        } else {
-            (Vec::new(), Vec::new(), Vec::new())
-        };
 
     // A9 / B5 / D4: the node's own name.
     let own = if cert_der.is_empty() {
@@ -3166,13 +3224,19 @@ async fn run_serve(
         xmsg::public_selection::disable(&db, xmsg::storage::now_epoch_secs())
             .map_err(|e| format!("failed to close public activation intervals: {e}"))?;
     }
-    let fed_state = if let Some(peers_file) = args.peers_file {
-        let mut peers = xmsg::fed::PeersMap::load_from_file_for(&peers_file, own.as_ref())
-            .map_err(|e| format!("failed to load peers file: {e}"))?;
-        {
+    let fed_state = if args.peers_file.is_some() || identity_outcome.is_some() {
+        let mut peers = match &args.peers_file {
+            Some(peers_file) => xmsg::fed::PeersMap::load_from_file_for(peers_file, own.as_ref())
+                .map_err(|e| format!("failed to load peers file: {e}"))?,
+            None => xmsg::fed::PeersMap::empty(),
+        };
+        if !cert_der.is_empty() {
             let conn = db.lock().unwrap_or_else(|e| e.into_inner());
             xmsg::fed::startup_pairing_authority(&conn, &mut peers, &cert_der)
                 .map_err(|e| format!("failed to apply pairing authority: {e}"))?;
+        } else {
+            let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            xmsg::fed_identity::cancel_open_intents(&conn);
         }
         let peers_arc = Arc::new(peers);
 
@@ -3271,12 +3335,15 @@ async fn run_serve(
             xmsg::executor_forward::install(&db, config);
         }
 
-        if let (Some(cert_path), Some(key_path)) = (&args.fed_cert, &args.fed_key) {
+        let (reset_tx, _) = tokio::sync::watch::channel(0_u64);
+        let reloader_opt = if let (Some(cert_path), Some(key_path)) =
+            (&effective_cert_path, &effective_key_path)
+        {
             let reloader = Arc::new(
                 xmsg::fed::CredentialReloader::new_full(
                     cert_path.clone(),
                     key_path.clone(),
-                    Some(peers_file.clone()),
+                    args.peers_file.clone(),
                     own.clone(),
                     peers_arc.clone(),
                     Some(fs.clone()),
@@ -3289,7 +3356,71 @@ async fn run_serve(
             xmsg::fed::attach_pairing_reloader(&fs, &reloader);
 
             if args.fed_reload_interval_secs > 0 {
-                reloader.start_watcher(Duration::from_secs(args.fed_reload_interval_secs));
+                reloader
+                    .clone()
+                    .start_watcher(Duration::from_secs(args.fed_reload_interval_secs));
+            }
+            Some(reloader)
+        } else {
+            None
+        };
+
+        if let Some(ref outcome) = identity_outcome {
+            xmsg::fed_identity::register_runtime(
+                &db,
+                xmsg::fed_identity::IdentityRuntimeState {
+                    state_root: canon_state_root.clone(),
+                    management: outcome.management.clone(),
+                    status_error: outcome.status_error.clone(),
+                    recorded_device_id: outcome.recorded_device_id,
+                    bound_fed_addr: enrollment_hub_addr.clone(),
+                    reset_tx,
+                    reloader: reloader_opt.clone(),
+                    node_name: node_name.clone(),
+                },
+            );
+            if matches!(
+                outcome.management,
+                xmsg::fed_identity::IdentityManagement::Managed
+            ) && reloader_opt.is_some()
+            {
+                let renew_root = canon_state_root.clone();
+                let renew_host = local_host_hint.clone();
+                let renew_reloader = reloader_opt.clone();
+                let renew_db = db.clone();
+                bg_tasks.push(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(86_400));
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        if xmsg::fed_identity::is_reset_stopped(&renew_db) {
+                            break;
+                        }
+                        let root = renew_root.clone();
+                        let host = renew_host.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            xmsg::fed_identity::renew_cert_if_due(
+                                &root,
+                                &host,
+                                time::OffsetDateTime::now_utc(),
+                                &Default::default(),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(Some(_))) => {
+                                if let Some(ref r) = renew_reloader {
+                                    if let Err(e) = r.force_reload() {
+                                        tracing::warn!("daily cert renewal reload failed: {e}");
+                                    }
+                                }
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(e)) => tracing::warn!("daily cert renewal failed: {e}"),
+                            Err(e) => tracing::warn!("daily cert renewal task failed: {e}"),
+                        }
+                    }
+                }));
             }
         }
 
@@ -3321,9 +3452,6 @@ async fn run_serve(
 
         Some(fs)
     } else {
-        if fed_listener.is_some() {
-            return Err("--fed-listen requires --peers-file".to_string().into());
-        }
         None
     };
 
@@ -4107,6 +4235,13 @@ enum PairCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Reset this node's managed federation identity and clear all grants (preserves blocks and removals)
+    Reset {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_duration_secs(spec: &str) -> Result<i64, String> {
@@ -4294,6 +4429,46 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
                 .await?,
             json,
         ),
+        PairCommand::Reset { yes, json } => {
+            let id_resp = client.get("http://localhost/v1/pairing/id").send().await?;
+            let id_status = id_resp.status();
+            let id_text = id_resp.text().await?;
+            if !id_status.is_success() {
+                eprintln!("{id_text}");
+                std::process::exit(1);
+            }
+            let id_val: serde_json::Value = serde_json::from_str(&id_text)?;
+            let old_id = id_val
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            if !yes {
+                eprintln!(
+                    "Current device ID: {}\n\
+                     WARNING: Resetting generates a new federation key and clears all pairing grants; \
+                     all paired peers will need to pair again. Existing blocks and removals are preserved.",
+                    old_id.as_deref().unwrap_or("<unknown>")
+                );
+                eprint!("Type RESET to confirm: ");
+                use std::io::Write as _;
+                let _ = std::io::stderr().flush();
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                let trimmed = input.trim();
+                if trimmed != "RESET" && !trimmed.eq_ignore_ascii_case("yes") {
+                    eprintln!("Aborted; nothing changed.");
+                    std::process::exit(1);
+                }
+            }
+            (
+                client
+                    .post("http://localhost/v1/pairing/reset")
+                    .json(&serde_json::json!({ "expected_old_device_id": old_id }))
+                    .send()
+                    .await?,
+                json,
+            )
+        }
     };
 
     let status = resp.status();
@@ -4303,6 +4478,12 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
     } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         if let Some(id) = v.get("device_id").and_then(|d| d.as_str()) {
             println!("{id}");
+            if let Some(err) = v.get("federation_error").and_then(|e| e.as_str()) {
+                eprintln!("warning: {err}");
+            }
+            if v.get("restart_required").and_then(|b| b.as_bool()) == Some(true) {
+                eprintln!("Federation has stopped; restart `xmsg serve` to start federation with this identity.");
+            }
         } else {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }

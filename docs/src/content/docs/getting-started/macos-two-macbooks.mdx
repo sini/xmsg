@@ -27,7 +27,7 @@ To connect a coding harness (Claude Code, Codex, Antigravity, Pi, OpenCode, or H
 
 ## 2. Pair the two MacBooks
 
-With `--fed-listen`, `--fed-cert`, `--fed-key`, and `--peers-file` enabled on each daemon, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
+With `--fed-listen <ADDR>` enabled on each daemon *(planned / unreleased: works without `--peers-file` and creates `<state_root>/fed.key` and a 365-day `fed.crt` on first run)*, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
 
 1. Print each MacBook's `xmsg-spki1:` device ID with `xmsg pair id`.
 2. On the responder MacBook, open a `120`-second pairing window for your own second device with `xmsg pair accept <peer-id> --profile owner-device` (if pairing with someone else instead, use `--profile contact --target <recipient>`). *(Planned / unreleased)* Pass `--address <HOST:PORT>` if you also want this MacBook to persist the initiator's dial address without relying on LAN mDNS or `tailscaled`; if you omit `--address` and no discovery source is active, `pair accept` prints a notice that this MacBook can receive and answer and to run `xmsg pair set-addr <peer-id> <HOST:PORT>` before starting a new message. If `discovery.mdns` is enabled, this also opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).

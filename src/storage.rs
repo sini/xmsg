@@ -592,6 +592,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::public_selection::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;
         conn.execute_batch(crate::pairing::store::SCHEMA)?;
+        crate::pairing::store::ensure_pairing_meta_device_id_column(conn)?;
         let svc_has_expiry: bool = conn.query_row(
             "SELECT COUNT(*)>0 FROM pragma_table_info('svc_pending_messages') WHERE name='expires_at'",
             [],
@@ -816,6 +817,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     crate::label_migration::migrate(&tx)?;
     tx.execute_batch(crate::activity::SCHEMA)?;
     tx.execute_batch(crate::pairing::store::SCHEMA)?;
+    crate::pairing::store::ensure_pairing_meta_device_id_column(&tx)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     tx.commit()
 }

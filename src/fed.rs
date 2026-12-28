@@ -7860,6 +7860,11 @@ pub fn make_tls_connector_for_peer(
     fed_state: &FedState,
     peer: &PeerConfig,
 ) -> Result<FederationConnector, AppError> {
+    if crate::fed_identity::is_reset_stopped(&fed_state.db) {
+        return Err(AppError::PeerUnreachable(
+            "federation stopped after identity reset; restart required".into(),
+        ));
+    }
     let (chain, key, peers) = fed_state.dial_credentials();
     make_tls_connector_for_policy(chain, key, peer, peers)
 }
@@ -8383,6 +8388,13 @@ pub async fn poll_federated_replies(
     after_seq: i64,
     wait_secs: u64,
 ) -> Result<Vec<storage::ReplyRecord>, AppError> {
+    let (mut reset_rx, stopped) =
+        crate::fed_identity::subscribe_and_check_reset(&fed_state.db, || {});
+    if stopped {
+        return Err(AppError::PeerUnreachable(
+            "federation stopped after identity reset; restart required".into(),
+        ));
+    }
     let peers_snapshot = fed_state.current_peers();
     let peer = peers_snapshot
         .get_peer_config(peer_name)
@@ -8417,10 +8429,17 @@ pub async fn poll_federated_replies(
             .body(http_body_util::Empty::<bytes::Bytes>::new())
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| AppError::PeerUnreachable(format!("Request failed: {e}")))?;
+        let resp = if let Some(ref mut rx) = reset_rx {
+            tokio::select! {
+                res = sender.send_request(req) => res.map_err(|e| AppError::PeerUnreachable(format!("Request failed: {e}")))?,
+                _ = rx.changed() => return Err(AppError::PeerUnreachable("federation stopped after identity reset; restart required".into())),
+            }
+        } else {
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| AppError::PeerUnreachable(format!("Request failed: {e}")))?
+        };
 
         let status = resp.status();
         let max_limit = fed_state.max_body + 4096 + 8 * 330;
@@ -10313,15 +10332,49 @@ pub async fn run_fed_listener_with_acceptor(
     let unauth_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let peer_conn_counts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
+    let (mut accept_reset_rx, stopped) =
+        crate::fed_identity::subscribe_and_check_reset(&fed_state.db, || {});
+    if stopped {
+        info!("federation listener stopped after identity reset; restart required");
+        return Ok(());
+    }
     loop {
-        let (tcp_stream, remote_addr) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                tracing::error!("federation listener accept error: {e}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
+        let (mut reset_rx, stopped) =
+            crate::fed_identity::subscribe_and_check_reset(&fed_state.db, || {});
+        if stopped {
+            info!("federation listener stopped after identity reset; restart required");
+            return Ok(());
+        }
+        let (tcp_stream, remote_addr) = if let Some(ref mut rx) = accept_reset_rx {
+            tokio::select! {
+                res = listener.accept() => match res {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        tracing::error!("federation listener accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+                _ = rx.changed() => {
+                    info!("federation listener stopped after identity reset; restart required");
+                    return Ok(());
+                }
+            }
+        } else {
+            match listener.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::error!("federation listener accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
             }
         };
+        if crate::fed_identity::is_reset_stopped(&fed_state.db) {
+            drop(tcp_stream);
+            info!("federation listener stopped after identity reset; restart required");
+            return Ok(());
+        }
 
         // N3: Cap pre-handshake connections per source IP before taking a permit
         let remote_ip = remote_addr.ip();
@@ -10645,7 +10698,18 @@ pub async fn run_fed_listener_with_acceptor(
                 .header_read_timeout(Duration::from_secs(5));
 
             let _peer_guard = peer_guard;
-            if let Err(e) = http1_builder.serve_connection(io, service).await {
+            if let Some(ref mut rx) = reset_rx {
+                tokio::select! {
+                    res = http1_builder.serve_connection(io, service) => {
+                        if let Err(e) = res {
+                            debug!("Error serving federated connection: {e}");
+                        }
+                    }
+                    _ = rx.changed() => {
+                        debug!("Closing federated connection after identity reset");
+                    }
+                }
+            } else if let Err(e) = http1_builder.serve_connection(io, service).await {
                 debug!("Error serving federated connection: {e}");
             }
         });
@@ -10847,6 +10911,13 @@ impl CredentialReloader {
     }
 
     fn check_and_reload_inner(&self, force: bool) -> Result<bool, AppError> {
+        if self
+            .fed_state
+            .as_ref()
+            .is_some_and(|fs| crate::fed_identity::is_reset_stopped(&fs.db))
+        {
+            return Ok(false);
+        }
         // One publication at a time: snapshot, build and install never interleave.
         let _publication = self.publication.lock().unwrap_or_else(|e| e.into_inner());
         let file = self.file_rebuild_locked(force);

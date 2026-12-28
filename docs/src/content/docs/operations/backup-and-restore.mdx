@@ -44,8 +44,11 @@ its schema fingerprint.
 
 State-only backups exclude non-SQLite state-root entries (`serve.lock`,
 `owner.json`, `install/claude`, `staging-cache`, `logs`, `enroll/`,
-`peers.json`), `authority.sqlite`, executor companion state, and leaf keys or
-credentials.
+`peers.json`, `fed.key`, `fed.crt`), `authority.sqlite`, executor companion state, and leaf keys or
+credentials. *(Planned / unreleased)* Back up `<state_root>/fed.key` (`0600`) separately if you
+want a restored node to keep its `xmsg-spki1:` device ID and existing pairing grants; if `fed.key`
+is lost, the local bus stays up with federation off until you restore `fed.key` or run
+`xmsg pair reset`.
 
 ## Restore
 

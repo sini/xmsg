@@ -307,6 +307,7 @@
       {"tests": 1, "desc": "eac9136-shape gateway leaf routed send, reply, wake, and mailbox persistence vs r15 hub"},
       {"tests": 4, "desc": "labels v2 uncovered clauses: HTTP rename same-key retry, stale candidate admission guard, and frozen 9830f495d HTTP/agent.sock send compat"},
       {"tests": 7, "desc": "persisted manual peer address store, lifecycle, validation, and pinned-peer tests"},
+      {"tests": 18, "desc": "node-managed Ed25519 federation identity, renewal, confirmed reset, and crash recovery tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -333,6 +334,7 @@
     "tests/encoding_properties.rs",
     "tests/enroll_hub.rs",
     "tests/exe_name_match.rs",
+    "tests/fed_own_identity.rs",
     "tests/fed_p1.rs",
     "tests/federation_deny.rs",
     "tests/fleet_golden.rs",
@@ -449,12 +451,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 136
+      "summaries": 137
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 136
+      "summaries": 137
     }
   }
 }

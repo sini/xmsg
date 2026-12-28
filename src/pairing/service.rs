@@ -438,10 +438,16 @@ impl PairingService {
 
     /// Own canonical `xmsg-spki1:...` device ID, or `pairing.key_algorithm` on a P-256 node (§5.2).
     pub fn own_device_id(&self, fed: &FedState) -> Result<SpkiDeviceId, PairingError> {
-        let cert_der = fed.own_cert_der().ok_or_else(|| {
-            PairingError::KeyAlgorithm("no federation certificate configured".into())
-        })?;
-        ed25519_device_id_from_cert(&cert_der)
+        if let Some(cert_der) = fed.own_cert_der() {
+            return ed25519_device_id_from_cert(&cert_der);
+        }
+        let db = fed.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dev_id) = store::pairing_meta_device_id(&db).map_err(Self::map_store_error)? {
+            return Ok(SpkiDeviceId(dev_id));
+        }
+        Err(PairingError::KeyAlgorithm(
+            "no federation certificate configured".into(),
+        ))
     }
 
     fn map_store_error(err: StoreError) -> PairingError {
@@ -1519,11 +1525,14 @@ impl PairingService {
 
         let discovery_active =
             peers_map.discovery.mdns.is_some() || peers_map.discovery.tailnet.is_some();
+        let id_rt = crate::fed_identity::runtime_for(&fed.db);
 
         Ok(serde_json::json!({
             "pairing.device_id": device_id,
             "pairing.discovery_active": discovery_active,
             "pairing.listener": listener,
+            "pairing.fed_listen": id_rt.as_ref().and_then(|s| s.bound_fed_addr.clone()),
+            "pairing.identity_error": id_rt.as_ref().and_then(|s| s.status_error.clone()),
             "pairing.receive_path": receive_path,
             "pairing.startup": startup,
             "pairing.authority": authority,

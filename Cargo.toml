@@ -669,6 +669,10 @@ required-features = ["daemon"]
 name = "pairing_peer_addrs"
 path = "tests/pairing_peer_addrs.rs"
 required-features = ["daemon"]
+[[test]]
+name = "fed_own_identity"
+path = "tests/fed_own_identity.rs"
+required-features = ["daemon"]
 
 [[test]]
 name = "test_write_exe_guard"

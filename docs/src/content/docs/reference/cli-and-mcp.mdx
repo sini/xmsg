@@ -611,6 +611,7 @@ with `pairing.caller_indeterminate`). **No MCP tool** exposes pairing reads or m
 | `xmsg pair remove <grant-id>` | Remove one manual grant (`legacy_unilateral` refuses `pairing.legacy_config_owned`). |
 | `xmsg pair block <peer-id> [--note TEXT]` | Durably block a device across all grants and cancel its open intents (does not free grant slots). |
 | `xmsg pair unblock <peer-id>` | Lift a device block only when the interim no-restore proof holds (otherwise refuses `pairing.unblock_would_restore`). |
+| `xmsg pair reset [--yes] [--json]` | *(Planned / unreleased)* Show the current `xmsg-spki1:` ID, require confirmation (`--yes` for scripts), clear all grants, and mint a new node-managed `fed.key`/`fed.crt` while preserving blocks and removals (refuses on external `--fed-cert`/`--fed-key` or CA-enrolled nodes). |
 
 ## State-only backup and sealed history (`xmsg backup`, `xmsg history`)
 

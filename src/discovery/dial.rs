@@ -421,6 +421,11 @@ pub(crate) async fn resolve_messaging_dial(
     fs: &FedState,
     peer: &PeerConfig,
 ) -> Result<Dial, AppError> {
+    if crate::fed_identity::is_reset_stopped(&fs.db) {
+        return Err(AppError::PeerUnreachable(
+            "federation stopped after identity reset; restart required".into(),
+        ));
+    }
     let policy = fs.current_peers();
     let peer = policy
         .get_peer_config(&peer.name)
@@ -430,6 +435,11 @@ pub(crate) async fn resolve_messaging_dial(
 }
 
 pub(crate) async fn prepare_send(fs: &FedState, name: &str) -> Result<Option<Dial>, AppError> {
+    if crate::fed_identity::is_reset_stopped(&fs.db) {
+        return Err(AppError::PeerUnreachable(
+            "federation stopped after identity reset; restart required".into(),
+        ));
+    }
     let policy = fs.current_peers();
     if policy.get(name).is_some_and(PeerConfig::is_observe_only) {
         return Err(AppError::UnknownPeer(name.to_owned()));

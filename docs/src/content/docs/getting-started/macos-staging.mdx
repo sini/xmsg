@@ -141,6 +141,8 @@ OPT_XMSG="$(brew --prefix)/opt/xmsg/bin/xmsg"
   --formula-template "$VERIFY_REPO/packaging/homebrew/xmsg.rb.tmpl"
 ```
 
+*(Planned / unreleased)* Federation stays off by default; pass `--fed-listen <HOST:PORT>` to `prepare_staging.py prepare` to include `--fed-listen` in the LaunchAgent plist.
+
 Start and check the LaunchAgent through `brew services` without `sudo`:
 
 ```sh

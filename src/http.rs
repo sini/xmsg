@@ -202,6 +202,7 @@ pub fn build_unix_router_with_enrollment(
                 .route("/v1/pairing/set-addr", post(pairing_set_addr_handler))
                 .route("/v1/pairing/block", post(pairing_block_handler))
                 .route("/v1/pairing/unblock", post(pairing_unblock_handler))
+                .route("/v1/pairing/reset", post(pairing_reset_handler))
                 .layer(DefaultBodyLimit::max(4096))
                 .with_state(state),
         )
@@ -379,8 +380,26 @@ async fn pairing_id_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_local_non_plugin_owner(&state, &peer, "pairing id")?;
     let (fed, rt) = pairing_fed_and_runtime(&state)?;
-    let id = rt.service.own_device_id(&fed).map_err(map_pairing_error)?;
-    Ok(Json(json!({ "device_id": id.to_device_id_string() })))
+    let id_rt = crate::fed_identity::runtime_for(&fed.db);
+    match rt.service.own_device_id(&fed) {
+        Ok(id) => {
+            let mut out = json!({ "device_id": id.to_device_id_string() });
+            if let Some(err) = id_rt.and_then(|s| s.status_error) {
+                out["federation_error"] = json!(err);
+            }
+            Ok(Json(out))
+        }
+        Err(e) => {
+            if let Some(err) = id_rt.and_then(|s| s.status_error) {
+                Ok(Json(json!({
+                    "device_id": serde_json::Value::Null,
+                    "federation_error": err,
+                })))
+            } else {
+                Err(map_pairing_error(e))
+            }
+        }
+    }
 }
 
 async fn pairing_list_handler(
@@ -641,6 +660,93 @@ async fn pairing_unblock_handler(
         Ok(out) => Json(serde_json::to_value(out).unwrap()).into_response(),
         Err(e) => pairing_error_response(e),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PairingResetBody {
+    expected_old_device_id: Option<String>,
+}
+
+async fn pairing_reset_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    Json(body): Json<PairingResetBody>,
+) -> axum::response::Response {
+    if let Err(e) = require_local_positive_non_plugin_owner(&state, &peer, "pair reset") {
+        return e.into_response();
+    }
+    let (fed, _rt) = match pairing_fed_and_runtime(&state) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let Some(id_rt) = crate::fed_identity::runtime_for(&fed.db) else {
+        return AppError::BadRequest("federation identity is not managed by this daemon".into())
+            .into_response();
+    };
+    let expected_old = match body.expected_old_device_id.as_deref() {
+        Some(raw) => match crate::pairing::codec::SpkiDeviceId::parse_device_id_string(raw) {
+            Ok(id) => Some(id.0),
+            Err(e) => {
+                return AppError::BadRequest(format!("invalid old device ID: {e}")).into_response()
+            }
+        },
+        None => None,
+    };
+    if expected_old.is_none() && id_rt.recorded_device_id.is_some() {
+        return AppError::BadRequest(
+            "expected_old_device_id is required to confirm identity reset".into(),
+        )
+        .into_response();
+    }
+    let fed_clone = fed.clone();
+    let state_root = id_rt.state_root.clone();
+    let management = id_rt.management.clone();
+    let node_name = id_rt.node_name.clone();
+    let res = match tokio::task::spawn_blocking(move || {
+        let db = fed_clone.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::fed_identity::reset_managed_identity(
+            &state_root,
+            &db,
+            &management,
+            expected_old.as_ref(),
+            &node_name,
+            time::OffsetDateTime::now_utc(),
+            &Default::default(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return AppError::BadRequest(e).into_response(),
+        Err(e) => return AppError::Internal(e.to_string()).into_response(),
+    };
+
+    let _ = crate::fed_identity::update_runtime_after_reset(
+        &fed.db,
+        res.new_device_id,
+        res.post_commit_error.clone(),
+    );
+    if let Err(e) = fed.publish_pairing_update(res.committed_revision).await {
+        return pairing_error_response(e);
+    }
+
+    let new_id_str = crate::pairing::codec::SpkiDeviceId(res.new_device_id).to_device_id_string();
+    let old_id_str =
+        expected_old.map(|d| crate::pairing::codec::SpkiDeviceId(d).to_device_id_string());
+    let mut out = json!({
+        "reset": true,
+        "committed": true,
+        "old_device_id": old_id_str,
+        "device_id": new_id_str,
+        "committed_revision": res.committed_revision,
+        "restart_required": true,
+    });
+    if let Some(ref err) = res.post_commit_error {
+        out["federation_error"] = json!(err);
+        out["note"] =
+            json!("Reset committed in database; restart `xmsg serve` to finish identity setup.");
+    }
+    Json(out).into_response()
 }
 
 async fn harnesses_reload_handler(

@@ -43,7 +43,7 @@ installation root, substitute your actual executable path in the commands and pl
 
 ## Start in the foreground
 
-Start the [daemon](/glossary/#daemon) in one terminal (for local-only use):
+Start the [daemon](/glossary/#daemon) in one terminal (local-only by default; *(planned / unreleased)* pass `--fed-listen <HOST:PORT>` to enable federation without `--peers-file` or manual key generation):
 
 ```sh
 "$HOME/.cargo/bin/xmsg" serve

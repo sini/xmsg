@@ -4622,6 +4622,8 @@ async fn test_n7_f6_cert_key_required() {
             "127.0.0.1:0",
             "--fed-listen",
             "127.0.0.1:9999",
+            "--fed-cert",
+            peers_file.to_str().unwrap(),
             "--peers-file",
             peers_file.to_str().unwrap(),
             "--db-path",

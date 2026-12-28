@@ -226,6 +226,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         serve_args.extend(["--db-path", str(db_pin.resolve())])
     elif args.pin_resolved_db:
         serve_args.extend(["--db-path", str(state_root / "xmsg.db")])
+    if args.fed_listen is not None:
+        serve_args.extend(["--fed-listen", args.fed_listen])
 
     plist_out = args.plist_out if args.plist_out is not None else state_root / f"{HOMEBREW_SERVICE_LABEL}.plist"
     write_launch_agent_plist(
@@ -318,6 +320,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--logs-dir", type=pathlib.Path, default=None)
     p_prep.add_argument("--plist-out", type=pathlib.Path, default=None)
     p_prep.add_argument("--pin-resolved-db", action="store_true")
+    p_prep.add_argument(
+        "--fed-listen",
+        default=None,
+        help="Optional federation listen address (HOST:PORT); default off.",
+    )
     p_prep.set_defaults(func=cmd_prepare)
 
     p_upg = sub.add_parser("check-upgrade", help="Verify monotonic stage version and retained rollback bundle.")
