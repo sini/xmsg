@@ -42,7 +42,8 @@
       "direct::peer_must_still_be_enrolled",
       "direct::restart_cannot_deliver_to_replacement",
       "direct::typed_owner_reaches_exact_target_and_lookup_never_resubmits",
-      "direct::watched_direct_requires_capability_and_replays_only_to_original_sender"
+      "direct::watched_direct_requires_capability_and_replays_only_to_original_sender",
+      "direct::watched_send_refusal_reports_recovery_and_ordinary_retry_delivers"
     ],
     "src/lib.rs": [
       "awaited_sender::tests::completion_and_its_actual_reply_are_independent_in_either_order",
