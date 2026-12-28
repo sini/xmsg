@@ -725,6 +725,17 @@ pub struct PeersMap {
     pub generation_token: Arc<crate::pairing::store::GenerationToken>,
 }
 
+/// Outcome of resolving a local pairing alias typed by a local user (`--node`, `@name`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAliasResolution {
+    /// Not a local pairing alias (never paired, or removed/blocked).
+    NotLocalAlias,
+    /// Active local pairing alias resolved to its canonical `xmsg-spki1:...` device ID.
+    DeviceId(String),
+    /// Colliding or expired local pairing alias; must be refused locally and never forwarded.
+    Refused(String),
+}
+
 /// Transparent routing (a member's view): every member node is reached through the hub
 /// entry `via`, and a message that hub relays from a member is admitted by this policy for
 /// its original sender, never by the hub's own grant.
@@ -1015,26 +1026,27 @@ impl PeersMap {
         })
     }
 
-    /// The entry key for a typed `@node`: a local nickname, or a canonical name.
+    /// The entry key for a `peers.json`/CA entry name, canonical name, or full `xmsg-spki1:...`
+    /// device ID; never resolves a local pairing alias.
     pub fn key_for<'a>(&'a self, typed: &'a str) -> Option<&'a str> {
-        if self.check_alias_collision(typed).is_some() {
-            return None;
+        if let Some(p) = self.get(typed) {
+            return Some(p.name.as_str());
         }
-        self.get(typed)
-            .map(|p| p.name.as_str())
-            .or_else(|| self.manual_peer_config(typed).map(|_| typed))
+        if let Ok(dev) = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(typed) {
+            if let Some(p) = self.get_by_pin(&hex::encode(dev.0)) {
+                return Some(p.name.as_str());
+            }
+            if self.manual_peer_config(typed).is_some() {
+                return Some(typed);
+            }
+        }
+        None
     }
 
-    /// Resolves a typed `@node` to the owned storage/wire key: for a manual peer (by alias or
-    /// device ID), always returns the canonical `xmsg-spki1:...` device ID.
+    /// Resolves an entry name, canonical name, or full `xmsg-spki1:...` device ID to its owned
+    /// storage/wire key; never resolves a local pairing alias.
     pub fn resolved_key_for(&self, typed: &str) -> Option<String> {
-        if self.check_alias_collision(typed).is_some() {
-            return None;
-        }
-        if let Some(p) = self.get(typed) {
-            return Some(p.name.clone());
-        }
-        self.manual_peer_config(typed).map(|cfg| cfg.name)
+        self.key_for(typed).map(str::to_owned)
     }
 
     /// The canonical node name of the entry keyed `key`; this is what crosses the wire.
@@ -1498,17 +1510,50 @@ impl PeersMap {
         self.manual_alias_by_id.get(&dev.0).map(String::as_str)
     }
 
-    /// Synthesizes a dial-only `PeerConfig` for an active manual grant (`xmsg-spki1:...` or local alias).
-    /// Never overrides or widens a peers-file entry of the same name or pin, and disappears
-    /// at the next generation after `remove` or `block`.
-    pub fn manual_peer_config(&self, name: &str) -> Option<PeerConfig> {
-        if self.check_alias_collision(name).is_some() {
-            return None;
+    /// Resolves a local pairing alias typed by a local user to its `xmsg-spki1:...` device ID,
+    /// or refuses if it collides or its grant expired. Never called on names from the network.
+    pub fn resolve_local_alias(&self, typed: &str) -> LocalAliasResolution {
+        if let Some(err) = self.check_alias_collision(typed) {
+            return LocalAliasResolution::Refused(err);
         }
-        let dev_id = match crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name) {
-            Ok(d) => d.0,
-            Err(_) => *self.manual_aliases.get(&name.to_ascii_lowercase())?,
+        self.resolve_local_alias_inner(typed)
+    }
+
+    /// Same as `resolve_local_alias`, also checking host-part collisions for `list --node`.
+    pub fn resolve_local_alias_for_list(
+        &self,
+        typed: &str,
+        own_node: &str,
+    ) -> LocalAliasResolution {
+        if let Some(err) = self.check_host_alias_collision(typed, own_node) {
+            return LocalAliasResolution::Refused(err);
+        }
+        self.resolve_local_alias_inner(typed)
+    }
+
+    fn resolve_local_alias_inner(&self, typed: &str) -> LocalAliasResolution {
+        let canon = typed.to_ascii_lowercase();
+        let Some(dev_id) = self.manual_aliases.get(&canon) else {
+            return LocalAliasResolution::NotLocalAlias;
         };
+        let id_str = crate::pairing::codec::SpkiDeviceId(*dev_id).to_device_id_string();
+        let now = crate::storage::now_epoch_secs();
+        if self.has_active_manual_grant(dev_id, now) {
+            LocalAliasResolution::DeviceId(id_str)
+        } else {
+            LocalAliasResolution::Refused(format!(
+                "peer name '{typed}' expired (was {id_str}); pair again with 'xmsg pair start {id_str} --name {typed}' or free it with 'xmsg pair remove' or 'xmsg pair block {id_str}'"
+            ))
+        }
+    }
+
+    /// Synthesizes a dial-only `PeerConfig` for an active manual grant (`xmsg-spki1:...` only;
+    /// never resolves a local alias). Never overrides or widens a peers-file entry of the same
+    /// name or pin, and disappears at the next generation after `remove` or `block`.
+    pub fn manual_peer_config(&self, name: &str) -> Option<PeerConfig> {
+        let dev_id = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name)
+            .ok()?
+            .0;
         let canon_id = crate::pairing::codec::SpkiDeviceId(dev_id).to_device_id_string();
         let hex_pin = hex::encode(dev_id);
         if self.peers_by_name.contains_key(name) || self.name_by_pin.contains_key(&hex_pin) {
@@ -1558,14 +1603,14 @@ impl PeersMap {
     }
 
     pub fn get_peer_config(&self, name: &str) -> Option<PeerConfig> {
-        if self.check_alias_collision(name).is_some() {
-            return None;
-        }
         if let Some(peer) = self.get(name) {
             return Some(peer.clone());
         }
-        if let Some(manual) = self.manual_peer_config(name) {
-            return Some(manual);
+        if let Ok(dev) = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name) {
+            if let Some(peer) = self.get_by_pin(&hex::encode(dev.0)) {
+                return Some(peer.clone());
+            }
+            return self.manual_peer_config(name);
         }
         let hub = self.hub.as_ref()?;
         let crate::node::PatternAliasOwner::Unique(uri) =
