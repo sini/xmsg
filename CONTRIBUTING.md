@@ -8,8 +8,8 @@ Use `ci fast` in that shell for the Linux change checks. See the
 
 Pull requests do not schedule workflows. Main pushes run the non-mutant Linux
 checks (including `pairing-acceptance`), `image` + `publish-oci`, and native
-Darwin checks without `darwin-controls.py` mutant arms. A new main push cancels
-superseded work. Source mutant arms (`executor-mutants`, `mc-command-mutants`,
+Darwin checks without `darwin-controls.py` mutant arms. An active main-push run
+finishes, while queued superseded runs are replaced (`cancel-in-progress: false`). Source mutant arms (`executor-mutants`, `mc-command-mutants`,
 `mc-state-mutants`, `pairing-mutants`, `tailnet-mutants`, `e2e-mutants`, and
 `darwin-controls.py`) run only on the nightly schedule (`0 7 * * *` UTC) or via
 manual `workflow_dispatch` with `mutants: true` (default `false`); nightly runs
