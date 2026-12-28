@@ -226,7 +226,9 @@ impl awaited_replies_server::AwaitedReplies for Direct {
 use crate::{awaited_sender as sender, http::AppState, registry::Session};
 type Client = messaging_client::MessagingClient<tonic::transport::Channel>;
 fn unsupported() -> AppError {
-    AppError::Unsupported("direct watched mail unavailable".into())
+    AppError::Unsupported(
+        "nothing was sent: direct watched mail (awaits_reply) is unavailable for this peer or recipient (requires a direct gRPC peer and a Claude, Codex, or Antigravity session); send again without awaits_reply, and the reply still arrives".into(),
+    )
 }
 fn endpoint(state: &FedState, node: &str) -> Result<Arc<PeersMap>, AppError> {
     let peers = state.current_peers();
@@ -484,7 +486,9 @@ pub(crate) async fn send(
                     if let Some(error) = record_refusal(state, node, id, &principal, &r)? {
                         return Err(error);
                     }
-                    return Err(AppError::OpDenied("watched mail refused".into()));
+                    return Err(AppError::OpDenied(
+                        "nothing was sent: watched mail (awaits_reply) was refused by the peer; send again without awaits_reply, and the reply still arrives".into(),
+                    ));
                 }
                 _ => {
                     if let Ok(done) = confirmed(state, node, id, &r) {
