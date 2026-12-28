@@ -4,7 +4,14 @@ on:
     branches: [main]
     paths-ignore: ['docs/**', '.github/workflows/docs-pages.yml']
   workflow_dispatch:
+    inputs:
+      mutants:
+        description: Run source mutant arms
+        required: false
+        type: boolean
+        default: false
   schedule:
+    - cron: '0 7 * * *'
     - cron: '0 6 * * 1'
 
 permissions:
@@ -25,10 +32,40 @@ jobs:
           - {checks: 'package shared-client shared-client-compat', minutes: 240}
           - {checks: tests, minutes: 180}
           - {checks: 'executor-contracts executor', minutes: 150}
+          - {checks: pairing-acceptance, minutes: 90, hosted: true}
+    runs-on: >-
+      ${{ (matrix.hosted || vars.LINUX_RUNNER != '') && 'ubuntu-latest' ||
+          vars.CI_POOL_LABELLED == 'on' && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]') ||
+          fromJSON('["self-hosted","Linux","X64","nix"]') }}
+    timeout-minutes: ${{ matrix.minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+        with:
+          package-cache: "true"
+          attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
+      - run: nix develop ./ci --command ci identity ${{ matrix.checks }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && startsWith(matrix.checks, 'executor')
+        with:
+          name: linux-${{ matrix.checks }}-${{ github.sha }}
+          path: |
+            .artifacts/executor
+            .artifacts/executor-runtime
+          if-no-files-found: error
+
+  linux-mutants:
+    if: (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name == 'workflow_dispatch' && inputs.mutants)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - {checks: executor-mutants, minutes: 240, hosted: true}
           - {checks: mc-command-mutants, minutes: 60, hosted: true}
           - {checks: mc-state-mutants, minutes: 150, hosted: true}
-          - {checks: 'pairing-acceptance pairing-mutants', minutes: 120, hosted: true}
+          - {checks: pairing-mutants, minutes: 120, hosted: true}
           - {checks: tailnet-mutants, minutes: 90, hosted: true}
           - {checks: e2e-mutants, minutes: 60, hosted: true}
     runs-on: >-
@@ -55,8 +92,10 @@ jobs:
           if-no-files-found: error
 
   darwin:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' || github.event.schedule == '0 7 * * *'
     uses: ./.github/workflows/macos.yml
+    with:
+      mutants: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name == 'workflow_dispatch' && inputs.mutants) }}
 
   image:
     if: github.event_name != 'schedule'
@@ -105,7 +144,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   weekly-audit:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && github.event.schedule == '0 6 * * 1'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -114,3 +153,72 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - run: nix develop ./ci --command ci identity deps client-build-probe
+
+  mutant-summary:
+    needs: [linux-mutants, darwin]
+    if: always() && ((github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name == 'workflow_dispatch' && inputs.mutants))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Write nightly mutant summary
+        env:
+          LINUX_RESULT: ${{ needs.linux-mutants.result }}
+          DARWIN_RESULT: ${{ needs.darwin.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mkdir -p .artifacts/mutant-summary
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          linux_result = os.environ["LINUX_RESULT"]
+          darwin_result = os.environ["DARWIN_RESULT"]
+          sha = os.environ["GITHUB_SHA"]
+          event = os.environ["GITHUB_EVENT_NAME"]
+          run_url = os.environ["RUN_URL"]
+          failed = [
+              name for name, res in (("linux-mutants", linux_result), ("darwin", darwin_result))
+              if res not in ("success", "skipped")
+          ]
+          summary = {
+              "commit": sha,
+              "event": event,
+              "run_url": run_url,
+              "linux_mutants": linux_result,
+              "darwin": darwin_result,
+              "failed_jobs": failed,
+          }
+          Path(".artifacts/mutant-summary/summary.json").write_text(
+              json.dumps(summary, indent=2) + "\n"
+          )
+          lines = [
+              "# Mutant Suite Summary",
+              "",
+              f"- Commit: `{sha}`",
+              f"- Event: `{event}`",
+              f"- Run: {run_url}",
+              f"- `linux-mutants`: `{linux_result}`",
+              f"- `darwin` (with `darwin-controls.py`): `{darwin_result}`",
+              "",
+          ]
+          if failed:
+              lines += [
+                  "## Suggested Issue / Bead Input",
+                  "",
+                  f"Title: `ci: nightly mutant failure on {sha[:12]} ({', '.join(failed)})`",
+                  "",
+                  f"Command: `br create --type bug --title \"ci: nightly mutant failure on {sha[:12]}\" --description \"Run {run_url} failed in: {', '.join(failed)}\"`",
+              ]
+          else:
+              lines.append("All scheduled mutant jobs passed.")
+          md = "\n".join(lines) + "\n"
+          Path(".artifacts/mutant-summary/summary.md").write_text(md)
+          if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(step_summary, "a") as fh:
+                  fh.write(md)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutant-summary-${{ github.sha }}
+          path: .artifacts/mutant-summary
+          if-no-files-found: error

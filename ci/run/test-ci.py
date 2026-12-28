@@ -39,15 +39,38 @@ def schedule(workflow, docs):
     assert "docs/**" in docs["on"]["push"]["paths"]
     assert set(docs["jobs"]) == {"docs", "pages"}
     matrix = jobs["linux"]["strategy"]["matrix"]["include"]
+    mutant_matrix = jobs["linux-mutants"]["strategy"]["matrix"]["include"]
     assert list(commands(jobs["linux"])) == ["${{ matrix.checks }}"]
-    checks = [name for row in matrix for name in row["checks"].split()]
+    assert list(commands(jobs["linux-mutants"])) == ["${{ matrix.checks }}"]
+    main_checks = [name for row in matrix for name in row["checks"].split()]
+    mutant_checks = [name for row in mutant_matrix for name in row["checks"].split()]
+    assert not [c for c in main_checks if c.endswith("-mutants")], main_checks
+    assert "pairing-acceptance" in main_checks
+    assert sorted(mutant_checks) == sorted(
+        [
+            "executor-mutants",
+            "mc-command-mutants",
+            "mc-state-mutants",
+            "pairing-mutants",
+            "tailnet-mutants",
+            "e2e-mutants",
+        ]
+    )
+    assert "inputs.mutants" in jobs["linux-mutants"]["if"]
+    assert "0 7 * * *" in jobs["linux-mutants"]["if"]
+    assert "inputs.mutants" in jobs["darwin"]["with"]["mutants"]
+    assert "0 7 * * *" in jobs["darwin"]["with"]["mutants"]
+    assert "mutant-summary" in jobs
     assert list(commands(jobs["image"])) == ["oci"]
     assert list(commands(docs["jobs"]["docs"])) == ["docs"]
-    assert sorted(checks + ["docs", "oci"]) == sorted(ci.LINUX)
-    assert all("concurrency" not in job for job in (jobs["linux"], jobs["image"]))
+    assert sorted(main_checks + mutant_checks + ["docs", "oci"]) == sorted(ci.LINUX)
+    assert all(
+        "concurrency" not in job
+        for job in (jobs["linux"], jobs["linux-mutants"], jobs["image"])
+    )
     assert all(
         len([c for c in row["checks"].split() if c.endswith("-mutants")]) <= 1
-        for row in matrix
+        for row in matrix + mutant_matrix
     )
     for job, build in ((jobs["publish-oci"], "image"), (docs["jobs"]["pages"], "docs")):
         assert job["needs"] == build
@@ -114,7 +137,7 @@ def receipts():
 
 workflow = load("ci")
 schedule(workflow, load("docs-pages"))
-for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha"):
+for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha", "ungated-mutants"):
     changed = load("ci")
     docs = load("docs-pages")
     checks = changed["jobs"]["linux"]["strategy"]["matrix"]["include"]
@@ -126,6 +149,8 @@ for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha"
         del changed["jobs"]["publish-oci"]["needs"]
     elif mutation == "blocked-pages":
         docs["jobs"]["pages"]["needs"] = ["docs", "darwin"]
+    elif mutation == "ungated-mutants":
+        changed["jobs"]["linux-mutants"]["if"] = "github.event_name != 'schedule'"
     else:
         docs["jobs"]["pages"]["if"] = "github.event_name == 'push'"
     try:
