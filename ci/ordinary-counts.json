@@ -308,6 +308,7 @@
       {"tests": 4, "desc": "labels v2 uncovered clauses: HTTP rename same-key retry, stale candidate admission guard, and frozen 9830f495d HTTP/agent.sock send compat"},
       {"tests": 7, "desc": "persisted manual peer address store, lifecycle, validation, and pinned-peer tests"},
       {"tests": 19, "desc": "node-managed Ed25519 federation identity, renewal, confirmed reset, and crash recovery tests"},
+      {"tests": 6, "desc": "local paired-peer alias store upgrade, T3, T4, validation, race, and lifecycle tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -430,6 +431,7 @@
     "tests/observe_arrival.rs",
     "tests/observe_http.rs",
     "tests/operator_cli.rs",
+    "tests/pairing_aliases.rs",
     "tests/pairing_ceremony.rs",
     "tests/pairing_peer_addrs.rs",
     "tests/pairing_vectors.rs",
@@ -451,12 +453,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 137
+      "summaries": 138
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 137
+      "summaries": 138
     }
   }
 }

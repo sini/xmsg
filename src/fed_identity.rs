@@ -1510,13 +1510,9 @@ mod tests {
     #[test]
     fn t6c_reset_clears_pairing_alias_reservations() {
         let db = test_db();
-        db.execute_batch(
-            "CREATE TABLE pairing_alias_reservations (alias TEXT PRIMARY KEY, device_id BLOB NOT NULL);",
-        )
-        .unwrap();
         db.execute(
-            "INSERT INTO pairing_alias_reservations (alias, device_id) VALUES ('bob', ?1)",
-            rusqlite::params![&[9u8; 32][..]],
+            "INSERT INTO pairing_alias_reservations (alias, intent_id, peer_id) VALUES ('bob', ?1, ?2)",
+            rusqlite::params![&[7u8; 16][..], &[9u8; 32][..]],
         )
         .unwrap();
         store::set_pairing_meta_device_id(&db, &[1u8; 32]).unwrap();

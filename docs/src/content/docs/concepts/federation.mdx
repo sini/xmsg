@@ -742,10 +742,12 @@ grant slot (`1024` cap) before signing its receipt. Initiator-only nodes (`--lea
 unreleased)* Explicit `--address HOST:PORT` on `pair start` or `pair accept`, or
 `xmsg pair set-addr <peer-id> <HOST:PORT>`, persists the peer's dial address in SQLite across
 restarts (inbound connections never store an observed source IP), and plain `xmsg list` and
-federated reply polling include actively granted manual peers. `remove` deletes the stored
-address once no active manual grant remains for that peer, `block` deletes it, and a new
-pairing without `--address` clears any stale address unless the peer still had an active
-non-expired manual grant. See
+federated reply polling include actively granted manual peers. `remove` deletes the stored address and local `--name` alias once no active manual grant remains
+for that peer, `block` deletes both, and a new pairing without `--address` or `--name` clears
+any stale address or alias unless the peer still had an active non-expired manual grant. If a
+later `peers.json` or CA-enrolled entry collides with a local alias under a different key, `send`,
+`list --node`, and `replies` refuse and name both identities; the full `xmsg-spki1:...` device ID
+always resolves the ambiguity. See
 [trust model](/concepts/trust-model/#manual-pairing-grants) and
 [`xmsg pair`](/reference/cli-and-mcp/#manual-pairing-xmsg-pair).
 

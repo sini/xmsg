@@ -591,16 +591,30 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
     let mut routed = Vec::new();
     let (local, peers): (bool, Vec<String>) = match (query.node.as_deref(), fed_state) {
         (Some(n), _) if n == node => (true, Vec::new()),
+        (Some(n), Some(fs))
+            if fs
+                .current_peers()
+                .check_host_alias_collision(n, node)
+                .is_some() =>
+        {
+            return Err(AppError::BadRequest(
+                fs.current_peers()
+                    .check_host_alias_collision(n, node)
+                    .unwrap(),
+            ));
+        }
         (Some(n), Some(fs)) if fs.current_peers().contains_name(n) => {
             let current = fs.current_peers();
-            let key = current.key_for(n).unwrap_or(n);
+            let key = current
+                .resolved_key_for(n)
+                .unwrap_or_else(|| current.key_for(n).unwrap_or(n).to_string());
             let peers = if current
-                .get_peer_config(key)
+                .get_peer_config(&key)
                 .is_some_and(|cfg| !listed_peer(&cfg))
             {
                 Vec::new()
             } else {
-                vec![key.to_string()]
+                vec![key]
             };
             (false, peers)
         }
@@ -684,6 +698,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                 let status = crate::fed::NodeStatus {
                     node: peer.name.clone(),
                     status: "inbound-only".into(),
+                    alias: None,
                     detail: Some("not dialed".into()),
                 };
                 answers.push((key, Vec::new(), status, false));
@@ -710,7 +725,12 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
         answers.sort_by(|a, b| a.0.cmp(&b.0));
         let now = storage::now_epoch_secs();
         let cutoff = now.saturating_sub(within_secs as i64);
-        for (key, entries, status, tag_capable) in answers {
+        for (key, entries, mut status, tag_capable) in answers {
+            if status.status == "ok" {
+                if let Some(alias) = current.manual_alias_for_id_str(&key) {
+                    status.alias = Some(alias.to_string());
+                }
+            }
             for e in entries {
                 if inactive_mode {
                     // Older peers do not stamp `last_seen` on parked entries, so they
@@ -3553,6 +3573,9 @@ async fn deliver_send(
                         "node '{n}' has ambiguous identity patterns"
                     )));
                 }
+                if let Some(collision) = peers.check_alias_collision(n) {
+                    return Err(AppError::BadRequest(collision));
+                }
                 let conflicts = crate::discovery::dial::identity_conflicts(fs, n);
                 if !conflicts.is_empty() {
                     return Err(AppError::Ambiguous(format!(
@@ -3573,7 +3596,9 @@ async fn deliver_send(
                 }
                 if is_direct {
                     Dest::Peer {
-                        node: peers.key_for(n).unwrap_or(n).to_string(),
+                        node: peers
+                            .resolved_key_for(n)
+                            .unwrap_or_else(|| peers.key_for(n).unwrap_or(n).to_string()),
                         key: target_ref.to_string(),
                         cached: false,
                         id: false,
