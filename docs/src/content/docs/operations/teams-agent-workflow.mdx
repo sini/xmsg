@@ -17,7 +17,7 @@ before starting. The tools apply the owner's configured grants and limits.
 Every same-UID agent that uses this route has the executor's `owner`
 authority. The executor's separate content MCP provides messaging tools.
 
-## Planned peer example
+## Peer example
 
 For a permitted peer named `build`, add `"executor": "build"` and
 `"lead": "self"` to the spawn example below. Keep that executor on the
@@ -84,7 +84,7 @@ when `lead` is omitted. The executor sends a stall notice to that xmsg
 address. If the address is no longer live, the notice is suppressed and the stall
 still appears in Status. Keep checking Status even if no notice arrives. `notice_registration_refused`
 indicates the daemon refused the notice service's registration. The
-[stall notice reference](/reference/executor-contracts/#planned-teammate-stall-signals)
+[stall notice reference](/reference/executor-contracts/#teammate-stall-signals)
 describes the team's notice configuration.
 
 ## Collect the result

@@ -58,7 +58,7 @@ address. Every node trusts one CA bundle, and a new teammate needs a certificate
 the hub, not a new pin on every machine. The examples below use a CA bundle at
 `/etc/xmsg/team-ca.pem` and the trust domain `example.org`.
 
-### Planned alternative: sign in for a host certificate
+### Alternative (opt-in): sign in for a host certificate
 
 The hub can run the [in-process enrollment CA](/operations/enrollment-ca/) with
 its own root. Each teammate signs in through loopback or paste, creates a key on
@@ -67,7 +67,7 @@ A `leaf: true` rule under the enrollment-root pattern gives the node a mailbox
 without a concrete per-host entry. The hub's federation identity may stay under
 the fleet root; the verified enrollment response carries its correct bundle.
 
-For Alice, the planned client command is:
+For Alice, the client command is:
 
 ```sh
 xmsg enroll https://hub.example.org:7790 \
@@ -79,7 +79,7 @@ Use the printed serve flags and a private state directory. A host label is not
 attestation: user policy, not the word `laptop` or `prod-db`, gives authority.
 Real-provider compatibility remains operator-run acceptance work.
 
-For an SSH terminal on Alice's server, the planned device alternative requires
+For an SSH terminal on Alice's server, the opt-in device alternative requires
 Google device enrollment to be explicitly enabled at the hub and a CA operator
 to review every request. **Google device support is unverified** pending owner-run
 real-provider acceptance. These commands are illustrative pending final fixture
@@ -126,7 +126,7 @@ xmsg enroll https://hub.example.org:7790 --flow paste --provider idm \
 ```
 
 Choose one flow for a fresh state directory. See
-[device setup and approval](/operations/enrollment-ca/#planned-device-sign-in-from-a-remote-terminal)
+[device setup and approval](/operations/enrollment-ca/#device-sign-in-from-a-remote-terminal-opt-in)
 for the separate Google client registration, local socket selection and limits.
 
 The manual setup below remains a separate option. Migrating one of its names
