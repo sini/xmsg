@@ -876,7 +876,7 @@ fn fixture_notice(
     bounded.write_all(&[notice])?;
     if wait {
         // The parent queues both control requests before releasing this fixture barrier.
-        bounded.set_deadline(expires);
+        bounded.set_deadline(Instant::now() + Duration::from_secs(30));
         let mut release = [0];
         bounded.read_exact(&mut release)?;
         if release[0] != b'R' {
@@ -2764,6 +2764,8 @@ pub(crate) fn retry_metadata<T>(
     mut read: impl FnMut(&mut Journal) -> Result<T, ErrorCode>,
 ) -> Result<T, SupervisorError> {
     #[cfg(test)]
+    let mut deadline = deadline;
+    #[cfg(test)]
     let mut notified = false;
     let mut was_busy = false;
     let old_timeout: u32 = journal
@@ -2793,7 +2795,11 @@ pub(crate) fn retry_metadata<T>(
                 was_busy = true;
                 #[cfg(test)]
                 if !notified && Instant::now() < deadline {
-                    notified = fixture_metadata_busy(journal, deadline)?;
+                    let pause_started = Instant::now();
+                    notified = fixture_metadata_busy(journal)?;
+                    if notified {
+                        deadline += pause_started.elapsed();
+                    }
                 }
                 if Instant::now() >= deadline {
                     break Err(ErrorCode::JournalBusy.into());
@@ -2814,7 +2820,7 @@ pub(crate) fn retry_metadata<T>(
 }
 
 #[cfg(test)]
-fn fixture_metadata_busy(journal: &Journal, deadline: Instant) -> Result<bool, SupervisorError> {
+fn fixture_metadata_busy(journal: &Journal) -> Result<bool, SupervisorError> {
     use std::io::{Read, Write};
     let Some(program) = journal
         .runtime_policy
@@ -2834,7 +2840,7 @@ fn fixture_metadata_busy(journal: &Journal, deadline: Instant) -> Result<bool, S
     }
     let destination = program.arguments.get(4).ok_or(SupervisorError::Protocol)?;
     let mut stream = UnixStream::connect(destination)?;
-    let mut bounded = DeadlineIo::new(&mut stream, deadline)?;
+    let mut bounded = DeadlineIo::new(&mut stream, Instant::now() + Duration::from_secs(30))?;
     bounded.write_all(b"B")?;
     let mut release = [0];
     bounded.read_exact(&mut release)?;
