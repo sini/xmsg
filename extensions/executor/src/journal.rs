@@ -1154,7 +1154,10 @@ impl Journal {
                     None => {}
                 }
             }
-            if request.deadline.is_some_and(|d| d <= now) || args.expires_at <= now {
+            if request.deadline.is_some_and(|d| d <= now) {
+                return Err(ErrorCode::DeadlineExpired);
+            }
+            if args.expires_at <= now {
                 return Err(ErrorCode::DeadlineExpired);
             }
             let confirmation = confirmation
