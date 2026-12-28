@@ -499,13 +499,13 @@ fn compact(
     let unknown = || format!("outcome unknown for {}. Do not resubmit", key.operation_id);
     let result = controls.lookup(&key).map_err(|_| unknown())?;
     match result.result {
-        Some(Reply::Failure(_)) => return Err("commit refused".into()),
-        Some(Reply::Prepared(_)) => return Err(format!("not submitted for {}", key.operation_id)),
+        Some(Reply::Failure(_)) => Err("commit refused".into()),
+        Some(Reply::Prepared(_)) => Err(format!("not submitted for {}", key.operation_id)),
         Some(Reply::Receipt(receipt)) if receipt.command.as_ref() == Some(&command) => {
             let detail = result.compaction.filter(bound).and_then(|d| d.outcome);
             match detail {
                 Some(Outcome::Prepared(_)) => {
-                    return Err(format!("not submitted for {}", key.operation_id));
+                    Err(format!("not submitted for {}", key.operation_id))
                 }
                 Some(Outcome::Admitted(admitted))
                     if admitted.phase == wire::compact_admitted::Phase::Submitted as i32
