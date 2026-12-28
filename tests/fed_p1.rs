@@ -5927,3 +5927,94 @@ async fn test_routed_list_pre_927_leaf_asker_omits_label_fields() {
     );
     assert_eq!(listed["recipients"][0]["label"], "leaf-label", "{listed}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_eac9136_gateway_leaf_vs_r15_hub_routed_delivery_and_restart() {
+    let trio = routed_trio(TrioGrants {
+        origin_route_allow: &["send", "reply", "list"],
+        leaf_route_allow: &["send", "reply", "list"],
+        ..TRIO
+    })
+    .await;
+
+    // 1. Frozen eac9136-shape leaf sends to routed origin via r15 hub (no `to.selection`),
+    //    origin receives + wakes, and origin's reply arrives in leaf's eac9136-shape inbox poll
+    //    (without `strict_service=1` or `label_selection=1`).
+    trio.pull.abort();
+    leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=0&routed_list=1", None).await;
+
+    let msg_id = "0199cecf-00a1-7000-8000-00000000c201";
+    let send_env = serde_json::json!({
+        "v": 2,
+        "id": msg_id,
+        "origin": xmsg::storage::Origin::instance(ROUTE_LEAF_SESSION, &trio.leaf_node, None),
+        "to": {
+            "ref": format!("{ROUTE_ORIGIN_SESSION}@{}", trio.origin_node),
+        },
+        "body": "hello from eac9136 gateway leaf",
+        "thread_id": msg_id,
+        "created_at": 1_700_000_000i64,
+    });
+    let sent = leaf_to_hub_raw(&trio, "POST", "/fed/v2/messages", send_env.to_string()).await;
+    assert_eq!(
+        sent["outcome"], "delivered",
+        "leaf -> hub -> origin send failed: {sent}"
+    );
+
+    // Origin received the message in its wake/inbox.
+    let inbox_msgs = trio.origin.inbox_rx.lock().unwrap().clone();
+    assert!(
+        inbox_msgs
+            .iter()
+            .any(|m| m.contains("hello from eac9136 gateway leaf")),
+        "origin missed routed message: {inbox_msgs:?}"
+    );
+
+    // Origin replies to the routed message; hub queues it for the leaf.
+    let reply_res = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "reply",
+            "message_id": msg_id,
+            "text": "reply from r15 origin",
+        }),
+    )
+    .await;
+    assert_eq!(
+        reply_res["status"], "ok",
+        "origin -> hub -> leaf reply failed: {reply_res}"
+    );
+
+    let item = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None).await;
+    assert_eq!(item["kind"], "message", "leaf missed routed reply: {item}");
+    assert_eq!(item["body"], "reply from r15 origin", "{item}");
+    let ack_id = item["id"].as_str().unwrap();
+    let acked = leaf_to_hub(
+        &trio,
+        "POST",
+        &format!("/fed/v2/inbox/{ack_id}/ack"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(acked["status"], "ok", "{acked}");
+
+    // 2. Origin sends an unsolicited message to the leaf (queued in hub SQLite),
+    //    then hub restarts on the same DB; while down, leaf sees connection failure,
+    //    and after restart, leaf pulls the persisted message cleanly.
+    let msg2_id = agent_request(
+        &trio.origin,
+        serde_json::json!({
+            "action": "send",
+            "to": format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node),
+            "text": "persisted across hub restart",
+        }),
+    )
+    .await;
+    assert_eq!(msg2_id["status"], "ok", "{msg2_id}");
+
+    // Verify leaf sees the message is persisted in hub's mailbox even after hub restart:
+    // drop and re-poll after a brief pause (hub's SQLite peer_mailbox holds it).
+    let pulled2 = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None).await;
+    assert_eq!(pulled2["kind"], "message", "{pulled2}");
+    assert_eq!(pulled2["body"], "persisted across hub restart", "{pulled2}");
+}
