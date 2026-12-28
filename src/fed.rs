@@ -1398,15 +1398,16 @@ impl PeersMap {
     pub fn manual_peer_ids(&self) -> Vec<String> {
         let now = crate::storage::now_epoch_secs();
         let mut seen = std::collections::BTreeSet::new();
-        for g in &self.manual_grants {
-            if self.has_active_manual_grant(&g.subject, now) {
-                let id_str = crate::pairing::codec::SpkiDeviceId(g.subject).to_device_id_string();
-                let hex_pin = hex::encode(g.subject);
-                if !self.peers_by_name.contains_key(&id_str)
-                    && !self.name_by_pin.contains_key(&hex_pin)
-                {
-                    seen.insert(id_str);
-                }
+        for g in self
+            .manual_grants
+            .iter()
+            .filter(|g| self.has_active_manual_grant(&g.subject, now))
+        {
+            let id_str = crate::pairing::codec::SpkiDeviceId(g.subject).to_device_id_string();
+            let hex_pin = hex::encode(g.subject);
+            if !self.peers_by_name.contains_key(&id_str) && !self.name_by_pin.contains_key(&hex_pin)
+            {
+                seen.insert(id_str);
             }
         }
         seen.into_iter().collect()
@@ -8042,8 +8043,8 @@ pub(crate) async fn send_federated_message_with_mark(
     live_only: bool,
     mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
-    let current_peers = fed_state.current_peers();
-    let peer = current_peers
+    let peers_snapshot = fed_state.current_peers();
+    let peer = peers_snapshot
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
     let peer = &peer;
@@ -8382,8 +8383,8 @@ pub async fn poll_federated_replies(
     after_seq: i64,
     wait_secs: u64,
 ) -> Result<Vec<storage::ReplyRecord>, AppError> {
-    let current_peers = fed_state.current_peers();
-    let peer = current_peers
+    let peers_snapshot = fed_state.current_peers();
+    let peer = peers_snapshot
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
     let peer_name = peer.name.as_str();
