@@ -71,6 +71,7 @@ fn codex_compact_two_terminal_pty_e2e() {
 
     let out = Command::new(&python)
         .arg(&driver)
+        .env("HOME", &root)
         .env("XMSG_BIN", XMSG_BIN)
         .env("XMSG_EXECUTOR_BIN", &executor)
         .env("TMUX_BIN", &tmux)
