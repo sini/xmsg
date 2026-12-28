@@ -222,7 +222,6 @@ if args[0] == "app-server":
                     key = line.split(":", 1)[1].strip()
             accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
             conn.sendall(f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {{accept}}\\r\\n\\r\\n".encode())
-            sent_started = False
             while True:
                 msg = read_ws_text(conn)
                 if msg is None:
@@ -230,6 +229,8 @@ if args[0] == "app-server":
                 method = msg.get("method")
                 if method == "initialize":
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"userAgent": "fake-codex"}}}})
+                elif method == "initialized":
+                    write_ws_text(conn, {{"method": "thread/started", "params": {{"thread": {{"id": "thr-e2e-1"}}}}}})
                 elif method == "mcpServerStatus/list":
                     write_ws_text(conn, {{
                         "jsonrpc": "2.0",
@@ -239,9 +240,6 @@ if args[0] == "app-server":
                             "nextCursor": None,
                         }},
                     }})
-                    if not sent_started:
-                        sent_started = True
-                        write_ws_text(conn, {{"method": "thread/started", "params": {{"thread": {{"id": "thr-e2e-1"}}}}}})
                 elif method == "thread/compact/start":
                     cnt = int(COMPACT_FILE.read_text().strip()) + 1
                     COMPACT_FILE.write_text(str(cnt))
