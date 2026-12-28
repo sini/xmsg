@@ -24,7 +24,7 @@ uses `id@node`, a subagent uses `<P>/<child>@node`, and a service uses `name@nod
 
 ### admission (gateway)
 
-The planned gateway AS checks a local token, its refresh family and its grant together, then
+The gateway AS checks a local token, its refresh family and its grant together, then
 keeps that request’s grant and policy snapshot. Some operations also re-check at their effect
 point. See [gateway authorization](/extensions/gateway/#gateway-authorization-server).
 
@@ -40,7 +40,7 @@ show as `<from> · anon@<node>`. It has no inbox, so it reads its replies with `
 
 ### authorization server
 
-The service that issues OAuth access and refresh tokens. The planned gateway authorization
+The service that issues OAuth access and refresh tokens. The gateway authorization
 server keeps login at Kanidm while issuing the hosted client’s tokens itself. See
 [gateway authorization](/extensions/gateway/#gateway-authorization-server).
 
@@ -73,10 +73,10 @@ A peer entry with `"default_route": true`. xmsg sends a message for an unknown e
 
 ### device enrollment
 
-Planned: sign-in using a provider's verification URL and user code, followed by
+Opt-in: sign-in using a provider's verification URL and user code, followed by
 mandatory independent CA-operator approval of the verified user, requested host
 and key. It is disabled by default; Google support remains unverified. See
-[device setup](/operations/enrollment-ca/#planned-device-sign-in-from-a-remote-terminal).
+[device setup](/operations/enrollment-ca/#device-sign-in-from-a-remote-terminal).
 
 ### dial-out client
 
@@ -87,13 +87,13 @@ with an [outbound link](#outbound-link). On this node, its entry has `"leaf": tr
 
 ### enrolled identity
 
-Planned: a host/user certificate issued after OIDC sign-in and an explicit CA
+Opt-in: a host/user certificate issued after OIDC sign-in and an explicit CA
 policy match. Its user is verified; its host label is not machine attestation.
 See [the enrollment CA](/operations/enrollment-ca/).
 
 ### enrollment CA
 
-Planned: an independent online signing root inside `xmsg serve`, used to issue
+Opt-in: an independent online signing root inside `xmsg serve`, used to issue
 short-lived host certificates without copying client keys. It does not replace
 a fleet or cluster issuer. See [setup and bounds](/operations/enrollment-ca/).
 
@@ -216,7 +216,7 @@ The tool that shows the running sessions and services, on this node and on its p
 
 ### liveness (gateway)
 
-The planned gateway AS checks whether the owner account’s validity dates and required group
+The gateway AS checks whether the owner account’s validity dates and required group
 still permit access. A permanent test account checks that those reads remain visible. See
 [gateway authorization](/extensions/gateway/#gateway-authorization-server).
 
@@ -303,7 +303,7 @@ or `anon:<from>` for an anonymous caller.
 ### refresh family
 
 One authorization’s chain of rotating refresh tokens and the access tokens it creates. The
-planned gateway AS revokes the family together; a new authorization does not move an existing
+gateway AS revokes the family together; a new authorization does not move an existing
 Events subscription to its new family. See
 [gateway authorization](/extensions/gateway/#gateway-authorization-server).
 
@@ -348,7 +348,7 @@ reads it from the certificate's single URI SAN and makes the node name from it.
 ### SPN
 
 A Kanidm account or group name with its domain, such as `gateway-login.access@example.org`. The
-planned gateway liveness check matches the configured group SPN exactly. See
+gateway liveness check matches the configured group SPN exactly. See
 [gateway authorization](/extensions/gateway/#gateway-authorization-server).
 
 ### subagent
@@ -368,7 +368,7 @@ A capability name (`^[a-z0-9][a-z0-9._-]{0,63}$`, up to 8 per live registration)
 
 The namespace label in a SPIFFE URI, such as `example.org`. A validated CA bundle
 supplies trust; a domain string alone does not. Canonical names omit it, so
-[hub bundle checks](/concepts/hubs-and-leaves/#planned-enrolled-nodes-and-bounded-hub-mailboxes)
+[hub bundle checks](/concepts/hubs-and-leaves/#enrolled-nodes-and-bounded-hub-mailboxes)
 also refuse cross-domain patterns that can derive one name.
 
 ### turn mailbox
