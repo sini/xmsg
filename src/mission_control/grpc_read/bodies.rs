@@ -958,4 +958,168 @@ mod tests {
         on_task.abort();
         let _ = on_task.await;
     }
+
+    #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+    #[tokio::test]
+    async fn history_bodies_independent_runner_contract() {
+        let oidc =
+            crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
+                .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _fixture, _double) =
+            crate::mission_control::tests::command_double_transport_fixture_for_nodes(
+                &oidc,
+                &dir,
+                &["fixture.node", "masked.node", "unauth.node"],
+            )
+            .await;
+        let (owner, native, delegated) =
+            crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
+        issuer.authority.allow_synthetic_for_test(&delegated.handle);
+        issuer
+            .authority
+            .set_node_masked("masked.node", true)
+            .unwrap();
+
+        let hub = Arc::new(ReadHub::new(&Default::default()).unwrap());
+        seed_node(&hub, "fixture.node");
+        seed_node(&hub, "masked.node");
+        seed_node(&hub, "unauth.node");
+        let store = Arc::new(
+            crate::observe_collector_store::Store::open(
+                dir.path(),
+                vec![
+                    crate::observe_collector_store::NodePolicy {
+                        node: "fixture.node".into(),
+                        labels: true,
+                        supported: true,
+                        relay: None,
+                    },
+                    crate::observe_collector_store::NodePolicy {
+                        node: "masked.node".into(),
+                        labels: true,
+                        supported: true,
+                        relay: None,
+                    },
+                    crate::observe_collector_store::NodePolicy {
+                        node: "unauth.node".into(),
+                        labels: true,
+                        supported: true,
+                        relay: None,
+                    },
+                ],
+                Arc::new(crate::storage::now_epoch_secs),
+            )
+            .unwrap(),
+        );
+        let db_path = dir.path().join("independent_bodies.sqlite");
+
+        async fn run_runner(
+            mode: &str,
+            addr: std::net::SocketAddr,
+            db_path: &std::path::Path,
+            bearer: &str,
+            unauth_bearer: &str,
+        ) -> String {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut cmd = tokio::process::Command::new(
+                std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
+            );
+            cmd.arg(root.join("tests/support/independent_read_client.py"))
+                .arg(mode)
+                .arg(addr.to_string())
+                .arg(db_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let input = serde_json::json!({
+                "bearer": bearer,
+                "unauth_bearer": unauth_bearer,
+                "node": "fixture.node",
+                "masked_node": "masked.node",
+                "unauth_node": "unauth.node",
+                "endpoint": "claude-1@fixture.node",
+                "state_epoch": "0123456789abcdef0123456789abcdef",
+            })
+            .to_string();
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.as_bytes())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out =
+                tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                mode,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        // 1. Present, disabled: default-off server omits OPERATION_BODIES and returns UNIMPLEMENTED.
+        let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_addr = off_listener.local_addr().unwrap();
+        let off_task = tokio::spawn(super::super::serve(
+            off_listener,
+            issuer.clone(),
+            hub.clone(),
+            store.clone(),
+        ));
+        assert_eq!(
+            run_runner(
+                "bodies-default-off",
+                off_addr,
+                &db_path,
+                &native.handle,
+                &delegated.handle
+            )
+            .await,
+            "DEFAULT_OFF_OK"
+        );
+        off_task.abort();
+        let _ = off_task.await;
+
+        // 2. Enabled: keyed retry leaves History checkpoints intact, denied/masked/invalid/revoked all hold.
+        let on_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let on_addr = on_listener.local_addr().unwrap();
+        let on_task = tokio::spawn(super::super::serve_with_bodies(
+            on_listener,
+            issuer.clone(),
+            hub,
+            store,
+            Arc::new(MeteredMemoryBodySource::new(16)),
+        ));
+        assert_eq!(
+            run_runner(
+                "bodies-enabled",
+                on_addr,
+                &db_path,
+                &native.handle,
+                &delegated.handle
+            )
+            .await,
+            "BODIES_ENABLED_OK"
+        );
+        issuer.authority.revoke(&owner.record.record_id).unwrap();
+        assert_eq!(
+            run_runner(
+                "bodies-revoked",
+                on_addr,
+                &db_path,
+                &native.handle,
+                &delegated.handle
+            )
+            .await,
+            "BODIES_REVOKED_OK"
+        );
+        on_task.abort();
+        let _ = on_task.await;
+    }
 }
