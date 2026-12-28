@@ -3,6 +3,13 @@ use tokio::io::AsyncReadExt;
 
 const TARGET: &str = "22222222-2222-4222-8222-222222222222";
 
+/// An address no other test process uses: 127.x.y.z from this process's ID, with ports below the
+/// ephemeral range, so nothing can take one between choosing it and the daemon binding it.
+fn own_address(port: u16) -> SocketAddr {
+    let [_, high, mid, low] = std::process::id().to_be_bytes();
+    ([127, high + 1, mid, low], port).into()
+}
+
 struct Peer {
     dir: std::path::PathBuf,
     node: String,
@@ -10,13 +17,15 @@ struct Peer {
     address: SocketAddr,
 }
 impl Peer {
-    fn new(root: &Path, name: &str) -> Self {
+    fn new(root: &Path, name: &str, port: u16) -> Self {
+        let address = own_address(port);
         let dir = root.join(name);
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(dir.join("sessions")).unwrap();
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-            .unwrap();
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".into(), address.ip().to_string()])
+                .unwrap();
         fs::write(dir.join("node.pem"), cert.cert.pem()).unwrap();
         fs::write(dir.join("node.key"), cert.signing_key.serialize_pem()).unwrap();
         let pin = xmsg::fed::spki_sha256_from_der(cert.cert.der()).unwrap();
@@ -24,11 +33,11 @@ impl Peer {
             dir,
             node: xmsg::node::node_name_from_pin(&pin).unwrap(),
             pin,
-            address: ([127, 0, 0, 1], free_port()).into(),
+            address,
         }
     }
 
-    async fn start(&self, remote: &Peer, messaging: Option<u16>) -> Collector {
+    async fn start(&self, remote: &Peer, messaging: Option<SocketAddr>) -> Collector {
         let dir = &self.dir;
         fs::write(
             dir.join("peers.json"),
@@ -60,9 +69,8 @@ impl Peer {
             .arg(dir.join("peers.json"))
             .arg("--fed-listen")
             .arg(self.address.to_string());
-        if let Some(port) = messaging {
-            cmd.arg("--messaging-grpc-listen")
-                .arg(format!("127.0.0.1:{port}"));
+        if let Some(address) = messaging {
+            cmd.arg("--messaging-grpc-listen").arg(address.to_string());
         }
         let mut daemon = Collector(
             cmd.stdout(Stdio::null())
@@ -87,8 +95,8 @@ impl Peer {
 async fn independent_peer_history() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let a = Peer::new(root, "a");
-    let b = Peer::new(root, "b");
+    let a = Peer::new(root, "a", 7001);
+    let b = Peer::new(root, "b", 7002);
     let socket = b.dir.join("inbox.sock");
     let inbox = tokio::net::UnixListener::bind(&socket).unwrap();
     let pid = std::process::id();
@@ -110,9 +118,9 @@ async fn independent_peer_history() {
         .to_string(),
     )
     .unwrap();
-    let port = free_port();
+    let mail = own_address(7003);
     let mut source = a.start(&b, None).await;
-    let mut destination = b.start(&a, Some(port)).await;
+    let mut destination = b.start(&a, Some(mail)).await;
     let provider = Provider::start(root).await;
     let config = root.join("collector.json");
     fs::write(&config,json!({
@@ -141,7 +149,7 @@ async fn independent_peer_history() {
         .spawn()
         .unwrap();
     let args = json!({"origin":a.node,"source":b.node,"target":TARGET,
-        "mail":format!("127.0.0.1:{port}"),"history":format!("127.0.0.1:{read_port}"),
+        "mail":mail.to_string(),"history":format!("127.0.0.1:{read_port}"),
         "cert":a.dir.join("node.pem"),"key":a.dir.join("node.key"),"root":b.dir.join("node.pem"),
         "bearer":handle});
     child
