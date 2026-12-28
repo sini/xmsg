@@ -24,11 +24,11 @@ label means.
 - **Update approval-channel settings.** Use `approval_socket` and `approval_credential_file` in place of the former `human_*` settings, and use `xmsg-executor approval`. [Renamed settings](/reference/executor-contracts/#renamed-configuration).
 - **Sign out right after signing in.** Sign out no longer fails with "request refused" in Safari, Chrome and other browsers. Each refused sign-out is now recorded in the audit log with its reason. [Sign in and sign out](#sign-in-and-sign-out).
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
-- **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
-- **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
-- **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
-- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, with a link to decide them in Requests. You can send a message from the conversation. [Preview client](#planned-preview-client-at-next).
-- **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
+- **Conversations view.** Mission Control opens on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#conversations-view).
+- **Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#workspace-view).
+- **Browser send (opt-in, off by default).** When enabled via `mission_control.send`, an owner can send a message from the Conversations view to a Claude, Codex, or Antigravity (`agy`) conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#browser-send-opt-in).
+- **Preview client (`/next/`, opt-in, `preview_next` defaults to `false`).** The Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, with a link to decide them in Requests. You can send a message from the conversation when `mission_control.send` is enabled. [Preview client](#preview-client-at-next-opt-in).
+- **Pane view (opt-in, off by default).** Owners can watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
 
@@ -88,9 +88,9 @@ keeping your current view and draft intact. A page that the browser
 restores from its back-forward cache (Back, or reopening a suspended tab) reloads
 itself, so it never reuses an old session's token or connection.
 
-## Planned Conversations view
+## Conversations view
 
-The planned history pager opens at each authorized source's newest retained
+The history pager opens at each authorized source's newest retained
 events and fetches earlier pages on demand. A page cursor freezes its source
 watermark, so new events do not move the back-page boundary. When retention or
 a replacement invalidates the cursor, the source reports a gap. Existing
@@ -142,7 +142,7 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   **All conversations**, newest first and a few at a time. Each message is read once and kept for the
   tab, so the once-a-second refresh neither reloads nor moves text, and a text selection survives it.
   The server allows 30 reads a minute per sign-in; past that, messages wait and load after a short
-  pause, without an error. Planned: the page asks for a whole page of rows in one request
+  pause, without an error. The page asks for a whole page of rows in one request
   ([batched text reads](/reference/http-and-sockets/#planned-batched-text-reads)). Mission Control
   asks each node once for that page's text and shows each row as its node answers, so a node that
   is down delays only its own rows, and the page's other controls keep working. A page counts as one
@@ -168,9 +168,8 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
 - **Actions.** **Stop session** is enabled only for an executor-managed session on a node where your
   grant includes stop. Otherwise it is disabled and the reason is shown next to it. When the collector
   offers send and the selection is a Claude conversation, a composer under the timeline sends
-  a message to it ([browser send](#planned-browser-send)). Otherwise the timeline is read-only.
-  **Interrupt turn**, **Resume** and the readiness line are planned
-  ([turn interrupt](#planned-turn-interrupt)).
+  a message to it ([browser send](#browser-send-opt-in)). Otherwise the timeline is read-only.
+  **Interrupt turn** is available when enabled ([turn interrupt](#turn-interrupt)); **Resume** and the readiness line remain planned.
 - **Keyboard and touch.** Arrow keys move through the rail, and Enter or Space selects. Focus stays
   on the selected entry. Rail entries are at least 44 pixels tall for touch.
 
@@ -214,7 +213,7 @@ The `#live/<node>/<session>/<generation>` links still open the live view in **Fl
 Motion marks only real events: a message arriving, a delivery being confirmed and a reply landing.
 Loading history animates nothing. With the system's reduce-motion setting on, nothing animates.
 
-## Planned Workspace view
+## Workspace view
 
 <Status id="mission-control.workspace-view" />
 
@@ -268,7 +267,7 @@ preserve keyboard focus on controls and session rows that have not changed.
     messages visible to you**, because your grant may not show every message.
 - **Sending.** The composer is the same as in Conversations, labelled with the session, for example
   **Message xmsg-design-2a**, with the same rules: an owner, a collector that offers send, and a
-  Claude, Codex, or Antigravity (`agy`) session with a verified delivery path ([browser send](#planned-browser-send)). Viewers never get a composer. Workspace cannot
+  Claude, Codex, or Antigravity (`agy`) session with a verified delivery path ([browser send](#browser-send-opt-in)). Viewers never get a composer. Workspace cannot
   interrupt a session, answer a choice, or type into a terminal.
 - **Screen sizes.** A desktop keeps the host list beside the work area. A portrait tablet puts the
   list behind one session picker and gives the conversation the full width. A phone shows one pane at
@@ -297,7 +296,9 @@ and clears with the source node, subject address and timestamps. A clear time
 marks removal from the collector projection, which can also happen because a
 source goes stale or is withdrawn.
 
-## Planned preview client at `/next/`
+## Preview client at `/next/` (opt-in)
+
+The `/next/` preview client is off by default (`mission_control.preview_next` defaults to `false`).
 
 <Status id="mission-control.next-preview" />
 
@@ -365,7 +366,7 @@ In this first version you can:
   replaced session at the same address. Messages that arrive while the page is open follow under
   **Live since you opened this session**. A session that reports no generation shows only history,
   and keeps no draft or place.
-- **See why text is missing.** Planned: Next leaves a short reason in place when a body is missing.
+- **See why text is missing.** Next leaves a short reason in place when a body is missing.
   This keeps older messages from moving into view and triggering more reads. Next requests text
   for visible rows only. Turn **Metadata-only** on in the filter bar to group each
   run of them as one line that says why, such as "2 messages without text: recorded before text capture
@@ -392,7 +393,7 @@ In this first version you can:
   additional entry filters, generation and coverage. **Actions** stays separate. Filters persist
   across sessions and reloads. Scroll up or choose **Load earlier** to request older entries from
   each visible source with more history. The view keeps your place as pages arrive.
-  Planned: Next requests the selected session’s newest retained messages separately from fleet
+  Next requests the selected session’s newest retained messages separately from fleet
   history. With an older collector, use **Load earlier** if the current fleet page has no
   messages for the selection. After reconnect, Next refreshes the selected messages once
   the read scope is confirmed. If an older page was interrupted, Next finishes it and shows
@@ -401,7 +402,7 @@ In this first version you can:
   from the bottom, **Jump to live** takes you back to the tail. At the tab's 2,000-row xmsg
   limit, loading earlier entries keeps the reading window contiguous and drops rows from its
   newest end. **Jump to latest** keeps your place until the newest xmsg page arrives.
-  Planned: **All** shows an xmsg send and reply projection as one entry when a
+  **All** shows an xmsg send and reply projection as one entry when a
   direct source reports the same verified delivery ID in the same timeline
   section. For Codex sessions that record `item.client_id` on `item_completed`
   `UserMessage` events, the transcript projection forwards that ID as
@@ -415,9 +416,9 @@ In this first version you can:
   <Status id="mc.harness-transcript-tail" /> <Status id="mc.harness-live-history" />.
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
-  Planned: when a live transcript cannot open, the preview distinguishes an unavailable source
+  When a live transcript cannot open, the preview distinguishes an unavailable source
   connection or response from a collector access check or audit failure.
-  Planned: Next opens one newest page on a tail-capable transcript, even on a short screen.
+  Next opens one newest page on a tail-capable transcript, even on a short screen.
   A fresh live open starts at the tail even if the saved index is far behind. A reconnect with
   a checkpoint resumes from there. Scroll toward the top or choose **Load earlier** for older entries.
   Older nodes may return their oldest page first. Next labels that page and
@@ -436,7 +437,7 @@ subscription is retried on a new connection.
 
 ### Reconnecting while reading
 
-Planned: both clients reconnect when the server closes an active connection,
+Both clients reconnect when the server closes an active connection,
 when transport drops, or when server messages stop arriving. They back off
 between attempts and resume the fleet feed from the last cursor when possible.
 
@@ -470,7 +471,7 @@ If the outcome is still pending two minutes after submission, the roster shows *
 <Status id="mission-control.next-send" />
 
 The preview sends a message from the conversation through the same browser send as the current view
-([browser send](#planned-browser-send)). It needs the same setting and grant: when this
+([browser send](#browser-send-opt-in)). It needs the same setting and grant: when this
 Mission Control has no `mission_control.send`, or your sign-in has no send grant, the composer says
 **Sending isn't available on this Mission Control** and keeps your draft. Like the current view, the
 preview sends only to Claude sessions.
@@ -549,7 +550,7 @@ input as internal context, which the archive view already omits.
 
 ### Traffic graph in the preview
 
-Planned. Open **Graph** in Next to see directed traffic between visible nodes.
+Open **Graph** in Next to see directed traffic between visible nodes.
 Choose a fixed window and optionally filter incoming or outgoing traffic for
 a node. An edge's observed-row link opens **Channel evidence** for that
 direction and interval. Select either node name to open its Node view.
@@ -571,7 +572,7 @@ and reported gaps can leave the evidence incomplete.
 
 ### Node view in the preview
 
-Planned. Open **Nodes** in Next's session picker and choose a node. The view starts with named sessions, short identifiers, and reported work where
+Open **Nodes** in Next's session picker and choose a node. The view starts with named sessions, short identifiers, and reported work where
 the source has current evidence. **Details** shows the node’s reported health, direct or relayed connection, last source time,
 and any known gaps. Delayed reports and incomplete coverage mean that
 a missing recipient may still exist. The source time applies to the node's
@@ -589,7 +590,7 @@ page after reconnect.
 
 ### Launch an approved template in Next
 
-Planned. Open a node in Next and select **Launch** to see the templates
+Open a node in Next and select **Launch** to see the templates
 declared by its executor. Choose a template, enter a brief, and optionally
 pin a base revision. The review names the signed-in actor and the exact
 template, runtime, and base. Confirm only after checking those details.
@@ -602,7 +603,7 @@ starting another launch. **Check status** uses that same receipt lookup.
 
 ### Restart an interrupted execution in Next
 
-Planned. Open the node and choose **Restart** on an eligible managed execution.
+Open the node and choose **Restart** on an eligible managed execution.
 The review shows the signed-in actor, session ID, and exact generation. Restart
 asks the executor to replace that generation with a new one. It starts a new
 execution. The executor refuses a stale generation or an actor without the
@@ -614,7 +615,7 @@ replacement decision. Watch the managed execution list for readiness.
 
 ### Workspace and read-only panes in Next
 
-Planned. From a node's **Managed executions**, open **Workspace** for that
+From a node's **Managed executions**, open **Workspace** for that
 session and generation. Next also accepts Classic's `#live/<node>/<session>/<generation>`
 and Workspace links. An exact link stays on its generation and reports when
 the execution moved or is unavailable. An older address-only Workspace link
@@ -635,7 +636,7 @@ a live subscription from a browser cursor. Workspace cannot send terminal input.
 
 ### Account in Next
 
-Planned. Open **Account** for **Connect a device**, **Reviewer invites**, and
+Open **Account** for **Connect a device**, **Reviewer invites**, and
 **Sign out**. Device and invite management open the existing server pages.
 Those pages check your permissions when you open them.
 
@@ -646,7 +647,7 @@ during this short return window. A connection interruption keeps your draft.
 
 ### Classic bookmarks in Next
 
-Planned. To open a Classic bookmark in Next, use its hash after `/next/`.
+To open a Classic bookmark in Next, use its hash after `/next/`.
 Classic links at `/` continue to use Classic during the preview. Next keeps
 the bookmarked hash and shows a destination only when its current access
 and the identifiers in the link support it.
@@ -690,14 +691,14 @@ exact exchange witness therefore have no equivalent drill-through.
 
 ### Requests in the preview
 
-Planned for Next: choosing a permission decision opens **Review details** before
+In Next, choosing a permission decision opens **Review details** before
 confirmation when the server supports it. The executor may furnish an action
 category, redacted item kinds, and counts of omitted entries. If it furnishes
 nothing, Next says so. Confirm **Allow once** or **Deny** only for the displayed
 request. A replacement or expired request requires a fresh review. The detail
 is partial and never appears in decision history or receipts.
 
-Planned. Open **Requests** from Next for pending executor approvals and typed
+Open **Requests** from Next for pending executor approvals and typed
 questions on the hosts this sign-in can read. Links select one exact request.
 A replacement generation or a question already answered elsewhere leaves the
 old link unavailable. Approve or deny a verified approval. For a typed question,
@@ -708,7 +709,7 @@ cancel or decline option appears when the agent offers one.
 receipts report. If an answer's outcome is unknown, **Check status** looks up the
 original command receipt.
 
-**Planned held Send declines.** The staged Controls command lets the original
+**Held Send declines.** The staged Controls command lets the original
 Send authority decline an exact, still-held receipt. A verified current owner
 can decline within their resource scope. Everyone else needs an explicit
 `decline_held` grant covering that scope. An allowed decline marks the original
@@ -792,7 +793,7 @@ Requests or ask you to answer in the session.
 - **"Request at this address" is not "needs you".** A request matched only by the session's address is
   marked **request at this address** in the list on the left, with its own count. It shows that a live
   request is waiting at that address, not that this conversation needs you.
-- <Status id="mission-control.approval-binding" /> **Planned inline Approve and Deny.** For a headless
+- <Status id="mission-control.approval-binding" /> **Inline Approve and Deny.** For a headless
   Claude session with `claude_session_mcp` on, the executor can attest the conversation
   ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)).
   Inline controls require a visible action summary, a current decision grant and a match on the
@@ -926,7 +927,7 @@ The running collector still uses the WebSocket history protocol described above.
 
 <Status id="xmsg.labels-v2" />
 
-Planned. In Next, select a registered session by its full address and open
+In Next, select a registered session by its full address and open
 **Actions**. Review the label and its source, enter the new spelling and save.
 Classic links to the same session in Next. For example, changing a session
 to `review` pins that name for the owner. A confirmed edit shows the verified
@@ -961,13 +962,13 @@ resubmits the message.
 
 ### Claude session titles
 
-Planned. Mission Control shows the registering node's effective routing
+Mission Control shows the registering node's effective routing
 label separately from the conversation title. Claude session-file names
 can include prompt summaries even when marked as user names. They do not
 set routing labels or grant title access. Use
 [`XMSG_LABEL`](/harnesses/claude-code/#session-labels) at launch.
 
-### Planned live Codex and Claude transcripts
+### Live Codex and Claude transcripts
 
 Open a session in the Mission Control preview to watch a
 registered Codex or Claude session on a direct source. The newest page includes text
@@ -986,7 +987,7 @@ transcript**. When a source supports transcript pages only, the preview uses
 the read-only pager. Claude live is owner-only and uses the configured Claude transcript
 project and the live session registration. If the transcript file rotates, an older checkpoint shows a gap.
 
-Planned live-open recovery refreshes the activity projection once when the source reports
+Live-open recovery refreshes the activity projection once when the source reports
 a stale witness for the same incarnation. A busy source or a timed-out open gets one delayed
 retry. Permission refusal and a replaced session end the attempt. The source audit records
 a refusal reason without transcript content and coalesces repeated reasons.
@@ -1006,7 +1007,7 @@ delivery and replies. Source gaps and the history retention boundary remain
 visible while you investigate. **Load older** keeps your place in the
 thread. Participants outside your scope appear as **other node**.
 
-The planned source-owned conversation pager treats **End of available history
+The source-owned conversation pager treats **End of available history
 here** as a boundary for that source. Earlier rows may have aged out of the
 observation index even when their text is still retained separately. The
 boundary gives no start date or missing range.
@@ -1052,7 +1053,7 @@ text is cut and shown as `(truncated)`. A send that is not delivered keeps no
 text. Bodies are kept for `--message-body-retention-secs` (default 7 days),
 are never exported after that, and are purged with replies. Mission Control
 stores nothing on disk: the text goes from the node to the requesting browser tab and
-is gone when the page closes. Planned: with batched text reads, Mission Control
+is gone when the page closes. With batched text reads, Mission Control
 keeps a successful read in memory for 30 seconds, for the same credential and
 grant only, and drops it when that session is revoked or its grant changes.
 
@@ -1067,7 +1068,7 @@ the sender and the recipient are in scope. Neither end logs the text.
 **Turning it off.** Restart the node without `--capture-message-bodies`. Startup
 deletes every stored body, and later requests are refused.
 
-**Embedded leaf sender readback (planned, default off).** When Mission Control sends through an
+**Embedded leaf sender readback (opt-in, default off).** When Mission Control sends through an
 embedded leaf (`send.leaf`), `capture_message_bodies` defaults to `false`. Enabling it passes
 `--capture-message-bodies-scope owner_attested_outbound` (and `--message-body-retention-secs`) to
 the embedded leaf so only admitted owner-attested outbound sends are retained in the leaf's own
@@ -1112,7 +1113,7 @@ session, route, or file changes.
 
 #### Transcript page capability
 
-Planned. A collector may request endpoint page metadata on a direct inventory
+A collector may request endpoint page metadata on a direct inventory
 request with `x-xmsg-observe-transcript-page: 1`. A Mission Control WebSocket
 client offers `endpoint_transcript_page` in its hello to receive the optional
 `transcript_page` descriptor field. The source advertises `page_v1` for a
@@ -1138,7 +1139,7 @@ display. The executor operator configures these templates and grants
 access to them. See [Demo programs](/reference/executor-contracts/#demo-programs).
 
 
-## Planned turn interrupt
+## Turn interrupt
 
 <Status id="mission-control.executor-commands" />
 
@@ -1155,7 +1156,7 @@ enabled only when all of these hold:
 Otherwise it is disabled with the reason: **No active turn**,
 **Terminal-backed session: interrupt is not supported**, **An interrupt is
 already open**, or **Interrupt is not enabled for this node**. A remote
-executor's sessions get the same control once its node enables it (planned, see
+executor's sessions get the same control once its node enables it (see
 [Remote Launch, Stop, Interrupt and Restart](#remote-launch-stop-interrupt-and-restart)).
 **Resume** is always disabled with **Not supported by the executor**.
 
@@ -1192,9 +1193,7 @@ on `{"kind": "node_sessions"}` for any session on the node, or include
 `interrupt` in the template's `lifecycle_verbs` for sessions Mission Control
 launches. See the [Mission Control boundary](/reference/executor-contracts/#mission-control-boundary).
 
-### Planned restart after interrupt
-
-Restart after an interrupt is planned and not yet released.
+### Restart after interrupt
 
 On a headless session whose interrupt is open (`requested`, `protocol_cancelled`,
 `stop_unqualified`, `prompt_failed`, or `transport_lost`), the detail panel
@@ -1204,12 +1203,11 @@ Confirming sends `replace` on `Execution{session_id, generation}` with
 `lifecycle_verbs` delegation (never `node_sessions`), and only when the
 session's interrupt is open.
 
-## Planned answering a typed choice
+## Answering a typed choice
 
 <Status id="mission-control.executor-commands" />
 
-Answering an agent's typed choice from Mission Control is planned and not yet
-released. When a headless session's agent asks a question with fixed options
+When a headless session's agent asks a question with fixed options
 (Claude's `AskUserQuestion`, Codex's `requestUserInput`) and its owner profile
 has [typed choices](/reference/executor-contracts/#typed-choices) on, the
 session's row in **Requests** reads **needs a choice (n questions) · expires
@@ -1286,9 +1284,7 @@ says **Waiting for the executor**. Once the collector writes the request,
 an uncertain receipt says the action **may have run**. Check the selected
 session before taking another action.
 
-### Planned remote interrupt and restart
-
-Remote **Interrupt turn** and **Restart** are planned and not yet released.
+### Remote interrupt and restart
 
 Add `"interrupt"` and `"replace"` to the node's `commands` to offer them on
 that node's headless sessions, with the same exact session, generation and
@@ -1315,7 +1311,7 @@ the row's interrupt names the interrupted turn, and the restart landed if the
 generation moved on. A refusal from the node itself, before anything reached the
 executor, is always definite.
 
-## Planned remote live view
+## Remote live view (opt-in)
 
 An owner browser can open live view for a selected generation on a direct
 remote executor. The node and executor authorize each page. A withdrawn
@@ -1375,7 +1371,7 @@ with `pane: true` in `mission_control.remote_executors`. The executor node
 must opt in to pane capture. The node's peer policy and executor grants
 must both allow the read. [Configure remote pane access](/operations/fleet-observer/#remote-pane-view).
 
-## Planned browser send
+## Browser send (opt-in)
 
 <Status id="mission-control.browser-send" />
 
@@ -1399,7 +1395,7 @@ Send remains available if the session still qualifies. Check the receipt for the
   subagents, services, targets without a delivery path, and forked addresses (`<id>~2`) are not
   reachable from the composer.
 - **How it is sent.** The collector sends one `POST /v1/messages`, through one of two transports:
-  - **The embedded leaf** (`send.leaf`, planned). The collector
+  - **The embedded leaf** (`send.leaf`, opt-in when configured). The collector
     runs an xmsg leaf inside its own process, as the fixed service `mission-control` on its own
     fleet leaf node, and calls it without a socket. The leaf sends through its hub over federation
     mTLS. The recipient sees the service `mission-control@<leaf node>`. No other process can send
@@ -1441,7 +1437,7 @@ collector offers only the verbs that are configured:
   `mission_control.executor.commands`. Direct nodes use
   [Remote Launch, Stop, Interrupt and Restart](#remote-launch-stop-interrupt-and-restart).
 - `send` to an observed Claude conversation, enabled by
-  `mission_control.send.http_socket`. See [Planned browser send](#planned-browser-send).
+  `mission_control.send.http_socket`. See [Browser send](#browser-send-opt-in).
 
 A client retains the original request ID, timestamp, and payload. It prepares
 the action and reviews the frozen text and exact destination before
@@ -1457,7 +1453,7 @@ by looking up the original request ID. The client sends no second commit on
 reconnect. See the [command reference](/reference/http-and-sockets/#mission-control-command-protocol)
 for authorization, recovery, and capacity behavior.
 
-## Planned viewers and Requests
+## Viewers and Requests
 
 <Status id="mission-control.viewers" />
 
@@ -1478,7 +1474,7 @@ carrier-asserted provenance. The audited request ID joins the result to the
 collector's `audit` table. Requests displays expiry, prior-decision, and
 stale-approval refusals. Approval controls require a browser credential with permission to approve.
 Viewers see coarse request text from the attention scope. Fleet history is
-planned separately.
+available separately.
 
 See [viewer configuration and revocation](/operations/fleet-observer/#planned-viewer-access).
 
@@ -1583,7 +1579,7 @@ A remote executor sees the signed-in reviewer as
 `remote:<peer>/urn:xmsg:mission-control:reviewer#<label>`. Grant actions
 on the node to this exact principal.
 
-### Planned community observers
+### Community observers (opt-in)
 
 <Status id="mission-control.community" />
 
@@ -1612,7 +1608,7 @@ Community observation is off by default. Turn it on in the collector's
 }
 ```
 
-The planned `message_body` read uses `public_messages` and returns only a
+The `message_body` read uses `public_messages` and returns only a
 capture timestamp, text, and a truncation flag. The collector requests a body
 on demand from the source and discards it if the public poll changes before
 release. The source and collector commit metadata-only audits before releasing
@@ -1659,7 +1655,7 @@ tick and exposing `public_read_audit_pruned` on local `GET /healthz`. Logins, re
 overrides, and provider digest changes are audited per event. Setting `enable`
 back to `false` revokes every community session at the next start.
 
-The planned `public_roster` WebSocket capability shows selected generations and
+The `public_roster` WebSocket capability shows selected generations and
 eligible event metadata. It removes a withdrawn generation and its events on the
 next source poll. Set `community.private_counterparty` to `"label"` (the default)
 to show a private party's label, with its canonical local name as a fallback,
@@ -1702,7 +1698,7 @@ confirms the override was recorded. If Mission Control says it may have
 run, check the current verdict before trying again. The browser does
 not automatically resubmit a write.
 
-**Planned community message bodies.** The sending node must enable body
+**Community message bodies (opt-in).** The sending node must enable body
 capture. A body can record consent from a live Codex or Antigravity
 generation, a live Claude generation on Linux, or a local service with a
 verified process and registration. `register.sock` and leaf service
@@ -1719,7 +1715,7 @@ stays unavailable for community reads.
 Community observers sign in through `community_providers`, a list beside
 `community`. Each entry is one sign-in button on the Mission Control sign-in
 page, under its `label`, after the owner's own **Sign in**. Today an entry is a
-generic OpenID Connect issuer (`"kind": "oidc"`) or the planned GitHub OAuth App preset.
+generic OpenID Connect issuer (`"kind": "oidc"`) or the GitHub OAuth App preset (opt-in under `community.enable`, default `false`).
 
 ```json
 "community": { "enable": true },
@@ -1773,7 +1769,7 @@ Exactly `scopes` are requested (default `["openid"]`), plus `email` when
 browser that started it; a code or token from one entry is refused on another's
 callback, and so is an RFC 9207 `iss` naming another issuer.
 
-##### Planned GitHub OAuth App sign-in
+##### GitHub OAuth App sign-in
 
 Use a GitHub **OAuth App** for this preset. Register the exact callback and
 put its client secret in a file readable only by the collector user.
@@ -1841,9 +1837,9 @@ later units. Until they ship, a community session sees no fleet data.
 | Machine and delegated approval grants | <Status id="mission-control.grant-automation-approvals" /> |
 | Per-principal executor attribution | <Status id="mission-control.grant-executor-attribution" /> |
 
-## Planned live view of an executor session
+## Live view of an executor session (opt-in)
 
-The live view is planned and off by default. It shows the owner what an executor
+The live view is off by default (`mission_control.live_view` unset). It shows the owner what an executor
 teammate is doing while it runs, for any harness the executor drives over ACP. It
 reads the executor's own journal of the session's ACP events. It never attaches
 to a terminal, opens a PTY or sends input, so the locator's read-only rule is
