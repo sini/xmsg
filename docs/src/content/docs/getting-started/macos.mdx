@@ -41,10 +41,33 @@ installation root, substitute your actual executable path in the commands and pl
 
 ## Start in the foreground
 
-Start the [daemon](/glossary/#daemon) in one terminal:
+Start the [daemon](/glossary/#daemon) in one terminal (for local-only use):
 
 ```sh
 "$HOME/.cargo/bin/xmsg" serve
+```
+
+### Enable federation for pairing
+
+If you are connecting two MacBooks (for [manual pairing](/getting-started/macos-two-macbooks/)),
+`serve` needs `--fed-listen`, an Ed25519 leaf certificate and private key (`--fed-cert`,
+`--fed-key`), and a `--peers-file` (start with `{"peers":{}}`):
+
+```sh
+mkdir -p "$HOME/Library/Application Support/xmsg/fed"
+chmod 0700 "$HOME/Library/Application Support/xmsg/fed"
+openssl req -x509 -newkey ed25519 -nodes -subj "/CN=$(scutil --get LocalHostName 2>/dev/null || hostname -s)" \
+  -days 3650 \
+  -keyout "$HOME/Library/Application Support/xmsg/fed/key.pem" \
+  -out "$HOME/Library/Application Support/xmsg/fed/cert.pem"
+chmod 0600 "$HOME/Library/Application Support/xmsg/fed/key.pem"
+printf '{"peers":{}}\n' > "$HOME/Library/Application Support/xmsg/fed/peers.json"
+
+"$HOME/.cargo/bin/xmsg" serve \
+  --fed-listen 0.0.0.0:7420 \
+  --fed-cert "$HOME/Library/Application Support/xmsg/fed/cert.pem" \
+  --fed-key "$HOME/Library/Application Support/xmsg/fed/key.pem" \
+  --peers-file "$HOME/Library/Application Support/xmsg/fed/peers.json"
 ```
 
 In another terminal, check that its local socket responds:
@@ -74,6 +97,14 @@ cat > "$HOME/Library/LaunchAgents/dev.json64.xmsg.plist" <<EOF_PLIST
   <array>
     <string>$HOME/.cargo/bin/xmsg</string>
     <string>serve</string>
+    <string>--fed-listen</string>
+    <string>0.0.0.0:7420</string>
+    <string>--fed-cert</string>
+    <string>$HOME/Library/Application Support/xmsg/fed/cert.pem</string>
+    <string>--fed-key</string>
+    <string>$HOME/Library/Application Support/xmsg/fed/key.pem</string>
+    <string>--peers-file</string>
+    <string>$HOME/Library/Application Support/xmsg/fed/peers.json</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>Umask</key><integer>63</integer>
