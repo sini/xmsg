@@ -1500,3 +1500,173 @@ fn compact_claude_acp_requires_latest_generation_command_inventory() {
     insert(2, 4, "thread", &["help", "compact"]);
     assert!(claude_compact_advertised(&j.db, "s", 2, "thread"));
 }
+
+#[test]
+fn claude_admit_new_narrows_verbs_during_and_after_compact() {
+    use crate::auth::{Grant, GrantTarget};
+    use crate::protocol::{ControlRequest, Verb};
+    let (_dir, mut cfg, mut j) = setup();
+    cfg.compact_claude_enabled = true;
+    for verb in [
+        Verb::Send,
+        Verb::Steer,
+        Verb::Interrupt,
+        Verb::Resume,
+        Verb::Replace,
+    ] {
+        cfg.grants.push(Grant {
+            principal: actor().id().into(),
+            verb,
+            target: GrantTarget::NodeSessions {},
+        });
+    }
+    let resolved = serde_json::json!({
+        "harness": "claude",
+        "model": {"provider": "anthropic", "name": "claude-sonnet-4-6"},
+        "environment": {"id": "e", "executor": "local", "host": "local", "project": "p", "profile": "safe", "backend": "headless"},
+        "profile": {"mode": "safe", "owner_selection_required": false, "protections": {"hard_denials": {"state": "unknown", "reason": "t"}, "approval_checkpoints": {"state": "unknown", "reason": "t"}}},
+        "qualification": {"pin_id": "claude-acp-v1", "adapter_version": "0.108.0", "runtime_version": "2.1.327", "protocol_version": 1, "profile": "safe", "native_mode": "default", "review_mode": "approval_channel_only", "protocol_schema": "acp-v1", "model": {"provider": "anthropic", "name": "claude-sonnet-4-6"}, "effective_config_digest": "0".repeat(64)},
+        "workspace": {"repo_identity": "repo", "base_revision": "0".repeat(40), "destination_selector": "owned", "context_refs": [], "patch_ref": null},
+        "required_capabilities": [],
+        "budget": {"worker_slots": 1, "reviewer_slots": 0, "max_wall_ms": 60000, "max_content_bytes": 1024, "max_prompt_turns": 4}
+    });
+    j.db.execute(
+        "INSERT OR REPLACE INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(1,'actor','req-d','\"dispatch\"','{}',1,'{}',?1,'s')",
+        rusqlite::params![resolved.to_string()],
+    )
+    .unwrap();
+    let r = review(&mut j, &Fake::default(), "op-narrow");
+    commit(&mut j, &actor(), &r, &Fake::default(), &NOW).unwrap();
+    let make_req = |rid: &str, verb: &str, args: serde_json::Value| -> ControlRequest {
+        let target = if matches!(verb, "steer" | "interrupt") {
+            serde_json::json!({"kind": "turn", "session_id": "s", "generation": 1, "turn_id": "compact-abc"})
+        } else {
+            serde_json::json!({"kind": "execution", "session_id": "s", "generation": 1})
+        };
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "request_id": rid,
+            "target": target,
+            "verb": verb,
+            "args": args,
+            "deadline": null
+        }))
+        .unwrap()
+    };
+    let verbs = || -> Vec<(&'static str, serde_json::Value)> {
+        vec![
+            ("send", serde_json::json!({"text": "hi"})),
+            ("steer", serde_json::json!({"text": "steer"})),
+            ("interrupt", serde_json::json!({})),
+            ("resume", serde_json::json!({"kind": "reconnect"})),
+            ("replace", serde_json::json!({"reason": "operator"})),
+        ]
+    };
+    // State 1: compact- turn active -> only Send may be admitted; others hit AlreadyRunning.
+    j.db.execute(
+        "UPDATE sessions SET active_turn='compact-abc' WHERE id='s' AND generation=1",
+        [],
+    )
+    .unwrap();
+    for (idx, (verb, args)) in verbs().into_iter().enumerate() {
+        let tx = j.db.transaction().unwrap();
+        let res = crate::journal::admit_new(
+            &tx,
+            &cfg,
+            actor().id(),
+            &make_req(&format!("r-act-{idx}"), verb, args),
+            NOW.now(),
+            true,
+            true,
+        );
+        if verb == "send" {
+            assert_ne!(res.err(), Some(ErrorCode::AlreadyRunning));
+        } else {
+            assert_eq!(
+                res.err(),
+                Some(ErrorCode::AlreadyRunning),
+                "{verb} during active compact"
+            );
+        }
+    }
+    // State 2: compact turn ended with outcome Unknown -> all 5 verbs pass require_available.
+    j.db.execute(
+        "UPDATE sessions SET active_turn=NULL WHERE id='s' AND generation=1",
+        [],
+    )
+    .unwrap();
+    for (idx, (verb, args)) in verbs().into_iter().enumerate() {
+        let tx = j.db.transaction().unwrap();
+        let res = crate::journal::admit_new(
+            &tx,
+            &cfg,
+            actor().id(),
+            &make_req(&format!("r-unk-{idx}"), verb, args),
+            NOW.now(),
+            true,
+            true,
+        );
+        assert_ne!(
+            res.err(),
+            Some(ErrorCode::AlreadyRunning),
+            "{verb} after unknown"
+        );
+    }
+    // Switch off -> Send is refused by require_available.
+    cfg.compact_claude_enabled = false;
+    let tx = j.db.transaction().unwrap();
+    let res = crate::journal::admit_new(
+        &tx,
+        &cfg,
+        actor().id(),
+        &make_req("r-off", "send", serde_json::json!({"text": "hi"})),
+        NOW.now(),
+        true,
+        true,
+    );
+    assert_eq!(res.err(), Some(ErrorCode::AlreadyRunning));
+}
+
+#[test]
+fn claude_observe_retry_safe_when_journal_busy_between_two_observe_calls() {
+    let (_dir, _cfg, mut j) = setup();
+    let r = review(&mut j, &Fake::default(), "op-retry");
+    let digest = r.digest().unwrap();
+    commit(&mut j, &actor(), &r, &Fake::default(), &NOW).unwrap();
+    acknowledge_submitted(&mut j, &actor(), "op-retry", "thread", 100005).unwrap();
+    let n = native(&j);
+    // Simulate TerminalSuccess committing before a JournalBusy interrupts Evidence::Manual.
+    assert_eq!(
+        history::observe(&mut j, &n, history::Evidence::TerminalSuccess(&digest)).unwrap(),
+        None
+    );
+    let frames = vec![
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "thread",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "compact-retry-1",
+                    "status": "completed",
+                    "rawOutput": {"trigger": "manual", "postTokens": 4200},
+                    "_meta": {"claudeCode": {"toolName": "compact"}}
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {"stopReason": "end_turn"}
+        }),
+    ];
+    let marker = history::observe_claude(&mut j, &n, &digest, 1, 100010, &frames)
+        .unwrap()
+        .expect("retry after TerminalSuccess should complete");
+    assert_eq!(epoch(&j), 2);
+    assert_eq!(
+        lookup(&mut j, &actor(), "op-retry"),
+        Ok(Receipt::Completed((&marker).into()))
+    );
+}

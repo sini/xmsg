@@ -856,5 +856,12 @@
   "retry_call_with_budget_stops_at_deadline_and_recovers_after_ten_transient_errors",
   "remote_principal_tests::remote_lookup_only_returns_same_issuer_requests_with_no_existence_leak",
   "runtime_process::tests::configure_rejection_surfaces_typed_error_with_operation_and_code",
-  "unix::tests::accept_blocking_clears_inherited_nonblocking_flag_for_delayed_writes"
+  "unix::tests::accept_blocking_clears_inherited_nonblocking_flag_for_delayed_writes",
+  "acp::tests::acp_initialize_agent_info_version_mismatch_disables_compact_only",
+  "journal::compaction::tests::claude_admit_new_narrows_verbs_during_and_after_compact",
+  "journal::compaction::tests::claude_observe_retry_safe_when_journal_busy_between_two_observe_calls",
+  "runtime_process::tests::claude_compact_refuses_stop_revoked_or_active_turn_and_keeps_driver_idle",
+  "runtime_process::tests::claude_observe_end_of_turn_leaves_session_alive_on_busy_or_refused_observation",
+  "runtime_process::tests::claude_compact_busy_journal_clears_active_turn_and_settles_on_next_pass",
+  "runtime_process::tests::claude_compact_non_busy_evidence_error_keeps_session_alive_and_takes_next_turn"
 ]

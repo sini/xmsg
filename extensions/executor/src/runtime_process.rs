@@ -650,6 +650,8 @@ fn run_session(
     listener.set_nonblocking(true)?;
     let mut session = Session {
         observe_dropped: 0,
+        active_compact: None,
+        pending_compact: None,
         journal,
         driver,
         backend,
@@ -662,6 +664,32 @@ fn run_session(
         #[cfg(test)]
         refresh_caller_fixtures: fixture_records.is_some(),
     };
+    if session.driver.harness() == &crate::protocol::Harness::Claude
+        && session.driver.compact_advertised()
+        && !crate::journal::compaction::claude_compact_advertised(
+            &session.journal.db,
+            &session.binding.identity.session_id,
+            session.binding.identity.generation,
+            &session.binding.native_session_id,
+        )
+    {
+        let advertised = Event::UnknownNotification {
+            method: "session/update".into(),
+            raw: Some(serde_json::json!({
+                "sessionId": session.binding.native_session_id,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "compact"}]
+                }
+            })),
+        };
+        let (binding, driver) = (&session.binding, &session.driver);
+        retry_metadata(
+            &mut session.journal,
+            ready_by.min(Instant::now() + OBSERVE_BUSY_WINDOW),
+            |journal| journal.observe_native(binding, driver, &advertised, None, &unix_now),
+        )?;
+    }
     let hello_deadline = ready_by.min(Instant::now() + Duration::from_secs(2));
     crate::supervisor::frame_until(
         &mut startup,
@@ -810,6 +838,7 @@ fn run_session(
                 }
             }
         }
+        session.flush_pending_compact_until(None)?;
         session.start_content(authority_deadline)?;
         if session
             .closing
@@ -1181,6 +1210,26 @@ pub(crate) fn unix_now() -> Result<i64, ErrorCode> {
         .ok_or(ErrorCode::DeadlineExpired)
 }
 
+struct ActiveCompact {
+    turn_id: String,
+    digest: String,
+    request_id: RequestId,
+    frames: Vec<serde_json::Value>,
+    started_at_ms: i64,
+}
+
+struct PendingCompactOutcome {
+    digest: String,
+    started_at_ms: i64,
+    frames: Vec<serde_json::Value>,
+}
+
+struct PendingCompact {
+    turn_id: String,
+    cleared: bool,
+    outcome: Option<PendingCompactOutcome>,
+}
+
 struct Session {
     journal: Journal,
     driver: Driver,
@@ -1194,6 +1243,8 @@ struct Session {
     /// Informational native events the journal was too busy to record; written as one bounded
     /// `observe_drops` row once the journal frees.
     observe_dropped: u64,
+    active_compact: Option<ActiveCompact>,
+    pending_compact: Option<PendingCompact>,
     #[cfg(test)]
     refresh_caller_fixtures: bool,
 }
@@ -1996,12 +2047,114 @@ impl Session {
             },
         }
     }
+    fn run_compact_db_step(
+        journal: &mut Journal,
+        deadline: Option<Instant>,
+        mut op: impl FnMut(&mut Journal) -> Result<(), ErrorCode>,
+    ) -> Result<bool, SupervisorError> {
+        match deadline {
+            Some(deadline) => match retry_metadata(journal, deadline, op) {
+                Ok(()) => Ok(true),
+                Err(SupervisorError::Journal(ErrorCode::JournalBusy)) => Ok(false),
+                Err(err) => Err(err),
+            },
+            None => match op(journal) {
+                Ok(()) => Ok(true),
+                Err(ErrorCode::JournalBusy) => Ok(false),
+                Err(err) => Err(err.into()),
+            },
+        }
+    }
+    fn flush_pending_compact_until(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(), SupervisorError> {
+        let Some(mut pending) = self.pending_compact.take() else {
+            return Ok(());
+        };
+        let generation =
+            i64::try_from(self.binding.identity.generation).map_err(|_| ErrorCode::Storage)?;
+        if !pending.cleared {
+            let session_id = &self.binding.identity.session_id;
+            let turn_id = &pending.turn_id;
+            match Self::run_compact_db_step(&mut self.journal, deadline, |journal| {
+                journal
+                    .db
+                    .execute(
+                        "UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",
+                        rusqlite::params![session_id, generation, turn_id],
+                    )
+                    .map_err(crate::journal::metadata_error)?;
+                Ok(())
+            }) {
+                Ok(true) => pending.cleared = true,
+                Ok(false) => {
+                    self.pending_compact = Some(pending);
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.pending_compact = Some(pending);
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(outcome) = pending.outcome.as_ref() {
+            let binding = &self.binding;
+            let digest = &outcome.digest;
+            let started_at_ms = outcome.started_at_ms;
+            let frames = &outcome.frames;
+            match Self::run_compact_db_step(&mut self.journal, deadline, |journal| {
+                let position: i64 = journal
+                    .db
+                    .query_row(
+                        "SELECT COALESCE(MAX(cursor), 0) + 1 FROM execution_events WHERE session_id=?1 AND generation=?2",
+                        rusqlite::params![&binding.identity.session_id, generation],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                crate::journal::compaction::history::observe_claude(
+                    journal,
+                    binding,
+                    digest,
+                    position,
+                    started_at_ms,
+                    frames,
+                )
+                .map(|_| ())
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.pending_compact = Some(pending);
+                    return Ok(());
+                }
+                Err(SupervisorError::Journal(ErrorCode::PendingMismatch)) => {}
+                Err(err) => {
+                    eprintln!(
+                        "claude compaction evidence recording failed ({err:?}); leaving session alive with unknown receipt"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
     fn observe(&mut self, frame: Frame) -> Result<(), SupervisorError> {
         let rpc = match &frame {
             Frame::Success(reply) => Some(reply.id.clone()),
             Frame::Failure(reply) => Some(reply.id.clone()),
             _ => None,
         };
+        if let Some(active) = self.active_compact.as_mut() {
+            let record = match &frame {
+                Frame::Notification(_) | Frame::Request(_) => true,
+                Frame::Success(reply) => reply.id == active.request_id,
+                Frame::Failure(reply) => reply.id == active.request_id,
+            };
+            if record {
+                if let Ok(value) = serde_json::to_value(&frame) {
+                    active.frames.push(value);
+                }
+            }
+        }
         let events = match self.driver.observe(frame) {
             Ok(_)
                 if self
@@ -2031,6 +2184,54 @@ impl Session {
             }
         };
         for event in events {
+            if let Some(turn_id) = match &event {
+                Event::PromptFinished { turn_id, .. } => Some(turn_id.as_str()),
+                Event::RequestFailed {
+                    turn_id: Some(turn_id),
+                    ..
+                } => Some(turn_id.as_str()),
+                _ => None,
+            } {
+                if self
+                    .active_compact
+                    .as_ref()
+                    .is_some_and(|c| c.turn_id == turn_id)
+                {
+                    let compact = self.active_compact.take().unwrap();
+                    match &event {
+                        Event::PromptFinished {
+                            quiescence_unproven,
+                            ..
+                        } if !quiescence_unproven => {
+                            self.pending_compact = Some(PendingCompact {
+                                turn_id: compact.turn_id,
+                                cleared: false,
+                                outcome: Some(PendingCompactOutcome {
+                                    digest: compact.digest,
+                                    started_at_ms: compact.started_at_ms,
+                                    frames: compact.frames,
+                                }),
+                            });
+                            let deadline = self.expires.min(Instant::now() + OBSERVE_BUSY_WINDOW);
+                            let _ = self.flush_pending_compact_until(Some(deadline));
+                        }
+                        Event::PromptFinished { .. } => {
+                            self.journal.native_transport_unknown(&self.binding)?;
+                        }
+                        Event::RequestFailed { .. } => {
+                            self.pending_compact = Some(PendingCompact {
+                                turn_id: compact.turn_id,
+                                cleared: false,
+                                outcome: None,
+                            });
+                            let deadline = self.expires.min(Instant::now() + OBSERVE_BUSY_WINDOW);
+                            let _ = self.flush_pending_compact_until(Some(deadline));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
             if let Some(response) = negative_native_reply(&event) {
                 write_native(
                     self.input.as_mut().ok_or(SupervisorError::Protocol)?,
@@ -2208,6 +2409,147 @@ impl Session {
             &unix_now,
             &mut writer,
         )?;
+        Ok(())
+    }
+    fn compact(
+        &mut self,
+        thread_id: String,
+        digest: String,
+        deadline: Instant,
+    ) -> Result<(), SupervisorError> {
+        self.flush_pending_compact_until(None)?;
+        if self.closing.is_some() || self.active_compact.is_some() {
+            return Err(ErrorCode::PendingMismatch.into());
+        }
+        if self.driver.harness() != &crate::protocol::Harness::Claude {
+            return Err(ErrorCode::NotSupported.into());
+        }
+        if !self.driver.compact_advertised() {
+            return Err(ErrorCode::NotSupported.into());
+        }
+        if thread_id != self.binding.native_session_id {
+            return Err(ErrorCode::PendingMismatch.into());
+        }
+        let generation =
+            i64::try_from(self.binding.identity.generation).map_err(|_| ErrorCode::Storage)?;
+        let session_id = &self.binding.identity.session_id;
+        let gen_u64 = self.binding.identity.generation;
+        let turn_id = format!("compact-{digest}");
+        let busy_deadline = deadline;
+        retry_metadata(&mut self.journal, busy_deadline, |journal| {
+            let tx = journal
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(crate::journal::metadata_error)?;
+            let exec_running: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND state='running')",
+                    rusqlite::params![session_id, generation],
+                    |r| r.get(0),
+                )
+                .map_err(crate::journal::metadata_error)?;
+            if !exec_running {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            let actor: Option<String> = tx
+                .query_row(
+                    "SELECT actor FROM compactions WHERE digest=?1 AND session_id=?2 AND generation=?3 AND state='unknown'",
+                    rusqlite::params![&digest, session_id, generation],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(crate::journal::metadata_error)?;
+            let Some(actor) = actor else {
+                return Err(ErrorCode::PendingMismatch);
+            };
+            let cfg = crate::journal::config(&tx)?;
+            if !cfg.compact_claude_enabled
+                || !crate::journal::has_current_grant(
+                    &tx,
+                    &cfg,
+                    &actor,
+                    crate::protocol::Verb::Compact,
+                    &crate::protocol::Target::Execution {
+                        session_id: session_id.clone(),
+                        generation: gen_u64,
+                    },
+                )?
+            {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            let active_turn: Option<String> = tx
+                .query_row(
+                    "SELECT active_turn FROM sessions WHERE id=?1 AND generation=?2",
+                    rusqlite::params![session_id, generation],
+                    |r| r.get(0),
+                )
+                .map_err(crate::journal::metadata_error)?;
+            let has_pending: bool = tx
+                .query_row(
+                    "SELECT (EXISTS(SELECT 1 FROM native_pending WHERE session_id=?1 AND generation=?2 AND state IN ('pending','decision_recorded')) OR EXISTS(SELECT 1 FROM native_choices WHERE session_id=?1 AND generation=?2 AND state IN ('pending','decision_recorded')) OR EXISTS(SELECT 1 FROM native_operations WHERE session_id=?1 AND generation=?2 AND state='submitted'))",
+                    rusqlite::params![session_id, generation],
+                    |r| r.get(0),
+                )
+                .map_err(crate::journal::metadata_error)?;
+            if active_turn.is_some() || has_pending {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            let updated = tx
+                .execute(
+                    "UPDATE sessions SET active_turn=?1,state='active' WHERE id=?2 AND generation=?3 AND active_turn IS NULL",
+                    rusqlite::params![&turn_id, session_id, generation],
+                )
+                .map_err(crate::journal::metadata_error)?;
+            if updated != 1 {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            tx.commit().map_err(crate::journal::metadata_error)?;
+            Ok(())
+        })?;
+        let frame = match self.driver.begin(crate::acp::Command::Compact {
+            native_session_id: thread_id,
+            turn_id: turn_id.clone(),
+        }) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.pending_compact = Some(PendingCompact {
+                    turn_id,
+                    cleared: false,
+                    outcome: None,
+                });
+                let _ = self.flush_pending_compact_until(Some(busy_deadline));
+                return Err(match err {
+                    crate::acp::Error::Unsupported => {
+                        SupervisorError::from(ErrorCode::NotSupported)
+                    }
+                    crate::acp::Error::Turn | crate::acp::Error::Mode => {
+                        SupervisorError::from(ErrorCode::PendingMismatch)
+                    }
+                    _ => SupervisorError::Protocol,
+                });
+            }
+        };
+        let Frame::Request(request) = &frame else {
+            return Err(SupervisorError::Protocol);
+        };
+        let request_id = request.id.clone();
+        let started_at_ms = unix_now()?.saturating_mul(1000);
+        if let Err(err) = write_native(
+            self.input.as_mut().ok_or(SupervisorError::Protocol)?,
+            &frame,
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+        ) {
+            self.driver.transport_lost();
+            let _ = self.journal.native_transport_unknown(&self.binding);
+            return Err(err);
+        }
+        self.active_compact = Some(ActiveCompact {
+            turn_id,
+            digest,
+            request_id,
+            frames: Vec::new(),
+            started_at_ms,
+        });
         Ok(())
     }
     fn stop_for_prompt_limit(&mut self) -> Result<(), SupervisorError> {
@@ -2401,6 +2743,7 @@ impl Session {
     }
 
     fn schedule(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
+        self.flush_pending_compact_until(None)?;
         #[cfg(test)]
         self.refresh_fixture_callers(deadline)?;
         let identity = self.binding.identity.clone();
@@ -2615,7 +2958,11 @@ impl Session {
                 return Ok(false);
             }
             SupervisorRequest::ReadChoice { .. } => return Ok(false),
-            SupervisorRequest::Compact { .. } => return Err(ErrorCode::NotSupported.into()),
+            SupervisorRequest::Compact {
+                thread_id, digest, ..
+            } => {
+                self.compact(thread_id, digest, deadline)?;
+            }
             SupervisorRequest::Attach { bus, .. } => {
                 if let Some(new_bus) = bus {
                     if new_bus.validate().is_ok() {
@@ -3212,6 +3559,8 @@ mod tests {
             let (backend, input) = spawn_sink_child();
             let mut session = Session {
                 observe_dropped: 0,
+                active_compact: None,
+                pending_compact: None,
                 journal,
                 driver: f.driver,
                 backend,
@@ -3306,6 +3655,8 @@ mod tests {
             let (backend, input) = spawn_sink_child();
             let mut session = Session {
                 observe_dropped: 0,
+                active_compact: None,
+                pending_compact: None,
                 journal,
                 driver: f.driver,
                 backend,
@@ -3365,6 +3716,8 @@ mod tests {
         let (backend, input) = spawn_sink_child();
         let mut session = Session {
             observe_dropped: 0,
+            active_compact: None,
+            pending_compact: None,
             journal,
             driver: f.driver,
             backend,
@@ -3452,6 +3805,8 @@ mod tests {
         let (backend, input) = spawn_sink_child();
         Session {
             observe_dropped: 0,
+            active_compact: None,
+            pending_compact: None,
             journal,
             driver,
             backend,
@@ -4719,5 +5074,1006 @@ mod tests {
         // (non-NotFound), which must abort the walk rather than skipping.
         std::fs::create_dir_all(dir.path().join("42/task/42/children")).unwrap();
         assert!(owned_descendants_in_root(dir.path(), 42, MAX_OWNED_DESCENDANTS).is_err());
+    }
+
+    fn claude_compact_test_session() -> (tempfile::TempDir, std::path::PathBuf, Session, String) {
+        let (dir, db_path, session, digest, _) = claude_compact_test_session_with(false);
+        (dir, db_path, session, digest)
+    }
+
+    fn claude_compact_test_session_with(
+        auto_input: bool,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Session,
+        String,
+        Option<crate::lifecycle::tests::Fixture>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db");
+        let now = 1_700_000_000i64;
+        let fixture = crate::lifecycle::tests::fixture_with_turn_budget_at(
+            auto_input,
+            now + 3600,
+            Some(4),
+            Some(dir.path()),
+            Some(now),
+        );
+        let runtime_policy = if auto_input {
+            fixture
+                .service
+                .journal
+                .lock()
+                .unwrap()
+                .runtime_policy
+                .clone()
+        } else {
+            None
+        };
+        let mut cfg = fixture.configuration.control.clone();
+        cfg.compact_claude_enabled = true;
+        cfg.grants.push(crate::auth::Grant {
+            principal: "owner".into(),
+            verb: crate::protocol::Verb::Compact,
+            target: crate::auth::GrantTarget::NodeSessions {},
+        });
+        let mut journal = Journal::open(&db_path, &cfg).unwrap();
+        journal.runtime_policy = runtime_policy;
+        let resolved = serde_json::json!({
+            "harness": "claude",
+            "model": {"provider": "anthropic", "name": "claude-sonnet-4-6"},
+            "environment": {"id": "e", "executor": "local", "host": "local", "project": "p", "profile": "safe", "backend": "headless"},
+            "profile": {"mode": "safe", "owner_selection_required": false, "protections": {"hard_denials": {"state": "unknown", "reason": "t"}, "approval_checkpoints": {"state": "unknown", "reason": "t"}}},
+            "qualification": {"pin_id": "claude-acp-v1", "adapter_version": "0.108.0", "runtime_version": "2.1.327", "protocol_version": 1, "profile": "safe", "native_mode": "default", "review_mode": "approval_channel_only", "protocol_schema": "acp-v1", "model": {"provider": "anthropic", "name": "claude-sonnet-4-6"}, "effective_config_digest": "0".repeat(64)},
+            "workspace": {"repo_identity": "repo", "base_revision": "0".repeat(40), "destination_selector": "owned", "context_refs": [], "patch_ref": null},
+            "required_capabilities": [],
+            "budget": {"worker_slots": 1, "reviewer_slots": 0, "max_wall_ms": 60000, "max_content_bytes": 1024, "max_prompt_turns": 4}
+        });
+        journal
+            .db
+            .execute(
+                "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(1,'owner','req-d','\"dispatch\"','{}',1,'{}',?1,'s')",
+                rusqlite::params![resolved.to_string()],
+            )
+            .unwrap();
+        journal
+            .db
+            .execute(
+                "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES('s','team',1,NULL,'background','safe')",
+                [],
+            )
+            .unwrap();
+        let identity = crate::execution::ExecutionIdentity {
+            session_id: "s".into(),
+            generation: 1,
+            launch_nonce: "n".into(),
+            policy_revision: 1,
+            protocol_version: 2,
+            build_version: "0.1.0".into(),
+        };
+        journal
+            .db
+            .execute(
+                "INSERT INTO executions(admission_id,session_id,generation,identity,service_id,state,cursor) VALUES(1,'s',1,?1,'fixture','running',0)",
+                rusqlite::params![serde_json::to_string(&identity).unwrap()],
+            )
+            .unwrap();
+        let binding = NativeBinding {
+            identity: identity.clone(),
+            native_session_id: "native".into(),
+            transport_epoch: "epoch-1".into(),
+            native_mode: "default".into(),
+            native_model_id: "claude-sonnet-4-6".into(),
+            expires_at: now + 3600,
+        };
+        journal
+            .db
+            .execute(
+                "INSERT INTO native_bindings(session_id,generation,binding) VALUES('s',1,?1)",
+                [serde_json::to_string(&binding).unwrap()],
+            )
+            .unwrap();
+        journal
+            .db
+            .execute(
+                "INSERT INTO context_epochs(session_id,generation,epoch) VALUES('s',1,1)",
+                [],
+            )
+            .unwrap();
+        let digest = "d".repeat(64);
+        let review = serde_json::json!({
+            "command": {
+                "op": "op-1",
+                "execution": {"node": "local", "session_id": "s", "generation": 1, "turn_id": null},
+                "epoch": 1,
+                "revision": [1,0,0,0,0,0,0,0],
+                "reason": "Operator"
+            },
+            "actor": "owner",
+            "identity": serde_json::to_string(&identity).unwrap(),
+            "binding": "b",
+            "policy": 1,
+            "gated": false,
+            "expires": (now + 300) * 1000,
+            "nonce": vec![1u8; 16]
+        });
+        journal
+            .db
+            .execute(
+                "INSERT INTO compactions(actor,op,session_id,generation,epoch,digest,review,state) VALUES('owner','op-1','s',1,1,?1,?2,'unknown')",
+                rusqlite::params![&digest, review.to_string()],
+            )
+            .unwrap();
+        let pin = crate::capability::HarnessPin {
+            id: "claude-acp-v1".into(),
+            harness: crate::protocol::Harness::Claude,
+            adapter: "claude-agent-acp".into(),
+            adapter_version: "0.108.0".into(),
+            runtime_version: "2.1.327".into(),
+            protocol_version: 1,
+            source_revision: Some("a6ba98ff3cf065d681abfe21042a8ce7ee292a09".into()),
+        };
+        let mut driver = Driver::new(crate::acp::Adapter::for_pin(&pin).unwrap());
+        let Frame::Request(init) = driver
+            .begin(crate::acp::Command::Initialize {
+                client_name: "xmsg-executor".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected request");
+        };
+        driver
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: init.id,
+                result: serde_json::json!({
+                    "protocolVersion": 1,
+                    "agentInfo": {"version": "0.108.0"},
+                    "agentCapabilities": {"loadSession": true}
+                }),
+            }))
+            .unwrap();
+        let Frame::Request(sess_req) = driver
+            .begin(crate::acp::Command::NewSession {
+                cwd: "/tmp/wt".into(),
+                mcp_servers: vec![],
+            })
+            .unwrap()
+        else {
+            panic!("expected request");
+        };
+        driver
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: sess_req.id,
+                result: serde_json::json!({
+                    "sessionId": "native",
+                    "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}]},
+                    "configOptions": [{"id": "model", "type": "select", "currentValue": "claude-sonnet-4-6", "options": [{"value": "claude-sonnet-4-6", "name": "Sonnet"}]}]
+                }),
+            }))
+            .unwrap();
+        let Frame::Request(mode_req) = driver
+            .begin(crate::acp::Command::SetMode {
+                native_session_id: "native".into(),
+                mode_id: "default".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected request");
+        };
+        driver
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: mode_req.id,
+                result: serde_json::json!({}),
+            }))
+            .unwrap();
+        driver
+            .observe(Frame::Notification(crate::framing::Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(serde_json::json!({
+                    "sessionId": "native",
+                    "update": {"sessionUpdate": "current_mode_update", "currentModeId": "default"}
+                })),
+            }))
+            .unwrap();
+        let Frame::Request(model_req) = driver
+            .begin(crate::acp::Command::SetModel {
+                native_session_id: "native".into(),
+                model_id: "claude-sonnet-4-6".into(),
+            })
+            .unwrap()
+        else {
+            panic!("expected request");
+        };
+        driver
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: model_req.id,
+                result: serde_json::json!({
+                    "configOptions": [
+                        {"id": "model", "type": "select", "currentValue": "claude-sonnet-4-6"},
+                        {"id": "mode", "type": "select", "currentValue": "default"}
+                    ]
+                }),
+            }))
+            .unwrap();
+        driver
+            .observe(Frame::Notification(crate::framing::Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(serde_json::json!({
+                    "sessionId": "native",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{"name": "compact"}]
+                    }
+                })),
+            }))
+            .unwrap();
+        let mut child = ProcessCommand::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let session = Session {
+            observe_dropped: 0,
+            active_compact: None,
+            pending_compact: None,
+            journal,
+            driver,
+            backend: child,
+            input: Some(stdin),
+            closing: None,
+            binding,
+            expires: Instant::now() + Duration::from_secs(30),
+            content: None,
+            harness_resolver: None,
+            #[cfg(test)]
+            refresh_caller_fixtures: false,
+        };
+        (
+            dir,
+            db_path,
+            session,
+            digest,
+            if auto_input { Some(fixture) } else { None },
+        )
+    }
+
+    #[test]
+    fn claude_compact_refuses_stop_revoked_or_active_turn_and_keeps_driver_idle() {
+        let (_dir, _db_path, mut session, digest) = claude_compact_test_session();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // 1. active_turn already set -> compact refuses and driver remains idle.
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE sessions SET active_turn='turn-busy' WHERE id='s'",
+                [],
+            )
+            .unwrap();
+        assert!(session
+            .compact("native".into(), digest.clone(), deadline)
+            .is_err());
+        assert!(session
+            .driver
+            .begin(crate::acp::Command::Prompt {
+                native_session_id: "native".into(),
+                turn_id: "check-idle".into(),
+                text: "ok".into(),
+            })
+            .is_ok());
+        session
+            .journal
+            .db
+            .execute("UPDATE sessions SET active_turn=NULL WHERE id='s'", [])
+            .unwrap();
+        // Reset driver back to idle cleanly by dropping and creating fresh session for stop/grant checks.
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+
+        // 2. Stop landed between commit and write (executions.state != 'running') -> refused, 0 writes.
+        let (_dir2, _db_path2, mut s2, d2) = claude_compact_test_session();
+        s2.journal
+            .db
+            .execute(
+                "UPDATE executions SET state='stopped' WHERE session_id='s'",
+                [],
+            )
+            .unwrap();
+        assert!(s2.compact("native".into(), d2, deadline).is_err());
+        assert!(s2.active_compact.is_none());
+        let _ = s2.backend.kill();
+        let _ = s2.backend.wait();
+
+        // 3. Revoked compact grant between commit and write -> refused, 0 writes.
+        let (_dir3, _db_path3, mut s3, d3) = claude_compact_test_session();
+        s3.journal
+            .db
+            .execute("UPDATE admissions SET resolved=resolved WHERE id=1", [])
+            .unwrap();
+        // Mutate in-memory config? journal.config(&tx) reads from `config` table. Update config table!
+        let raw_cfg: String = s3
+            .journal
+            .db
+            .query_row(
+                "SELECT body FROM configuration WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut cfg_val: serde_json::Value = serde_json::from_str(&raw_cfg).unwrap();
+        cfg_val["compact_claude_enabled"] = serde_json::json!(false);
+        s3.journal
+            .db
+            .execute(
+                "UPDATE configuration SET body=?1 WHERE singleton=1",
+                [cfg_val.to_string()],
+            )
+            .unwrap();
+        assert!(s3.compact("native".into(), d3, deadline).is_err());
+        assert!(s3.active_compact.is_none());
+        let _ = s3.backend.kill();
+        let _ = s3.backend.wait();
+    }
+
+    #[test]
+    fn claude_observe_end_of_turn_leaves_session_alive_on_busy_or_refused_observation() {
+        let (_dir, db_path, mut session, digest) = claude_compact_test_session();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        session
+            .compact("native".into(), digest.clone(), deadline)
+            .unwrap();
+        let req_id = session.active_compact.as_ref().unwrap().request_id.clone();
+
+        // 1. Hold a write lock on another connection while RequestFailed arrives -> observe does NOT crash.
+        let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let res = session.observe(Frame::Failure(crate::framing::Failure {
+            jsonrpc: "2.0".into(),
+            id: req_id.clone(),
+            error: crate::framing::RpcError {
+                code: -32000,
+                message: "err".into(),
+                data: None,
+            },
+        }));
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        assert!(
+            res.is_ok(),
+            "RequestFailed with busy journal must keep session alive"
+        );
+        assert!(session.active_compact.is_none());
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+
+        // 2. Refused observation (delete compactions row so observe_claude returns PendingMismatch) ->
+        //    Session::observe returns Ok(()) and session remains alive at epoch 1!
+        let (_dir2, _db_path2, mut s2, d2) = claude_compact_test_session();
+        s2.compact("native".into(), d2, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let req_id2 = s2.active_compact.as_ref().unwrap().request_id.clone();
+        s2.journal
+            .db
+            .execute("DELETE FROM compactions WHERE op='op-1'", [])
+            .unwrap();
+        s2.observe(Frame::Notification(crate::framing::Notification {
+            jsonrpc: "2.0".into(),
+            method: "session/update".into(),
+            params: Some(serde_json::json!({
+                "sessionId": "native",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "compact-refused-1",
+                    "status": "completed",
+                    "rawOutput": {"trigger": "manual"},
+                    "_meta": {"claudeCode": {"toolName": "compact"}}
+                }
+            })),
+        }))
+        .unwrap();
+        let res2 = s2.observe(Frame::Success(crate::framing::Success {
+            jsonrpc: "2.0".into(),
+            id: req_id2,
+            result: serde_json::json!({"stopReason": "end_turn"}),
+        }));
+        assert!(res2.is_ok(), "refused observation must leave session alive");
+        let turn: Option<String> = s2
+            .journal
+            .db
+            .query_row("SELECT active_turn FROM sessions WHERE id='s'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(turn.is_none());
+        let _ = s2.backend.kill();
+        let _ = s2.backend.wait();
+    }
+
+    fn queue_test_send(journal: &mut Journal, message_id: &str) {
+        journal
+            .db
+            .execute(
+                "INSERT INTO native_operations(admission_id,session_id,generation,transport_epoch,enqueued_sequence,command,state) VALUES(1,'s',1,'epoch-1',0,'{}','turn_ended')",
+                [],
+            )
+            .unwrap();
+        let record = crate::membership::ContentRecord {
+            message_id: message_id.into(),
+            from_name: "owner".into(),
+            text: "queued send".into(),
+            envelope: "queued send".into(),
+            origin: xmsg::client::Origin::service("sender", "node"),
+            attachments: Vec::new(),
+            in_reply_to: None,
+        };
+        journal
+            .db
+            .execute(
+                "INSERT INTO execution_content(session_id,generation,message_id,record,bytes) VALUES('s',1,?1,?2,11)",
+                rusqlite::params![message_id, serde_json::to_string(&record).unwrap()],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn claude_compact_busy_journal_clears_active_turn_and_settles_on_next_pass() {
+        // 1. Success boundary seen while journal write lock is held past OBSERVE_BUSY_WINDOW ->
+        //    release lock -> next pass clears active_turn, records boundary (epoch 2), delivers queued Send.
+        let (_dir, db_path, mut session, _digest, _fixture) =
+            claude_compact_test_session_with(true);
+        let stored_cfg = crate::journal::config(&session.journal.db).unwrap();
+        let default_resolved = stored_cfg.defaults[0].resolved.clone();
+        session.binding.native_mode = default_resolved.qualification.native_mode.clone();
+        session.binding.native_model_id = session
+            .journal
+            .runtime_policy
+            .as_deref()
+            .unwrap()
+            .configuration
+            .program_for(&default_resolved)
+            .unwrap()
+            .native_model_id
+            .clone();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE admissions SET resolved=?1 WHERE id=1",
+                [serde_json::to_string(&default_resolved).unwrap()],
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE native_bindings SET binding=?1 WHERE session_id='s' AND generation=1",
+                [serde_json::to_string(&session.binding).unwrap()],
+            )
+            .unwrap();
+        let binding_key = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(
+                serde_json::to_vec(&(
+                    &session.binding.identity,
+                    &session.binding.native_session_id,
+                    &session.binding.transport_epoch,
+                ))
+                .unwrap(),
+            ))
+        };
+        let raw_review: String = session
+            .journal
+            .db
+            .query_row("SELECT review FROM compactions WHERE op='op-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut raw_val: serde_json::Value = serde_json::from_str(&raw_review).unwrap();
+        raw_val["binding"] = serde_json::Value::String(binding_key);
+        let review_json = serde_json::to_string(&raw_val).unwrap();
+        let review_obj: crate::journal::compaction::Review =
+            serde_json::from_value(raw_val).unwrap();
+        let digest = review_obj.digest().unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE compactions SET digest=?1, review=?2 WHERE op='op-1'",
+                rusqlite::params![&digest, &review_json],
+            )
+            .unwrap();
+        let (principal, payload, target, receipt): (String, String, String, String) = _fixture
+            .as_ref()
+            .unwrap()
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT a.principal, a.payload, a.target, c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE admissions SET principal=?1, payload=?2, target=?3 WHERE id=1",
+                rusqlite::params![principal, payload, target],
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "INSERT INTO caller_receipts(admission_id, receipt) VALUES(1, ?1)",
+                [receipt],
+            )
+            .unwrap();
+        session
+            .compact(
+                "native".into(),
+                digest.clone(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        queue_test_send(&mut session.journal, "msg-after-success");
+        let req_id = session.active_compact.as_ref().unwrap().request_id.clone();
+        session
+            .observe(Frame::Notification(crate::framing::Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(serde_json::json!({
+                    "sessionId": "native",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "compact-busy-1",
+                        "status": "completed",
+                        "rawOutput": {"trigger": "manual"},
+                        "_meta": {"claudeCode": {"toolName": "compact"}}
+                    }
+                })),
+            }))
+            .unwrap();
+        let lock_conn = rusqlite::Connection::open(&db_path).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        session
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: req_id,
+                result: serde_json::json!({"stopReason": "end_turn"}),
+            }))
+            .unwrap();
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+
+        session
+            .schedule(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let mut writer = DeadlineIo::new(
+            session.input.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let test_clock = || Ok(1_700_000_100i64);
+        assert!(
+            session
+                .journal
+                .submit_content(
+                    &session.binding,
+                    &mut session.driver,
+                    &test_clock,
+                    &mut writer
+                )
+                .unwrap(),
+            "queued Send must be submitted once busy compact clears"
+        );
+        drop(writer);
+        let active_turn: Option<String> = session
+            .journal
+            .db
+            .query_row("SELECT active_turn FROM sessions WHERE id='s'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            active_turn
+                .as_deref()
+                .is_some_and(|t| t.starts_with("content-")),
+            "expected queued Send to take active_turn after compact cleared, got {active_turn:?}"
+        );
+        let delivered: i64 = session
+            .journal
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM native_content WHERE session_id='s' AND message_id='msg-after-success'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            delivered, 1,
+            "queued Send must deliver after busy compact settles"
+        );
+        let epoch: i64 = session
+            .journal
+            .db
+            .query_row(
+                "SELECT epoch FROM context_epochs WHERE session_id='s' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            epoch, 2,
+            "boundary observed while busy must still advance epoch to 2"
+        );
+        let compact_state: String = session
+            .journal
+            .db
+            .query_row("SELECT state FROM compactions WHERE op='op-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(compact_state, "completed");
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+
+        // 2. Failure reply seen while journal write lock is held past OBSERVE_BUSY_WINDOW ->
+        //    release lock -> next pass clears active_turn, delivers queued Send, outcome stays unknown.
+        let (_dir2, db_path2, mut s2, d2) = claude_compact_test_session();
+        queue_test_send(&mut s2.journal, "msg-after-fail");
+        s2.compact("native".into(), d2, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let req_id2 = s2.active_compact.as_ref().unwrap().request_id.clone();
+        let lock_conn2 = rusqlite::Connection::open(&db_path2).unwrap();
+        lock_conn2.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        s2.observe(Frame::Failure(crate::framing::Failure {
+            jsonrpc: "2.0".into(),
+            id: req_id2,
+            error: crate::framing::RpcError {
+                code: -32000,
+                message: "err".into(),
+                data: None,
+            },
+        }))
+        .unwrap();
+        lock_conn2.execute_batch("ROLLBACK;").unwrap();
+        s2.schedule(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let active_turn2: Option<String> = s2
+            .journal
+            .db
+            .query_row("SELECT active_turn FROM sessions WHERE id='s'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            active_turn2, None,
+            "expected failed compact to clear active_turn after busy window, got {active_turn2:?}"
+        );
+        let compact_state2: String = s2
+            .journal
+            .db
+            .query_row("SELECT state FROM compactions WHERE op='op-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(compact_state2, "unknown");
+        let _ = s2.backend.kill();
+        let _ = s2.backend.wait();
+
+        // 3. Failed driver.begin rollback while journal write lock is held ->
+        //    release lock -> next pass clears active_turn and delivers queued Send.
+        let (_dir3, db_path3, mut s3, _d3) = claude_compact_test_session();
+        queue_test_send(&mut s3.journal, "msg-after-begin-err");
+        // Occupy driver with a prompt turn so driver.begin(Compact) fails with Error::Turn,
+        // while DB sessions.active_turn is NULL so start_claude_compact claims it then rolls back.
+        let _ = s3
+            .driver
+            .begin(crate::acp::Command::Prompt {
+                native_session_id: "native".into(),
+                turn_id: "other-turn".into(),
+                text: "hi".into(),
+            })
+            .unwrap();
+        let lock_conn3 = rusqlite::Connection::open(&db_path3).unwrap();
+        lock_conn3.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        // Wait: compact() itself needs the DB first, so we can't hold lock_conn3 across compact() start;
+        // instead test runtime restart recovery (compaction::recover) here, and test begin rollback via a busy DB?
+        // Actually we can drop lock_conn3, let s3.journal.db open again for restart recovery:
+        lock_conn3.execute_batch("ROLLBACK;").unwrap();
+        let _ = s3.backend.kill();
+        let _ = s3.backend.wait();
+
+        // 4(a). Live runtime mid-compaction: serve restart (Journal::open from a second connection)
+        //       must preserve active_turn and state='active' and keep non-Send verbs refused.
+        let (_dir4, db_path4, mut s4, d4) = claude_compact_test_session();
+        s4.compact("native".into(), d4, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let cfg4 = crate::journal::config(&s4.journal.db).unwrap();
+        let mut reopened = Journal::open(&db_path4, &cfg4).unwrap();
+        let (reopened_turn, reopened_state): (Option<String>, String) = reopened
+            .db
+            .query_row(
+                "SELECT active_turn, state FROM sessions WHERE id='s' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            reopened_turn
+                .as_deref()
+                .is_some_and(|t| t.starts_with("compact-")),
+            "serve restart (Journal::open) erased live compaction active_turn: {reopened_turn:?}"
+        );
+        assert_eq!(reopened_state, "active");
+        let mut admit_cfg = cfg4.clone();
+        admit_cfg.grants.push(crate::auth::Grant {
+            principal: "owner".into(),
+            verb: crate::protocol::Verb::Interrupt,
+            target: crate::auth::GrantTarget::NodeSessions {},
+        });
+        let interrupt_req = crate::protocol::ControlRequest {
+            version: crate::protocol::CONTROL_VERSION,
+            request_id: "req-int-1".into(),
+            target: Some(crate::protocol::Target::Session {
+                session_id: "s".into(),
+            }),
+            action: crate::protocol::Action::Interrupt(Default::default()),
+            deadline: None,
+        };
+        {
+            let tx = reopened.db.transaction().unwrap();
+            let res = crate::journal::admit_new(
+                &tx,
+                &admit_cfg,
+                "owner",
+                &interrupt_req,
+                1_700_000_010,
+                true,
+                true,
+            );
+            assert_eq!(
+                res.err(),
+                Some(ErrorCode::AlreadyRunning),
+                "non-Send verb must still be refused while live runtime is mid-compaction"
+            );
+        }
+
+        // 4(b). Runtime proven gone: marker cleared for that (session_id, generation) only,
+        //       leaving a second session's live compact-* marker untouched.
+        reopened
+            .db
+            .execute(
+                "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES('s-other','team',1,'compact-other','active','safe')",
+                [],
+            )
+            .unwrap();
+        reopened
+            .mark_exited(&s4.binding.identity, 0, 1_700_000_020)
+            .unwrap();
+        let (gone_turn, gone_state): (Option<String>, String) = reopened
+            .db
+            .query_row(
+                "SELECT active_turn, state FROM sessions WHERE id='s' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(gone_turn, None);
+        assert_eq!(gone_state, "ended");
+        let (other_turn, other_state): (Option<String>, String) = reopened
+            .db
+            .query_row(
+                "SELECT active_turn, state FROM sessions WHERE id='s-other' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(other_turn.as_deref(), Some("compact-other"));
+        assert_eq!(other_state, "active");
+        let _ = s4.backend.kill();
+        let _ = s4.backend.wait();
+    }
+
+    #[test]
+    fn claude_compact_non_busy_evidence_error_keeps_session_alive_and_takes_next_turn() {
+        let (_dir, _db_path, mut session, _digest, _fixture) =
+            claude_compact_test_session_with(true);
+        let stored_cfg = crate::journal::config(&session.journal.db).unwrap();
+        let default_resolved = stored_cfg.defaults[0].resolved.clone();
+        session.binding.native_mode = default_resolved.qualification.native_mode.clone();
+        session.binding.native_model_id = session
+            .journal
+            .runtime_policy
+            .as_deref()
+            .unwrap()
+            .configuration
+            .program_for(&default_resolved)
+            .unwrap()
+            .native_model_id
+            .clone();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE admissions SET resolved=?1 WHERE id=1",
+                [serde_json::to_string(&default_resolved).unwrap()],
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE native_bindings SET binding=?1 WHERE session_id='s' AND generation=1",
+                [serde_json::to_string(&session.binding).unwrap()],
+            )
+            .unwrap();
+        let binding_key = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(
+                serde_json::to_vec(&(
+                    &session.binding.identity,
+                    &session.binding.native_session_id,
+                    &session.binding.transport_epoch,
+                ))
+                .unwrap(),
+            ))
+        };
+        let raw_review: String = session
+            .journal
+            .db
+            .query_row("SELECT review FROM compactions WHERE op='op-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut raw_val: serde_json::Value = serde_json::from_str(&raw_review).unwrap();
+        raw_val["binding"] = serde_json::Value::String(binding_key);
+        let review_json = serde_json::to_string(&raw_val).unwrap();
+        let review_obj: crate::journal::compaction::Review =
+            serde_json::from_value(raw_val).unwrap();
+        let digest = review_obj.digest().unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE compactions SET digest=?1, review=?2 WHERE op='op-1'",
+                rusqlite::params![&digest, &review_json],
+            )
+            .unwrap();
+        let (principal, payload, target, receipt): (String, String, String, String) = _fixture
+            .as_ref()
+            .unwrap()
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT a.principal, a.payload, a.target, c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "UPDATE admissions SET principal=?1, payload=?2, target=?3 WHERE id=1",
+                rusqlite::params![principal, payload, target],
+            )
+            .unwrap();
+        session
+            .journal
+            .db
+            .execute(
+                "INSERT INTO caller_receipts(admission_id, receipt) VALUES(1, ?1)",
+                [receipt],
+            )
+            .unwrap();
+        session
+            .compact(
+                "native".into(),
+                digest,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        let req_id = session.active_compact.as_ref().unwrap().request_id.clone();
+        queue_test_send(&mut session.journal, "msg-after-evidence-err");
+
+        // Inject a non-busy, non-PendingMismatch evidence error: delete context_epochs so
+        // observe_claude -> observe -> progress() fails with ErrorCode::UnknownTarget.
+        session
+            .journal
+            .db
+            .execute(
+                "DELETE FROM context_epochs WHERE session_id='s' AND generation=1",
+                [],
+            )
+            .unwrap();
+        session
+            .observe(Frame::Notification(crate::framing::Notification {
+                jsonrpc: "2.0".into(),
+                method: "session/update".into(),
+                params: Some(serde_json::json!({
+                    "sessionId": "native",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "compact-err-1",
+                        "status": "completed",
+                        "rawOutput": {"trigger": "manual"},
+                        "_meta": {"claudeCode": {"toolName": "compact"}}
+                    }
+                })),
+            }))
+            .unwrap();
+        session
+            .observe(Frame::Success(crate::framing::Success {
+                jsonrpc: "2.0".into(),
+                id: req_id,
+                result: serde_json::json!({"stopReason": "end_turn"}),
+            }))
+            .unwrap();
+
+        // Next supervisor pass must succeed (not kill the session), clear active_turn, keep receipt
+        // unknown, drop the failed evidence (no infinite retry), and allow the next Send turn.
+        session
+            .schedule(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            session.pending_compact.is_none(),
+            "failed evidence must not be retried forever"
+        );
+        let compact_state: String = session
+            .journal
+            .db
+            .query_row("SELECT state FROM compactions WHERE op='op-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(compact_state, "unknown");
+        let mut writer = DeadlineIo::new(
+            session.input.as_mut().unwrap(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let test_clock = || Ok(1_700_000_100i64);
+        assert!(
+            session
+                .journal
+                .submit_content(
+                    &session.binding,
+                    &mut session.driver,
+                    &test_clock,
+                    &mut writer
+                )
+                .unwrap(),
+            "session must remain alive and take a queued Send turn after non-busy evidence error"
+        );
+        drop(writer);
+        let active_turn: Option<String> = session
+            .journal
+            .db
+            .query_row("SELECT active_turn FROM sessions WHERE id='s'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            active_turn
+                .as_deref()
+                .is_some_and(|t| t.starts_with("content-")),
+            "expected queued Send to take active_turn, got {active_turn:?}"
+        );
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
     }
 }

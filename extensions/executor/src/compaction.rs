@@ -262,7 +262,16 @@ fn immediate(j: &mut Journal) -> Result<Transaction<'_>> {
         .map_err(metadata_error)
 }
 pub(crate) fn lookup(j: &mut Journal, actor: &TrustedPrincipal, op: &str) -> Result<Receipt> {
-    read(&j.db.transaction().map_err(metadata_error)?, actor, op).map(|(_, r)| r)
+    let busy_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match j.db.transaction().map_err(metadata_error) {
+            Ok(tx) => return read(&tx, actor, op).map(|(_, r)| r),
+            Err(ErrorCode::JournalBusy) if std::time::Instant::now() < busy_until => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 pub(crate) const GATED_REVIEW_WINDOW_MS: i64 = 300_000;
 pub(crate) const UNGATED_REVIEW_WINDOW_MS: i64 = 30_000;
@@ -771,7 +780,9 @@ pub(crate) fn commit(
         return Ok(existing);
     }
     barrier(j, actor, r, manager, clock)?;
-    // Serialize the final fence and enqueue with Stop. Never wait for completion here.
+    // For Codex, hold the immediate write lock across submit so the final check serializes with
+    // Stop. For Claude, the supervisor updates sessions.active_turn and rechecks live state
+    // (executions.state, compactions.state, compact_claude_enabled, grant) before writing /compact.
     let tx = immediate(j)?;
     if let Err(e) = recheck(&tx, actor, r, manager, clock) {
         transition(&tx, r, "unknown", "not_written")?;
@@ -780,6 +791,18 @@ pub(crate) fn commit(
     }
     if read(&tx, actor, &r.command.op)?.1 != Receipt::Unknown {
         return Err(ErrorCode::RequestConflict);
+    }
+    let is_claude = tx
+        .query_row(
+            "SELECT COALESCE(json_extract(resolved,'$.harness')='claude',0) FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1",
+            [&r.command.execution.session_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(metadata_error)?
+        .unwrap_or(false);
+    if is_claude {
+        tx.commit().map_err(metadata_error)?;
     }
     manager.submit(r);
     Ok(Receipt::Unknown)

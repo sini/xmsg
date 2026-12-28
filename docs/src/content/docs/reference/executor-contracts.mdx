@@ -434,18 +434,24 @@ gated admission. When `approval` is configured, `Prepare` returns the review's
 bound to that review digest before `Commit` can submit.
 
 In the first-pass Claude adapter (pinned against `claude-agent-acp` `0.108.0` and
-Claude Code `2.1.354`), Capability requires an executor-managed `claude-acp`
-session whose latest `available_commands_update` lists `"compact"` (else
-`method_not_advertised`). Commit requires idle state plus the exclusive turn
-fence, sends one `session/prompt` whose content is the fixed compile-time
-constant `"/compact"`, and records `Submitted` on request acceptance (ACP emits
-no user echo for `/compact`). Only a matching `tool_call`/`tool_call_update`
+Claude Code `2.1.327`, **default-off** via `compact_claude_enabled = false` and
+**not yet proven against a live `claude-agent-acp` session**), Capability
+requires an executor-managed `claude-acp` session whose latest
+`available_commands_update` lists `"compact"` (else `method_not_advertised`).
+Commit requires idle state plus the exclusive turn fence, sends one
+`session/prompt` whose content is the fixed compile-time constant `"/compact"`,
+and records `Submitted` when the prompt is written to the owned ACP connection
+(ACP sends no separate ack and emits no user echo for `/compact`; a partial
+write stays `Unknown`, never `"not written"`). While `/compact` is running, the
+session is busy so queued messages wait and deliver once afterwards in order.
+Only a matching `tool_call`/`tool_call_update`
 (`_meta.claudeCode.toolName == "compact"`, `status == "completed"`,
 `rawOutput.trigger == "manual"`, same `sessionId`, after our prompt and before
 `stopReason == "end_turn"` of that same prompt) advances to `Completed`
 (epoch + 1, one marker); a no-op `end_turn` without `rawOutput`, an `automatic`
-or `idle` boundary, another session's update, or a lost/non-`end_turn` response
-stays `Submitted`/`Unknown` and never resends.
+or `idle` boundary, another session's update, a JSON-RPC error, or process
+exit/supervisor restart stays `Submitted`/`Unknown` and never resends while
+leaving the session usable afterwards.
 
 The manager requires a scoped `compact` grant and a separate `status` grant. Stop and
 Replace grants alone cannot authorize it. The review expires after 30

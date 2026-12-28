@@ -2491,3 +2491,89 @@ fn codex_acp_2_15_model_effort_format_negotiates_and_reconstructs() {
     assert_eq!(driver.observed_model_id(), Some("gpt-6.3-astra[low]"));
     prompt(&mut driver, "t");
 }
+
+#[test]
+fn acp_initialize_agent_info_version_mismatch_disables_compact_only() {
+    let mut driver = Driver::new(Adapter::for_pin(&pin(Harness::Claude)).unwrap());
+    let Frame::Request(init) = driver
+        .begin(Command::Initialize {
+            client_name: "xmsg-executor".into(),
+        })
+        .unwrap()
+    else {
+        panic!("expected request");
+    };
+    let events = driver
+        .observe(reply(
+            init.id,
+            json!({
+                "protocolVersion": 1,
+                "agentInfo": {"name": "claude-agent-acp", "version": "0.0.1-mismatch"},
+                "agentCapabilities": {"loadSession": true}
+            }),
+        ))
+        .unwrap();
+    assert!(matches!(&events[..], [Event::Initialized { .. }]));
+    let Frame::Request(session) = driver
+        .begin(Command::NewSession {
+            cwd: "/tmp/wt".into(),
+            mcp_servers: vec![],
+        })
+        .unwrap()
+    else {
+        panic!("expected request");
+    };
+    driver
+        .observe(reply(
+            session.id,
+            json!({
+                "sessionId": "native",
+                "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}]},
+                "configOptions": [{"id": "model", "type": "select", "currentValue": "claude-sonnet-4-6", "options": [{"value": "claude-sonnet-4-6", "name": "Sonnet"}]}]
+            }),
+        ))
+        .unwrap();
+    let Frame::Request(mode) = driver
+        .begin(Command::SetMode {
+            native_session_id: "native".into(),
+            mode_id: "default".into(),
+        })
+        .unwrap()
+    else {
+        panic!("expected request");
+    };
+    driver.observe(reply(mode.id, json!({}))).unwrap();
+    driver
+        .observe(Frame::Notification(Notification {
+            jsonrpc: "2.0".into(),
+            method: "session/update".into(),
+            params: Some(json!({
+                "sessionId": "native",
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": "default"}
+            })),
+        }))
+        .unwrap();
+    select_model(&mut driver, "claude-sonnet-4-6", "default");
+    driver
+        .observe(Frame::Notification(Notification {
+            jsonrpc: "2.0".into(),
+            method: "session/update".into(),
+            params: Some(json!({
+                "sessionId": "native",
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "compact"}]
+                }
+            })),
+        }))
+        .unwrap();
+    assert!(!driver.compact_advertised());
+    assert!(matches!(
+        driver.begin(Command::Compact {
+            native_session_id: "native".into(),
+            turn_id: "compact-1".into(),
+        }),
+        Err(Error::Unsupported)
+    ));
+    let _ = prompt(&mut driver, "still-usable");
+}
