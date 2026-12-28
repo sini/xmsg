@@ -309,6 +309,7 @@
       {"tests": 7, "desc": "persisted manual peer address store, lifecycle, validation, and pinned-peer tests"},
       {"tests": 19, "desc": "node-managed Ed25519 federation identity, renewal, confirmed reset, and crash recovery tests"},
       {"tests": 8, "desc": "local paired-peer alias store upgrade, T3, T4, validation, race, and lifecycle tests"},
+      {"tests": 1, "desc": "session CLI ExecutorControls socket recovery and refusal tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

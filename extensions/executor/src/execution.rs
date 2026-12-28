@@ -821,7 +821,19 @@ fn attention(
             }
         })
     } else {
-        None
+        crate::journal::compaction::pending_for_approval(
+            db,
+            session,
+            u64::try_from(generation).unwrap_or(0),
+            None,
+            now.saturating_mul(1000),
+        )?
+        .map(|pending| crate::protocol::PendingApprovalSummary {
+            tool_label: "context_compaction".to_owned(),
+            expires_at: pending.expires_at,
+            approval_ref: Some(pending.approval_id),
+            action: xmsg::approval_action::summarize(&pending.raw),
+        })
     };
     // The newest unexpired pending choice, as `pending_approval` takes the parked request: the
     // journal's metadata only, so the message, labels and values never reach a status reader.
