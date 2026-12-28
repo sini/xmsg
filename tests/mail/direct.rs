@@ -1510,3 +1510,31 @@ async fn label_refusal_is_bound_to_the_original_intent_and_visible_holder() {
     assert_eq!(counts(&node), (1, 1));
     xmsg::activity::unregister_runtime(&node.db);
 }
+
+#[tokio::test]
+async fn federated_label_send_rename_same_key_retry_returns_same_receipt() {
+    let (node, addr, creds) = setup().await;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let mut msg = request(&creds, "fed-rename-retry-1");
+    msg.target = "worker-b".into();
+    msg.label = Some("sender-presentation".into());
+
+    let receipt1 = client.submit(msg.clone()).await.unwrap().into_inner();
+    assert_eq!(receipt1.acceptance(), Acceptance::Committed, "{receipt1:?}");
+    assert!(!receipt1.commit_id.is_empty());
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+
+    // Rename the holder from worker-b -> worker-renamed after the first send was committed.
+    let sess_path = node.state.sessions_dirs[0].join(format!("{}.json", std::process::id()));
+    let raw = fs::read_to_string(&sess_path).unwrap();
+    let mut sess_val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    sess_val["name"] = serde_json::json!("worker-renamed");
+    sess_val["cwd"] = serde_json::json!("/workspace/worker-renamed");
+    sess_val["updatedAt"] = serde_json::json!(storage::now_epoch_secs() + 10);
+    fs::write(&sess_path, sess_val.to_string()).unwrap();
+
+    // Retry with the same intent_id: must return the exact same receipt and deliver once total.
+    let receipt2 = client.submit(msg).await.unwrap().into_inner();
+    assert_eq!(receipt2, receipt1);
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+}

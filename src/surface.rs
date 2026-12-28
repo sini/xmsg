@@ -89,6 +89,11 @@ static POST_DELIVER_PAUSE: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, PauseSlot>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+#[cfg(any(test, feature = "test-hooks"))]
+static POST_RESOLVE_PAUSE: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, PauseSlot>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
 /// Arms a one-shot pause on `node_name` right after `deliver` or `push_reply` wakes the
 /// recipient and before `deliver_send` or `deliver_reply` completes or returns (XF2).
 #[cfg(any(test, feature = "test-hooks"))]
@@ -107,6 +112,25 @@ pub fn pause_after_deliver_for_test(
     (entered_rx, release_tx)
 }
 
+/// Arms a one-shot pause on `node_name` and `target_ref` right after `resolve_here` and before
+/// admission (`crate::mesh::check`) for a label-resolved send.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn pause_after_resolve_for_test(
+    node_name: &str,
+    target_ref: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<String>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    POST_RESOLVE_PAUSE.lock().unwrap().insert(
+        format!("{node_name}\0{target_ref}"),
+        (entered_tx, release_rx),
+    );
+    (entered_rx, release_tx)
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 async fn run_post_deliver_pause(node_name: &str, id: &str) {
     let slot = POST_DELIVER_PAUSE
@@ -119,9 +143,25 @@ async fn run_post_deliver_pause(node_name: &str, id: &str) {
     }
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+async fn run_post_resolve_pause(node_name: &str, target_ref: &str) {
+    let slot = POST_RESOLVE_PAUSE
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&format!("{node_name}\0{target_ref}")));
+    if let Some((entered_tx, release_rx)) = slot {
+        let _ = entered_tx.send(target_ref.to_string());
+        let _ = release_rx.await;
+    }
+}
+
 #[cfg(not(any(test, feature = "test-hooks")))]
 #[inline(always)]
 async fn run_post_deliver_pause(_node_name: &str, _id: &str) {}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+async fn run_post_resolve_pause(_node_name: &str, _target_ref: &str) {}
 
 // -----------------------------------------------------------------------------
 // Senders
@@ -3688,6 +3728,9 @@ async fn deliver_send(
                     }
                     _ => from_name.clone(),
                 };
+                if selection.is_some() {
+                    run_post_resolve_pause(&state.node_name, target_ref).await;
+                }
                 {
                     let db = state.db.lock().map_err(db_err)?;
                     let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
