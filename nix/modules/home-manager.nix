@@ -1309,6 +1309,7 @@ in
             "${cfg.package}"
           ]
           ++ lib.optional fed.enable "${peersFile}";
+          X-SwitchMethod = "restart";
         };
         Service = {
           ExecStart = "${exe} serve ${lib.escapeShellArgs serveArgs}";
@@ -1342,6 +1343,7 @@ in
             "${cfg.package}"
             "${collectorConfigFile}"
           ];
+          X-SwitchMethod = "restart";
         };
         Service = {
           ExecStart =

@@ -118,6 +118,13 @@ activation (`src/systemd.rs`):
       configuration;
     - `READY=1\nSTATUS=nothing to reload` when `SIGHUP` arrives and federation is not configured.
   - xmsg sends `STOPPING=1` when `SIGTERM` or `SIGINT` starts a graceful shutdown.
+- **In-place restart on Home Manager switch (`X-SwitchMethod=restart`):** On Linux with
+  `systemd.user.startServices = "sd-switch"`, the Home Manager module sets
+  `X-SwitchMethod = "restart"` on `xmsg.service` and `xmsg-observe-collector.service`. Instead of
+  stopping the unit before `daemon-reload` and starting it after other stopped units finish,
+  `sd-switch` restarts it in place after `daemon-reload` so the new unit file and binary take effect
+  across one short restart. Connected clients (Codex hooks and MCP calls) retry transient socket
+  errors across that brief restart window.
 
 ## Planned: installation path contract & ownership locks
 
