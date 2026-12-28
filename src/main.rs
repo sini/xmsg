@@ -1073,17 +1073,25 @@ fn main_from_args(
                     adapter_reported: true,
                 };
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let stdin = std::io::stdin();
-                let stdout = std::io::stdout();
-                let _ = xmsg::usage::tap_passthrough(
-                    &cfg,
-                    stdin.lock(),
-                    stdout.lock(),
-                    Some(&tx),
-                    1,
-                    now_secs,
-                    xmsg::usage::TapBudgets::default(),
-                );
+                {
+                    let stdin = std::io::stdin();
+                    let stdout = std::io::stdout();
+                    let mut stdout_lock = stdout.lock();
+                    let _ = xmsg::usage::tap_passthrough(
+                        &cfg,
+                        stdin.lock(),
+                        &mut stdout_lock,
+                        Some(&tx),
+                        1,
+                        now_secs,
+                        xmsg::usage::TapBudgets::default(),
+                    );
+                    let _ = stdout_lock.flush();
+                }
+                // Close stdout before contacting the daemon so downstream readers see EOF immediately.
+                unsafe {
+                    libc::close(libc::STDOUT_FILENO);
+                }
                 if let Ok(report) = rx.try_recv() {
                     let occ = xmsg::usage::occupancy_from_report(
                         &report,
@@ -1092,39 +1100,17 @@ fn main_from_args(
                     );
                     let agent_sock = sock.or_else(|| xmsg::agent::default_agent_sock_path().ok());
                     if let Some(path) = agent_sock {
-                        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) {
-                            let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_millis(100);
-                            let _ = stream.set_write_timeout(Some(
-                                deadline
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    .max(std::time::Duration::from_millis(1)),
-                            ));
-                            let frame = xmsg::agent::AgentFrame::Usage {
-                                schema_version: Some(xmsg::surface::MCP_SCHEMA_VERSION),
-                                session_id,
-                                codex_session,
-                                codex_thread: None,
-                                codex_turn: None,
-                                generation: None,
-                                sample_key: report.fields.context_sample_key,
-                                occupancy: occ,
-                            };
-                            if let Ok(line) = serde_json::to_string(&frame) {
-                                if writeln!(stream, "{line}").is_ok() {
-                                    let _ = stream.flush();
-                                    let remaining = deadline
-                                        .saturating_duration_since(std::time::Instant::now());
-                                    if !remaining.is_zero() {
-                                        let _ = stream.set_read_timeout(Some(remaining));
-                                        let mut reader = std::io::BufReader::new(&stream);
-                                        let mut reply = String::new();
-                                        let _ =
-                                            std::io::BufRead::read_line(&mut reader, &mut reply);
-                                    }
-                                }
-                            }
-                        }
+                        let frame = xmsg::agent::AgentFrame::Usage {
+                            schema_version: Some(xmsg::surface::MCP_SCHEMA_VERSION),
+                            session_id,
+                            codex_session,
+                            codex_thread: None,
+                            codex_turn: None,
+                            generation: None,
+                            sample_key: report.fields.context_sample_key,
+                            occupancy: occ,
+                        };
+                        send_usage_tap_frame(&path, &frame, std::time::Duration::from_secs(1));
                     }
                 }
             }
@@ -5218,5 +5204,94 @@ impl ActivityWarnRateLimiter {
             self.suppressed += 1;
             None
         }
+    }
+}
+
+/// Connects a Unix stream socket within `deadline`, bounding full-backlog stalls.
+fn connect_unix_within(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::AsRawFd;
+    let addr = socket2::SockAddr::unix(path)?;
+    let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    sock.set_nonblocking(true)?;
+    match sock.connect(&addr) {
+        Ok(()) => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
+                ) =>
+        {
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
+                }
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd: sock.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let last = std::io::Error::last_os_error();
+                    if last.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(last);
+                }
+                if rc == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ));
+                }
+                if let Some(so_err) = sock.take_error()? {
+                    return Err(so_err);
+                }
+                break;
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    sock.set_nonblocking(false)?;
+    Ok(std::os::unix::net::UnixStream::from(sock))
+}
+
+/// Sends a single `AgentFrame::Usage` line to `path` within one overall `timeout`.
+fn send_usage_tap_frame(
+    path: &std::path::Path,
+    frame: &xmsg::agent::AgentFrame,
+    timeout: Duration,
+) {
+    use std::io::Write as _;
+    let deadline = std::time::Instant::now() + timeout;
+    let Ok(mut stream) = connect_unix_within(path, deadline) else {
+        return;
+    };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
+    let _ = stream.set_write_timeout(Some(remaining));
+    let Ok(line) = serde_json::to_string(frame) else {
+        return;
+    };
+    if writeln!(stream, "{line}").is_err() || stream.flush().is_err() {
+        return;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if !remaining.is_zero() {
+        let _ = stream.set_read_timeout(Some(remaining));
+        let mut reader = std::io::BufReader::new(&stream);
+        let mut reply = String::new();
+        let _ = std::io::BufRead::read_line(&mut reader, &mut reply);
     }
 }

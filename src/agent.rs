@@ -322,10 +322,14 @@ pub fn resolve_caller_session_peer(
     }
 }
 
-pub fn trace_caller_or_codex_owner(
+fn trace_caller_with_steps<F>(
     state: &AppState,
     peer: &crate::process::PeerCred,
-) -> Result<CallerTrace, AppError> {
+    steps: F,
+) -> Result<CallerTrace, AppError>
+where
+    F: FnOnce(&Path, &crate::process::PeerCred) -> Vec<(u32, String)>,
+{
     if state.multi_principal_leaf() {
         return Err(AppError::NotRecipient(
             "leaf service connection is unbound".into(),
@@ -345,7 +349,8 @@ pub fn trace_caller_or_codex_owner(
     };
     let claude_sessions = registry::read_session_entries(&state.sessions_dirs);
     let db = state.db.lock().ok();
-    resolve_caller_session_peer_inner(
+    let walk = steps(&state.agy_config.proc_root, peer);
+    match resolve_caller_session_steps(
         &state.agy_config.proc_root,
         &claude_sessions,
         &state.agy_config,
@@ -354,12 +359,97 @@ pub fn trace_caller_or_codex_owner(
         &state.svc_store,
         db.as_deref(),
         codex_cfg.as_ref(),
-        peer,
-    )
+        peer.pid_or_zero(),
+        walk.into_iter(),
+    )? {
+        Some(trace) => Ok(trace),
+        None => Err(AppError::NotRecipient(format!(
+            "peer PID {} does not descend from an active agent session",
+            peer.pid_or_zero()
+        ))),
+    }
+}
+
+pub fn trace_caller_or_codex_owner(
+    state: &AppState,
+    peer: &crate::process::PeerCred,
+) -> Result<CallerTrace, AppError> {
+    trace_caller_with_steps(state, peer, |proc_root, peer| {
+        crate::process::Ancestry::from_peer(proc_root, peer)
+            .take(32)
+            .collect()
+    })
+}
+
+fn trace_caller_or_codex_owner_from_ancestry(
+    state: &AppState,
+    peer: &crate::process::PeerCred,
+    accept_ancestry: &[(u32, String)],
+) -> Result<CallerTrace, AppError> {
+    trace_caller_with_steps(state, peer, |_, _| {
+        accept_ancestry.iter().take(32).cloned().collect()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_caller_session_peer_inner(
+    proc_root: &Path,
+    claude_sessions: &[crate::registry::SessionFileEntry],
+    agy_config: &AgyConfig,
+    agy_store: &crate::agy::AgyStore,
+    pi_store: &PiStore,
+    svc_store: &crate::svc::SvcStore,
+    conn: Option<&rusqlite::Connection>,
+    codex_config: Option<&crate::codex::CodexConfig>,
+    peer: &crate::process::PeerCred,
+) -> Result<CallerTrace, AppError> {
+    let mut walk = crate::process::Ancestry::from_peer(proc_root, peer);
+    match resolve_caller_session_steps(
+        proc_root,
+        claude_sessions,
+        agy_config,
+        agy_store,
+        pi_store,
+        svc_store,
+        conn,
+        codex_config,
+        peer.pid_or_zero(),
+        walk.by_ref().take(32),
+    ) {
+        Ok(Some(trace)) => Ok(trace),
+        Err(e) => Err(e),
+        Ok(None) => {
+            use crate::process::WalkEnd;
+            Err(AppError::NotRecipient(match walk.end() {
+                Some(WalkEnd::Younger { parent, child }) => {
+                    format!(
+                        "peer PID {}: parent {parent} of {child} is not older than it",
+                        peer.pid_or_zero()
+                    )
+                }
+                Some(WalkEnd::Unreadable(pid)) => format!(
+                    "peer PID {}: the start time of {pid} cannot be read, so its ancestry is unproven",
+                    peer.pid_or_zero()
+                ),
+                Some(WalkEnd::Reused(pid)) => {
+                    format!(
+                        "peer PID {}: PID {pid} was reused while its ancestry was walked",
+                        peer.pid_or_zero()
+                    )
+                }
+                Some(WalkEnd::Root) | None => {
+                    format!(
+                        "peer PID {} does not descend from an active agent session",
+                        peer.pid_or_zero()
+                    )
+                }
+            }))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_caller_session_steps<I>(
     proc_root: &Path,
     claude_sessions: &[crate::registry::SessionFileEntry],
     _agy_config: &AgyConfig,
@@ -368,12 +458,13 @@ fn resolve_caller_session_peer_inner(
     svc_store: &crate::svc::SvcStore,
     conn: Option<&rusqlite::Connection>,
     codex_config: Option<&crate::codex::CodexConfig>,
-    peer: &crate::process::PeerCred,
-) -> Result<CallerTrace, AppError> {
-    let peer_pid = peer.pid_or_zero();
-    let mut walk = crate::process::Ancestry::from_peer(proc_root, peer);
-
-    for (curr_pid, st) in walk.by_ref().take(32) {
+    peer_pid: u32,
+    steps: I,
+) -> Result<Option<CallerTrace>, AppError>
+where
+    I: Iterator<Item = (u32, String)>,
+{
+    for (curr_pid, st) in steps.take(32) {
         // Each store is matched against `st`, the start the walk read, never a re-read.
         // 0. A plugin process holds its addresses per session, so it maps to none: a caller
         // reaching it is anonymous (HA2, harness gate v0 C2).
@@ -412,10 +503,10 @@ fn resolve_caller_session_peer_inner(
                         reg = Some(claim.reg());
                     }
                 }
-                return Ok(match reg {
+                return Ok(Some(match reg {
                     Some(r) => CallerTrace::SessionWithReg(session, r),
                     None => CallerTrace::Session(session),
-                });
+                }));
             }
         }
 
@@ -442,11 +533,11 @@ fn resolve_caller_session_peer_inner(
                         harness: "agy".to_string(),
                         registered: Some(info.has_credentials()),
                     };
-                    return Ok(if info.reg.is_empty() {
+                    return Ok(Some(if info.reg.is_empty() {
                         CallerTrace::Session(session)
                     } else {
                         CallerTrace::SessionWithReg(session, info.reg.clone())
-                    });
+                    }));
                 }
             }
         }
@@ -470,11 +561,11 @@ fn resolve_caller_session_peer_inner(
                         harness: "pi".to_string(),
                         registered: Some(true),
                     };
-                    return Ok(if info.reg.is_empty() {
+                    return Ok(Some(if info.reg.is_empty() {
                         CallerTrace::Session(session)
                     } else {
                         CallerTrace::SessionWithReg(session, info.reg.clone())
-                    });
+                    }));
                 }
             }
         }
@@ -493,7 +584,7 @@ fn resolve_caller_session_peer_inner(
             match matches.as_slice() {
                 [] => {}
                 [info] => {
-                    return Ok(CallerTrace::Session(Session {
+                    return Ok(Some(CallerTrace::Session(Session {
                         session_id: info.session_id.clone(),
                         name: Some(info.name.clone()),
                         pid: info.pid,
@@ -506,7 +597,7 @@ fn resolve_caller_session_peer_inner(
                         updated_at: info.registered_at as u64,
                         harness: "svc".to_string(),
                         registered: Some(true),
-                    }));
+                    })));
                 }
                 many => {
                     let mut names: Vec<&str> =
@@ -525,29 +616,15 @@ fn resolve_caller_session_peer_inner(
         //    falls through to an outer shell or ancestor harness session.
         if let Some(cfg) = codex_config {
             if crate::codex::is_trusted_codex_owner_step(cfg, curr_pid, &st).is_some() {
-                return Ok(CallerTrace::CodexOwner {
+                return Ok(Some(CallerTrace::CodexOwner {
                     owner_pid: curr_pid,
                     owner_starttime: st,
-                });
+                }));
             }
         }
     }
 
-    use crate::process::WalkEnd;
-    Err(AppError::NotRecipient(match walk.end() {
-        Some(WalkEnd::Younger { parent, child }) => {
-            format!("peer PID {peer_pid}: parent {parent} of {child} is not older than it")
-        }
-        Some(WalkEnd::Unreadable(pid)) => format!(
-            "peer PID {peer_pid}: the start time of {pid} cannot be read, so its ancestry is unproven"
-        ),
-        Some(WalkEnd::Reused(pid)) => {
-            format!("peer PID {peer_pid}: PID {pid} was reused while its ancestry was walked")
-        }
-        Some(WalkEnd::Root) | None => {
-            format!("peer PID {peer_pid} does not descend from an active agent session")
-        }
-    }))
+    Ok(None)
 }
 
 pub async fn bind_agent_listener(sock_path: &Path, my_uid: u32) -> io::Result<UnixListener> {
@@ -1193,7 +1270,48 @@ async fn run_agent_listener(
                             }
                             continue;
                         }
-                        if peer_dead {
+                        if !accept_dead_peer && !accept_ancestry.is_empty() {
+                    if let Ok(AgentFrame::Usage {
+                        session_id,
+                        codex_session,
+                        codex_thread,
+                        codex_turn,
+                        generation,
+                        sample_key,
+                        occupancy,
+                        ..
+                    }) = parse_agent_frame(trimmed)
+                    {
+                        let caller_trace = trace_caller_or_codex_owner_from_ancestry(
+                            &state_clone,
+                            &peer,
+                            &accept_ancestry,
+                        );
+                        let resp = handle_agent_usage(
+                            &state_clone,
+                            caller_trace,
+                            session_id,
+                            codex_session,
+                            codex_thread,
+                            codex_turn,
+                            generation,
+                            sample_key,
+                            occupancy,
+                        );
+                        let line = match resp {
+                            Ok(val) => val.to_string(),
+                            Err(e) => e.frame().to_string(),
+                        };
+                        if writer.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                            || writer.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                if peer_dead {
                             tracing::warn!("peer PID {peer_pid} died or starttime changed");
                             break;
                         }
@@ -1215,6 +1333,47 @@ async fn run_agent_listener(
                         }
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                             let _ = rt.tx.try_send(act_frame);
+                        }
+                        continue;
+                    }
+                }
+
+                if !accept_dead_peer && !accept_ancestry.is_empty() {
+                    if let Ok(AgentFrame::Usage {
+                        session_id,
+                        codex_session,
+                        codex_thread,
+                        codex_turn,
+                        generation,
+                        sample_key,
+                        occupancy,
+                        ..
+                    }) = parse_agent_frame(trimmed)
+                    {
+                        let caller_trace = trace_caller_or_codex_owner_from_ancestry(
+                            &state_clone,
+                            &peer,
+                            &accept_ancestry,
+                        );
+                        let resp = handle_agent_usage(
+                            &state_clone,
+                            caller_trace,
+                            session_id,
+                            codex_session,
+                            codex_thread,
+                            codex_turn,
+                            generation,
+                            sample_key,
+                            occupancy,
+                        );
+                        let line = match resp {
+                            Ok(val) => val.to_string(),
+                            Err(e) => e.frame().to_string(),
+                        };
+                        if writer.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                            || writer.flush().await.is_err()
+                        {
+                            break;
                         }
                         continue;
                     }
@@ -2122,44 +2281,19 @@ async fn handle_agent_frame_in_request(
             codex_turn,
             generation,
             sample_key,
-            mut occupancy,
+            occupancy,
             ..
-        } => {
-            let session = context_owner(
-                state,
-                caller_trace,
-                session_id.as_deref(),
-                codex_session.as_deref(),
-                codex_thread.as_deref(),
-                codex_turn.as_deref(),
-            )?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            if occupancy.received_at.is_none() {
-                occupancy.received_at = Some(now_ms);
-            }
-            let gen_id = generation.unwrap_or_else(|| {
-                crate::session_reads::resolve_session_generation(
-                    &state.db,
-                    &state.sessions_dirs,
-                    &state.agy_config.proc_root,
-                    &session.session_id,
-                )
-                .unwrap_or(0)
-            });
-            if let Ok(db) = state.db.lock() {
-                let _ = crate::usage::record_context_occupancy_with_key(
-                    &db,
-                    &session.session_id,
-                    gen_id,
-                    &occupancy,
-                    sample_key.as_deref(),
-                );
-            }
-            Ok(serde_json::json!({ "status": "ok" }))
-        }
+        } => handle_agent_usage(
+            state,
+            caller_trace,
+            session_id,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            generation,
+            sample_key,
+            occupancy,
+        ),
         AgentFrame::McpStart { .. }
         | AgentFrame::CodexHook { .. }
         | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(
@@ -3153,6 +3287,54 @@ async fn handle_agent_frame_in_request(
             codex_turn.as_deref(),
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_agent_usage(
+    state: &AppState,
+    caller_trace: Result<CallerTrace, AppError>,
+    session_id: Option<String>,
+    codex_session: Option<String>,
+    codex_thread: Option<String>,
+    codex_turn: Option<String>,
+    generation: Option<u64>,
+    sample_key: Option<String>,
+    mut occupancy: crate::client::session_controls::ContextOccupancy,
+) -> Result<serde_json::Value, AppError> {
+    let session = context_owner(
+        state,
+        caller_trace,
+        session_id.as_deref(),
+        codex_session.as_deref(),
+        codex_thread.as_deref(),
+        codex_turn.as_deref(),
+    )?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if occupancy.received_at.is_none() {
+        occupancy.received_at = Some(now_ms);
+    }
+    let gen_id = generation.unwrap_or_else(|| {
+        crate::session_reads::resolve_session_generation(
+            &state.db,
+            &state.sessions_dirs,
+            &state.agy_config.proc_root,
+            &session.session_id,
+        )
+        .unwrap_or(0)
+    });
+    if let Ok(db) = state.db.lock() {
+        let _ = crate::usage::record_context_occupancy_with_key(
+            &db,
+            &session.session_id,
+            gen_id,
+            &occupancy,
+            sample_key.as_deref(),
+        );
+    }
+    Ok(serde_json::json!({ "status": "ok" }))
 }
 
 fn context_owner(
