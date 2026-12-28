@@ -137,6 +137,11 @@ path = "tests/codex_compact_e2e.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "claude_compact_e2e"
+path = "tests/claude_compact_e2e.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "discovery_mdns"
 path = "tests/discovery_mdns.rs"
 required-features = ["daemon"]
