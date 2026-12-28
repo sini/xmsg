@@ -3605,9 +3605,6 @@ async fn deliver_send(
                         "node '{n}' has ambiguous identity patterns"
                     )));
                 }
-                if let Some(collision) = peers.check_alias_collision(n) {
-                    return Err(AppError::BadRequest(collision));
-                }
                 let conflicts = crate::discovery::dial::identity_conflicts(fs, n);
                 if !conflicts.is_empty() {
                     return Err(AppError::Ambiguous(format!(
