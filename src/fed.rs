@@ -1431,7 +1431,7 @@ impl PeersMap {
         };
         let canon_id = crate::pairing::codec::SpkiDeviceId(dev_id).to_device_id_string();
         let hex_pin = hex::encode(dev_id);
-        if self.peers_by_name.contains_key(&canon_id) || self.name_by_pin.contains_key(&hex_pin) {
+        if self.peers_by_name.contains_key(name) || self.name_by_pin.contains_key(&hex_pin) {
             return None;
         }
         let now = crate::storage::now_epoch_secs();
