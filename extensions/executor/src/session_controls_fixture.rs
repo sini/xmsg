@@ -856,6 +856,15 @@ fn compaction_approval_channel_oracles() {
             command: "tmux attach".into(),
         };
         journal.record_terminal(&id, &attach, None, None).unwrap();
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({"method": "thread/started", "params": {"thread": {"id": "thr-c-1"}}}),
+            1000,
+        );
+        rec.set_commit_path_live(&runtime, true, 1001);
+        // Codex can announce its thread before serve reads the hello and marks the execution running.
+        drain_managed_codex_telemetry(&mut journal, &id, &runtime).unwrap();
+        assert!(crate::lifecycle::binding(&journal.db, "sess-c", 1).is_err());
         journal
             .db
             .execute(
@@ -863,13 +872,6 @@ fn compaction_approval_channel_oracles() {
                 [],
             )
             .unwrap();
-
-        rec.observe_frame(
-            &runtime,
-            &serde_json::json!({"method": "thread/started", "params": {"thread": {"id": "thr-c-1"}}}),
-            1000,
-        );
-        rec.set_commit_path_live(&runtime, true, 1001);
         drain_managed_codex_telemetry(&mut journal, &id, &runtime).unwrap();
     }
 

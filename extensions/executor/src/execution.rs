@@ -1568,6 +1568,20 @@ impl Journal {
         tx.commit().map_err(journal::metadata_error)
     }
 
+    pub(crate) fn execution_running(&self, id: &ExecutionIdentity) -> Result<bool, ErrorCode> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3 AND state='running')",
+                params![
+                    id.session_id,
+                    integer(id.generation)?,
+                    serde_json::to_string(id).map_err(storage)?
+                ],
+                |r| r.get(0),
+            )
+            .map_err(journal::metadata_error)
+    }
+
     pub(crate) fn ingest_managed_codex_telemetry(
         &mut self,
         id: &ExecutionIdentity,

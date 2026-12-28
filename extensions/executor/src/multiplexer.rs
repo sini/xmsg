@@ -1742,6 +1742,10 @@ pub(crate) fn drain_managed_codex_telemetry(
         || thread_id.is_some()
         || commit_path_live.is_some()
     {
+        // Serve marks the execution running only after it reads our hello: keep the file until then.
+        if !journal.execution_running(identity)? {
+            return Ok(());
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
