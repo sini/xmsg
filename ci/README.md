@@ -54,7 +54,15 @@ The product workflow runs the non-mutant checks on main push or manual dispatch
 (`fmt`, `lint`, `clippy`, `msrv`, `deps`, `package`, `shared-client`,
 `shared-client-compat`, `tests`, `executor-contracts`, `executor`,
 `pairing-acceptance`, `image` + `publish-oci`, and `darwin` without
-`darwin-controls.py` mutant arms). An active main-push run always finishes;
+`darwin-controls.py` mutant arms). On a `push` to `main`, the `gate` job
+(`ci/run/check-accepted-commit.py`) checks whether an already-completed,
+successful `Acceptance` run in `sini/xmsg` exists for the exact same full SHA
+with all required non-mutant jobs green; when found, `linux` and `darwin` are
+skipped while `image` and `publish-oci` build and publish, and `gate` prints
+the `accepted_run_id`, `accepted_run_url`, and `mutants_included` flag (where
+readers and deploy checks find the green run; deploy still requires full CI
+including mutants). Any missing, skipped, cancelled, partial, fork, or gate-error
+state runs everything. An active main-push run always finishes;
 only a queued/pending superseded run is replaced (`cancel-in-progress: false`).
 Concurrency applies to workflow runs. Different Linux groups can run in parallel, and each group has its own time limit. One
 native Darwin job runs the Nix, host and executor checks.

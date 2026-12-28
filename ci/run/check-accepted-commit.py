@@ -34,25 +34,60 @@ REQUIRED_EXACT_JOBS = (
 )
 REQUIRED_PAIRING_JOB_EXACT = "linux (pairing-acceptance, 90, true)"
 REQUIRED_PAIRING_JOB_PREFIX = "linux (pairing-acceptance "
+MUTANT_JOB_PREFIXES = (
+    "linux (executor-mutants,",
+    "linux (mc-command-mutants,",
+    "linux (mc-state-mutants,",
+    "linux (pairing-mutants,",
+    "linux (pairing-acceptance pairing-mutants,",
+    "linux (tailnet-mutants,",
+    "linux (e2e-mutants,",
+)
 
 
 def _matches_pairing_job(name: str) -> bool:
     return name == REQUIRED_PAIRING_JOB_EXACT or name.startswith(REQUIRED_PAIRING_JOB_PREFIX)
 
 
-def _all_required_jobs_succeeded(jobs: list[dict[str, Any]]) -> bool:
-    by_name = {j.get("name", ""): j for j in jobs}
+def _all_required_jobs_succeeded(jobs: list[Any]) -> bool:
+    if not isinstance(jobs, list):
+        return False
+    valid_jobs = [j for j in jobs if isinstance(j, dict)]
+    by_name = {j.get("name", ""): j for j in valid_jobs}
     for req in REQUIRED_EXACT_JOBS:
         job = by_name.get(req)
         if not job or job.get("status") != "completed" or job.get("conclusion") != "success":
             return False
-    pairing_jobs = [j for j in jobs if _matches_pairing_job(str(j.get("name", "")))]
+    pairing_jobs = [j for j in valid_jobs if _matches_pairing_job(str(j.get("name", "")))]
     if not pairing_jobs:
         return False
     return any(
         j.get("status") == "completed" and j.get("conclusion") == "success"
         for j in pairing_jobs
     )
+
+
+def _mutants_included(jobs: list[Any]) -> bool:
+    valid_jobs = [j for j in jobs if isinstance(j, dict)]
+    expected_groups = (
+        "executor-mutants",
+        "mc-command-mutants",
+        "mc-state-mutants",
+        "pairing-mutants",
+        "tailnet-mutants",
+        "e2e-mutants",
+    )
+    for group in expected_groups:
+        matches = [
+            j
+            for j in valid_jobs
+            if group in str(j.get("name", ""))
+            and j.get("status") == "completed"
+            and j.get("conclusion") == "success"
+        ]
+        if not matches:
+            return False
+    return True
 
 
 def _fetch_json(url: str, token: str | None) -> dict[str, Any]:
@@ -137,11 +172,13 @@ def decide_publish_only(
                     "publish_only": True,
                     "accepted_run_id": str(run["id"]),
                     "accepted_run_url": str(run.get("html_url", "")),
+                    "mutants_included": _mutants_included(jobs),
                     "sha": sha,
+                    "note": "non-mutant Acceptance passed; deploy still checks full mutant/pin policy",
                 }
         return {"publish_only": False, "reason": "no accepted Acceptance run for exact SHA"}
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
-        return {"publish_only": False, "reason": f"api_error: {exc}"}
+    except Exception as exc:
+        return {"publish_only": False, "reason": f"error: {exc}"}
 
 
 def write_github_output(path: str | None, result: dict[str, Any]) -> None:
@@ -151,6 +188,7 @@ def write_github_output(path: str | None, result: dict[str, Any]) -> None:
         fh.write(f"publish_only={'true' if result['publish_only'] else 'false'}\n")
         fh.write(f"accepted_run_id={result.get('accepted_run_id', '')}\n")
         fh.write(f"accepted_run_url={result.get('accepted_run_url', '')}\n")
+        fh.write(f"mutants_included={'true' if result.get('mutants_included') else 'false'}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
