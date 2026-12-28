@@ -382,16 +382,17 @@
       "locked": {
         "lastModified": 1791408262,
         "narHash": "sha256-vQ5sgj0lwazoXftSADqEZ4c6HjLheulCPGUJMP0DqaM=",
-        "owner": "NousResearch",
-        "repo": "hermes-agent",
+        "ref": "refs/heads/main",
         "rev": "c538ec5f402e8078248becacd474e47a08c6e79a",
-        "type": "github"
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/NousResearch/hermes-agent"
       },
       "original": {
-        "owner": "NousResearch",
-        "repo": "hermes-agent",
         "rev": "c538ec5f402e8078248becacd474e47a08c6e79a",
-        "type": "github"
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/NousResearch/hermes-agent"
       }
     },
     "home-manager": {

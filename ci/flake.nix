@@ -15,7 +15,7 @@
     };
     # The hermes switch and the hermes-plugin check run against hermes-agent at nix-config's pin
     # (its `hermes-agent` node). Its own lock is kept, so its package is nix-config's.
-    hermes-agent.url = "github:NousResearch/hermes-agent/c538ec5f402e8078248becacd474e47a08c6e79a";
+    hermes-agent.url = "git+https://github.com/NousResearch/hermes-agent?rev=c538ec5f402e8078248becacd474e47a08c6e79a&shallow=1";
     # nixpkgs packages opencode 1.x only; the opencode2-plugin check runs llm-agents.nix's
     # opencode2 (2.x) and the codex-hook check runs llm-agents.nix's codex (0.166.0).
     # Its own lock is kept, so its packages are the ones llm-agents.nix publishes.
