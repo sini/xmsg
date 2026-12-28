@@ -1166,4 +1166,167 @@ mod tests {
         );
         rev_task.abort();
     }
+
+    #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+    #[tokio::test]
+    async fn observe_export_independent_runner_contract() {
+        let (dir, issuer, hub, store, native, delegated, _) = setup_fixture().await;
+        let db_path = dir.path().join("independent_export.sqlite");
+
+        async fn run_runner(
+            mode: &str,
+            addr: std::net::SocketAddr,
+            db_path: &std::path::Path,
+            input: serde_json::Value,
+            expected_codes: &[i32],
+        ) -> String {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut cmd = tokio::process::Command::new(
+                std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
+            );
+            cmd.arg(root.join("tests/support/independent_read_client.py"))
+                .arg(mode)
+                .arg(addr.to_string())
+                .arg(db_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.to_string().as_bytes())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out =
+                tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                    .await
+                    .expect("python client timed out")
+                    .unwrap();
+            assert!(
+                out.status
+                    .code()
+                    .is_some_and(|c| expected_codes.contains(&c)),
+                "python {mode} failed ({:?}): stdout={} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        let base_input = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({
+                "bearer": native.handle,
+                "unauth_bearer": delegated.handle,
+                "node": "fixture.node",
+                "masked_node": "masked.node",
+                "unauth_node": "unauth.node",
+            });
+            if let (Some(dst), Some(src)) = (v.as_object_mut(), extra.as_object()) {
+                for (k, val) in src {
+                    dst.insert(k.clone(), val.clone());
+                }
+            }
+            v
+        };
+
+        // 1. Default-off UNIMPLEMENTED.
+        let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let off_addr = off_listener.local_addr().unwrap();
+        let off_task = tokio::spawn(super::super::serve(
+            off_listener,
+            issuer.clone(),
+            hub.clone(),
+            store.clone(),
+        ));
+        assert_eq!(
+            run_runner(
+                "export-default-off",
+                off_addr,
+                &db_path,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "DEFAULT_OFF_OK"
+        );
+        off_task.abort();
+
+        // 2. Enabled: Snapshot + ExportPage PARTIAL_PROGRESS + crash-before-commit -> resume; WatchExport crash-before-commit -> resume.
+        let on_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let on_addr = on_listener.local_addr().unwrap();
+        let on_task = tokio::spawn(super::super::serve_with_observe_export(
+            on_listener,
+            issuer.clone(),
+            hub.clone(),
+            store.clone(),
+            Arc::new(MeteredExportSource::with_sparse_history(120, 50)),
+        ));
+        let page_crash = run_runner(
+            "export-page",
+            on_addr,
+            &db_path,
+            base_input(serde_json::json!({"crash_on_visible": true})),
+            &[70],
+        )
+        .await;
+        assert_eq!(page_crash, "RECEIVED_BEFORE_COMMIT_EXPORT_PAGE");
+        let page_ok = run_runner(
+            "export-page",
+            on_addr,
+            &db_path,
+            base_input(serde_json::json!({})),
+            &[0],
+        )
+        .await;
+        assert!(page_ok.starts_with("EXPORT_PAGE_OK "), "{page_ok}");
+
+        let watch_crash = run_runner(
+            "export-watch",
+            on_addr,
+            &db_path,
+            base_input(serde_json::json!({"crash_before_commit": true})),
+            &[70],
+        )
+        .await;
+        assert_eq!(watch_crash, "RECEIVED_BEFORE_COMMIT_EXPORT_WATCH");
+        assert_eq!(
+            run_runner(
+                "export-watch",
+                on_addr,
+                &db_path,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "EXPORT_WATCH_OK"
+        );
+        on_task.abort();
+
+        // 3. Open-stream revocation stops release.
+        let rev_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rev_addr = rev_listener.local_addr().unwrap();
+        let mut rev_src = MeteredExportSource::with_sparse_history(0, 50);
+        rev_src.revoke_after_first = Some((issuer.clone(), native.record.record_id.clone()));
+        let rev_task = tokio::spawn(super::super::serve_with_observe_export(
+            rev_listener,
+            issuer,
+            hub,
+            store,
+            Arc::new(rev_src),
+        ));
+        assert_eq!(
+            run_runner(
+                "export-revoked",
+                rev_addr,
+                &db_path,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "REVOKED_OK"
+        );
+        rev_task.abort();
+    }
 }

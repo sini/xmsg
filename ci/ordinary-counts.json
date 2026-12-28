@@ -306,6 +306,7 @@
       {"tests": 1, "desc": "routed list omits #927 label fields for pre-#927 leaf askers"},
       {"tests": 1, "desc": "eac9136-shape gateway leaf routed send, reply, wake, and mailbox persistence vs r15 hub"},
       {"tests": 1, "desc": "independent Python read client runner contract for History.Bodies"},
+      {"tests": 4, "desc": "independent Python read client runner contracts for Transcripts, Attention, Directory, ObserveExport"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
