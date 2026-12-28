@@ -994,16 +994,6 @@ impl Running {
     }
 }
 
-// Only the independent peer fixture's federation and MAIL listeners still need a port hint.
-#[cfg(all(feature = "mc-contracts", target_os = "linux"))]
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// The embedded leaf's federation identity: its certificate files, pin and node name.
 fn leaf_identity(dir: &Path) -> (PathBuf, PathBuf, String, String) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
