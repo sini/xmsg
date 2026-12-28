@@ -143,7 +143,7 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   tab, so the once-a-second refresh neither reloads nor moves text, and a text selection survives it.
   The server allows 30 reads a minute per sign-in; past that, messages wait and load after a short
   pause, without an error. The page asks for a whole page of rows in one request
-  ([batched text reads](/reference/http-and-sockets/#planned-batched-text-reads)). Mission Control
+  ([batched text reads](/reference/http-and-sockets/#batched-text-reads)). Mission Control
   asks each node once for that page's text and shows each row as its node answers, so a node that
   is down delays only its own rows, and the page's other controls keep working. A page counts as one
   read against the 30 a minute, and a reload within 30 seconds is answered from Mission Control's
@@ -525,7 +525,7 @@ The current rollout displays **Ada via Mission Control (MC-attested)**, or the g
 
 Ordinary, relayed, and parked deliveries keep their existing presentation.
 The current relayed path cannot carry this owner proof. Both peers must opt
-in to the direct path. See [direct owner-attested send](/reference/http-and-sockets/#planned-direct-owner-attested-send)
+in to the direct path. See [direct owner-attested send](/reference/http-and-sockets/#direct-owner-attested-send-opt-in)
 for the receiving configuration.
 
 ### Incoming messages and native transcripts
@@ -1375,7 +1375,7 @@ must both allow the read. [Configure remote pane access](/operations/fleet-obser
 
 <Status id="mission-control.browser-send" />
 
-With `mission_control.send` set ([configure it](/operations/fleet-observer/#planned-browser-send)),
+With `mission_control.send` set ([configure it](/operations/fleet-observer/#browser-send-opt-in)),
 the Conversations view shows **Message to this conversation** under the timeline of a selected
 Claude, Codex, or Antigravity (`agy`) session. Live updates keep the focused text field and its selection. Type the text and select **Send** or press **Enter**. Press **Shift+Enter** for a new
 line. The composer shows **Sending…**, then the
@@ -1400,7 +1400,7 @@ Send remains available if the session still qualifies. Check the receipt for the
     fleet leaf node, and calls it without a socket. The leaf sends through its hub over federation
     mTLS. The recipient sees the service `mission-control@<leaf node>`. No other process can send
     as that service, because the embedded leaf exposes no socket. This is the transport for a
-    collector that runs as a [Kubernetes pod](/operations/mission-control-kubernetes/#planned-browser-send-from-the-pod).
+    collector that runs as a [Kubernetes pod](/operations/mission-control-kubernetes/#browser-send-from-the-pod-opt-in).
   - **The daemon's socket** (`send.http_socket`). The collector posts to the daemon on its own host,
     from the fixed label `mission-control`. The recipient sees it from `mission-control · anon@<node>`.
 
@@ -1476,7 +1476,7 @@ stale-approval refusals. Approval controls require a browser credential with per
 Viewers see coarse request text from the attention scope. Fleet history is
 available separately.
 
-See [viewer configuration and revocation](/operations/fleet-observer/#planned-viewer-access).
+See [viewer configuration and revocation](/operations/fleet-observer/#viewer-access).
 
 ## Mission Control grants
 

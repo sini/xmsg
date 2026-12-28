@@ -214,7 +214,7 @@ message/reply correlation. Snapshot age and stale states show when a refresh las
 The timeline is observation, not complete history. Bounded retention, queue drops and writer
 restart appear as counters and gaps; a delivery outcome does not establish that an agent read
 a message or finished a task. Roster and timeline freshness are separate, and an older daemon
-without the journal can still supply the roster if it supports read-only snapshots. The planned
+without the journal can still supply the roster if it supports read-only snapshots. The
 `arrival` event marks the daemon's committed inbox delivery mark, not client receipt, agent-read
 or task completion. A stored/pushed record followed by arrival shows these two observed stages;
 absence of arrival is only missing evidence, because observations can be lost. Pi/service ACKs,
@@ -309,7 +309,7 @@ verified owner and incarnation can reduce activity state or refresh `fresh_at`.
 
 ## Generic Requests and provider adapters (prototype)
 
-**Planned, prototype only.** When a session or hook adapter publishes an
+**Prototype only (off by default).** When a session or hook adapter publishes an
 outstanding permission request through the generic `Requests` service, the
 daemon distinguishes **source-attested observation** (`ObserveOnly`) from
 **decidable authority** (`Decide` with an adapter-held incarnation witness).

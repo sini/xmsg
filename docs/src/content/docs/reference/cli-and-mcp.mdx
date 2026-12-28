@@ -480,7 +480,7 @@ use this budget separately from projection polling.
 `--harness-transcript-config <path>` (`XMSG_HARNESS_TRANSCRIPT_CONFIG`)
 enables configured harness stores for on-demand Mission Control transcript
 pages. It also requires the exporting node's collector peer to opt in.
-See [harness transcript sources](/operations/fleet-observer/#planned-harness-transcript-sources).
+See [harness transcript sources](/operations/fleet-observer/#harness-transcript-sources).
 
 <Status id="public-observer.selection" /> `--public-selection-config <path>`
 (`XMSG_PUBLIC_SELECTION_CONFIG`) loads the node's public session selection and records session
@@ -573,7 +573,7 @@ An otherwise valid file with ambiguous dynamic aliases still exits `0`, but prin
 one warning per alias class to stderr. Such identities will be refused even on their first
 connection. Run the new binary's check before upgrading a mixed-pattern hub, including when
 enrollment is disabled. Reserve affected pods with concrete CA leaf entries or partition the
-patterns; see the [upgrade example](/concepts/hubs-and-leaves/#planned-reserve-pod-names-before-upgrading).
+patterns; see the [upgrade example](/concepts/hubs-and-leaves/#reserve-pod-names-before-upgrading).
 
 ---
 
@@ -823,7 +823,7 @@ bounds all pattern-admitted leaf mailboxes together. Zero refuses new admitted
 rows. The existing per-leaf budgets still apply; concrete leaf entries do not
 consume the aggregate admitted budget. Rejection keeps existing messages and
 returns `429 peer_mailbox_full`. See
-[hub admission](/concepts/hubs-and-leaves/#planned-enrolled-nodes-and-bounded-hub-mailboxes).
+[hub admission](/concepts/hubs-and-leaves/#enrolled-nodes-and-bounded-hub-mailboxes).
 
 ## Enrollment commands
 
@@ -870,7 +870,7 @@ Provider policy requires both `device.enabled: true` and a distinct
 unsupported providers refuse and suggest `--flow paste`, without automatic
 fallback. Google device support remains unverified pending owner-run real-provider
 acceptance. These device command examples are illustrative pending final fixture
-verification. See [device setup and bounds](/operations/enrollment-ca/#planned-device-sign-in-from-a-remote-terminal).
+verification. See [device setup and bounds](/operations/enrollment-ca/#device-sign-in-from-a-remote-terminal-opt-in).
 
 | `serve` flag | Meaning |
 | --- | --- |
@@ -992,8 +992,8 @@ candidate truncation warn while the rest of the daemon keeps serving.
 Without an explicit `--address`, `xmsg pair start` tries eligible discovery
 candidates, including scoped tailnet hints when enabled. Pairing still
 verifies the exact device SPKI. See the
-[planned settings](/concepts/discovery/#planned-tailnet-discovery) and
-[diagnostic states](/operations/troubleshooting/#planned-tailnet-diagnostics).
+[tailnet settings](/concepts/discovery/#tailnet-discovery) and
+[diagnostic states](/operations/troubleshooting/#tailnet-diagnostics).
 
 ## Locating a session
 

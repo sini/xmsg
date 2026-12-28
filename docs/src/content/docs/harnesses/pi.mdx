@@ -13,7 +13,7 @@ import Status from '../../../components/Status.astro';
 - **Registration & long-poll:** At startup, the extension connects to the daemon's
   `register.sock` (see [Finding the daemon](#finding-the-daemon)). `xmsg serve` checks the peer UID (`SO_PEERCRED` /
   `getpeereid`). It records the process start time and makes a new UUID v4 for the session. The
-  planned [label model](/concepts/addressing/#reusable-session-labels) uses verified launch evidence or the working directory basename. A Pi session name cannot replace a pin.
+  [label model](/concepts/addressing/#reusable-session-labels) uses verified launch evidence or the working directory basename. A Pi session name cannot replace a pin.
 - **Safe prompt injection:** Incoming messages arrive over the `register.sock` long-poll loop
   (`poll` $\rightarrow$ `ack`). xmsg delivers them into Pi with `expandPromptTemplates: false`.
   This prevents remote command expansion and prompt-template expansion.
@@ -106,6 +106,6 @@ remain untouched). Maps `agent_start`/`turn_start` -> `working`,
 
 Pi session tags are keyed by a per-registration mint (`mint:<uuid>`), so **daemon restart or re-registration drops tags**. The daemon accepts `{"action":"tag",...}` on `register.sock`; tag tools are not yet exposed in the Pi extension.
 
-Planned. A uniquely registered session can use
+A uniquely registered session can use
 [`xmsg label show` and `xmsg label set`](/reference/cli-and-mcp/#session-label-contract).
 A process shared by several registrations cannot select one by name.
