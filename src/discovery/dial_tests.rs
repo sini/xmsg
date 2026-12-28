@@ -1503,7 +1503,11 @@ async fn tailnet_manual_grant_without_known_address_delivers_send() {
         },
     });
     Arc::get_mut(&mut fixture.fs).unwrap().peers = Arc::new(policy).into();
-    assert!(crate::pairing::service::known_peer_address(&subject).is_none());
+    assert!(!fixture
+        .fs
+        .current_peers()
+        .manual_addrs
+        .contains_key(&subject));
     assert!(fixture.peer(&name).address.is_empty());
     let server = Server::start(identity, &fixture.client_pin).await;
     fixture.inject_source(&server, "opaque", Source::Tailnet);

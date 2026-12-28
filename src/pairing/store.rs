@@ -82,6 +82,12 @@ CREATE TABLE IF NOT EXISTS pairing_device_blocks (
     device_id BLOB PRIMARY KEY CHECK (length(device_id) = 32),
     blocked_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pairing_peer_addrs (
+    device_id BLOB PRIMARY KEY CHECK (length(device_id) = 32),
+    addr TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    source TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS pairing_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     authority_revision INTEGER NOT NULL
@@ -113,6 +119,8 @@ pub enum StoreError {
     NoReservation,
     #[error("unblock would restore authority: {}", .0.join("; "))]
     WouldRestore(Vec<String>),
+    #[error("no active manual grant for peer")]
+    NoActiveGrant,
 }
 
 /// A local OOB intent: the expected peer ID and directional profile, fixed before dialing.
@@ -912,6 +920,80 @@ pub fn grants_for(
     Ok(rows.into_iter().flatten().collect())
 }
 
+/// Records a dial address for `device_id` only if it is not blocked and has an active,
+/// non-removed, non-expired manual grant. Bumps `authority_revision` and returns it.
+pub fn set_peer_addr(
+    conn: &Connection,
+    device_id: &DeviceId,
+    addr: &str,
+    source: &str,
+    now: i64,
+) -> Result<u64, StoreError> {
+    if addr.trim().is_empty() {
+        return Err(StoreError::Invalid("peer address must be non-empty"));
+    }
+    let tx = immediate(conn)?;
+    let blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pairing_device_blocks WHERE device_id = ?1)",
+        params![&device_id[..]],
+        |r| r.get(0),
+    )?;
+    if blocked {
+        return Err(StoreError::Blocked);
+    }
+    let has_active_grant: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM pairing_grants g
+            WHERE g.subject = ?1
+              AND g.provenance = 'manual_authenticated_oob'
+              AND g.active = 1
+              AND NOT EXISTS (SELECT 1 FROM pairing_removed_grants r WHERE r.grant_id = g.grant_id)
+              AND (g.not_after IS NULL OR ?2 < g.not_after)
+        )",
+        params![&device_id[..], now],
+        |r| r.get(0),
+    )?;
+    if !has_active_grant {
+        let was_removed: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pairing_grants g
+                JOIN pairing_removed_grants r ON r.grant_id = g.grant_id
+                WHERE g.subject = ?1 AND g.provenance = 'manual_authenticated_oob'
+            )",
+            params![&device_id[..]],
+            |r| r.get(0),
+        )?;
+        return Err(if was_removed {
+            StoreError::Removed
+        } else {
+            StoreError::NoActiveGrant
+        });
+    }
+    tx.execute(
+        "INSERT INTO pairing_peer_addrs (device_id, addr, updated_at, source)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(device_id) DO UPDATE SET
+           addr = excluded.addr,
+           updated_at = excluded.updated_at,
+           source = excluded.source",
+        params![&device_id[..], addr, now, source],
+    )?;
+    let rev = bump(&tx)?;
+    tx.commit()?;
+    Ok(rev)
+}
+
+/// Returns the stored dial address for `device_id`, if any.
+pub fn peer_addr(conn: &Connection, device_id: &DeviceId) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT addr FROM pairing_peer_addrs WHERE device_id = ?1",
+            params![&device_id[..]],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Imports each pinned peers-file entry as a `legacy_unilateral` grant with its exact
 /// predicates. An entry already recorded with the same predicates, active or removed, is not
 /// imported again, so a removal survives reloads; a changed entry is a new explicit record.
@@ -1142,6 +1224,21 @@ pub fn merge_snapshot(conn: &Connection, peers: &mut PeersMap) -> Result<u64, St
         .into_iter()
         .flatten()
         .collect();
+    let manual_addrs: std::collections::HashMap<DeviceId, String> = tx
+        .prepare("SELECT device_id, addr FROM pairing_peer_addrs")?
+        .query_map([], |r| {
+            let blob: Vec<u8> = r.get(0)?;
+            let addr: String = r.get(1)?;
+            let dev: DeviceId = blob.try_into().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    0,
+                    "device_id".into(),
+                    rusqlite::types::Type::Blob,
+                )
+            })?;
+            Ok((dev, addr))
+        })?
+        .collect::<Result<_, _>>()?;
     tx.commit()?;
     let mut blocked: Vec<String> = blocked_set.iter().map(hex::encode).collect();
     blocked.sort();
@@ -1153,6 +1250,7 @@ pub fn merge_snapshot(conn: &Connection, peers: &mut PeersMap) -> Result<u64, St
     peers.manual_blocked = blocked_set;
     peers.manual_removed = removed_set;
     peers.manual_grants = manual_grants;
+    peers.manual_addrs = manual_addrs;
     peers.authority_revision = revision;
     Ok(revision)
 }

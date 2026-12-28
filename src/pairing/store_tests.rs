@@ -1070,3 +1070,136 @@ fn two_reservers_at_the_last_slot_admit_exactly_one() {
         .any(|r| matches!(r, Err(StoreError::GrantsFull))));
     assert_eq!(slots_used(&file_db(&dir), None).unwrap(), MAX_MANUAL_GRANTS);
 }
+
+#[test]
+fn set_peer_addr_refuses_unknown_blocked_removed_and_expired_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = file_db(&dir);
+    let (us, peer_ok, peer_unknown, peer_removed, peer_blocked, peer_expired) = (
+        Device::new(),
+        Device::new(),
+        Device::new(),
+        Device::new(),
+        Device::new(),
+        Device::new(),
+    );
+
+    // 1. Unknown peer: refused and writes nothing.
+    let err =
+        set_peer_addr(&conn, &peer_unknown.id, "127.0.0.1:7443", "set_addr", NOW).unwrap_err();
+    assert!(matches!(err, StoreError::NoActiveGrant), "got {err:?}");
+    assert_eq!(peer_addr(&conn, &peer_unknown.id).unwrap(), None);
+
+    // Helper to activate a grant for a device.
+    let activate_grant = |peer: &Device, not_after: Option<i64>| -> GrantId {
+        let req = request(peer, PairingProfile::Contact);
+        let res = reserve_intent(&conn, &req, NOW).unwrap();
+        reserve_capacity(&conn, &res.intent_id, NOW).unwrap();
+        let verified = Ceremony {
+            us: &us,
+            peer,
+            grant_id: res.grant_id,
+            profile: PairingProfile::Contact,
+            exporter: [1; 32],
+        }
+        .receipts();
+        activate(&conn, &us.id, &res.intent_id, &verified, NOW).unwrap();
+        if let Some(end) = not_after {
+            conn.execute(
+                "UPDATE pairing_grants SET not_after = ?1 WHERE grant_id = ?2",
+                params![end, &res.grant_id[..]],
+            )
+            .unwrap();
+        }
+        res.grant_id
+    };
+
+    // 2. Active grant: succeeds and persists.
+    let _gid_ok = activate_grant(&peer_ok, None);
+    let rev_before = authority_revision(&conn).unwrap();
+    let rev_after = set_peer_addr(&conn, &peer_ok.id, "127.0.0.1:7443", "set_addr", NOW).unwrap();
+    assert_eq!(rev_after, rev_before + 1);
+    assert_eq!(
+        peer_addr(&conn, &peer_ok.id).unwrap().as_deref(),
+        Some("127.0.0.1:7443")
+    );
+
+    // 3. Removed grant: refused and writes nothing.
+    let gid_removed = activate_grant(&peer_removed, None);
+    remove(&conn, &gid_removed, NOW + 1).unwrap();
+    let err = set_peer_addr(
+        &conn,
+        &peer_removed.id,
+        "127.0.0.1:7444",
+        "set_addr",
+        NOW + 2,
+    )
+    .unwrap_err();
+    assert!(matches!(err, StoreError::Removed), "got {err:?}");
+    assert_eq!(peer_addr(&conn, &peer_removed.id).unwrap(), None);
+
+    // 4. Blocked device: refused and writes nothing.
+    let _gid_blocked = activate_grant(&peer_blocked, None);
+    block_device(&conn, &peer_blocked.id, NOW + 1).unwrap();
+    let err = set_peer_addr(
+        &conn,
+        &peer_blocked.id,
+        "127.0.0.1:7445",
+        "set_addr",
+        NOW + 2,
+    )
+    .unwrap_err();
+    assert!(matches!(err, StoreError::Blocked), "got {err:?}");
+    assert_eq!(peer_addr(&conn, &peer_blocked.id).unwrap(), None);
+
+    // 5. Expired grant: refused and writes nothing.
+    let _gid_expired = activate_grant(&peer_expired, Some(NOW + 10));
+    let err = set_peer_addr(
+        &conn,
+        &peer_expired.id,
+        "127.0.0.1:7446",
+        "set_addr",
+        NOW + 10,
+    )
+    .unwrap_err();
+    assert!(matches!(err, StoreError::NoActiveGrant), "got {err:?}");
+    assert_eq!(peer_addr(&conn, &peer_expired.id).unwrap(), None);
+}
+
+#[test]
+fn pre_change_db_without_pairing_peer_addrs_opens_keeps_grants_and_accepts_set_addr() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy_36de182f.db");
+    let us = Device::new();
+    let peer = Device::new();
+
+    // Build a DB with a grant and without `pairing_peer_addrs` (simulating 36de182f).
+    let conn = Connection::open(&path).unwrap();
+    crate::storage::init_db(&conn).unwrap();
+    let req = request(&peer, PairingProfile::Contact);
+    let res = reserve_intent(&conn, &req, NOW).unwrap();
+    reserve_capacity(&conn, &res.intent_id, NOW).unwrap();
+    let verified = Ceremony {
+        us: &us,
+        peer: &peer,
+        grant_id: res.grant_id,
+        profile: PairingProfile::Contact,
+        exporter: [1; 32],
+    }
+    .receipts();
+    activate(&conn, &us.id, &res.intent_id, &verified, NOW).unwrap();
+    conn.execute_batch("DROP TABLE pairing_peer_addrs;")
+        .unwrap();
+    drop(conn);
+
+    // Reopen via storage::init_db: creates pairing_peer_addrs, keeps grant, accepts set_peer_addr.
+    let conn = Connection::open(&path).unwrap();
+    crate::storage::init_db(&conn).unwrap();
+    let grants = grants_for(&conn, &us.id, &peer.id).unwrap();
+    assert_eq!(grants.len(), 1);
+    set_peer_addr(&conn, &peer.id, "127.0.0.1:7449", "set_addr", NOW + 1).unwrap();
+    assert_eq!(
+        peer_addr(&conn, &peer.id).unwrap().as_deref(),
+        Some("127.0.0.1:7449")
+    );
+}
