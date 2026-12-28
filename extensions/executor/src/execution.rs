@@ -1869,12 +1869,12 @@ impl Journal {
         )
         .map_err(crate::journal::metadata_error)?;
         tx.execute(
-            "UPDATE sessions SET state=?1, active_turn=CASE WHEN active_turn LIKE 'compact-%' THEN NULL ELSE active_turn END WHERE id=?2 AND generation=?3",
-            params![
-                if stopped { "ended" } else { "unknown" },
-                id.session_id,
-                integer(id.generation)?
-            ],
+            if stopped {
+                "UPDATE sessions SET state='ended', active_turn=CASE WHEN active_turn LIKE 'compact-%' THEN NULL ELSE active_turn END WHERE id=?1 AND generation=?2"
+            } else {
+                "UPDATE sessions SET state='unknown' WHERE id=?1 AND generation=?2"
+            },
+            params![id.session_id, integer(id.generation)?],
         )
         .map_err(crate::journal::metadata_error)?;
         tx.commit().map_err(crate::journal::metadata_error)
