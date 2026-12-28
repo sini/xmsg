@@ -3173,7 +3173,7 @@ mod u5b_audit {
         }
         issuer
             .authority
-            .set_epoch_secs_for_test(Some(1_700_000_100));
+            .set_epoch_secs_for_test(Some(base_now + 60));
         send_json(
             &mut socket,
             json!({"v":1,"type":"transcript","id":4u32,"node":"node-a","message_id":"m-d1"}),

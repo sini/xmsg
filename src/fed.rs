@@ -4136,38 +4136,79 @@ pub struct FedState {
     pub plugin_snapshot_cache: crate::observe_snapshot::PluginSnapshotCache,
 }
 
-static TEST_FED_EPOCH_SECS: std::sync::OnceLock<Mutex<HashMap<usize, i64>>> =
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_FED_EPOCH_SECS: std::sync::OnceLock<Mutex<HashMap<usize, (u64, i64)>>> =
     std::sync::OnceLock::new();
+
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_FED_EPOCH_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub struct EpochSecsGuard {
+    key: usize,
+    token: u64,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl EpochSecsGuard {
+    pub fn set(&self, epoch_secs: i64) {
+        let mut map = TEST_FED_EPOCH_SECS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        map.insert(self.key, (self.token, epoch_secs));
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for EpochSecsGuard {
+    fn drop(&mut self) {
+        let mut map = TEST_FED_EPOCH_SECS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        if map.get(&self.key).is_some_and(|(t, _)| *t == self.token) {
+            map.remove(&self.key);
+        }
+    }
+}
 
 impl FedState {
     pub(crate) fn epoch_secs(&self) -> i64 {
-        let key = Arc::as_ptr(&self.db) as usize;
-        if let Some(&ts) = TEST_FED_EPOCH_SECS
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap()
-            .get(&key)
+        #[cfg(any(test, feature = "test-hooks"))]
         {
-            return ts;
+            let key = Arc::as_ptr(&self.db) as usize;
+            if let Some(&(_, ts)) = TEST_FED_EPOCH_SECS
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap()
+                .get(&key)
+            {
+                return ts;
+            }
         }
         crate::storage::now_epoch_secs()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
-    pub fn set_epoch_secs_for_test(&self, epoch_secs: Option<i64>) {
+    pub fn set_epoch_secs_for_test(&self, epoch_secs: Option<i64>) -> EpochSecsGuard {
         let key = Arc::as_ptr(&self.db) as usize;
+        let token = TEST_FED_EPOCH_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut map = TEST_FED_EPOCH_SECS
             .get_or_init(Mutex::default)
             .lock()
             .unwrap();
         match epoch_secs {
             Some(ts) => {
-                map.insert(key, ts);
+                map.insert(key, (token, ts));
             }
             None => {
                 map.remove(&key);
             }
         }
+        EpochSecsGuard { key, token }
     }
 
     /// Startup and peer reload share the same eligibility and one worker per peer.
