@@ -1893,7 +1893,7 @@ async fn u5b_direct_reply_audit_before_release() {
         record_msg(&db, "m1", "pub-1@node-a", "priv-1@node-a", "t1");
         xmsg::storage::insert_reply(&db, "m1", "priv-1@node-a", &canary, None, None).unwrap();
     }
-    fed_on.set_epoch_secs_for_test(Some(1_700_000_040));
+    let _clock = fed_on.set_epoch_secs_for_test(Some(1_700_000_040));
     let (st, body) = get_reply(&fed_on, "m1", "public", "label").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(u5b_count(&body, &canary), 1);
@@ -1909,7 +1909,6 @@ async fn u5b_direct_reply_audit_before_release() {
             "{r:?}"
         );
     }
-    fed_on.set_epoch_secs_for_test(Some(1_700_000_040));
     let (st2, body2) = get_reply(&fed_on, "m1", "public", "label").await;
     assert_eq!(st2, StatusCode::OK);
     let rows2 = u5b_rows(&fed_on);
@@ -1917,7 +1916,7 @@ async fn u5b_direct_reply_audit_before_release() {
     for r in &rows2 {
         assert_eq!((r.4, r.5), (2, (body.len() + body2.len()) as i64), "{r:?}");
     }
-    fed_on.set_epoch_secs_for_test(Some(1_700_000_100));
+    _clock.set(1_700_000_100);
     let (st3, body3) = get_reply(&fed_on, "m1", "public", "label").await;
     assert_eq!(st3, StatusCode::OK);
     let rows3 = u5b_rows(&fed_on);
