@@ -144,8 +144,10 @@ class CheckAcceptedCommitTests(unittest.TestCase):
         self.assertFalse(res["publish_only"])
 
     def test_api_error_gives_full_run(self) -> None:
+        import http.client
+
         def failing_fetch(_url: str, _token: str | None) -> dict:
-            raise urllib.error.URLError("network down")
+            raise http.client.IncompleteRead(b"partial")
 
         res = MOD.decide_publish_only(
             repo="sini/xmsg",
@@ -155,6 +157,27 @@ class CheckAcceptedCommitTests(unittest.TestCase):
             fetcher=failing_fetch,
         )
         self.assertFalse(res["publish_only"])
+
+    def test_wrong_type_job_entry_gives_full_run(self) -> None:
+        res = MOD.decide_publish_only(
+            repo="sini/xmsg",
+            sha=SHA,
+            event="push",
+            ref="refs/heads/main",
+            fetcher=make_fetcher([make_run()], ["not-a-dict"]),  # type: ignore[list-item]
+        )
+        self.assertFalse(res["publish_only"])
+
+    def test_mutants_included_reported(self) -> None:
+        res = MOD.decide_publish_only(
+            repo="sini/xmsg",
+            sha=SHA,
+            event="push",
+            ref="refs/heads/main",
+            fetcher=make_fetcher([make_run()], make_jobs()),
+        )
+        self.assertTrue(res["publish_only"])
+        self.assertFalse(res["mutants_included"])
 
     def test_non_main_or_dispatch_gives_full_run(self) -> None:
         res = MOD.decide_publish_only(

@@ -182,4 +182,184 @@ for bad in ("skipped", "cancelled", "failure", ""):
     assert "All scheduled mutant jobs passed." not in md, bad
 summary, md = summary_mod.summarize("success", "success", "a" * 40, "schedule", "https://example.invalid/1")
 assert summary["passed"] and "All scheduled mutant jobs passed." in md
+
+
+def eval_job_runs(
+    job_def: dict,
+    *,
+    event: str,
+    schedule_cron: str = "",
+    ref: str = "refs/heads/main",
+    repo: str = "sini/xmsg",
+    needs_results: dict[str, str] | None = None,
+    needs_outputs: dict[str, dict[str, str]] | None = None,
+    image_sha: str = "a" * 40,
+    github_sha: str = "a" * 40,
+    mutants_input: bool = False,
+) -> bool:
+    """Evaluate GitHub Actions needs + if expression for workflow scheduling tests."""
+    import re
+
+    needs_results = needs_results or {}
+    needs_outputs = needs_outputs or {}
+    raw_needs = job_def.get("needs", [])
+    needed = [raw_needs] if isinstance(raw_needs, str) else list(raw_needs)
+    expr = str(job_def.get("if", "success()")).strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    has_status_fn = any(fn in expr for fn in ("always()", "cancelled()", "success()", "failure()"))
+    if not has_status_fn:
+        for dep in needed:
+            if needs_results.get(dep) != "success":
+                return False
+
+    py_expr = expr
+    py_expr = re.sub(r"\balways\(\)", "True", py_expr)
+    py_expr = re.sub(r"\bcancelled\(\)", "False", py_expr)
+    py_expr = re.sub(
+        r"\bsuccess\(\)",
+        "True" if all(needs_results.get(d, "success") == "success" for d in needed) else "False",
+        py_expr,
+    )
+    py_expr = re.sub(
+        r"\bfailure\(\)",
+        "True" if any(needs_results.get(d) == "failure" for d in needed) else "False",
+        py_expr,
+    )
+    py_expr = py_expr.replace("&&", " and ").replace("||", " or ").replace("!=", " != ")
+    py_expr = re.sub(r"(?<![=!<>])!(?!=)", " not ", py_expr)
+    py_expr = py_expr.replace("github.event_name", repr(event))
+    py_expr = py_expr.replace("github.event.schedule", repr(schedule_cron))
+    py_expr = py_expr.replace("github.ref", repr(ref))
+    py_expr = py_expr.replace("github.repository", repr(repo))
+    py_expr = py_expr.replace("github.sha", repr(github_sha))
+    py_expr = py_expr.replace("inputs.mutants", repr(mutants_input))
+    py_expr = py_expr.replace("needs.image.outputs.sha", repr(image_sha))
+    for dep, res in needs_results.items():
+        py_expr = py_expr.replace(f"needs.{dep}.result", repr(res))
+    for dep, outs in needs_outputs.items():
+        for k, v in outs.items():
+            py_expr = py_expr.replace(f"needs.{dep}.outputs.{k}", repr(v))
+    return bool(eval(py_expr, {"__builtins__": {}}, {}))
+
+
+def check_workflow_matrix(wf: dict) -> None:
+    jobs = wf["jobs"]
+
+    # 1. Nightly schedule: gate skipped, darwin and linux-mutants run, linux skipped.
+    assert not eval_job_runs(jobs["gate"], event="schedule", schedule_cron="0 7 * * *")
+    assert not eval_job_runs(
+        jobs["linux"],
+        event="schedule",
+        schedule_cron="0 7 * * *",
+        needs_results={"gate": "skipped"},
+    )
+    assert eval_job_runs(
+        jobs["darwin"],
+        event="schedule",
+        schedule_cron="0 7 * * *",
+        needs_results={"gate": "skipped"},
+    )
+    assert eval_job_runs(jobs["linux-mutants"], event="schedule", schedule_cron="0 7 * * *")
+
+    # 2. Weekly schedule: weekly-audit runs; linux, darwin, linux-mutants, image skipped.
+    assert eval_job_runs(jobs["weekly-audit"], event="schedule", schedule_cron="0 6 * * 1")
+    assert not eval_job_runs(
+        jobs["linux"],
+        event="schedule",
+        schedule_cron="0 6 * * 1",
+        needs_results={"gate": "skipped"},
+    )
+    assert not eval_job_runs(
+        jobs["darwin"],
+        event="schedule",
+        schedule_cron="0 6 * * 1",
+        needs_results={"gate": "skipped"},
+    )
+    assert not eval_job_runs(jobs["linux-mutants"], event="schedule", schedule_cron="0 6 * * 1")
+    assert not eval_job_runs(jobs["image"], event="schedule", schedule_cron="0 6 * * 1")
+
+    # 3. Dispatch: gate, linux, darwin, image run; publish-oci skipped.
+    assert eval_job_runs(jobs["gate"], event="workflow_dispatch")
+    assert eval_job_runs(
+        jobs["linux"],
+        event="workflow_dispatch",
+        needs_results={"gate": "success"},
+        needs_outputs={"gate": {"publish_only": "false"}},
+    )
+    assert eval_job_runs(
+        jobs["darwin"],
+        event="workflow_dispatch",
+        needs_results={"gate": "success"},
+        needs_outputs={"gate": {"publish_only": "false"}},
+    )
+    assert eval_job_runs(jobs["image"], event="workflow_dispatch")
+    assert not eval_job_runs(
+        jobs["publish-oci"],
+        event="workflow_dispatch",
+        needs_results={"image": "success"},
+    )
+
+    # 4. Main push with gate=success, publish_only=true: linux & darwin skipped, image & publish-oci run.
+    assert not eval_job_runs(
+        jobs["linux"],
+        event="push",
+        needs_results={"gate": "success"},
+        needs_outputs={"gate": {"publish_only": "true"}},
+    )
+    assert not eval_job_runs(
+        jobs["darwin"],
+        event="push",
+        needs_results={"gate": "success"},
+        needs_outputs={"gate": {"publish_only": "true"}},
+    )
+    assert eval_job_runs(jobs["image"], event="push")
+    assert eval_job_runs(
+        jobs["publish-oci"],
+        event="push",
+        needs_results={"image": "success"},
+    )
+
+    # 5. Main push with gate=success, publish_only=false: all four run.
+    assert eval_job_runs(
+        jobs["linux"],
+        event="push",
+        needs_results={"gate": "success"},
+        needs_outputs={"gate": {"publish_only": "false"}},
+    )
+    assert eval_job_runs(
+        jobs["darwin"],
+        event="push",
+        needs_results={"gate": "success"},
+        needs_outputs={"gate": {"publish_only": "false"}},
+    )
+    assert eval_job_runs(jobs["image"], event="push")
+    assert eval_job_runs(
+        jobs["publish-oci"],
+        event="push",
+        needs_results={"image": "success"},
+    )
+
+    # 6. Main push with gate=failure: linux & darwin MUST run (never skip tests on gate failure).
+    assert eval_job_runs(
+        jobs["linux"],
+        event="push",
+        needs_results={"gate": "failure"},
+        needs_outputs={"gate": {"publish_only": ""}},
+    )
+    assert eval_job_runs(
+        jobs["darwin"],
+        event="push",
+        needs_results={"gate": "failure"},
+        needs_outputs={"gate": {"publish_only": ""}},
+    )
+    assert eval_job_runs(jobs["image"], event="push")
+    assert eval_job_runs(
+        jobs["publish-oci"],
+        event="push",
+        needs_results={"image": "success"},
+    )
+
+
+check_workflow_matrix(workflow)
 print("PASS workflow coverage, publish dependencies and receipt controls")

@@ -30,6 +30,7 @@ jobs:
       publish_only: ${{ steps.check.outputs.publish_only }}
       accepted_run_id: ${{ steps.check.outputs.accepted_run_id }}
       accepted_run_url: ${{ steps.check.outputs.accepted_run_url }}
+      mutants_included: ${{ steps.check.outputs.mutants_included }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -41,7 +42,7 @@ jobs:
 
   linux:
     needs: gate
-    if: github.event_name != 'schedule' && needs.gate.outputs.publish_only != 'true'
+    if: (!cancelled()) && github.event_name != 'schedule' && (needs.gate.result != 'success' || needs.gate.outputs.publish_only != 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -111,7 +112,7 @@ jobs:
 
   darwin:
     needs: gate
-    if: (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name != 'schedule' && needs.gate.outputs.publish_only != 'true')
+    if: (!cancelled()) && ((github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name != 'schedule' && (needs.gate.result != 'success' || needs.gate.outputs.publish_only != 'true')))
     uses: ./.github/workflows/macos.yml
     with:
       mutants: ${{ (github.event_name == 'schedule' && github.event.schedule == '0 7 * * *') || (github.event_name == 'workflow_dispatch' && inputs.mutants) }}

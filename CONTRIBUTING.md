@@ -6,9 +6,16 @@ Run `nix develop ./ci --command ci` for formatting and local controls.
 Use `ci fast` in that shell for the Linux change checks. See the
 [CI guide](ci/README.md) for individual checks and native receipts.
 
-Pull requests do not schedule workflows. Main pushes run the non-mutant Linux
-checks (including `pairing-acceptance`), `image` + `publish-oci`, and native
-Darwin checks without `darwin-controls.py` mutant arms. An active main-push run
+Pull requests do not schedule workflows. Main pushes run `gate`
+(`ci/run/check-accepted-commit.py`): if the exact SHA already passed a
+completed, non-fork `Acceptance` run in `sini/xmsg` (with all required
+non-mutant jobs green), `linux` and `darwin` are skipped while `image` +
+`publish-oci` build and publish, and `gate` logs `accepted_run_id` /
+`accepted_run_url` and `mutants_included` (deploy still requires full CI
+including mutants). Otherwise—including on any gate/API failure—main pushes
+run the non-mutant Linux checks (including `pairing-acceptance`), `image` +
+`publish-oci`, and native Darwin checks without `darwin-controls.py` mutant
+arms. An active main-push run
 finishes, while queued superseded runs are replaced (`cancel-in-progress: false`). Source mutant arms (`executor-mutants`, `mc-command-mutants`,
 `mc-state-mutants`, `pairing-mutants`, `tailnet-mutants`, `e2e-mutants`, and
 `darwin-controls.py`) run only on the nightly schedule (`0 7 * * *` UTC) or via
