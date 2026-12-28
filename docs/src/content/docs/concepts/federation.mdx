@@ -56,7 +56,7 @@ name with a free-form flag. xmsg refuses `--host-label` and `XMSG_HOST_LABEL` at
    `<user>.<host>`. `<user>` is the OS username of the effective UID. `<host>` is the short
    hostname, cut at the first `.`. This name never goes on the wire.
 
-### Planned: enrolled identity through OIDC
+### Enrolled identity through OIDC (opt-in)
 
 An [enrollment CA](/operations/enrollment-ca/) inside an xmsg hub can sign a host
 identity after browser sign-in. This is the CA trust form above, not a third TLS
@@ -222,7 +222,7 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | `ca` | `string` (optional) | Path to PEM trust anchor bundle. Mutually exclusive with `pin`; requires `identities`. |
 | `identities` | `list[string]` (optional) | Single concrete SPIFFE URI SAN (`["spiffe://..."]`). Required with `ca`. |
 | `allow` | `list[string]` | Permitted operations, including `"send"`, `"reply"`, `"list"`, `"forward"` and `"relayed"`. [Direct Teams](#direct-teams-endpoints) uses `"observe"` and `"execute"` on the destination and `"reply"` on the lead. |
-| `observe_labels` | `bool` (optional, planned) | Default `false`; even an explicit `false` requires `"observe"` in `allow`. Labels also require request opt-in. |
+| `observe_labels` | `bool` (optional) | Default `false`; even an explicit `false` requires `"observe"` in `allow`. Labels also require request opt-in. |
 | `from` | `list[string]` (optional) | Permitted source IP addresses or CIDR blocks for inbound connections. Empty `[]` is refused. |
 | `leaf` | `bool` (optional) | When `true`, this node does not dial the peer. Messages and `list` queries for the peer wait in this node's durable `peer_mailbox` until the peer collects them by long-polling. A send to the peer returns `outcome: "queued"`. Default `false`. |
 | `dial` | `"outbound"` (optional) | Starts a background pull loop on this node. The loop connects to `address`. It pulls messages, answers `list` queries and polls replies. Not permitted with `leaf: true`. |
@@ -280,7 +280,7 @@ On the worker node, configure the lead's own identity and return endpoint.
 Its peer entry needs both `observe` and `execute`. If you restrict `principals`,
 include the lead instance ID. A `targets` filter must allow the declared
 template for launch and the worker session ID for Stop. The destination
-executor also checks its [own grants](/reference/executor-contracts/#planned-direct-peer-launch).
+executor also checks its [own grants](/reference/executor-contracts/#direct-peer-launch).
 
 ### Mailbox retention
 
@@ -363,7 +363,7 @@ and a rule may grant a durable leaf mailbox:
   `leaf: true`. Allowed operations are `send`, `reply`, `list`, `forward` and `relayed`.
   `leaf` defaults to false. A rule compatible with patterns of different bundles is refused;
   split it rather than sharing a fleet rule with enrollment identities.
-  Planned observation rules also accept `observe`, optional `targets` and
+  Observation rules also accept `observe`, optional `targets` and
   `observe_labels`; an observe rule must name one literal SPIFFE identity.
 - **Closed by default.** An admitted client that matches no rule gets no operations.
 - **Load checks.** xmsg refuses a duplicate rule pattern. It also refuses a rule that no admission
@@ -371,7 +371,7 @@ and a rule may grant a durable leaf mailbox:
 - **Names.** The client's node name comes from its URI, as for a CA entry. At load, xmsg refuses a
   pattern without `*` that gives this node's own name or a concrete entry's name. At connect, it
   refuses a client whose name is a concrete entry's name.
-- **Planned: prospective name ownership.** A dynamic client is refused if another full URI
+- **Prospective name ownership.** A dynamic client is refused if another full URI
   allowed by the configured patterns could derive its name, even before either client connects.
   The check retains the trust domain and the `host/user` or `ns/sa` form. Several patterns that
   describe the same exact URI are not a collision. The configuration may still load, but an
@@ -381,9 +381,9 @@ and a rule may grant a durable leaf mailbox:
   canonical name. The check ignores trust domains and covers both `host/…/user/…` and
   `ns/…/sa/…`, including wildcards in keyword positions. Refusal prevents another bundle from
   reclaiming a queued mailbox name after restart. See
-  [enrolled hub mailboxes](/concepts/hubs-and-leaves/#planned-enrolled-nodes-and-bounded-hub-mailboxes).
+  [enrolled hub mailboxes](/concepts/hubs-and-leaves/#enrolled-nodes-and-bounded-hub-mailboxes).
 
-### Planned: check ambiguous aliases before an upgrade
+### Check ambiguous aliases before an upgrade
 
 Before upgrading a hub that mixes host/user and namespace/service-account patterns, check
 for names that those patterns could share. **Enrollment being disabled is no exemption.**
@@ -397,7 +397,7 @@ alias pattern and colliding forms without full URI witnesses. Doctor's federatio
 
 Reserve affected pods with concrete CA leaf entries, or partition the patterns, before upgrading.
 A concrete entry reserves its exact name and identity while the pod is offline and keeps the
-existing node spelling. See the [pod reservation example](/concepts/hubs-and-leaves/#planned-reserve-pod-names-before-upgrading).
+existing node spelling. See the [pod reservation example](/concepts/hubs-and-leaves/#reserve-pod-names-before-upgrading).
 
 ## Transparent routing through a hub
 
@@ -553,7 +553,7 @@ When a caller runs `list` without a `node` filter, `xmsg` asks this node and eac
 
 ### Bounded remote `list`
 
-Planned: on the main branch, not yet released.
+Targeted `--label` lookup narrows peer queries to the requested ID or label.
 
 A peer answers only what the caller's `list` shows. The asker sends its query with the request
 (`GET /fed/v2/sessions?v=4&status=...&within=...&kind=...&name=...&limit=...&max_bytes=...`; the
@@ -641,7 +641,7 @@ persistent or application-state writes, listing requests or reconciliation calls
 
 ## Identity during credential renewal
 
-Planned: live credential reload preserves the running node's derived name. Renewing
+Live credential reload preserves the running node's derived name. Renewing
 a certificate for the same derived name can change its key or issuing CA; replacing
 it with a certificate deriving another name is rejected while the old TLS and peer
 configuration keep working. A pinned certificate's public key determines its name,
@@ -649,7 +649,7 @@ so rotating that key changes the node identity. See
 [credential reloading](/operations/runtime-and-systemd/#dynamic-credential-ca-bundle--peers-reloading)
 for the renewal example and intentional identity-change procedure.
 
-## Planned: pattern-specific admission roots
+## Pattern-specific admission roots
 
 Hub patterns may use the object form `{"pattern": "spiffe://example.org/host/*/user/alice", "ca": "/etc/xmsg/enrollment.pem"}`.
 The TLS verifier and request admission both verify against that pattern's bundle,
@@ -658,7 +658,7 @@ an unreadable or invalid bundle retains the previous working configuration.
 Patterns bound to distinct bundles cannot derive a common node name, even with
 wildcards in keyword segments or different trust domains. A rule compatible with
 patterns of multiple bundles is refused. See
-[enrolled hub mailboxes](/concepts/hubs-and-leaves/#planned-enrolled-nodes-and-bounded-hub-mailboxes)
+[enrolled hub mailboxes](/concepts/hubs-and-leaves/#enrolled-nodes-and-bounded-hub-mailboxes)
 for the rule's `leaf` field and a configuration example.
 
 ## Observation grants
@@ -730,7 +730,7 @@ and can already contain harness session names. Run `xmsg locate` on that node fo
 can come only from the viewer's explicitly selected local configuration; peer
 recipes or hints are not accepted. Reach strings are displayed, never executed.
 
-## Planned: manual Ed25519 pairing (`xmsg-pair/1`)
+## Manual Ed25519 pairing (`xmsg-pair/1`)
 
 <Status id="xmsg.pairing" />
 
@@ -739,7 +739,7 @@ v1a manual pairing lets two Ed25519 nodes pair over `--fed-listen` using TLS 1.3
 commits its own directional exposure policy (`contact` or `owner-device`), reserving a manual
 grant slot (`1024` cap) before signing its receipt. Initiator-only nodes (`--leaf` or no
 `--fed-listen`) have no inbound receive path and can send and poll replies only. See
-[trust model](/concepts/trust-model/#planned-manual-pairing-grants) and
+[trust model](/concepts/trust-model/#manual-pairing-grants) and
 [`xmsg pair`](/reference/cli-and-mcp/#manual-pairing-xmsg-pair).
 
 ## Mission Control delegated grants
@@ -752,17 +752,17 @@ set of verbs and canonical endpoint targets. The mint path requires a
 address. An optional read scope narrows what the holder can observe.
 Rebinding or removing the minting owner ends its grants.
 
-The planned command stage uses the current grant directly, without an owner
+The command stage uses the current grant directly, without an owner
 round trip for each request. Audit records distinguish the holder, an
 independently authenticated presenting service when present, and the
-minting owner. The planned confirmation option applies only to selected verbs
+minting owner. The confirmation option applies only to selected verbs
 after the owner opts in through the management panel.
 
 See the [owner CLI](/reference/cli-and-mcp/#mission-control-owner-cli).
 
-### Planned Mission Control delegation
+### Mission Control delegation
 
-The planned delegated grant records a holder, explicit verbs and targets,
+The delegated grant records a holder, explicit verbs and targets,
 and possibly a narrow read scope. The grant supplies the holder's
 authority within those bounds. Its audit chain distinguishes the holder,
 an authenticated presenter when applicable, and the minting owner.
@@ -773,7 +773,7 @@ will separately gate the optional per-verb `confirm_verbs` setting.
 
 <Status id="xmsg.labels-v2" />
 
-Planned. Bare names require a complete view of the participating nodes.
+Bare names require a complete view of the participating nodes.
 Services take priority. A unique live instance on an upgraded peer is
 selected by exact address and an opaque registration witness. The destination
 checks both at admission, including for watched sends and mailbox delivery.

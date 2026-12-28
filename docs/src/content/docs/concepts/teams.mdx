@@ -24,7 +24,7 @@ qualification are empty/default-deny unless the owner turns on
 qualified by fake tests. Installing xmsg does not install adapters, start an
 executor or provision credentials.
 
-A parent's [local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
+A parent's [local teams tools](/reference/executor-contracts/#local-teams-tools)
 `status` and `result` are annotated read-only, so a harness may approve them
 automatically. `spawn` and `stop` still need approval unless the operator
 pre-approves the xmsg MCP server.
@@ -55,7 +55,7 @@ reply leaves the assignment open. A completed brief does not prove worker exit.
 
 The destination checks permission to stop that exact generation separately.
 A successor session cannot take over the original lead's registration by
-reusing its name. See the [MCP contract](/reference/executor-contracts/#planned-direct-peer-launch)
+reusing its name. See the [MCP contract](/reference/executor-contracts/#direct-peer-launch)
 and [two-node example](/use-cases/#recover-a-review-from-another-host).
 
 ## Launch and stop from Mission Control
@@ -160,11 +160,11 @@ The executor's `result` still reports runtime and artifact evidence.
 See the [worked example](/use-cases/#collect-a-headless-acp-workers-answer).
 
 Registration alone does not make the worker ready. If delivery is uncertain,
-check the [original execution](/reference/executor-contracts/#planned-initial-brief-reply).
+check the [original execution](/reference/executor-contracts/#initial-brief-reply).
 The executor cannot send another copy or fall back to a plain prompt.
 The same grants and approval rules apply.
 
-### Planned initial brief handback for local tmux teams
+### Initial brief handback for local tmux teams
 
 Local MCP `spawn` uses the verified caller as lead, whether `lead: "self"`
 is explicit or omitted. It admits a tmux execution only once the daemon has
@@ -354,14 +354,14 @@ team template, monitor readiness and stalls, collect the normalized result,
 and stop the same generation. These tools use executor owner trust. Every
 same-UID agent shares the owner's authority and configured limits. The CLI
 keeps its kernel peer for each call. The executor's content MCP handles
-messaging. See [planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
+messaging. See [local teams tools](/reference/executor-contracts/#local-teams-tools)
 for setup and retry behavior.
 
 For an executor-launched Codex worker, the registration hook suppresses the ordinary
 resumed-thread unavailable notice. This does not establish delivery.
 
 For a native session operation, only an explicit
-[`not_written` receipt](/reference/executor-contracts/#planned-native-submission-receipts)
+[`not_written` receipt](/reference/executor-contracts/#native-submission-receipts)
 proves the executor abandoned that submission before writing. If the
 result is unknown, reconcile the original request. The lead must never
 create a replacement task merely because a receipt was lost.
@@ -371,7 +371,7 @@ outcomes, no production secrets/data or external task targets, no ambient
 control grants, explicit models/accounts and budgets, and observed stop/cleanup.
 The owner supplies a hard provider account/project cap; the executor separately
 bounds wall time, content bytes, and per-generation prompt turns
-(`max_prompt_turns`, planned; real execution remains unavailable). Native
+(`max_prompt_turns`; real execution remains unavailable). Native
 per-session token control is proved or unsupported per adapter, never estimated
 from bytes. Codex's unproved approval-mandatory subtype is unsupported for the
 narrow approval-channel-only row, not passed.
