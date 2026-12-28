@@ -261,6 +261,265 @@ async fn collector_grpc_reads() {
     println!("PASS session-only filtering, live grant withdrawal, revoked bearer refused after reconnect");
 }
 
+async fn start_independent_reader(
+    args: &[&str],
+    port: u16,
+    db_path: &Path,
+    handle: &str,
+) -> (
+    tokio::process::Child,
+    tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+) {
+    let mut cmd = tokio::process::Command::new(
+        std::env::var_os("XMSG_READ_PYTHON").expect("run proto/collector-test/check.sh"),
+    );
+    cmd.arg("tests/support/independent_read_client.py")
+        .arg(args[0])
+        .arg(format!("127.0.0.1:{port}"))
+        .arg(db_path);
+    for extra in &args[1..] {
+        cmd.arg(extra);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{handle}\n").as_bytes())
+        .await
+        .unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    (child, lines)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires generated Python bindings via proto/collector-test/check.sh"]
+async fn collector_independent_history_crash_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let provider = Provider::start(root).await;
+    let export = Export::named(root, None, Some("journal")).await;
+    append(&export, 1);
+    append(&export, 2);
+    append(&export, 3);
+
+    let config = root.join("collector.json");
+    fs::write(
+        &config,
+        json!({
+            "client_cert":"client.pem","client_key":"client.key","observe_poll_ms":1000,
+            "sources":[{"node":"journal","address":export.address.to_string(),"pin":export.pin,"labels":true},
+                {"node":"other","outbound_only":true}],
+            "mission_control":{
+                "public_origin":"https://collector.fixture.invalid","issuer":provider.issuer,"client_id":"fixture-web","native_client_id":"fixture-native",
+                "redirect_uri":"https://collector.fixture.invalid/login/callback","allowlist":["owner@fixture.invalid"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    seed_native_session(&config, &state, &provider.issuer);
+    let (mut collector, _web, port) = start_reads(root, &config, &state).await;
+    let handle = machine(&config, &state, "authorized", "journal");
+    let denied = machine(&config, &state, "denied-reader", "other");
+    let records: Value = serde_json::from_str(&admin(&config, &state, &["list"])).unwrap();
+    let reader_id = records
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["class"] == "machine")
+        .unwrap()["record_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    export.polled(2).await;
+
+    let db_path = root.join("independent_history.sqlite");
+
+    // 1. Denied lane: unauthorized source must fail with PERMISSION_DENIED (exit 77).
+    let (mut denied_child, mut denied_lines) = start_independent_reader(
+        &["history-page", "journal", "public", "2", "none"],
+        port,
+        &db_path,
+        &denied,
+    )
+    .await;
+    assert_eq!(
+        timeout(READER_BUDGET, denied_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("DENIED PERMISSION_DENIED")
+    );
+    assert_eq!(denied_child.wait().await.unwrap().code(), Some(77));
+
+    // 2. Shared failure schedule on Page: commit A (event-1), receive B (event-2) and crash before commit (exit 70).
+    let (mut crash_page, mut crash_lines) = start_independent_reader(
+        &["history-page", "journal", "public", "2", "2"],
+        port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert!(timeout(READER_BUDGET, crash_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("APPLIED "));
+    assert!(timeout(READER_BUDGET, crash_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("RECEIVED_BEFORE_COMMIT "));
+    assert_eq!(crash_page.wait().await.unwrap().code(), Some(70));
+
+    // 3. Fresh process resumes Page from committed A cursor: receives B again, commits B and C, reaches PAGE_END.
+    let (mut resume_page, mut resume_lines) = start_independent_reader(
+        &["history-page", "journal", "public", "2", "none"],
+        port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert!(timeout(READER_BUDGET, resume_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("APPLIED "));
+    assert!(timeout(READER_BUDGET, resume_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("APPLIED "));
+    assert_eq!(
+        timeout(READER_BUDGET, resume_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("PAGE_END")
+    );
+    assert_eq!(resume_page.wait().await.unwrap().code(), Some(0));
+
+    // 4. Watch receives READY (no checkpoint advance), receives event-4 and crashes before commit (exit 70).
+    let (mut crash_watch, mut cw_lines) = start_independent_reader(
+        &["history-watch", "journal", "public", "none", "crash"],
+        port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert_eq!(
+        timeout(READER_BUDGET, cw_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("READY")
+    );
+    append(&export, 4);
+    assert!(timeout(READER_BUDGET, cw_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("RECEIVED_BEFORE_COMMIT "));
+    assert_eq!(crash_watch.wait().await.unwrap().code(), Some(70));
+
+    // 5. Fresh Watch process resumes and commits event-4 once, then survives real collector kill & restart for event-5.
+    let (mut watch_ok, mut w_lines) = start_independent_reader(
+        &["history-watch", "journal", "public", "1", "none"],
+        port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert!(timeout(READER_BUDGET, w_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("APPLIED "));
+    assert_eq!(watch_ok.wait().await.unwrap().code(), Some(0));
+
+    collector.0.kill().unwrap();
+    collector.0.wait().unwrap();
+    append(&export, 5);
+    let (_restarted, _, second_port) = start_reads(root, &config, &state).await;
+    export.polled(2).await;
+
+    let (mut watch_after_restart, mut wr_lines) = start_independent_reader(
+        &["history-watch", "journal", "public", "1", "none"],
+        second_port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert!(timeout(READER_BUDGET, wr_lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .starts_with("APPLIED "));
+    assert_eq!(watch_after_restart.wait().await.unwrap().code(), Some(0));
+
+    // 6. Verify exact ordered events 1..5 with zero gaps and zero duplicates.
+    let (mut verify_child, mut verify_lines) = start_independent_reader(
+        &[
+            "history-verify",
+            "journal",
+            "public",
+            r#"["event-1","event-2","event-3","event-4","event-5"]"#,
+        ],
+        second_port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert_eq!(
+        timeout(READER_BUDGET, verify_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("EXACT")
+    );
+    assert_eq!(verify_child.wait().await.unwrap().code(), Some(0));
+
+    // 7. Revoke grant and verify fresh Watch is refused (UNAUTHENTICATED, exit 77).
+    admin(&config, &state, &["revoke", "--", &reader_id]);
+    let (mut revoked_child, mut revoked_lines) = start_independent_reader(
+        &["history-watch", "journal", "public", "none", "none"],
+        second_port,
+        &db_path,
+        &handle,
+    )
+    .await;
+    assert_eq!(
+        timeout(READER_BUDGET, revoked_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("DENIED UNAUTHENTICATED")
+    );
+    assert_eq!(revoked_child.wait().await.unwrap().code(), Some(77));
+}
+
 #[cfg(all(feature = "mc-contracts", target_os = "linux"))]
 #[path = "peer_client.rs"]
 mod peer_client;

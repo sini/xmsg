@@ -87,7 +87,8 @@
       "observe_collector_store::tests::latest_interleaves_appends_and_retention_without_moving_the_cut"
     ],
     "tests/gate_dtxj_command_production.rs": [
-      "collector_read::collector_grpc_reads"
+      "collector_read::collector_grpc_reads",
+      "collector_read::collector_independent_history_crash_resume"
     ]
   },
   "mc-contracts": {
@@ -102,6 +103,7 @@
       "mission_control::decision_history::tests::size_agnostic_newest_first_before_cursor_is_constant_cost_across_history_lengths",
       "mission_control::grpc_read::attention::tests::attention_independent_python_client_contract",
       "mission_control::grpc_read::bodies::tests::history_bodies_independent_python_client_contract",
+      "mission_control::grpc_read::bodies::tests::history_bodies_independent_runner_contract",
       "mission_control::grpc_read::compact_fixture::compact_generated_roundtrip",
       "mission_control::grpc_read::directory_read::tests::directory_independent_python_client_contract",
       "mission_control::grpc_read::observe_export::tests::observe_export_independent_python_client_contract",
