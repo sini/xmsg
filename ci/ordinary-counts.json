@@ -456,14 +456,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 138
-      "summaries": 137
+      "summaries": 139
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 138
-      "summaries": 137
+      "summaries": 139
     }
   }
 }

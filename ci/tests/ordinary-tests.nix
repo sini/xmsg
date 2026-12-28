@@ -86,6 +86,7 @@
             cp ${../checks/ordinary-counts.py} ordinary-counts.py
             cp ${../checks/ordinary-counts-tests.py} ordinary-counts-tests.py
             python3 ordinary-counts-tests.py
+            python3 ordinary-counts.py --expected ${../ordinary-counts.json} --cargo-toml ${../../Cargo.toml}
             touch "$out"
           '';
     };

@@ -3,7 +3,9 @@ from pathlib import Path
 import runpy
 import unittest
 
-CHECK = runpy.run_path(str(Path(__file__).with_name("ordinary-counts.py")))["check"]
+MODULE = runpy.run_path(str(Path(__file__).with_name("ordinary-counts.py")))
+CHECK = MODULE["check"]
+STATIC = MODULE["check_static"]
 EXPECTED = {"integration_targets": ["tests/example.rs"], "platforms": {
     "linux": {"passed": 2, "failed": 0, "ignored": 1, "summaries": 4}}}
 CARGO = {"test": [{"path": "tests/example.rs"}]}
@@ -21,6 +23,18 @@ test result: ok. 0 passed; 0 failed; 0 ignored;
 class CountTests(unittest.TestCase):
     def test_complete(self):
         self.assertEqual(CHECK(EXPECTED, "linux", CARGO, LOG)["passed"], 2)
+
+    def test_static(self):
+        STATIC(EXPECTED, CARGO)
+
+    def test_static_stale_summaries(self):
+        stale = {**EXPECTED, "platforms": {"linux": {**EXPECTED["platforms"]["linux"], "summaries": 3}}}
+        with self.assertRaisesRegex(ValueError, "expected summaries for linux: got 3, expected 4"):
+            STATIC(stale, CARGO)
+
+    def test_static_missing_target(self):
+        with self.assertRaisesRegex(ValueError, "test target inventory mismatch"):
+            STATIC(EXPECTED, {"test": []})
 
     def test_dropped_target(self):
         with self.assertRaisesRegex(ValueError, "test target inventory mismatch"):
