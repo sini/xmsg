@@ -5207,62 +5207,16 @@ impl ActivityWarnRateLimiter {
     }
 }
 
-/// Connects a Unix stream socket within `deadline`, bounding full-backlog stalls.
+/// Connects within `timeout`. A nonblocking connect to a full backlog is refused, not queued, so
+/// this blocks and lets the send timeout bound the wait.
 fn connect_unix_within(
     path: &std::path::Path,
-    deadline: std::time::Instant,
+    timeout: Duration,
 ) -> std::io::Result<std::os::unix::net::UnixStream> {
-    use std::os::fd::AsRawFd;
-    let addr = socket2::SockAddr::unix(path)?;
     let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    sock.set_nonblocking(true)?;
-    match sock.connect(&addr) {
-        Ok(()) => {}
-        Err(err)
-            if err.kind() == std::io::ErrorKind::WouldBlock
-                || matches!(
-                    err.raw_os_error(),
-                    Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
-                ) =>
-        {
-            loop {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "connect timed out",
-                    ));
-                }
-                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-                let mut pfd = libc::pollfd {
-                    fd: sock.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if rc < 0 {
-                    let last = std::io::Error::last_os_error();
-                    if last.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(last);
-                }
-                if rc == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "connect timed out",
-                    ));
-                }
-                if let Some(so_err) = sock.take_error()? {
-                    return Err(so_err);
-                }
-                break;
-            }
-        }
-        Err(err) => return Err(err),
-    }
-    sock.set_nonblocking(false)?;
-    Ok(std::os::unix::net::UnixStream::from(sock))
+    sock.set_write_timeout(Some(timeout))?;
+    sock.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(sock.into())
 }
 
 /// Sends a single `AgentFrame::Usage` line to `path` within one overall `timeout`.
@@ -5273,7 +5227,7 @@ fn send_usage_tap_frame(
 ) {
     use std::io::Write as _;
     let deadline = std::time::Instant::now() + timeout;
-    let Ok(mut stream) = connect_unix_within(path, deadline) else {
+    let Ok(mut stream) = connect_unix_within(path, timeout) else {
         return;
     };
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());

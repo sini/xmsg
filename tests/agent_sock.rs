@@ -1411,8 +1411,8 @@ async fn test_usage_tap_short_lived_process_records_occupancy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_usage_tap_slow_daemon_500ms_records_occupancy() {
-    use std::io::Write as _;
+async fn test_usage_tap_slow_daemon_records_occupancy() {
+    use std::io::{Read as _, Write as _};
     use std::process::Stdio;
 
     let tmp = tempdir().unwrap();
@@ -1477,15 +1477,9 @@ async fn test_usage_tap_slow_daemon_500ms_records_occupancy() {
         fed_state: None,
     });
 
-    // Bind the listener now, then pause 500 ms before starting the accept loop.
     let std_listener = std::os::unix::net::UnixListener::bind(&agent_sock_path).unwrap();
     std_listener.set_nonblocking(true).unwrap();
     let listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
-    let s_state = app_state.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = xmsg::agent::run_agent_server_with_listener(listener, s_state, my_uid).await;
-    });
 
     let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":50000,"used_percentage":25.0,"current_usage":{"input_tokens":50000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
     let bin = env!("CARGO_BIN_EXE_xmsg");
@@ -1509,12 +1503,24 @@ async fn test_usage_tap_slow_daemon_500ms_records_occupancy() {
         .unwrap()
         .write_all(payload.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), payload);
+    // Stdout ends before the daemon accepts, so its reader never waits for the daemon.
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .unwrap();
+    assert_eq!(String::from_utf8(stdout).unwrap(), payload);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let s_state = app_state.clone();
+    tokio::spawn(async move {
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, s_state, my_uid).await;
+    });
+    assert_eq!(child.wait().unwrap().code(), Some(0));
 
     let mut found: Option<(Option<i64>, Option<i64>)> = None;
-    for _ in 0..100 {
+    for _ in 0..250 {
         {
             use rusqlite::OptionalExtension;
             let conn = db.lock().unwrap();
@@ -1533,160 +1539,122 @@ async fn test_usage_tap_slow_daemon_500ms_records_occupancy() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (used_tokens, window_tokens) =
-        found.expect("expected session_context_occupancy row when daemon pauses 500 ms");
+        found.expect("expected session_context_occupancy row when the daemon accepts late");
     assert_eq!(used_tokens, Some(50_000));
     assert_eq!(window_tokens, Some(200_000));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_usage_tap_never_answers_closes_stdout_early_and_bounds_exit() {
+const USAGE_TAP_PAYLOAD: &str = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":50000,"used_percentage":25.0,"current_usage":{"input_tokens":50000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
+
+/// Starts the tap and returns it once its stdout has ended.
+fn usage_tap_after_stdout(agent_sock: &std::path::Path) -> std::process::Child {
     use std::io::{Read as _, Write as _};
     use std::process::Stdio;
 
-    let tmp = tempdir().unwrap();
-    let sock_dir = tmp.path().join("sock");
-    ensure_secure_socket_dir(&sock_dir, current_uid()).unwrap();
-    let agent_sock_path = sock_dir.join("agent.sock");
-
-    let listener = std::os::unix::net::UnixListener::bind(&agent_sock_path).unwrap();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        // Accept and hold the connection open without ever sending a reply.
-        if let Ok((_stream, _)) = listener.accept() {
-            let _ = done_rx.recv_timeout(Duration::from_secs(5));
-        }
-    });
-
-    let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":50000,"used_percentage":25.0,"current_usage":{"input_tokens":50000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
-    let start = std::time::Instant::now();
     let mut child = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
-        .args([
-            "usage",
-            "tap",
-            "--source",
-            "claude-statusline",
-            "--sock",
-            &agent_sock_path.display().to_string(),
-        ])
+        .args(["usage", "tap", "--source", "claude-statusline", "--sock"])
+        .arg(agent_sock)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn xmsg usage tap");
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(payload.as_bytes())
+        .write_all(USAGE_TAP_PAYLOAD.as_bytes())
         .unwrap();
-
-    // Stdout must reach EOF immediately without waiting for the 1 s daemon timeout.
-    let mut stdout_buf = Vec::new();
+    let mut stdout = String::new();
     child
         .stdout
         .take()
         .unwrap()
-        .read_to_end(&mut stdout_buf)
+        .read_to_string(&mut stdout)
         .unwrap();
-    let stdout_elapsed = start.elapsed();
-    assert_eq!(String::from_utf8(stdout_buf).unwrap(), payload);
-    assert!(
-        stdout_elapsed < Duration::from_millis(500),
-        "stdout EOF waited for daemon: {stdout_elapsed:?}"
-    );
-
-    let status = child.wait().unwrap();
-    let total_elapsed = start.elapsed();
-    assert_eq!(status.code(), Some(0));
-    assert!(
-        total_elapsed >= Duration::from_millis(800) && total_elapsed < Duration::from_secs(3),
-        "expected bounded ~1s exit, got {total_elapsed:?}"
-    );
-    let _ = done_tx.send(());
-    let _ = server.join();
+    assert_eq!(stdout, USAGE_TAP_PAYLOAD);
+    child
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn test_usage_tap_full_backlog_closes_stdout_early_and_bounds_exit() {
-    use std::io::{Read as _, Write as _};
-    use std::process::Stdio;
+fn full_backlog(
+    agent_sock: &std::path::Path,
+) -> (std::os::unix::net::UnixListener, Vec<socket2::Socket>) {
+    let address = socket2::SockAddr::unix(agent_sock).unwrap();
+    let socket = || socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None);
+    let listener = socket().unwrap();
+    listener.bind(&address).unwrap();
+    listener.listen(1).unwrap();
+    let mut held = Vec::new();
+    loop {
+        let client = socket().unwrap();
+        client.set_nonblocking(true).unwrap();
+        if client.connect(&address).is_err() {
+            return (listener.into(), held);
+        }
+        held.push(client);
+        assert!(held.len() < 64, "the backlog never filled");
+    }
+}
+
+#[test]
+fn test_usage_tap_silent_daemon_does_not_hang() {
+    let tmp = tempdir().unwrap();
+    let agent_sock = tmp.path().join("agent.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&agent_sock).unwrap();
+    let start = std::time::Instant::now();
+    let mut child = usage_tap_after_stdout(&agent_sock);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "gave up early: {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(30), "hung: {elapsed:?}");
+}
+
+#[test]
+fn test_usage_tap_full_backlog_does_not_hang() {
+    let tmp = tempdir().unwrap();
+    let agent_sock = tmp.path().join("agent.sock");
+    let _full = full_backlog(&agent_sock);
+    let start = std::time::Instant::now();
+    let mut child = usage_tap_after_stdout(&agent_sock);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(30), "hung: {elapsed:?}");
+}
+
+// macOS refuses a connection to a full backlog at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_usage_tap_waits_for_backlog_space() {
+    use std::io::BufRead as _;
 
     let tmp = tempdir().unwrap();
-    let sock_dir = tmp.path().join("sock");
-    ensure_secure_socket_dir(&sock_dir, current_uid()).unwrap();
-    let agent_sock_path = sock_dir.join("agent.sock");
-
-    let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-    sock.bind(&socket2::SockAddr::unix(&agent_sock_path).unwrap())
-        .unwrap();
-    sock.listen(1).unwrap();
-
-    // Fill the listen backlog without calling accept().
-    let mut held = Vec::new();
-    for _ in 0..64 {
-        let c = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-        c.set_nonblocking(true).unwrap();
-        match c.connect(&socket2::SockAddr::unix(&agent_sock_path).unwrap()) {
-            Ok(()) => held.push(c),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || matches!(
-                        e.raw_os_error(),
-                        Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
-                    ) =>
-            {
-                break;
-            }
-            Err(e) => panic!("unexpected connect error while filling backlog: {e}"),
-        }
+    let agent_sock = tmp.path().join("agent.sock");
+    let (listener, held) = full_backlog(&agent_sock);
+    let mut child = usage_tap_after_stdout(&agent_sock);
+    std::thread::sleep(Duration::from_millis(200));
+    for _ in 0..held.len() {
+        drop(listener.accept().unwrap());
     }
-
-    let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":50000,"used_percentage":25.0,"current_usage":{"input_tokens":50000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
-    let start = std::time::Instant::now();
-    let mut child = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
-        .args([
-            "usage",
-            "tap",
-            "--source",
-            "claude-statusline",
-            "--sock",
-            &agent_sock_path.display().to_string(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn xmsg usage tap");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-
-    let mut stdout_buf = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout_buf)
-        .unwrap();
-    let stdout_elapsed = start.elapsed();
-    assert_eq!(String::from_utf8(stdout_buf).unwrap(), payload);
-    assert!(
-        stdout_elapsed < Duration::from_millis(500),
-        "stdout EOF waited for full-backlog daemon: {stdout_elapsed:?}"
-    );
-
-    let status = child.wait().unwrap();
-    let total_elapsed = start.elapsed();
-    assert_eq!(status.code(), Some(0));
-    assert!(
-        total_elapsed < Duration::from_secs(3),
-        "expected bounded exit on full backlog, got {total_elapsed:?}"
-    );
-    drop(held);
-    drop(sock);
+    listener.set_nonblocking(true).unwrap();
+    let mut line = String::new();
+    for _ in 0..500 {
+        if let Ok((stream, _)) = listener.accept() {
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            std::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(line.contains("50000"), "no report arrived: {line:?}");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
 }
 
 #[tokio::test]

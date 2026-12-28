@@ -434,33 +434,7 @@ fn resolve_caller_session_peer_inner(
     ) {
         Ok(Some(trace)) => Ok(trace),
         Err(e) => Err(e),
-        Ok(None) => {
-            use crate::process::WalkEnd;
-            Err(AppError::NotRecipient(match walk.end() {
-                Some(WalkEnd::Younger { parent, child }) => {
-                    format!(
-                        "peer PID {}: parent {parent} of {child} is not older than it",
-                        peer.pid_or_zero()
-                    )
-                }
-                Some(WalkEnd::Unreadable(pid)) => format!(
-                    "peer PID {}: the start time of {pid} cannot be read, so its ancestry is unproven",
-                    peer.pid_or_zero()
-                ),
-                Some(WalkEnd::Reused(pid)) => {
-                    format!(
-                        "peer PID {}: PID {pid} was reused while its ancestry was walked",
-                        peer.pid_or_zero()
-                    )
-                }
-                Some(WalkEnd::Root) | None => {
-                    format!(
-                        "peer PID {} does not descend from an active agent session",
-                        peer.pid_or_zero()
-                    )
-                }
-            }))
-        }
+        Ok(None) => Err(walk_end_not_recipient(peer.pid_or_zero(), walk.end())),
     }
 }
 
@@ -1286,48 +1260,7 @@ async fn run_agent_listener(
                             }
                             continue;
                         }
-                        if !accept_dead_peer && !accept_ancestry.is_empty() {
-                    if let Ok(AgentFrame::Usage {
-                        session_id,
-                        codex_session,
-                        codex_thread,
-                        codex_turn,
-                        generation,
-                        sample_key,
-                        occupancy,
-                        ..
-                    }) = parse_agent_frame(trimmed)
-                    {
-                        let caller_trace = trace_caller_or_codex_owner_from_ancestry(
-                            &state_clone,
-                            &peer,
-                            &accept_ancestry,
-                        );
-                        let resp = handle_agent_usage(
-                            &state_clone,
-                            caller_trace,
-                            session_id,
-                            codex_session,
-                            codex_thread,
-                            codex_turn,
-                            generation,
-                            sample_key,
-                            occupancy,
-                        );
-                        let line = match resp {
-                            Ok(val) => val.to_string(),
-                            Err(e) => e.frame().to_string(),
-                        };
-                        if writer.write_all(format!("{line}\n").as_bytes()).await.is_err()
-                            || writer.flush().await.is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-
-                if peer_dead {
+                        if peer_dead {
                             tracing::warn!("peer PID {peer_pid} died or starttime changed");
                             break;
                         }
