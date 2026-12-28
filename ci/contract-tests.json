@@ -16,6 +16,7 @@
       "direct::cutover_rollback::direct_grpc_to_http_rollback_preserves_commit_id_and_dedup",
       "direct::cutover_rollback::link_overlap_rollback_succeeds_until_retired_key_rejects",
       "direct::cutover_rollback::post_claim_unknown_lookup_reconciles_without_second_invocation_across_rollback",
+      "direct::federated_label_send_rename_same_key_retry_returns_same_receipt",
       "direct::killed_after_commit_recovers_only_original_job",
       "direct::killed_after_provider_call_does_not_reinvoke",
       "direct::label_refusal_is_bound_to_the_original_intent_and_visible_holder",
