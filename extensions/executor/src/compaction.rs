@@ -261,6 +261,17 @@ fn immediate(j: &mut Journal) -> Result<Transaction<'_>> {
 pub(crate) fn lookup(j: &mut Journal, actor: &TrustedPrincipal, op: &str) -> Result<Receipt> {
     read(&j.db.transaction().map_err(metadata_error)?, actor, op).map(|(_, r)| r)
 }
+pub(crate) const GATED_REVIEW_WINDOW_MS: i64 = 300_000;
+pub(crate) const UNGATED_REVIEW_WINDOW_MS: i64 = 30_000;
+
+pub(crate) fn review_window_ms(gated: bool) -> i64 {
+    if gated {
+        GATED_REVIEW_WINDOW_MS
+    } else {
+        UNGATED_REVIEW_WINDOW_MS
+    }
+}
+
 pub(crate) fn prepare(
     j: &mut Journal,
     actor: &TrustedPrincipal,
@@ -300,7 +311,9 @@ pub(crate) fn prepare(
     if now <= 0 {
         return Err(ErrorCode::DeadlineExpired);
     }
-    let expires = now.checked_add(30000).ok_or(ErrorCode::DeadlineExpired)?;
+    let expires = now
+        .checked_add(review_window_ms(gated))
+        .ok_or(ErrorCode::DeadlineExpired)?;
     let review = Review {
         binding: Some(history::binding_key(&tx, &cmd.execution)?),
         command: cmd,
@@ -667,7 +680,8 @@ pub(crate) fn discover_claude_capability(
 }
 fn valid_time(r: &Review, clock: &dyn WallClock) -> Result<i64> {
     let now = clock.now_ms();
-    if now <= 0 || now >= r.expires || now < r.expires - 30000 {
+    let window = review_window_ms(r.gated);
+    if now <= 0 || now >= r.expires || now < r.expires - window {
         return Err(ErrorCode::DeadlineExpired);
     }
     Ok(now)

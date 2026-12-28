@@ -282,16 +282,34 @@ fn to_wire_compaction_result(
                     compaction: None,
                     review_detail: None,
                 }),
-                ctrl::CompactionOutcome::Unknown | ctrl::CompactionOutcome::Prepared { .. } => {
-                    Ok(CommandResult {
-                        result: Some(Reply::Receipt(wire::CommandReceipt {
-                            command: Some(wire_cmd),
-                            effect: wire::Effect::Unknown.into(),
+                ctrl::CompactionOutcome::Prepared {
+                    expires_unix_ms,
+                    decision_id,
+                } => Ok(CommandResult {
+                    result: Some(Reply::Receipt(wire::CommandReceipt {
+                        command: Some(wire_cmd),
+                        effect: wire::Effect::Unknown.into(),
+                    })),
+                    compaction: Some(wire::CompactionDetail {
+                        key,
+                        execution,
+                        expected_context_epoch: args.expected_context_epoch,
+                        receipt_revision: None,
+                        outcome: Some(Outcome::Prepared(wire::CompactPrepared {
+                            expires_unix_ms,
+                            decision_id,
                         })),
-                        compaction: None,
-                        review_detail: None,
-                    })
-                }
+                    }),
+                    review_detail: None,
+                }),
+                ctrl::CompactionOutcome::Unknown => Ok(CommandResult {
+                    result: Some(Reply::Receipt(wire::CommandReceipt {
+                        command: Some(wire_cmd),
+                        effect: wire::Effect::Unknown.into(),
+                    })),
+                    compaction: None,
+                    review_detail: None,
+                }),
             }
         }
         ctrl::CommandResult::Failure(_) => Ok(CommandResult {
@@ -342,12 +360,8 @@ impl Controls for ExecutorControls {
             Ok(crate::client::session_controls::SessionControlReply::Ok { result }) => {
                 to_wire_compaction_result(result)
             }
-            Ok(crate::client::session_controls::SessionControlReply::Error { .. }) => {
-                Ok(CommandResult {
-                    result: Some(Reply::Failure(wire::CommandFailure::Denied.into())),
-                    compaction: None,
-                    review_detail: None,
-                })
+            Ok(crate::client::session_controls::SessionControlReply::Error { code }) => {
+                Err(format!("commit error: {code}"))
             }
             Err(err) => Err(err),
         }
@@ -484,40 +498,48 @@ fn compact(
     }
     let unknown = || format!("outcome unknown for {}. Do not resubmit", key.operation_id);
     let result = controls.lookup(&key).map_err(|_| unknown())?;
-    let Some(Reply::Receipt(receipt)) = result.result else {
-        return Err(unknown());
-    };
-    if receipt.command.as_ref() != Some(&command) {
-        return Err(unknown());
-    }
-    let detail = result.compaction.filter(bound).and_then(|d| d.outcome);
-    match detail {
-        Some(Outcome::Admitted(admitted))
-            if admitted.phase == wire::compact_admitted::Phase::Submitted as i32
-                && receipt.effect == wire::Effect::Admitted as i32 =>
-        {
-            Ok(format!(
-                "compaction submitted (completion unknown) operation {}",
-                key.operation_id
-            ))
-        }
-        Some(Outcome::Completed(done)) if receipt.effect == wire::Effect::Confirmed as i32 => {
-            let marker = done
-                .marker
-                .filter(|m| m.execution.as_ref() == Some(execution) && m.marker_id.len() == 16)
-                .ok_or_else(unknown)?;
-            if done.observed_unix_ms == 0
-                || done.previous_context_epoch != epoch
-                || epoch.checked_add(1) != Some(done.context_epoch)
-            {
-                return Err(unknown());
+    match result.result {
+        Some(Reply::Failure(_)) => return Err("commit refused".into()),
+        Some(Reply::Prepared(_)) => return Err(format!("not submitted for {}", key.operation_id)),
+        Some(Reply::Receipt(receipt)) if receipt.command.as_ref() == Some(&command) => {
+            let detail = result.compaction.filter(bound).and_then(|d| d.outcome);
+            match detail {
+                Some(Outcome::Prepared(_)) => {
+                    return Err(format!("not submitted for {}", key.operation_id));
+                }
+                Some(Outcome::Admitted(admitted))
+                    if admitted.phase == wire::compact_admitted::Phase::Submitted as i32
+                        && receipt.effect == wire::Effect::Admitted as i32 =>
+                {
+                    Ok(format!(
+                        "compaction submitted (completion unknown) operation {}",
+                        key.operation_id
+                    ))
+                }
+                Some(Outcome::Completed(done))
+                    if receipt.effect == wire::Effect::Confirmed as i32 =>
+                {
+                    let marker = done
+                        .marker
+                        .filter(|m| {
+                            m.execution.as_ref() == Some(execution) && m.marker_id.len() == 16
+                        })
+                        .ok_or_else(unknown)?;
+                    if done.observed_unix_ms == 0
+                        || done.previous_context_epoch != epoch
+                        || epoch.checked_add(1) != Some(done.context_epoch)
+                    {
+                        return Err(unknown());
+                    }
+                    Ok(format!(
+                        "context compacted (epoch {}) marker {} operation {}",
+                        done.context_epoch,
+                        hex::encode(marker.marker_id),
+                        key.operation_id
+                    ))
+                }
+                _ => Err(unknown()),
             }
-            Ok(format!(
-                "context compacted (epoch {}) marker {} operation {}",
-                done.context_epoch,
-                hex::encode(marker.marker_id),
-                key.operation_id
-            ))
         }
         _ => Err(unknown()),
     }
@@ -982,5 +1004,75 @@ mod tests {
         assert!(out.contains("context compacted (epoch 2)"), "{out}");
         assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.join().unwrap();
+
+        // Fix 2 oracle: Commit returns Error { code: "storage" } after submitting -> settled by Lookup, never says "refused"
+        let sock2 = dir.path().canonicalize().unwrap().join("lifecycle2.sock");
+        let listener2 = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
+        std::fs::set_permissions(&sock2, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let commits2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let commits2_srv = commits2.clone();
+        let server2 = std::thread::spawn(move || {
+            let saved_cmd = {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                let ctrl::SessionControlOp::Prepare(cmd) = frame.session_control else {
+                    panic!()
+                };
+                let reply = ctrl::SessionControlReply::Ok {
+                    result: ctrl::CommandResult::Prepared(ctrl::Approval {
+                        command: cmd.clone(),
+                        intent: b"c".repeat(64),
+                        expires_unix_ms: now() + 300_000,
+                    }),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                cmd
+            };
+            {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                assert!(matches!(
+                    frame.session_control,
+                    ctrl::SessionControlOp::Commit(_)
+                ));
+                commits2_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = ctrl::SessionControlReply::Error {
+                    code: "storage".into(),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+            {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                let ctrl::SessionControlOp::Lookup { operation_id } = frame.session_control else {
+                    panic!()
+                };
+                assert_eq!(operation_id, saved_cmd.operation_id);
+                let reply = ctrl::SessionControlReply::Ok {
+                    result: ctrl::CommandResult::Compaction(Box::new(ctrl::CompactionReceipt {
+                        command: saved_cmd,
+                        actor: "owner".into(),
+                        effect: ctrl::Effect::Submitted,
+                        outcome: ctrl::CompactionOutcome::Submitted {
+                            thread_id: "thr-1".into(),
+                            ack_at_ms: now() as i64,
+                        },
+                    })),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+        });
+        let mut ctrls2 = ExecutorControls { socket: sock2 };
+        let out2 = compact(&status, &mut ctrls2, |d| d == "c".repeat(64)).unwrap();
+        assert!(out2.contains("compaction submitted"), "{out2}");
+        assert!(!out2.contains("refused"), "{out2}");
+        assert_eq!(commits2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server2.join().unwrap();
     }
 }
