@@ -1172,6 +1172,7 @@ mod tests {
     async fn observe_export_independent_runner_contract() {
         let (dir, issuer, hub, store, native, delegated, _) = setup_fixture().await;
         let db_path = dir.path().join("independent_export.sqlite");
+        let control_db = dir.path().join("control_export.sqlite");
 
         async fn run_runner(
             mode: &str,
@@ -1263,6 +1264,30 @@ mod tests {
             store.clone(),
             Arc::new(MeteredExportSource::with_sparse_history(120, 50)),
         ));
+        let ctrl_page_ok = run_runner(
+            "export-page",
+            on_addr,
+            &control_db,
+            base_input(serde_json::json!({})),
+            &[0],
+        )
+        .await;
+        assert!(
+            ctrl_page_ok.starts_with("EXPORT_PAGE_OK "),
+            "{ctrl_page_ok}"
+        );
+        assert_eq!(
+            run_runner(
+                "export-watch",
+                on_addr,
+                &control_db,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "EXPORT_WATCH_OK"
+        );
+
         let page_crash = run_runner(
             "export-page",
             on_addr,
@@ -1301,6 +1326,17 @@ mod tests {
             )
             .await,
             "EXPORT_WATCH_OK"
+        );
+        assert_eq!(
+            run_runner(
+                "export-verify",
+                on_addr,
+                &db_path,
+                base_input(serde_json::json!({"control_db": control_db.to_string_lossy()})),
+                &[0],
+            )
+            .await,
+            "EXACT"
         );
         on_task.abort();
 

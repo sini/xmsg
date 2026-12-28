@@ -1657,7 +1657,120 @@ mod tests {
         );
         off_task.abort();
 
-        // 2. Enabled: TranscriptPage crash-before-commit on page 2 -> resume; WatchTranscript crash-before-commit -> resume.
+        // 2. Enabled: 2-page TranscriptPage crash-before-commit on page 2 -> resume to end;
+        //    WatchTranscript crash-before-commit -> resume; compare against uninterrupted control DB.
+        struct TwoPageTranscriptSource;
+        impl TranscriptSource for TwoPageTranscriptSource {
+            fn page<'a>(
+                &'a self,
+                _reads: &'a Reads,
+                query: TranscriptPageQuery<'a>,
+            ) -> Pin<Box<dyn Future<Output = Result<TranscriptPageResponse, Status>> + Send + 'a>>
+            {
+                let node = query.access.node.clone();
+                let limit = query.limit;
+                let newest_first = query.newest_first;
+                let cursor = query.cursor.map(|c| c.to_string());
+                Box::pin(async move {
+                    let (events, next_cursor) = match cursor.as_deref() {
+                        None => (
+                            vec![TranscriptRecord {
+                                timestamp: Some("2026-12-21T00:00:00Z".into()),
+                                kind: EventKind::Message {
+                                    role: Role::User,
+                                    content: TextField::new("msg-0"),
+                                    transport_id: None,
+                                },
+                            }],
+                            Some("page-2".into()),
+                        ),
+                        Some("page-2") => (
+                            vec![TranscriptRecord {
+                                timestamp: Some("2026-12-21T00:00:01Z".into()),
+                                kind: EventKind::Message {
+                                    role: Role::Assistant,
+                                    content: TextField::new("msg-1"),
+                                    transport_id: None,
+                                },
+                            }],
+                            None,
+                        ),
+                        Some(other) => {
+                            return Err(Status::invalid_argument(format!(
+                                "unexpected cursor {other}"
+                            )));
+                        }
+                    };
+                    let page = Page {
+                        events,
+                        ignored_records: 0,
+                        oversized_records: 0,
+                        malformed_records: 0,
+                        earlier_window_omitted: false,
+                        incomplete_tail: false,
+                        newest_first,
+                        next_cursor,
+                    };
+                    Ok(build_page_response(&node, page, limit))
+                })
+            }
+
+            fn watch<'a>(
+                &'a self,
+                _reads: &'a Reads,
+                query: TranscriptWatchQuery<'a>,
+            ) -> Pin<Box<dyn Future<Output = Result<TranscriptStream, Status>> + Send + 'a>>
+            {
+                let after = query.after.as_ref().map(|c| c.offset).unwrap_or(0);
+                Box::pin(async move {
+                    let (tx, rx) = mpsc::channel(4);
+                    tokio::spawn(async move {
+                        if after < 200 {
+                            let _ = tx
+                                .send(Ok(TranscriptFrame {
+                                    result: Some(transcript_frame::Result::Row(TranscriptRow {
+                                        checkpoint: Some(TranscriptCheckpoint {
+                                            incarnation: INCARNATION.into(),
+                                            offset: 200,
+                                        }),
+                                        timestamp: Some("2026-12-21T00:00:01Z".into()),
+                                        event: Some(TranscriptEvent {
+                                            context_compacted: None,
+                                            timestamp: Some("2026-12-21T00:00:01Z".into()),
+                                            kind: TranscriptEventKind::Message.into(),
+                                            role: TranscriptRole::Assistant.into(),
+                                            content: Some(TranscriptText {
+                                                text: "live-200".into(),
+                                                truncated: false,
+                                            }),
+                                            tool_name: String::new(),
+                                            turn_id: String::new(),
+                                            turn_error: false,
+                                            transport_id: None,
+                                        }),
+                                    })),
+                                }))
+                                .await;
+                        }
+                        let _ = tx
+                            .send(Ok(TranscriptFrame {
+                                result: Some(transcript_frame::Result::Ready(
+                                    TranscriptCheckpoint {
+                                        incarnation: INCARNATION.into(),
+                                        offset: 200,
+                                    },
+                                )),
+                            }))
+                            .await;
+                    });
+                    let stream: TranscriptStream =
+                        Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
+                    Ok(stream)
+                })
+            }
+        }
+
+        let control_db = dir.path().join("control_transcripts.sqlite");
         let on_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let on_addr = on_listener.local_addr().unwrap();
         let on_task = tokio::spawn(super::super::serve_with_transcripts(
@@ -1665,8 +1778,31 @@ mod tests {
             issuer.clone(),
             hub.clone(),
             store.clone(),
-            Arc::new(StubTranscriptSource::ok(3)),
+            Arc::new(TwoPageTranscriptSource),
         ));
+        assert_eq!(
+            run_runner(
+                "transcripts-page",
+                on_addr,
+                &control_db,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "TRANSCRIPTS_PAGE_OK"
+        );
+        assert_eq!(
+            run_runner(
+                "transcripts-watch",
+                on_addr,
+                &control_db,
+                base_input(serde_json::json!({})),
+                &[0],
+            )
+            .await,
+            "TRANSCRIPTS_WATCH_OK"
+        );
+
         let crash_out = run_runner(
             "transcripts-page",
             on_addr,
@@ -1681,7 +1817,7 @@ mod tests {
                 "transcripts-page",
                 on_addr,
                 &db_path,
-                base_input(serde_json::json!({"max_pages": 1})),
+                base_input(serde_json::json!({})),
                 &[0],
             )
             .await,
@@ -1706,6 +1842,17 @@ mod tests {
             )
             .await,
             "TRANSCRIPTS_WATCH_OK"
+        );
+        assert_eq!(
+            run_runner(
+                "transcripts-verify",
+                on_addr,
+                &db_path,
+                base_input(serde_json::json!({"control_db": control_db.to_string_lossy()})),
+                &[0],
+            )
+            .await,
+            "EXACT"
         );
         on_task.abort();
 
