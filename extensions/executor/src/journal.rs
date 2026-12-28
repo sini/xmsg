@@ -1154,18 +1154,32 @@ impl Journal {
                     None => {}
                 }
             }
+            if request.deadline.is_some_and(|d| d <= now) || args.expires_at <= now {
+                return Err(ErrorCode::DeadlineExpired);
+            }
             let confirmation = confirmation
                 .as_ref()
                 .ok_or(ErrorCode::ApprovalChannelRequired)?;
             confirmation.validate(&request, now)?;
             if args.operation_digest != args.approval_id
                 || args.policy_revision != review.policy.to_string()
+                || args.expires_at != review.expires / 1000
             {
                 return Err(ErrorCode::PendingMismatch);
             }
             let allow = match args.decision {
-                crate::protocol::Decision::AllowOnce => true,
-                crate::protocol::Decision::Deny => false,
+                crate::protocol::Decision::AllowOnce => {
+                    if args.option_id != "allow_once" {
+                        return Err(ErrorCode::PendingMismatch);
+                    }
+                    true
+                }
+                crate::protocol::Decision::Deny => {
+                    if !matches!(args.option_id.as_str(), "reject_once" | "@cancel") {
+                        return Err(ErrorCode::PendingMismatch);
+                    }
+                    false
+                }
                 crate::protocol::Decision::Escalate => return Err(ErrorCode::MalformedFrame),
             };
             struct MsClock(i64);

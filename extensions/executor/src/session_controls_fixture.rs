@@ -969,7 +969,7 @@ fn compaction_approval_channel_oracles() {
         } => a,
         other => panic!("expected Prepared, got {other:?}"),
     };
-    assert_eq!(prep1.expires_unix_ms, 1_700_000_030_000);
+    assert_eq!(prep1.expires_unix_ms, 1_700_000_300_000);
     let digest1 = String::from_utf8(prep1.intent.clone()).unwrap();
     assert_eq!(digest1.len(), 64);
 
@@ -1027,8 +1027,8 @@ fn compaction_approval_channel_oracles() {
     assert_eq!(compact_starts.load(Ordering::SeqCst), 0);
 
     // Extra oracle: wrong credential / agent carrier cannot decide
-    let mk_decide_call =
-        |req_id: &str, approval_id: &str, decision: Decision| ApprovalChannelDecisionCall {
+    let mk_decide_call = |req_id: &str, approval_id: &str, decision: Decision, exp_secs: i64| {
+        ApprovalChannelDecisionCall {
             carrier: None,
             request: ControlRequest {
                 version: CONTROL_VERSION,
@@ -1042,9 +1042,13 @@ fn compaction_approval_channel_oracles() {
                     approval_id: approval_id.into(),
                     operation_digest: approval_id.into(),
                     policy_revision: "1".into(),
-                    option_id: "allow_once".into(),
+                    option_id: if matches!(decision, Decision::AllowOnce) {
+                        "allow_once".into()
+                    } else {
+                        "reject_once".into()
+                    },
                     decision,
-                    expires_at: clock_val.load(Ordering::SeqCst) + 30,
+                    expires_at: exp_secs,
                 }),
                 deadline: None,
             },
@@ -1053,18 +1057,20 @@ fn compaction_approval_channel_oracles() {
                 operation_digest: approval_id.into(),
                 confirmed_at: clock_val.load(Ordering::SeqCst),
             },
-        };
+        }
+    };
+    let exp1_s = (prep1.expires_unix_ms / 1000) as i64;
     assert_eq!(
         service
             .native_approval(
                 peer,
                 b"wrong-proof",
-                mk_decide_call("dec-bad-cred", &digest1, Decision::AllowOnce)
+                mk_decide_call("dec-bad-cred", &digest1, Decision::AllowOnce, exp1_s)
             )
             .unwrap_err(),
         crate::control::ErrorCode::CredentialDenied
     );
-    let mut agent_call = mk_decide_call("dec-agent", &digest1, Decision::AllowOnce);
+    let mut agent_call = mk_decide_call("dec-agent", &digest1, Decision::AllowOnce, exp1_s);
     agent_call.carrier = Some(crate::approval::ApprovalChannelCarrier::MissionControl {
         issuer: "https://issuer.test".into(),
         subject: "agent-1".into(),
@@ -1082,7 +1088,7 @@ fn compaction_approval_channel_oracles() {
         .native_approval(
             peer,
             APPROVAL_PROOF,
-            mk_decide_call("dec-deny", &digest1, Decision::Deny),
+            mk_decide_call("dec-deny", &digest1, Decision::Deny, exp1_s),
         )
         .unwrap();
     let denied_commit = send_lifecycle(
@@ -1136,7 +1142,12 @@ fn compaction_approval_channel_oracles() {
         .native_approval(
             peer,
             APPROVAL_PROOF,
-            mk_decide_call("dec-other", &digest_other, Decision::AllowOnce),
+            mk_decide_call(
+                "dec-other",
+                &digest_other,
+                Decision::AllowOnce,
+                (prep_other.expires_unix_ms / 1000) as i64,
+            ),
         )
         .unwrap();
     let wrong_rev = send_lifecycle(
@@ -1154,11 +1165,62 @@ fn compaction_approval_channel_oracles() {
     assert_eq!(compact_starts.load(Ordering::SeqCst), 0);
 
     // Extra oracle: Decision + Commit on op-target -> Submitted -> Completed (1 start on wire), and second use refused
+    let exp_target_s = (prep_target.expires_unix_ms / 1000) as i64;
+    // Fix 3 RED/GREEN checks: expired request.deadline, mismatched expires_at, mismatched option_id
+    let mut bad_deadline = mk_decide_call(
+        "dec-bad-dl",
+        &digest_target,
+        Decision::AllowOnce,
+        exp_target_s,
+    );
+    bad_deadline.request.deadline = Some(clock_val.load(Ordering::SeqCst) - 1);
+    assert_eq!(
+        service
+            .native_approval(peer, APPROVAL_PROOF, bad_deadline)
+            .unwrap_err(),
+        crate::control::ErrorCode::DeadlineExpired
+    );
+    assert_eq!(
+        service
+            .native_approval(
+                peer,
+                APPROVAL_PROOF,
+                mk_decide_call(
+                    "dec-bad-exp",
+                    &digest_target,
+                    Decision::AllowOnce,
+                    exp_target_s + 1
+                )
+            )
+            .unwrap_err(),
+        crate::control::ErrorCode::PendingMismatch
+    );
+    let mut bad_opt = mk_decide_call(
+        "dec-bad-opt",
+        &digest_target,
+        Decision::AllowOnce,
+        exp_target_s,
+    );
+    if let Action::Approve(ref mut a) = bad_opt.request.action {
+        a.option_id = "reject_once".into();
+    }
+    assert_eq!(
+        service
+            .native_approval(peer, APPROVAL_PROOF, bad_opt)
+            .unwrap_err(),
+        crate::control::ErrorCode::PendingMismatch
+    );
+
     service
         .native_approval(
             peer,
             APPROVAL_PROOF,
-            mk_decide_call("dec-target", &digest_target, Decision::AllowOnce),
+            mk_decide_call(
+                "dec-target",
+                &digest_target,
+                Decision::AllowOnce,
+                exp_target_s,
+            ),
         )
         .unwrap();
     // Second decision on same digest is refused
@@ -1167,7 +1229,12 @@ fn compaction_approval_channel_oracles() {
             .native_approval(
                 peer,
                 APPROVAL_PROOF,
-                mk_decide_call("dec-target-2", &digest_target, Decision::AllowOnce)
+                mk_decide_call(
+                    "dec-target-2",
+                    &digest_target,
+                    Decision::AllowOnce,
+                    exp_target_s
+                )
             )
             .unwrap_err(),
         crate::control::ErrorCode::AlreadyConsumed
@@ -1262,18 +1329,18 @@ fn compaction_approval_channel_oracles() {
         other => panic!("{other:?}"),
     };
     let digest_exp = String::from_utf8(prep_exp.intent.clone()).unwrap();
-    clock_val.fetch_add(31, Ordering::SeqCst);
-    assert_eq!(
-        service
-            .native_approval(
-                peer,
-                APPROVAL_PROOF,
-                mk_decide_call("dec-exp", &digest_exp, Decision::AllowOnce)
-            )
-            .unwrap_err(),
-        crate::control::ErrorCode::DeadlineExpired
-    );
-    let exp_commit = send_lifecycle(
+    let exp_exp_s = (prep_exp.expires_unix_ms / 1000) as i64;
+    // Fix 1 oracle: gated review lasts 5 min (approve at +2m, commit at +3m works; >5m refuses)
+    clock_val.fetch_add(120, Ordering::SeqCst);
+    service
+        .native_approval(
+            peer,
+            APPROVAL_PROOF,
+            mk_decide_call("dec-2min", &digest_exp, Decision::AllowOnce, exp_exp_s),
+        )
+        .unwrap();
+    clock_val.fetch_add(60, Ordering::SeqCst);
+    let ok_3min = send_lifecycle(
         &service,
         &SessionControlFrame {
             session_control: SessionControlOp::Commit(prep_exp),
@@ -1282,10 +1349,75 @@ fn compaction_approval_channel_oracles() {
         },
     );
     assert!(
+        matches!(
+            ok_3min,
+            SessionControlReply::Ok { result: CommandResult::Compaction(ref r) }
+                if r.effect == Effect::Submitted
+        ),
+        "{ok_3min:?}"
+    );
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 2);
+    // Advance past 5m and prepare a fresh expired review
+    {
+        let j = service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE compactions SET state='completed' WHERE op='op-exp'",
+            [],
+        )
+        .unwrap();
+    }
+    let prep_exp2 = match send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(ControlsCommand {
+                operation_id: "op-exp2".into(),
+                action: CommandAction::Compact(Box::new(CompactCommandArgs {
+                    execution: ExecutionRef {
+                        node: cfg.local_host.clone(),
+                        session_id: "sess-c".into(),
+                        generation: 1,
+                        turn_id: None,
+                    },
+                    expected_context_epoch: 2,
+                    capability_revision: vec![1],
+                    reason: "operator".into(),
+                })),
+            }),
+            caller_context: None,
+            remote: None,
+        },
+    ) {
+        SessionControlReply::Ok {
+            result: CommandResult::Prepared(a),
+        } => a,
+        other => panic!("{other:?}"),
+    };
+    let digest_exp2 = String::from_utf8(prep_exp2.intent.clone()).unwrap();
+    let exp_exp2_s = (prep_exp2.expires_unix_ms / 1000) as i64;
+    clock_val.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(
+        service
+            .native_approval(
+                peer,
+                APPROVAL_PROOF,
+                mk_decide_call("dec-exp", &digest_exp2, Decision::AllowOnce, exp_exp2_s)
+            )
+            .unwrap_err(),
+        crate::control::ErrorCode::DeadlineExpired
+    );
+    let exp_commit = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep_exp2),
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
         matches!(exp_commit, SessionControlReply::Error { ref code } if code == "approval_channel_required" || code == "deadline_expired"),
         "{exp_commit:?}"
     );
-    assert_eq!(compact_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 2);
 
     let _ = sup_handle;
 }
