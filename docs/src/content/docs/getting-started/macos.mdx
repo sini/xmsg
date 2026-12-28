@@ -25,7 +25,9 @@ and Cargo using [rustup](https://rustup.rs/). Open a new terminal and check `car
 xmsg requires Rust 1.88 or newer for the locked default-feature build. CI builds on the
 minimum declared in `Cargo.toml`; a current stable toolchain also works.
 SQLite is bundled, and federation uses Rustls; separate SQLite and OpenSSL development packages
-are not required.
+are not required to build `xmsg`. If you plan to [pair two MacBooks](/getting-started/macos-two-macbooks/),
+also install [Homebrew](https://brew.sh/) and `openssl@3` (`brew install openssl@3`), because
+macOS's built-in `/usr/bin/openssl` is LibreSSL and does not support Ed25519 key generation.
 
 There are no published GitHub release binaries at the time of this guide. Install this pinned
 source revision with its lockfile:
@@ -61,28 +63,38 @@ OPENSSL=""
 for cand in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
   if [ -x "$cand" ]; then OPENSSL="$cand"; break; fi
 done
-test -n "$OPENSSL" || { echo "Install openssl@3: brew install openssl@3" >&2; exit 1; }
-
-FED_DIR="$HOME/Library/Application Support/xmsg/fed"
-mkdir -p "$FED_DIR"
-chmod 0700 "$FED_DIR"
-if [ ! -e "$FED_DIR/key.pem" ] && [ ! -e "$FED_DIR/cert.pem" ]; then
-  "$OPENSSL" req -x509 -newkey ed25519 -nodes \
-    -subj "/CN=$(scutil --get LocalHostName 2>/dev/null || hostname -s)" \
-    -days 3650 -keyout "$FED_DIR/key.pem" -out "$FED_DIR/cert.pem"
-  chmod 0600 "$FED_DIR/key.pem"
-fi
-if [ ! -e "$FED_DIR/peers.json" ]; then
-  printf '{"peers":{}}\n' > "$FED_DIR/peers.json"
+if [ -z "$OPENSSL" ]; then
+  echo "Install openssl@3: brew install openssl@3" >&2
+else
+  FED_DIR="$HOME/Library/Application Support/xmsg/fed"
+  mkdir -p "$FED_DIR"
+  chmod 0700 "$FED_DIR"
+  if [ ! -e "$FED_DIR/key.pem" ] && [ ! -e "$FED_DIR/cert.pem" ]; then
+    "$OPENSSL" req -x509 -newkey ed25519 -nodes \
+      -subj "/CN=$(scutil --get LocalHostName 2>/dev/null || hostname -s)" \
+      -days 3650 -keyout "$FED_DIR/key.pem" -out "$FED_DIR/cert.pem"
+    chmod 0600 "$FED_DIR/key.pem"
+  fi
+  if [ ! -e "$FED_DIR/peers.json" ]; then
+    printf '{"peers":{}}\n' > "$FED_DIR/peers.json"
+  fi
 fi
 ```
 
 Print this Mac's `pin` value (`sha256:...`) when adding it to the other Mac's `peers.json`:
 
 ```sh
-"$OPENSSL" x509 -in "$FED_DIR/cert.pem" -pubkey -noout \
-  | "$OPENSSL" pkey -pubin -outform DER \
-  | shasum -a 256 | awk '{print "sha256:" $1}'
+OPENSSL=""
+for cand in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+  if [ -x "$cand" ]; then OPENSSL="$cand"; break; fi
+done
+if [ -z "$OPENSSL" ]; then
+  echo "Install openssl@3: brew install openssl@3" >&2
+else
+  "$OPENSSL" x509 -in "$HOME/Library/Application Support/xmsg/fed/cert.pem" -pubkey -noout \
+    | "$OPENSSL" pkey -pubin -outform DER \
+    | shasum -a 256 | awk '{print "sha256:" $1}'
+fi
 ```
 
 Listening on `0.0.0.0:7420` accepts federation mTLS connections from the network (and the macOS
@@ -91,9 +103,9 @@ application firewall may prompt). Start `serve` with those flags when pairing:
 ```sh
 "$HOME/.cargo/bin/xmsg" serve \
   --fed-listen 0.0.0.0:7420 \
-  --fed-cert "$FED_DIR/cert.pem" \
-  --fed-key "$FED_DIR/key.pem" \
-  --peers-file "$FED_DIR/peers.json"
+  --fed-cert "$HOME/Library/Application Support/xmsg/fed/cert.pem" \
+  --fed-key "$HOME/Library/Application Support/xmsg/fed/key.pem" \
+  --peers-file "$HOME/Library/Application Support/xmsg/fed/peers.json"
 ```
 
 In another terminal, check that its local socket responds:
@@ -150,11 +162,22 @@ To stop and unload it:
 launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.json64.xmsg.plist"
 ```
 
-**Optional pairing flags for `launchd`:** if you set up [Enable federation for pairing](#optional-enable-federation-for-pairing)
-above, add these `<string>` arguments inside `<array>` after `serve` before running `plutil -lint`
-and `launchctl bootstrap` (note that `0.0.0.0:7420` accepts network connections):
+**Optional pairing LaunchAgent:** if you set up [Enable federation for pairing](#optional-enable-federation-for-pairing)
+above, use this complete plist here-document instead so `$HOME` expands to absolute paths in the
+written file (note that `0.0.0.0:7420` accepts network connections and the macOS firewall may prompt):
 
-```xml
+```sh
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/xmsg"
+cat > "$HOME/Library/LaunchAgents/dev.json64.xmsg.plist" <<EOF_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.json64.xmsg</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HOME/.cargo/bin/xmsg</string>
+    <string>serve</string>
     <string>--fed-listen</string>
     <string>0.0.0.0:7420</string>
     <string>--fed-cert</string>
@@ -163,6 +186,20 @@ and `launchctl bootstrap` (note that `0.0.0.0:7420` accepts network connections)
     <string>$HOME/Library/Application Support/xmsg/fed/key.pem</string>
     <string>--peers-file</string>
     <string>$HOME/Library/Application Support/xmsg/fed/peers.json</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>Umask</key><integer>63</integer>
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/xmsg/stdout.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/xmsg/stderr.log</string>
+</dict>
+</plist>
+EOF_PLIST
+plutil -lint "$HOME/Library/LaunchAgents/dev.json64.xmsg.plist"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.json64.xmsg.plist"
+launchctl print "gui/$(id -u)/dev.json64.xmsg"
+"$HOME/.cargo/bin/xmsg" list --json
 ```
 
 ## Sockets and state
