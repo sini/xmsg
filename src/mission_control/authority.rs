@@ -876,6 +876,8 @@ pub(super) struct State {
     #[cfg(test)]
     suppress_push: bool,
     #[cfg(test)]
+    test_epoch_secs: Option<i64>,
+    #[cfg(test)]
     admission_reads: u64,
     #[cfg(test)]
     synthetic_records: HashSet<[u8; 32]>,
@@ -1063,6 +1065,14 @@ impl State {
         Ok(record)
     }
 
+    fn audit_epoch_secs(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(ts) = self.test_epoch_secs {
+            return ts;
+        }
+        now()
+    }
+
     pub(super) fn audit_community_read(
         &self,
         record: &Record,
@@ -1081,7 +1091,7 @@ impl State {
                 target,
                 bytes,
                 outcome,
-                at: now(),
+                at: self.audit_epoch_secs(),
             },
         )
     }
@@ -1418,6 +1428,8 @@ impl Authority {
                 grant_policy: config.grant_policy.clone(),
                 #[cfg(test)]
                 suppress_push: false,
+                #[cfg(test)]
+                test_epoch_secs: None,
                 #[cfg(test)]
                 admission_reads: 0,
                 #[cfg(test)]
@@ -2310,6 +2322,11 @@ impl Authority {
     #[cfg(test)]
     pub(crate) fn suppress_push_for_test(&self) {
         self.locked().unwrap().suppress_push = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_epoch_secs_for_test(&self, epoch_secs: Option<i64>) {
+        self.locked().unwrap().test_epoch_secs = epoch_secs;
     }
 
     #[cfg(test)]
