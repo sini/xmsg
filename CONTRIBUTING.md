@@ -6,10 +6,17 @@ Run `nix develop ./ci --command ci` for formatting and local controls.
 Use `ci fast` in that shell for the Linux change checks. See the
 [CI guide](ci/README.md) for individual checks and native receipts.
 
-Pull requests do not schedule workflows. Main pushes and manual dispatches
-use the same repository commands. A new main push cancels superseded work.
-The Linux Nix jobs use the self-hosted pool. The pairing and Mission Control
-mutation jobs use hosted Linux. Native Darwin checks run together on one Mac.
+Pull requests do not schedule workflows. Main pushes run the non-mutant Linux
+checks (including `pairing-acceptance`), `image` + `publish-oci`, and native
+Darwin checks without `darwin-controls.py` mutant arms. A new main push cancels
+superseded work. Source mutant arms (`executor-mutants`, `mc-command-mutants`,
+`mc-state-mutants`, `pairing-mutants`, `tailnet-mutants`, `e2e-mutants`, and
+`darwin-controls.py`) run only on the nightly schedule (`0 7 * * *` UTC) or via
+manual `workflow_dispatch` with `mutants: true` (default `false`); nightly runs
+upload a `mutant-summary` artifact for issue/bead triage and do not gate
+landing. The Linux Nix jobs use the self-hosted pool. The pairing, Mission
+Control, tailnet, e2e, and executor mutation jobs use hosted Linux. Native
+Darwin checks run together on one Mac.
 The separate staging proof runs on hosted Apple Silicon with Homebrew.
 
 Require approval for workflows from all external contributors before

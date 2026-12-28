@@ -50,10 +50,21 @@ diagnostics. The latter runs weekly alongside the Linux dependency and advisory 
 
 ## Acceptance and publication
 
-The product workflow runs the checked-out tip on main or on manual dispatch.
-A newer push supersedes an older push. Concurrency applies to workflow runs.
-Different Linux groups can run in parallel, and each group has its own time
-limit. One native Darwin job runs the Nix, host and executor checks.
+The product workflow runs the non-mutant checks on main push or manual dispatch
+(`fmt`, `lint`, `clippy`, `msrv`, `deps`, `package`, `shared-client`,
+`shared-client-compat`, `tests`, `executor-contracts`, `executor`,
+`pairing-acceptance`, `image` + `publish-oci`, and `darwin` without
+`darwin-controls.py` mutant arms). A newer main push supersedes an older main
+push via `cancel-in-progress`. Concurrency applies to workflow runs. Different
+Linux groups can run in parallel, and each group has its own time limit. One
+native Darwin job runs the Nix, host and executor checks.
+
+The Linux source mutant arms (`executor-mutants`, `mc-command-mutants`,
+`mc-state-mutants`, `pairing-mutants`, `tailnet-mutants`, `e2e-mutants`) and
+`darwin-controls.py` (`XMSG_DARWIN_MUTANTS=1`) run only on the nightly schedule
+(`0 7 * * *` UTC) or via `workflow_dispatch` with `mutants: true`. Nightly runs
+upload a `mutant-summary-<sha>` artifact (`summary.md` and `summary.json`) for
+issue/bead triage and do not gate landing.
 
 Docs and architecture pages under `docs/` have a separate build and Pages
 deployment. A docs-only push skips product CI. Pages requires the strict site

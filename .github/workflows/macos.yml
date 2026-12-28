@@ -1,8 +1,19 @@
 name: macOS
 on:
   workflow_call:
+    inputs:
+      mutants:
+        description: Run Darwin source mutant controls
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
+      mutants:
+        description: Run Darwin source mutant controls
+        required: false
+        type: boolean
+        default: false
       lock_probe:
         description: Run the writer-lock diagnostic instead of the native checks
         type: boolean
@@ -70,4 +81,6 @@ jobs:
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
       - name: Native Darwin tests and source controls
+        env:
+          XMSG_DARWIN_MUTANTS: ${{ inputs.mutants && '1' || '0' }}
         run: nix develop ./ci --command ci identity darwin-native

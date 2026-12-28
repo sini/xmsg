@@ -73,7 +73,9 @@ fi
 if [[ $1 == darwin || $1 == darwin-native ]]; then
   # Native TMPDIR exercises the /var symlink outside the Nix build directory.
   cargo test --locked --no-fail-fast
-  python3 -I "$scripts/darwin-controls.py"
+  if [[ "${XMSG_DARWIN_MUTANTS:-1}" == "1" ]]; then
+    python3 -I "$scripts/darwin-controls.py"
+  fi
 else
   python3 -I "$scripts/darwin-lock-probe.py"
   cargo test --locked --test gate_ha9_codex --no-run
