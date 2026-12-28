@@ -129,7 +129,7 @@ file, beside `peers`:
 
 Unknown fields are refused, so a typo fails loudly. `xmsg check-peers` applies the same
 rules. Reloading the peers file applies changes on the next `30`-second reconcile tick
-without restarting the daemon. See [planned tailnet discovery](#planned-tailnet-discovery)
+without restarting the daemon. See [tailnet discovery](#tailnet-discovery)
 for settings on nodes that use the tailnet peer list.
 
 The `mdns` Cargo feature is enabled in the default build. In a build compiled without `mdns` (for
@@ -213,7 +213,7 @@ The local [health response](/reference/http-and-sockets/#lan-discovery-health) r
 
 LAN discovery reaches one network segment only: not a tailnet and not across k8s pods.
 
-## Planned tailnet discovery
+## Tailnet discovery
 
 <Status id="xmsg.discovery-tailnet" />
 
@@ -280,5 +280,5 @@ Without an explicit `--address`, `xmsg pair start` also tries scoped tailnet
 candidates when this source is enabled. The pairing handshake still pins
 the exact device SPKI. Tailnet tags and addresses supply hints only. The authenticated
 [federation trust checks](/concepts/trust-model/#discovery-addresses)
-still decide authority. See [tailnet diagnostics](/operations/troubleshooting/#planned-tailnet-diagnostics)
+still decide authority. See [tailnet diagnostics](/operations/troubleshooting/#tailnet-diagnostics)
 for failures and truncation.

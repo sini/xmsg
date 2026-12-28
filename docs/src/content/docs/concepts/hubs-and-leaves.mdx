@@ -302,7 +302,7 @@ polling behavior. This changes polling, not the message's peer admission, grants
 or service-ACK-before-hub-ACK rule. See the
 [wire reference](/reference/http-and-sockets/#federated-fedv2-wire-routes).
 
-## Planned: enrolled nodes and bounded hub mailboxes
+## Enrolled nodes and bounded hub mailboxes
 
 A hub admission rule may set `leaf: true`. A node admitted by that rule has no
 inbound address: it dials the hub, pulls its mailbox and acknowledges messages.
@@ -333,7 +333,7 @@ are included in the overlap check. A rule spanning distinct bundles is refused;
 split it into rules for each population. A bare string pattern is supported only
 when the peers file uses one CA bundle.
 
-### Planned: reserve pod names before upgrading
+### Reserve pod names before upgrading
 
 Dynamic admission will reject a name if another allowed full URI could derive it, including
 on the first connection after a restart. For example, `host/pods/user/guard` and

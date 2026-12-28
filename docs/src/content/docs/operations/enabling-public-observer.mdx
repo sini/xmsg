@@ -42,7 +42,7 @@ Add `community` and `community_providers` under `mission_control` in the collect
 ```
 
 - **OIDC (`"kind": "oidc"`):** supports `admit.email_domains` and `admit.claim`; requires `https` issuer, `pkce` enabled, no `offline_access` scope, and an exact `<public_origin>/community/<id>/callback` `redirect_uri`.
-- **GitHub OAuth App (`"preset": "github"`):** the planned GitHub OAuth App preset supports `admit.orgs` using a GitHub OAuth App (`client_secret_file`, `redirect_uri`). See [Mission Control community sign-in](/mission-control/#community-sign-in-providers) for full validation rules.
+- **GitHub OAuth App (`"preset": "github"`):** the GitHub OAuth App preset (opt-in under `community.enable`, default `false`) supports `admit.orgs` using a GitHub OAuth App (`client_secret_file`, `redirect_uri`). See [Mission Control community sign-in](/mission-control/#community-sign-in-providers) for full validation rules.
 
 ## 3. Configure node public selection and rules
 
@@ -66,7 +66,7 @@ On each node that hosts public sessions, pass `xmsg serve --public-selection-con
 ```
 
 - `rules` accepts any subset of `repo` and `label` (default `["repo"]`, or `[]` for explicit overrides only). `private_roots` always win over `public_roots` and `label`.
-- Planned label rules accept only owner pins and verified launch labels. Self-labels, inherited copies, working directory names and unverified legacy labels cannot make a session public. Explicit sharing decisions stay in force.
+- Label rules accept only owner pins and verified launch labels. Self-labels, inherited copies, working directory names and unverified legacy labels cannot make a session public. Explicit sharing decisions stay in force.
 - `public_read_slots` caps concurrent public observation reads on the node (default `8`, valid `1..=8`).
 - `public_reads_per_minute` caps public observation read admissions per minute on the node (default `60`, must be `> 0`).
 - See [Fleet Observer selection config](/operations/fleet-observer/#selection-config) for full rule and override precedence.
@@ -100,9 +100,9 @@ Community traffic is isolated from owner capacity by default:
 
 On relayed reads, the hub's per-leaf single-flight pair and waiter slots are still shared, so a public relayed read can make an owner relayed read to the same leaf return `Busy` for up to 5 s.
 
-## 6. Planned content-read audit
+## 6. Content-read audit (opt-in)
 
-Coalesced content-read auditing is planned and not yet landed on `main`:
+Coalesced content-read auditing is active when `community.enable` is `true` (default `false`):
 - Collector table `community_reads` (coalesced per `(principal, path, node, target, minute, outcome)`) and node table `public_read_audit` (coalesced per `(peer, session_id, generation, minute, outcome)`), committing before bytes are released.
 - Retention defaults: `30` days (`audit_retention_days`) and `50000` rows (`audit_max_rows`), pruned oldest-first with a durable prune counter.
 

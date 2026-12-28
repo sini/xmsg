@@ -168,7 +168,7 @@ the full daemon graph of 176 packages:
 
 ### Exact service delivery
 
-Planned for the next release. Use `send_service` on `RegisteredService` or `AgentClient`
+Use `send_service` on `RegisteredService` or `AgentClient`
 when text must reach a service. Supply a qualified `name@node`.
 
 ```rust
@@ -196,7 +196,7 @@ message already queued for it is dropped on poll with a `strict_service_unsuppor
 rejection reply so ordinary messages behind it are not blocked. Expired strict messages
 are likewise dropped at the hub before dispatch.
 
-Planned attachment support uses `send_service_with_attachments(to, text, key, refs)`.
+Attachment support uses `send_service_with_attachments(to, text, key, refs)`.
 Pass staged attachment references as you would for an ordinary send. The exact service
 constraint still applies. A keyed retry must carry the same attachment references.
 
@@ -262,4 +262,4 @@ together; older list responses without these fields are not accepted.
 
 ## Session labels
 
-Planned. A local service reserves its name while registered. Existing session pins survive shadowing. Service-only delivery never falls back to a session label.
+A local service reserves its name while registered. Existing session pins survive shadowing. Service-only delivery never falls back to a session label.
