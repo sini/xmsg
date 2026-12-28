@@ -1,4 +1,4 @@
-//! Integration tests for `xmsg-7m27.10`: persisted manual peer addresses (`pairing_peer_addrs`),
+//! Integration tests for persisted manual peer addresses (`pairing_peer_addrs`),
 //! `--address` on `pair start` and `pair accept`, `xmsg pair set-addr`, plain `list` &
 //! `poll_federated_replies` for manual peers, and block/removal/expiry precedence (T2, T3, T8).
 
@@ -154,7 +154,12 @@ impl Node {
         Self::start_in(tmp, svc_name, None).await
     }
 
-    async fn restart(mut self) -> Self {
+    async fn restart(self) -> Self {
+        let (tmp, svc_name, fp) = self.stop().await;
+        Self::start_in(tmp, &svc_name, Some(fp)).await
+    }
+
+    async fn stop(mut self) -> (TempDir, String, u16) {
         let fp = self.fed_port;
         let svc_name = self.svc_name.clone();
         if let Some(mut c) = self.child.0.take() {
@@ -162,7 +167,7 @@ impl Node {
             let _ = c.wait().await;
         }
         drop(self.stdout);
-        Self::start_in(self.tmp, &svc_name, Some(fp)).await
+        (self.tmp, svc_name, fp)
     }
 
     fn fed_addr(&self) -> String {
@@ -503,7 +508,7 @@ async fn oracle2_t2_accept_without_address_prints_notice_no_inbound_row_and_set_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
-    let a = Node::start("alice").await;
+    let mut a = Node::start("alice").await;
     let b = Node::start("bob").await;
     let c = Node::start("carol").await;
     let d = Node::start("dave").await;
@@ -517,17 +522,23 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
     let addr_c = c.fed_addr();
     let addr_d = d.fed_addr();
 
-    let pair_nodes = |responder: &Node, resp_id: &str, resp_addr: &str, expires: Option<&str>| {
+    let pair_nodes = |responder: &Node,
+                      resp_id: &str,
+                      resp_addr: &str,
+                      profile: Option<&str>,
+                      expires: Option<&str>| {
         let sock_r = responder.http_sock.clone();
         let run_r = responder.tmp.path().join("run");
         let id_a_c = id_a.clone();
         let addr_a_c = addr_a.clone();
         let resp_id_c = resp_id.to_string();
         let resp_addr_c = resp_addr.to_string();
+        let prof_c = profile.unwrap_or("contact").to_string();
         let exp_c = expires.map(str::to_string);
         let sock_a = a.http_sock.clone();
         let run_a = a.tmp.path().join("run");
         async move {
+            let prof_r = prof_c.clone();
             let acc = tokio::spawn(async move {
                 let mut cmd = spawn::tokio_command(BIN);
                 cmd.scrub_agy_env()
@@ -538,6 +549,8 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
                         "pair",
                         "accept",
                         &id_a_c,
+                        "--profile",
+                        &prof_r,
                         "--target",
                         "*",
                         "--address",
@@ -557,6 +570,8 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
                 "pair".to_string(),
                 "start".to_string(),
                 resp_id_c,
+                "--profile".to_string(),
+                prof_c,
                 "--target".to_string(),
                 "*".to_string(),
                 "--address".to_string(),
@@ -576,26 +591,98 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
         }
     };
 
-    pair_nodes(&b, &id_b, &addr_b, None).await;
-    pair_nodes(&c, &id_c, &addr_c, None).await;
-    pair_nodes(&d, &id_d, &addr_d, Some("2s")).await;
+    pair_nodes(&b, &id_b, &addr_b, Some("owner-device"), None).await;
+    pair_nodes(&c, &id_c, &addr_c, Some("owner-device"), None).await;
+    pair_nodes(&d, &id_d, &addr_d, Some("owner-device"), Some("2s")).await;
+    let _ = pair_nodes;
 
-    // 1. Block B -> send to B refused, set-addr refused.
-    a.cli_ok(&["pair", "block", &id_b, "--json"]).await;
-    let send_b = a
-        .cli(&["send", "--from", "alice", &format!("bob@{id_b}"), "hi"])
+    // Send one message to each before revocation so `replies <msg_id>` can be tested after.
+    let (_br, _bw) = register_svc(&b).await;
+    let (_cr, _cw) = register_svc(&c).await;
+    let (_dr, _dw) = register_svc(&d).await;
+    let msg_b: Value = serde_json::from_str(
+        &a.cli_ok(&[
+            "send",
+            "--from",
+            "alice",
+            &format!("bob@{id_b}"),
+            "seed-b",
+            "--json",
+        ])
+        .await,
+    )
+    .unwrap();
+    let msg_b_id = msg_b["message_id"].as_str().unwrap().to_string();
+    let msg_c: Value = serde_json::from_str(
+        &a.cli_ok(&[
+            "send",
+            "--from",
+            "alice",
+            &format!("carol@{id_c}"),
+            "seed-c",
+            "--json",
+        ])
+        .await,
+    )
+    .unwrap();
+    let msg_c_id = msg_c["message_id"].as_str().unwrap().to_string();
+    let msg_d: Value = serde_json::from_str(
+        &a.cli_ok(&[
+            "send",
+            "--from",
+            "alice",
+            &format!("dave@{id_d}"),
+            "seed-d",
+            "--json",
+        ])
+        .await,
+    )
+    .unwrap();
+    let msg_d_id = msg_d["message_id"].as_str().unwrap().to_string();
+
+    // Stop B, queue an outbound message on A while B is down, then block B and restart B.
+    let (tmp_b, svc_b, fp_b) = b.stop().await;
+    let _queued_b = a
+        .cli(&[
+            "send",
+            "--from",
+            "alice",
+            &format!("bob@{id_b}"),
+            "queued-before-block",
+        ])
         .await;
-    assert!(
-        !send_b.status.success(),
-        "blocked peer must not be dialable"
-    );
+
+    // 1. Block B -> send, list --node, replies, set-addr all refuse (live & after restart).
+    a.cli_ok(&["pair", "block", &id_b, "--json"]).await;
+    let b = Node::start_in(tmp_b, &svc_b, Some(fp_b)).await;
+    let (mut br2, mut bw2) = register_svc(&b).await;
+    async fn check_refused(node: &Node, peer_id: &str, svc: &str, msg_id: &str, label: &str) {
+        let s = node
+            .cli(&["send", "--from", "alice", &format!("{svc}@{peer_id}"), "hi"])
+            .await;
+        assert!(!s.status.success(), "{label}: send must fail");
+        let l = node.cli(&["list", "--node", peer_id, "--json"]).await;
+        assert!(
+            !l.status.success(),
+            "{label}: list --node must fail, got: {}",
+            String::from_utf8_lossy(&l.stdout)
+        );
+        let r = node.cli(&["replies", msg_id, "--json"]).await;
+        assert!(
+            !r.status.success(),
+            "{label}: replies must fail, got: {}",
+            String::from_utf8_lossy(&r.stdout)
+        );
+    }
+
+    check_refused(&a, &id_b, "bob", &msg_b_id, "block live").await;
     let set_b = a.cli(&["pair", "set-addr", &id_b, &addr_b]).await;
     assert!(
         !set_b.status.success(),
         "set-addr for blocked peer must fail"
     );
 
-    // 2. Remove C -> send to C refused, set-addr refused.
+    // 2. Remove C -> send, list --node, replies, set-addr all refuse live.
     let list_json: Value =
         serde_json::from_str(&a.cli_ok(&["pair", "list", "--json"]).await).unwrap();
     let grant_c = list_json["grants"]
@@ -608,31 +695,309 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
         .unwrap()
         .to_string();
     a.cli_ok(&["pair", "remove", &grant_c, "--json"]).await;
-    let send_c = a
-        .cli(&["send", "--from", "alice", &format!("carol@{id_c}"), "hi"])
-        .await;
-    assert!(
-        !send_c.status.success(),
-        "removed peer must not be dialable"
-    );
+    check_refused(&a, &id_c, "carol", &msg_c_id, "remove live").await;
     let set_c = a.cli(&["pair", "set-addr", &id_c, &addr_c]).await;
     assert!(
         !set_c.status.success(),
         "set-addr for removed peer must fail"
     );
 
-    // 3. Expiry on D -> wait 3s -> send to D refused, set-addr refused.
+    // 3. Expiry on D -> wait 3s -> send, list --node, replies, set-addr all refuse live.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let send_d = a
-        .cli(&["send", "--from", "alice", &format!("dave@{id_d}"), "hi"])
-        .await;
-    assert!(
-        !send_d.status.success(),
-        "expired peer must not be dialable"
-    );
+    check_refused(&a, &id_d, "dave", &msg_d_id, "expiry live").await;
     let set_d = a.cli(&["pair", "set-addr", &id_d, &addr_d]).await;
     assert!(
         !set_d.status.success(),
         "set-addr for expired peer must fail"
     );
+
+    // Restart A and verify block, remove, and expiry STILL refuse all three + queued retry never delivers.
+    a = a.restart().await;
+    check_refused(&a, &id_b, "bob", &msg_b_id, "block post-restart").await;
+    check_refused(&a, &id_c, "carol", &msg_c_id, "remove post-restart").await;
+    check_refused(&a, &id_d, "dave", &msg_d_id, "expiry post-restart").await;
+
+    // Verify the queued message to B was never delivered after B came back up and A restarted.
+    bw2.write_all(format!("{}\n", json!({ "action": "poll", "waitSecs": 1 })).as_bytes())
+        .await
+        .unwrap();
+    let mut poll_line = String::new();
+    br2.read_line(&mut poll_line).await.unwrap();
+    assert!(
+        !poll_line.contains("queued-before-block"),
+        "queued outbound retry to blocked peer must never deliver: {poll_line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oracle4_address_validation_lifecycle_and_multi_address() {
+    let a = Node::start("alice").await;
+    let b = Node::start("bob").await;
+
+    let id_a = a.pair_id().await;
+    let id_b = b.pair_id().await;
+    let addr_a = a.fed_addr();
+    let addr_b = b.fed_addr();
+
+    // 1. Invalid addresses on pair accept and pair start fail BEFORE creating any intent.
+    for bad in [
+        "127.0.0.1:0",
+        "foo bar:7420",
+        "foo\n:7420",
+        "::1:7420",
+        "2001:db8::1",
+        &format!("{}:7420", "a".repeat(254)),
+        "garbage-not-host-port",
+    ] {
+        let out_acc = a
+            .cli(&[
+                "pair",
+                "accept",
+                &id_b,
+                "--target",
+                "*",
+                "--address",
+                bad,
+                "--no-wait",
+            ])
+            .await;
+        assert!(
+            !out_acc.status.success(),
+            "pair accept must reject bad address '{bad}'"
+        );
+        let stderr_acc = String::from_utf8_lossy(&out_acc.stderr);
+        assert!(
+            stderr_acc.contains("pairing.invalid_address"),
+            "expected pairing.invalid_address for '{bad}', got: {stderr_acc}"
+        );
+
+        let out_st = a
+            .cli(&["pair", "start", &id_b, "--target", "*", "--address", bad])
+            .await;
+        assert!(
+            !out_st.status.success(),
+            "pair start must reject bad address '{bad}'"
+        );
+        let stderr_st = String::from_utf8_lossy(&out_st.stderr);
+        assert!(
+            stderr_st.contains("pairing.invalid_address"),
+            "expected pairing.invalid_address for '{bad}', got: {stderr_st}"
+        );
+    }
+
+    // Verify zero intents were created by any of those invalid-address attempts.
+    let conn_a = rusqlite::Connection::open(a.tmp.path().join("node.db")).unwrap();
+    let open_intents: i64 = conn_a
+        .query_row("SELECT COUNT(*) FROM pairing_intents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        open_intents, 0,
+        "invalid address must fail before creating an intent"
+    );
+    drop(conn_a);
+
+    // 2. pair start with multiple --address values (dead + live) stores the one that connected.
+    let sock_b = b.http_sock.clone();
+    let run_b = b.tmp.path().join("run");
+    let id_a_c = id_a.clone();
+    let addr_a_c = addr_a.clone();
+    let acc = tokio::spawn(async move {
+        let mut cmd = spawn::tokio_command(BIN);
+        cmd.scrub_agy_env()
+            .env("XDG_RUNTIME_DIR", &run_b)
+            .env("HOME", &run_b)
+            .env("XMSG_HTTP_SOCK", &sock_b)
+            .args([
+                "pair",
+                "accept",
+                &id_a_c,
+                "--profile",
+                "owner-device",
+                "--address",
+                &addr_a_c,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        assert!(cmd.output().await.unwrap().status.success());
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    a.cli_ok(&[
+        "pair",
+        "start",
+        &id_b,
+        "--profile",
+        "owner-device",
+        "--address",
+        "127.0.0.1:9",
+        "--address",
+        &addr_b,
+    ])
+    .await;
+    acc.await.unwrap();
+
+    let conn_a = rusqlite::Connection::open(a.tmp.path().join("node.db")).unwrap();
+    let stored: String = conn_a
+        .query_row("SELECT addr FROM pairing_peer_addrs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        stored, addr_b,
+        "pair start must store the address that connected"
+    );
+    drop(conn_a);
+
+    // Also verify set-addr accepts DNS name (localhost) and bracketed IPv6 ([::1]).
+    a.cli_ok(&[
+        "pair",
+        "set-addr",
+        &id_b,
+        &format!("localhost:{}", b.fed_port),
+    ])
+    .await;
+    a.cli_ok(&["pair", "set-addr", &id_b, "[::1]:7420"]).await;
+    a.cli_ok(&["pair", "set-addr", &id_b, &addr_b]).await;
+
+    // 3. remove deletes pairing_peer_addrs; re-pairing without --address does NOT inherit old addr.
+    let list_a: Value = serde_json::from_str(&a.cli_ok(&["pair", "list", "--json"]).await).unwrap();
+    let grant_b_on_a = list_a["grants"][0]["grant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.cli_ok(&["pair", "remove", &grant_b_on_a, "--json"]).await;
+
+    let list_b: Value = serde_json::from_str(&b.cli_ok(&["pair", "list", "--json"]).await).unwrap();
+    let grant_a_on_b = list_b["grants"][0]["grant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.cli_ok(&["pair", "remove", &grant_a_on_b, "--json"]).await;
+
+    let conn_a = rusqlite::Connection::open(a.tmp.path().join("node.db")).unwrap();
+    let count_after_remove: i64 = conn_a
+        .query_row("SELECT COUNT(*) FROM pairing_peer_addrs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        count_after_remove, 0,
+        "remove must delete pairing_peer_addrs row"
+    );
+    drop(conn_a);
+
+    // Re-pair B -> A where A runs pair accept WITHOUT --address.
+    let sock_a = a.http_sock.clone();
+    let run_a = a.tmp.path().join("run");
+    let id_b_c = id_b.clone();
+    let acc2 = tokio::spawn(async move {
+        let mut cmd = spawn::tokio_command(BIN);
+        cmd.scrub_agy_env()
+            .env("XDG_RUNTIME_DIR", &run_a)
+            .env("HOME", &run_a)
+            .env("XMSG_HTTP_SOCK", &sock_a)
+            .args(["pair", "accept", &id_b_c, "--profile", "owner-device"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        assert!(cmd.output().await.unwrap().status.success());
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    b.cli_ok(&[
+        "pair",
+        "start",
+        &id_a,
+        "--profile",
+        "owner-device",
+        "--address",
+        &addr_a,
+    ])
+    .await;
+    acc2.await.unwrap();
+
+    let conn_a = rusqlite::Connection::open(a.tmp.path().join("node.db")).unwrap();
+    let count_after_repair: i64 = conn_a
+        .query_row("SELECT COUNT(*) FROM pairing_peer_addrs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        count_after_repair, 0,
+        "re-pairing without --address must leave pairing_peer_addrs empty"
+    );
+    drop(conn_a);
+
+    // 4. block deletes pairing_peer_addrs on B too.
+    b.cli_ok(&["pair", "block", &id_a, "--json"]).await;
+    let conn_b = rusqlite::Connection::open(b.tmp.path().join("node.db")).unwrap();
+    let count_after_block: i64 = conn_b
+        .query_row("SELECT COUNT(*) FROM pairing_peer_addrs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        count_after_block, 0,
+        "block must delete pairing_peer_addrs row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oracle5_pinned_peers_json_only_pair() {
+    let tmp_a = tempdir().unwrap();
+    let tmp_b = tempdir().unwrap();
+    fs::set_permissions(tmp_a.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(tmp_b.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (cert_a, key_a, pin_a) = generate_self_signed_ed25519_pem("alice").unwrap();
+    let (cert_b, key_b, pin_b) = generate_self_signed_ed25519_pem("bob").unwrap();
+    fs::write(tmp_a.path().join("cert.pem"), cert_a).unwrap();
+    fs::write(tmp_a.path().join("key.pem"), key_a).unwrap();
+    fs::write(tmp_b.path().join("cert.pem"), cert_b).unwrap();
+    fs::write(tmp_b.path().join("key.pem"), key_b).unwrap();
+
+    // Reserve two loopback ports or start once to learn ports, then write peers.json and restart.
+    fs::write(tmp_a.path().join("peers.json"), r#"{"peers": {}}"#).unwrap();
+    fs::write(tmp_b.path().join("peers.json"), r#"{"peers": {}}"#).unwrap();
+    let a = Node::start_in(tmp_a, "alice", None).await;
+    let b = Node::start_in(tmp_b, "bob", None).await;
+    let (tmp_a, svc_a, fp_a) = a.stop().await;
+    let (tmp_b, svc_b, fp_b) = b.stop().await;
+
+    fs::write(
+        tmp_a.path().join("peers.json"),
+        serde_json::to_string_pretty(&json!({
+            "peers": {
+                "peer-b": {
+                    "address": format!("127.0.0.1:{fp_b}"),
+                    "pin": format!("sha256:{pin_b}"),
+                    "allow": ["send", "reply", "list"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        tmp_b.path().join("peers.json"),
+        serde_json::to_string_pretty(&json!({
+            "peers": {
+                "peer-a": {
+                    "address": format!("127.0.0.1:{fp_a}"),
+                    "pin": format!("sha256:{pin_a}"),
+                    "allow": ["send", "reply", "list"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let a = Node::start_in(tmp_a, &svc_a, Some(fp_a)).await;
+    let b = Node::start_in(tmp_b, &svc_b, Some(fp_b)).await;
+
+    let (_ar, _aw) = register_svc(&a).await;
+    let (mut br, mut bw) = register_svc(&b).await;
+
+    let list_a = a.cli_ok(&["list", "--json"]).await;
+    assert!(
+        list_a.contains("peer-b"),
+        "pinned list on A missing peer-b: {list_a}"
+    );
+
+    let b_reply = tokio::spawn(async move {
+        poll_and_reply(&mut br, &mut bw, "pong-pinned").await;
+        b
+    });
+    send_and_wait_reply(&a, "bob@peer-b", "ping-pinned", "pong-pinned").await;
+    let _b = b_reply.await.unwrap();
 }

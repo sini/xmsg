@@ -4047,7 +4047,7 @@ enum PairCommand {
         #[arg(long)]
         expires: Option<String>,
         #[arg(long = "address")]
-        addresses: Vec<String>,
+        address: Option<String>,
         #[arg(long)]
         no_wait: bool,
         #[arg(long)]
@@ -4167,11 +4167,11 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
             targets,
             principals,
             expires,
-            addresses,
+            address,
             no_wait,
             json,
         } => {
-            if addresses.is_empty() {
+            if address.is_none() {
                 let diag_active = match client
                     .get("http://localhost/v1/diagnostics/pairing")
                     .send()
@@ -4197,6 +4197,7 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
                 Some(ref spec) => Some(now_utc + parse_duration_secs(spec)?),
                 None => None,
             };
+            let addresses: Vec<String> = address.into_iter().collect();
             let body = serde_json::json!({
                 "peer_id": peer_id,
                 "profile": profile,

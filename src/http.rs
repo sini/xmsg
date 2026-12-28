@@ -307,6 +307,7 @@ fn map_pairing_error(err: crate::pairing::budgets::PairingError) -> AppError {
         PairingError::CallerIndeterminate(_) => AppError::Denied(err.to_string()),
         PairingError::NotFound(_) => AppError::NotFoundDetail(err.to_string()),
         PairingError::InvalidDeviceId(_)
+        | PairingError::InvalidAddress(_)
         | PairingError::TargetsRequired(_)
         | PairingError::KeyAlgorithm(_)
         | PairingError::LegacyConfigOwned(_)
@@ -426,11 +427,18 @@ async fn pairing_accept_handler(
         Ok(p) => p,
         Err(e) => return AppError::BadRequest(e.to_string()).into_response(),
     };
-    let explicit_addr = body
-        .addresses
-        .first()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    if body.addresses.len() > 1 {
+        return pairing_error_response(crate::pairing::budgets::PairingError::InvalidAddress(
+            "pair accept accepts at most one --address".into(),
+        ));
+    }
+    let explicit_addr = match body.addresses.first() {
+        Some(raw) => match crate::pairing::service::validate_host_port(raw) {
+            Ok(v) => Some(v),
+            Err(e) => return pairing_error_response(e),
+        },
+        None => None,
+    };
     let (intent, _reconfirmed) = match rt
         .service
         .create_intent_with_addr(
@@ -476,11 +484,14 @@ async fn pairing_start_handler(
         Ok(p) => p,
         Err(e) => return AppError::BadRequest(e.to_string()).into_response(),
     };
-    let explicit_addr = body
-        .addresses
-        .first()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mut validated_addrs = Vec::with_capacity(body.addresses.len());
+    for raw in &body.addresses {
+        match crate::pairing::service::validate_host_port(raw) {
+            Ok(v) => validated_addrs.push(v),
+            Err(e) => return pairing_error_response(e),
+        }
+    }
+    let explicit_addr = validated_addrs.first().cloned();
     let (intent, _reconfirmed) = match rt
         .service
         .create_intent_with_addr(
@@ -498,26 +509,44 @@ async fn pairing_start_handler(
         Ok(v) => v,
         Err(e) => return pairing_error_response(e),
     };
-    let addrs: Vec<std::net::SocketAddr> = if body.addresses.is_empty() {
-        fed.discovery.candidates.read().unwrap().addresses()
+    let addrs: Vec<(Option<String>, std::net::SocketAddr)> = if validated_addrs.is_empty() {
+        fed.discovery
+            .candidates
+            .read()
+            .unwrap()
+            .addresses()
+            .into_iter()
+            .map(|a| (None, a))
+            .collect()
     } else {
         let mut resolved = Vec::new();
-        for raw in &body.addresses {
-            match tokio::net::lookup_host(raw.trim()).await {
-                Ok(iter) => resolved.extend(iter),
+        for raw in &validated_addrs {
+            match tokio::net::lookup_host(raw.as_str()).await {
+                Ok(iter) => {
+                    for sa in iter {
+                        resolved.push((Some(raw.clone()), sa));
+                    }
+                }
                 Err(e) => {
                     let _ = rt
                         .service
                         .cancel_intent(&fed, &hex::encode(intent.intent_id))
                         .await;
-                    return AppError::BadRequest(format!("invalid address '{raw}': {e}"))
-                        .into_response();
+                    return pairing_error_response(
+                        crate::pairing::budgets::PairingError::InvalidAddress(format!(
+                            "cannot resolve address '{raw}': {e}"
+                        )),
+                    );
                 }
             }
         }
         resolved
     };
-    match rt.service.run_initiator_and_wait(&fed, intent, addrs).await {
+    match rt
+        .service
+        .run_initiator_and_wait_with_hints(&fed, intent, addrs)
+        .await
+    {
         Ok(summary) => Json(serde_json::to_value(summary).unwrap()).into_response(),
         Err(e) => pairing_error_response(e),
     }

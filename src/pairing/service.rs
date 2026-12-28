@@ -32,19 +32,80 @@ use super::store::{
 };
 use crate::fed::{CredentialReloader, FedState};
 
-fn validate_host_port(raw: &str) -> Result<String, PairingError> {
-    let trimmed = raw.trim();
-    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
-        return Err(PairingError::InvalidDeviceId(format!(
-            "invalid peer address '{raw}': expected <HOST:PORT>"
-        )));
-    };
-    if host.is_empty() || port_str.parse::<u16>().is_err() {
-        return Err(PairingError::InvalidDeviceId(format!(
-            "invalid peer address '{raw}': expected <HOST:PORT>"
+pub fn validate_host_port(raw: &str) -> Result<String, PairingError> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(PairingError::InvalidAddress(format!(
+            "invalid peer address '{raw}': expected <HOST:PORT> with no whitespace or control characters"
         )));
     }
-    Ok(trimmed.to_string())
+    let (host, port_str) = if raw.starts_with('[') {
+        let Some((bracketed, port_str)) = raw.rsplit_once(':') else {
+            return Err(PairingError::InvalidAddress(format!(
+                "invalid peer address '{raw}': expected [<IPv6>]:<PORT>"
+            )));
+        };
+        if !bracketed.ends_with(']') {
+            return Err(PairingError::InvalidAddress(format!(
+                "invalid peer address '{raw}': expected [<IPv6>]:<PORT>"
+            )));
+        }
+        let inner = &bracketed[1..bracketed.len() - 1];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(PairingError::InvalidAddress(format!(
+                "invalid IPv6 address in '{raw}'"
+            )));
+        }
+        (bracketed, port_str)
+    } else {
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
+            return Err(PairingError::InvalidAddress(format!(
+                "invalid peer address '{raw}': expected <HOST:PORT>"
+            )));
+        };
+        if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+            return Err(PairingError::InvalidAddress(format!(
+                "invalid peer address '{raw}': IPv6 addresses must be bracketed as [<IPv6>]:<PORT>"
+            )));
+        }
+        if host.parse::<std::net::Ipv4Addr>().is_err() {
+            let trimmed_dot = host.strip_suffix('.').unwrap_or(host);
+            if trimmed_dot.is_empty() || host.len() > 253 {
+                return Err(PairingError::InvalidAddress(format!(
+                    "invalid host in '{raw}': must be 1..=253 characters"
+                )));
+            }
+            let labels: Vec<&str> = trimmed_dot.split('.').collect();
+            let valid_dns = labels.iter().all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) && labels
+                .iter()
+                .any(|label| label.bytes().any(|b| b.is_ascii_alphabetic() || b == b'-'));
+            if !valid_dns {
+                return Err(PairingError::InvalidAddress(format!(
+                    "invalid host '{host}' in '{raw}': expected IPv4, [IPv6], or valid DNS name"
+                )));
+            }
+        }
+        (host, port_str)
+    };
+    let port: u16 = port_str.parse().map_err(|_| {
+        PairingError::InvalidAddress(format!(
+            "invalid port '{port_str}' in '{raw}': expected 1..=65535"
+        ))
+    })?;
+    if port == 0 {
+        return Err(PairingError::InvalidAddress(format!(
+            "invalid port 0 in '{raw}': expected 1..=65535"
+        )));
+    }
+    let _ = host;
+    Ok(raw.to_string())
 }
 
 /// Process-wide registry mapping each `FedState` (by its DB `Arc`) to its `PairingRuntime`,
@@ -395,7 +456,7 @@ impl PairingService {
             StoreError::Removed | StoreError::NoActiveGrant => {
                 PairingError::NotFound(err.to_string())
             }
-            StoreError::Invalid(m) => PairingError::InvalidDeviceId(m.to_string()),
+            StoreError::Invalid(m) => PairingError::InvalidAddress(m.to_string()),
             other => PairingError::Internal(other.to_string()),
         }
     }
@@ -684,6 +745,17 @@ impl PairingService {
         intent: LiveIntent,
         addresses: Vec<SocketAddr>,
     ) -> Result<ActivationSummary, PairingError> {
+        let hinted = addresses.into_iter().map(|a| (None, a)).collect();
+        self.run_initiator_and_wait_with_hints(fed, intent, hinted)
+            .await
+    }
+
+    pub async fn run_initiator_and_wait_with_hints(
+        self: &Arc<Self>,
+        fed: &Arc<FedState>,
+        intent: LiveIntent,
+        addresses: Vec<(Option<String>, SocketAddr)>,
+    ) -> Result<ActivationSummary, PairingError> {
         let Some(_out_permit) = self.budgets.outbound.try_acquire() else {
             self.budgets.record_refusal("pairing.attempt_budget");
             let _ = self
@@ -716,7 +788,7 @@ impl PairingService {
         let connector = TlsConnector::from(client_cfg);
 
         let mut last_err = PairingError::Unreachable("no candidate addresses".into());
-        for addr in addresses {
+        for (raw_addr_hint, addr) in addresses {
             let tcp = match tokio::time::timeout(
                 OUTBOUND_PROBE_TIMEOUT,
                 tokio::net::TcpStream::connect(addr),
@@ -843,23 +915,18 @@ impl PairingService {
                             .map_err(Self::map_store_error)?;
                     let fed_act = fed.clone();
                     let intent_id = intent.intent_id;
-                    let peer_id = intent.peer_id;
-                    let explicit_addr = intent.explicit_addr.clone();
+                    let explicit_addr = raw_addr_hint.or_else(|| intent.explicit_addr.clone());
                     let now_i64 = i64::from(now_utc);
                     let (_, committed_rev) = tokio::task::spawn_blocking(move || {
                         let db = fed_act.db.lock().unwrap_or_else(|e| e.into_inner());
-                        let (act, mut rev) =
-                            store::activate(&db, &own_id, &intent_id, &verified, now_i64)?;
-                        if let Some(ref addr_str) = explicit_addr {
-                            rev = store::set_peer_addr(
-                                &db,
-                                &peer_id,
-                                addr_str,
-                                "pair_start",
-                                now_i64,
-                            )?;
-                        }
-                        Ok::<_, StoreError>((act, rev))
+                        store::activate_with_addr(
+                            &db,
+                            &own_id,
+                            &intent_id,
+                            &verified,
+                            now_i64,
+                            explicit_addr.as_deref().map(|s| (s, "pair_start")),
+                        )
                     })
                     .await
                     .map_err(|e| PairingError::Internal(e.to_string()))?
@@ -1016,24 +1083,15 @@ impl PairingService {
                     VerifiedReceipts::verify(&artifacts.receipt_r, &artifacts.receipt_i, &ctx)
                         .map_err(Self::map_store_error)?;
                 let db = fed_act.db.lock().unwrap_or_else(|e| e.into_inner());
-                let (_, mut rev) = store::activate(
+                let (_, rev) = store::activate_with_addr(
                     &db,
                     &own_id,
                     &intent.intent_id,
                     &verified,
                     i64::from(now_utc),
+                    intent.explicit_addr.as_deref().map(|s| (s, "pair_accept")),
                 )
                 .map_err(Self::map_store_error)?;
-                if let Some(ref addr_str) = intent.explicit_addr {
-                    rev = store::set_peer_addr(
-                        &db,
-                        &intent.peer_id,
-                        addr_str,
-                        "pair_accept",
-                        i64::from(now_utc),
-                    )
-                    .map_err(Self::map_store_error)?;
-                }
                 committed_rev_out = Some(rev);
                 Ok(())
             },

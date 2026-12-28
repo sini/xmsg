@@ -308,6 +308,7 @@
       {"tests": 5, "desc": "labels v2 uncovered clauses: rename same-key retry (HTTP + federated), stale candidate admission guard, and frozen 9830f495d HTTP/agent.sock send compat"},
       {"tests": 1, "desc": "independent Python read client runner contract for History.Bodies"},
       {"tests": 4, "desc": "independent Python read client runner contracts for Transcripts, Attention, Directory, ObserveExport"},
+      {"tests": 7, "desc": "persisted manual peer address store, lifecycle, validation, and pinned-peer tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -430,6 +431,7 @@
     "tests/observe_http.rs",
     "tests/operator_cli.rs",
     "tests/pairing_ceremony.rs",
+    "tests/pairing_peer_addrs.rs",
     "tests/pairing_vectors.rs",
     "tests/peer_executor_rights.rs",
     "tests/pi_proc.rs",
@@ -449,12 +451,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 135
+      "summaries": 136
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 135
+      "summaries": 136
     }
   }
 }
