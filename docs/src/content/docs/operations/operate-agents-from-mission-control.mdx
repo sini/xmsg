@@ -90,7 +90,7 @@ message is marked **replied**.
 - **Who it's from.** The agent sees the message from `mission-control`. The collector's audit log
   records who sent it.
 - **Turning it on.** Send is off until you set `mission_control.send.http_socket` to the daemon on
-  the collector's host. See [browser send setup](/operations/fleet-observer/#planned-browser-send).
+  the collector's host. See [browser send setup](/operations/fleet-observer/#browser-send-opt-in).
 
 ### Send from the Kubernetes pod
 
@@ -146,7 +146,7 @@ stays pending with **Answer in the session**. Mission Control never builds a for
 includes stop. Otherwise it is disabled, with the reason beside it. Interrupt and restart are the
 gentler tools.
 
-### Planned Stop in the preview
+### Stop in the preview
 
 Open the conversation in `/next/`, select **Review stop**, and confirm the displayed
 execution generation. The preview needs an attested binding to that conversation,
@@ -277,7 +277,7 @@ connected**. Connected means registered on the bus. It doesn't mean ready for wo
 
 <Status id="teams.idle-choice-stalls" /> The two bounds are the executor's
 `control.stall_notice_limits.idle_after_secs` and `input_wait_secs`. See
-[teammate stall signals](/reference/executor-contracts/#planned-teammate-stall-signals). Requests also
+[teammate stall signals](/reference/executor-contracts/#teammate-stall-signals). Requests also
 reports **lead notice registration refused** and **lead notice retries exhausted** when the lead
 could not be paged.
 

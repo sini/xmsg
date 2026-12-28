@@ -227,7 +227,7 @@ always pass `--output` to write a private `0600` copy and never mutate the Nix s
   picking arbitrarily. On hosts with multiple active state roots, pin the target socket explicitly
   with `XMSG_*_SOCK` or `--*-sock`.
 
-## Planned label migration
+## Label migration
 
 Stop old writers and keep a consistent owner-only SQLite snapshot before upgrade.
 On an offline copy, run `cargo run --example label-migration -- preview PATH`

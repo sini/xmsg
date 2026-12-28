@@ -13,7 +13,7 @@ Mission Control collector ([Mission Control in Kubernetes](/operations/mission-c
 a gateway or a certificate issuer. Install directly from a repository checkout.
 
 <Aside type="note" title="Checkout version">
-The chart and examples are planned for the next release. The disposable fixture
+The chart and examples are available on the main branch. The disposable fixture
 has been verified with Helm 4.3.1, kind 0.33 and Kubernetes 1.37: two releases exchanged
 a message and reply, and a recreated pod retained its stored reply and exchanged
 another message. Uninstalling and reinstalling both releases also retained their
@@ -246,7 +246,7 @@ mount and, if it sets no `securityContext`, the hardened one. `leaf.volumes` add
 pod volumes those containers mount. The app reaches the leaf at
 `/run/xmsg/register.sock` and `/run/xmsg/agent.sock`.
 
-**Planned leaf chart values for reverse observation.** To let a collector read
+**Leaf chart values for reverse observation.** To let a collector read
 through the existing hub connection, merge these fields into the example's
 `leaf` block. Keep `alice.hub` in `leaf.hubs`. Use the literal certificate
 identities for the three endpoints.
