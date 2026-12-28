@@ -161,7 +161,7 @@ xmsg register codex --unrevoke <session-uuid>
 
 <Status id="harness.codex-launch-labels" />
 
-Planned. Give a dedicated process its own environment and check `xmsg list`.
+Give a dedicated process its own environment and check `xmsg list`.
 
 ```sh
 XMSG_LABEL=reviewer codex --no-daemon
@@ -174,7 +174,7 @@ The working directory basename is the fallback. Two roots can both
 keep `reviewer` without a numeric suffix. Choose the full address to
 reach one of them.
 
-Planned. The MCP `label` tool requires matching, verified root session
+The MCP `label` tool requires matching, verified root session
 and thread metadata. A child thread cannot relabel its parent. If the adapter
 cannot establish a whole session, use a verified launch label instead.
 
@@ -234,7 +234,7 @@ background-task gaps remain unclassified (`unknown(unreported)`).
 
 ## Deciding permission requests from Mission Control (prototype)
 
-**Planned, prototype only.** Off by default. When xmsg is built with the
+**Prototype only (off by default).** Off by default. When xmsg is built with the
 `mc-contracts` feature and `xmsg serve` is started with a loopback-only
 `--requests-grpc-listen <loopback-addr>` (non-loopback addresses are refused)
 and `--requests-grpc-token <token>` (`authorization: Bearer <token>`, bound to
@@ -306,7 +306,7 @@ names, arguments and results, and timestamps. Unknown records and other fields
 are omitted. Long text fields are marked truncated. Secrets inside visible
 message and tool text remain visible to an authorized owner.
 
-Mission Control access and the federated route are planned. Their authorization,
+Mission Control access and the federated route are available on the main branch (opt-in per node/collector). Their authorization,
 node opt-in and audit checks are separate from the local reader.
 
 ## Awaited reply idle notices

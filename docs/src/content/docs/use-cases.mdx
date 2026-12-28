@@ -141,7 +141,7 @@ A tag never means authority or exclusivity. Holders are visible only within the 
 
 ## Replace a teammate whose context is spent
 
-This workflow is planned and not yet released. When `status` reports
+When `status` reports
 `attention.state == "context_exhausted"` (or an operator
 wants a fresh generation on the same lane), issue `replace` against the
 current `Target::Execution { session_id, generation }` with
@@ -180,7 +180,7 @@ environment. The executor then starts the harness's own TUI (`codex`,
 
 ## Spawn a Codex teammate and collect its result
 
-With the [planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
+With the [local teams tools](/reference/executor-contracts/#local-teams-tools)
 enabled and an owner-configured team named `codex-review`, a parent can call
 `spawn` with this input:
 
@@ -226,7 +226,7 @@ with `completes: true`. If that completion never arrives at the lead, call
 
 Check `replies` for the marked completion. To stop that worker, use the
 same execution fields with `stop` and a separate request ID such as `stop-42`.
-See [outcomes and recovery](/reference/executor-contracts/#planned-direct-peer-launch).
+See [outcomes and recovery](/reference/executor-contracts/#direct-peer-launch).
 
 ## Collect a headless ACP worker’s answer
 
@@ -332,7 +332,7 @@ with the shipped unqualified bridge it refuses rather than returning a forged
 identity or launching work. A same-UID process, parent label or bus message is not
 that grant. See [executor commands](/reference/executor-contracts/#optional-executor-commands).
 
-Planned for the next release, if `call` loses a dispatch reply it tries
+If `call` loses a dispatch reply it tries
 to recover the receipt automatically. If the outcome remains unknown,
 query the original ID as the same caller. For example, to check
 `dispatch-1` after the broker returns, run
@@ -364,7 +364,7 @@ ancestry, and unlisted callers remain denied.
 
 <Status id="mission-control.http" />
 
-The planned attention snapshot gives an operator's script a read-only view
+The attention snapshot gives an operator's script a read-only view
 of open items. Issue a machine token with the explicit
 `{"kind":"attention"}` scope. Save the handle once into an owner-only
 credential file. A poller sends the credential in the Authorization header.
