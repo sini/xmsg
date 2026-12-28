@@ -53,6 +53,11 @@ fn codex_compact_two_terminal_pty_e2e() {
         return;
     };
     let Some(python) = find_on_path("python3").and_then(|p| p.canonicalize().ok()) else {
+        if std::env::var_os("XMSG_REQUIRE_EXECUTOR").as_deref() == Some(OsStr::new("1"))
+            || std::env::var_os("XMSG_EXECUTOR_REQUIRE_TMUX").as_deref() == Some(OsStr::new("1"))
+        {
+            panic!("python3 is required here but is not on PATH");
+        }
         eprintln!("skipped: python3 is not on PATH");
         return;
     };
