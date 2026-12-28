@@ -850,3 +850,152 @@ async fn oracle9_post_commit_reset_failure_stops_fed_and_recovers_on_restart() {
     a2.stop().await;
     b.stop().await;
 }
+
+#[tokio::test]
+async fn oracle10_post_reset_before_restart_surfaces_new_id_and_refuses_pairing() {
+    let tmp_a = tempdir().unwrap();
+    fs::set_permissions(tmp_a.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let a = Node::start_in(
+        tmp_a,
+        "alice",
+        &["--fed-listen".into(), "127.0.0.1:0".into()],
+        true,
+    )
+    .await;
+
+    let id1 = a.cli_ok(&["pair", "id"]).await.trim().to_string();
+    assert!(id1.starts_with("xmsg-spki1:"));
+
+    // 1. `pair reset --yes` (non-JSON) prints both the old ID and the new ID.
+    let reset1 = a.cli(&["pair", "reset", "--yes"]).await;
+    assert!(
+        reset1.status.success(),
+        "first pair reset --yes failed: stderr={}",
+        String::from_utf8_lossy(&reset1.stderr)
+    );
+    let reset1_stdout = String::from_utf8_lossy(&reset1.stdout).to_string();
+    let reset1_stderr = String::from_utf8_lossy(&reset1.stderr).to_string();
+    let id2 = reset1_stdout.trim().to_string();
+    assert!(id2.starts_with("xmsg-spki1:"));
+    assert_ne!(id2, id1);
+    assert!(
+        reset1_stdout.contains(&id1) || reset1_stderr.contains(&id1),
+        "pair reset --yes must print old ID {id1}; stdout={reset1_stdout:?} stderr={reset1_stderr:?}"
+    );
+    assert!(
+        reset1_stderr.to_ascii_lowercase().contains("restart"),
+        "pair reset --yes must mention restart; stderr={reset1_stderr:?}"
+    );
+
+    // 2. Before restart, `pair id` (human and JSON) returns id2 and says restart is needed.
+    let pid_human = a.cli(&["pair", "id"]).await;
+    assert!(pid_human.status.success());
+    assert_eq!(String::from_utf8_lossy(&pid_human.stdout).trim(), id2);
+    assert!(
+        String::from_utf8_lossy(&pid_human.stderr)
+            .to_ascii_lowercase()
+            .contains("restart"),
+        "pair id must say restart is needed; stderr={}",
+        String::from_utf8_lossy(&pid_human.stderr)
+    );
+
+    let pid_json: Value = serde_json::from_str(&a.cli_ok(&["pair", "id", "--json"]).await).unwrap();
+    assert_eq!(pid_json["device_id"], json!(id2));
+    assert_eq!(pid_json["restart_required"], json!(true));
+
+    // 3. Before restart, `doctor --json` returns id2 and says restart is needed.
+    let db_str = a.tmp.path().join("xmsg.db").display().to_string();
+    let doc_out = a.cli(&["doctor", "--db-path", &db_str, "--json"]).await;
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    let dev_check = doc_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "pairing.device_id")
+        .expect("pairing.device_id check present");
+    let dev_msg: Value = serde_json::from_str(dev_check["message"].as_str().unwrap()).unwrap();
+    assert_eq!(dev_msg["device_id"], json!(id2));
+    assert_eq!(dev_msg["restart_required"], json!(true));
+    assert!(
+        dev_msg["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("restart"),
+        "doctor pairing.device_id must say restart is needed: {dev_msg}"
+    );
+
+    // 4. Before restart, `pair start` and `pair accept` are refused with "restart required" and store nothing.
+    let dummy_peer = "xmsg-spki1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let start_out = a
+        .cli(&[
+            "pair",
+            "start",
+            dummy_peer,
+            "--profile",
+            "owner-device",
+            "--address",
+            "127.0.0.1:1",
+            "--json",
+        ])
+        .await;
+    assert!(
+        !start_out.status.success(),
+        "pair start must fail before restart"
+    );
+    let start_msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&start_out.stdout),
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    assert!(
+        start_msg.to_ascii_lowercase().contains("restart required"),
+        "pair start must mention 'restart required', got: {start_msg}"
+    );
+
+    let accept_out = a
+        .cli(&[
+            "pair",
+            "accept",
+            dummy_peer,
+            "--profile",
+            "owner-device",
+            "--json",
+        ])
+        .await;
+    assert!(
+        !accept_out.status.success(),
+        "pair accept must fail before restart"
+    );
+    let accept_msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&accept_out.stdout),
+        String::from_utf8_lossy(&accept_out.stderr)
+    );
+    assert!(
+        accept_msg.to_ascii_lowercase().contains("restart required"),
+        "pair accept must mention 'restart required', got: {accept_msg}"
+    );
+
+    let conn = rusqlite::Connection::open(a.tmp.path().join("xmsg.db")).unwrap();
+    let intent_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pairing_intents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(intent_count, 0, "refused start/accept must store nothing");
+
+    // 5. A second `pair reset --yes --json` before restart works from id2 -> id3.
+    let reset2_json: Value =
+        serde_json::from_str(&a.cli_ok(&["pair", "reset", "--yes", "--json"]).await).unwrap();
+    assert_eq!(reset2_json["reset"], json!(true));
+    assert_eq!(reset2_json["old_device_id"], json!(id2));
+    let id3 = reset2_json["device_id"].as_str().unwrap().to_string();
+    assert_ne!(id3, id2);
+    assert_ne!(id3, id1);
+
+    let pid_after: Value =
+        serde_json::from_str(&a.cli_ok(&["pair", "id", "--json"]).await).unwrap();
+    assert_eq!(pid_after["device_id"], json!(id3));
+    assert_eq!(pid_after["restart_required"], json!(true));
+
+    a.stop().await;
+}

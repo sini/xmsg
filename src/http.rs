@@ -381,9 +381,13 @@ async fn pairing_id_handler(
     require_local_non_plugin_owner(&state, &peer, "pairing id")?;
     let (fed, rt) = pairing_fed_and_runtime(&state)?;
     let id_rt = crate::fed_identity::runtime_for(&fed.db);
+    let restart_required = id_rt.as_ref().is_some_and(|s| *s.reset_tx.borrow() > 0);
     match rt.service.own_device_id(&fed) {
         Ok(id) => {
             let mut out = json!({ "device_id": id.to_device_id_string() });
+            if restart_required {
+                out["restart_required"] = json!(true);
+            }
             if let Some(err) = id_rt.and_then(|s| s.status_error) {
                 out["federation_error"] = json!(err);
             }

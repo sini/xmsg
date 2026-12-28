@@ -4478,6 +4478,9 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
     } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         if let Some(id) = v.get("device_id").and_then(|d| d.as_str()) {
             println!("{id}");
+            if let Some(old_id) = v.get("old_device_id").and_then(|d| d.as_str()) {
+                eprintln!("Previous device ID: {old_id}");
+            }
             if let Some(err) = v.get("federation_error").and_then(|e| e.as_str()) {
                 eprintln!("warning: {err}");
             }

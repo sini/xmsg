@@ -55,6 +55,8 @@ pub enum PairingError {
     CallerIndeterminate(String),
     #[error("pairing.legacy_config_owned: {0}")]
     LegacyConfigOwned(String),
+    #[error("pairing.restart_required: {0}")]
+    RestartRequired(String),
     #[error("pairing.unblock_would_restore: {0}")]
     UnblockWouldRestore(String),
     #[error("pairing.reload_failed: committed={committed_revision} installed={installed_revision} error={error}")]
@@ -93,6 +95,7 @@ impl PairingError {
             Self::StartupCancelFailed(_) => "pairing.startup_cancel_failed",
             Self::CallerIndeterminate(_) => "pairing.caller_indeterminate",
             Self::LegacyConfigOwned(_) => "pairing.legacy_config_owned",
+            Self::RestartRequired(_) => "pairing.restart_required",
             Self::UnblockWouldRestore(_) => "pairing.unblock_would_restore",
             Self::ReloadFailed { .. } => "pairing.reload_failed",
             Self::TargetsRequired(_) => "pairing.targets_required",

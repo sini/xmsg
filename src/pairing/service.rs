@@ -438,6 +438,13 @@ impl PairingService {
 
     /// Own canonical `xmsg-spki1:...` device ID, or `pairing.key_algorithm` on a P-256 node (§5.2).
     pub fn own_device_id(&self, fed: &FedState) -> Result<SpkiDeviceId, PairingError> {
+        if let Some(rt) = crate::fed_identity::runtime_for(&fed.db) {
+            if *rt.reset_tx.borrow() > 0 {
+                if let Some(dev_id) = rt.recorded_device_id {
+                    return Ok(SpkiDeviceId(dev_id));
+                }
+            }
+        }
         if let Some(cert_der) = fed.own_cert_der() {
             return ed25519_device_id_from_cert(&cert_der);
         }
@@ -505,6 +512,11 @@ impl PairingService {
         grant_not_after: Option<i64>,
         explicit_addr: Option<String>,
     ) -> Result<(LiveIntent, bool), PairingError> {
+        if crate::fed_identity::runtime_for(&fed.db).is_some_and(|s| *s.reset_tx.borrow() > 0) {
+            return Err(PairingError::RestartRequired(
+                "restart required: identity was reset; restart `xmsg serve` before pairing".into(),
+            ));
+        }
         // Carry-in N2: retry startup cancel at the start of every accept/start.
         if !self.is_startup_cancel_done() {
             self.attempt_startup_cancel(fed)?;
@@ -1412,11 +1424,22 @@ impl PairingService {
             .map_err(|e| PairingError::Internal(e.to_string()))??;
 
         let installed_rev = fed.current_peers().authority_revision;
+        let restart_required =
+            crate::fed_identity::runtime_for(&fed.db).is_some_and(|s| *s.reset_tx.borrow() > 0);
         let device_id = match self.own_device_id(fed) {
-            Ok(id) => serde_json::json!({
-                "status": "info",
-                "device_id": id.to_device_id_string(),
-            }),
+            Ok(id) => {
+                let mut obj = serde_json::json!({
+                    "status": "info",
+                    "device_id": id.to_device_id_string(),
+                });
+                if restart_required {
+                    obj["restart_required"] = serde_json::json!(true);
+                    obj["message"] = serde_json::json!(
+                        "Federation has stopped after identity reset; restart `xmsg serve` to start federation with this identity."
+                    );
+                }
+                obj
+            }
             Err(e) => serde_json::json!({
                 "status": "warn",
                 "code": "pairing.key_algorithm",
