@@ -713,22 +713,48 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
         "set-addr for removed peer must fail"
     );
 
-    // 3. Expiry on D -> expire grant in A's DB and restart -> send, list --node, replies, set-addr all refuse.
-    let (tmp_a, svc_a, fp_a) = a.stop().await;
-    {
-        let dev_d = xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_d)
+    // 3. Expiry on D while A runs -> send, list --node, replies, set-addr all refuse live. The
+    // margin grows until A has started and used the grant before it expires.
+    let unix_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .0;
-        let conn_a = rusqlite::Connection::open(tmp_a.path().join("node.db")).unwrap();
-        let updated = conn_a
-            .execute(
-                "UPDATE pairing_grants SET not_after = 1 WHERE subject = ?1",
-                rusqlite::params![dev_d.as_slice()],
-            )
-            .unwrap();
-        assert_eq!(updated, 1, "expected 1 grant row for {id_d}");
+            .as_secs() as i64
+    };
+    let dev_d = xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_d)
+        .unwrap()
+        .0;
+    let mut a = a;
+    let mut not_after = 0;
+    for margin in [10, 40, 160] {
+        let (tmp_a, svc_a, fp_a) = a.stop().await;
+        {
+            let conn_a = rusqlite::Connection::open(tmp_a.path().join("node.db")).unwrap();
+            not_after = unix_now() + margin;
+            let updated = conn_a
+                .execute(
+                    "UPDATE pairing_grants SET not_after = ?1 WHERE subject = ?2",
+                    rusqlite::params![not_after, dev_d.as_slice()],
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "expected 1 grant row for {id_d}");
+        }
+        a = Node::start_in(tmp_a, &svc_a, Some(fp_a)).await;
+        let before = a.cli(&["list", "--node", &id_d, "--json"]).await;
+        if unix_now() < not_after {
+            assert!(
+                before.status.success(),
+                "the grant must work until it expires: {}",
+                String::from_utf8_lossy(&before.stderr)
+            );
+            break;
+        }
+        not_after = 0;
     }
-    let mut a = Node::start_in(tmp_a, &svc_a, Some(fp_a)).await;
+    assert!(not_after > 0, "A never started before the grant expired");
+    while unix_now() <= not_after {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     check_refused(&a, &id_d, "dave", &msg_d_id, "expiry live").await;
     let set_d = a.cli(&["pair", "set-addr", &id_d, &addr_d]).await;
     assert!(
