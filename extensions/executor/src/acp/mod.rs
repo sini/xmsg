@@ -67,6 +67,13 @@ pub(crate) fn allowed_approval_modes(harness: &Harness) -> &'static [&'static st
 }
 
 impl Adapter {
+    pub(super) fn pinned_adapter_version(&self) -> Option<&'static str> {
+        match self.harness {
+            Harness::Claude => Some(claude::ADAPTER_VERSION),
+            Harness::Codex => Some(codex::ADAPTER_VERSION),
+            Harness::Agy | Harness::Demo => None,
+        }
+    }
     pub fn for_pin(pin: &HarnessPin) -> Result<Self, Error> {
         let matches = pin.protocol_version == 1
             && match pin.harness {

@@ -1,4 +1,4 @@
-//! Scripted `claude-agent-acp` 0.108.0 JSON-RPC peer for Claude Code 2.1.354 compaction.
+//! Scripted `claude-agent-acp` 0.108.0 JSON-RPC peer for Claude Code 2.1.327 compaction.
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -55,6 +55,7 @@ fn serve(stream: UnixStream, script: ClaudeScript) -> usize {
                         "id": id,
                         "result": {
                             "protocolVersion": 1,
+                            "agentInfo": {"name": "claude-agent-acp", "version": "0.108.0"},
                             "agentCapabilities": {
                                 "loadSession": true,
                                 "promptCapabilities": {"embeddedContext": true, "image": true}

@@ -83,6 +83,7 @@ pub struct Driver {
     load_advertised: bool,
     close_advertised: bool,
     compact_advertised: bool,
+    agent_version_matches: bool,
     close_requested: bool,
     close_result: Option<bool>,
     #[cfg(test)]
@@ -114,6 +115,7 @@ impl Driver {
             load_advertised: false,
             close_advertised: false,
             compact_advertised: false,
+            agent_version_matches: false,
             close_requested: false,
             close_result: None,
             #[cfg(test)]
@@ -430,7 +432,7 @@ impl Driver {
                 turn_id,
             } => {
                 self.session_matches(&native_session_id)?;
-                if self.adapter.harness() != &Harness::Claude || !self.compact_advertised {
+                if self.adapter.harness() != &Harness::Claude || !self.compact_advertised() {
                     return Err(Error::Unsupported);
                 }
                 self.prompt_preconditions(&native_session_id, &turn_id)?;
@@ -590,7 +592,7 @@ impl Driver {
     }
 
     pub fn compact_advertised(&self) -> bool {
-        self.compact_advertised
+        self.compact_advertised && self.agent_version_matches
     }
 
     fn prompt_preconditions(&self, native_session_id: &str, turn_id: &str) -> Result<(), Error> {
@@ -676,6 +678,16 @@ impl Driver {
                 self.close_advertised = capabilities
                     .pointer("/sessionCapabilities/close")
                     .is_some_and(Value::is_object);
+                self.agent_version_matches =
+                    self.adapter
+                        .pinned_adapter_version()
+                        .is_some_and(|expected| {
+                            reply
+                                .result
+                                .pointer("/agentInfo/version")
+                                .and_then(Value::as_str)
+                                == Some(expected)
+                        });
                 self.initialized = true;
                 Event::Initialized {
                     advertised_capabilities: reply.result,
