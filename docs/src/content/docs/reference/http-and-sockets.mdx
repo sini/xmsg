@@ -161,7 +161,7 @@ On `http.sock`, `GET /healthz` also includes the detector state and announce pos
 
 Like `build_revision`, `discovery` is omitted from the optional TCP health response.
 
-### Planned tailnet discovery health
+### Tailnet discovery health
 
 On `http.sock`, `GET /healthz` includes `discovery.tailnet` with the source
 state and aggregate counts. This data is omitted from optional TCP health.
@@ -450,7 +450,7 @@ and attachment operations require `"capabilities": {"attachments": true}` (defau
 | `{"action":"ack","session":S,"message_id":M}` | `{"status":"ok"}` |
 | `{"action":"activity","session":S,"address":A,"state":"working"\|"idle"}` | `{"status":"ok"}` for an active declared poll registration on a daemon with `--activity` |
 
-Planned activity reports are an optional addition to the declared v1 protocol.
+Activity reports are an optional addition to the declared v1 protocol.
 Send `working` when a turn starts and `idle` when it ends, for example:
 
 ```json
@@ -473,7 +473,7 @@ longer held. After release, disconnect, or replacement, use the new registration
 address for subsequent reports. The frame grants no delivery or control permissions.
 
 
-### Planned Sessions provider reads
+### Sessions provider reads
 
 The in-process Sessions service reads the exact execution generation for a
 local node and session. Lookup resolves the current generation. GetExecution
@@ -519,18 +519,18 @@ loopback routes:
 | `/fed/v2/replies` | `POST` | Delivers a reply back to the originating node. |
 | `/fed/v2/messages/{id}/replies` | `GET` | Pulls stored replies for a message sent by an outbound-linked or leaf node. |
 | `/fed/v2/observe/events`, `/fed/v2/observe/snapshot` | `GET` | Bounded stored metadata for a peer with an explicit `observe` grant. |
-| `/fed/v2/observe/harness-live` | `POST` | Planned Codex snapshot and live stream for an explicitly authorized transcript peer. |
-| `/fed/v2/observe/harness-live/claude` | `POST` | Planned Claude snapshot and live stream for an explicitly authorized transcript peer. |
-| `/fed/v2/observe/history` | `GET` | Planned source-owned conversation metadata pages for a peer with an explicit `observe` grant. |
+| `/fed/v2/observe/harness-live` | `POST` | Codex snapshot and live stream for an explicitly authorized transcript peer. |
+| `/fed/v2/observe/harness-live/claude` | `POST` | Claude snapshot and live stream for an explicitly authorized transcript peer. |
+| `/fed/v2/observe/history` | `GET` | Source-owned conversation metadata pages for a peer with an explicit `observe` grant. |
 | `/fed/v2/sessions` | `GET` | Returns this node's filtered recipient list for mesh `list`. |
-| `/fed/v2/routed/sessions` | `GET` | Planned: [routed `list`](/concepts/federation/#routed-list). A route member names the member it lists in `x-xmsg-routed-node`; the hub asks that member, naming the attested asker in `x-xmsg-routed-origin`. Returns the same body as `/fed/v2/sessions?v=3`, or the hub's view of the member as an error. |
+| `/fed/v2/routed/sessions` | `GET` | [Routed `list`](/concepts/federation/#routed-list). A route member names the member it lists in `x-xmsg-routed-node`; the hub asks that member, naming the attested asker in `x-xmsg-routed-origin`. Returns the same body as `/fed/v2/sessions?v=3`, or the hub's view of the member as an error. |
 | `/fed/v2/inbox`, `/fed/v2/inbox/{id}/ack` | `GET`, `POST` | Long-polls and acknowledges items in a leaf or outbound-linked peer's hub mailbox. |
-| `/fed/v2/attachments/{item_id}/{index}?offset=&length=` | `GET` | Planned: reads a bounded raw file range; requires the item's downstream peer and its current hop permission. |
-| `/fed/v2/attachment/{query}` | `POST` | Planned: answers a peer-bound mailbox attachment query with raw bytes or a JSON error. |
+| `/fed/v2/attachments/{item_id}/{index}?offset=&length=` | `GET` | Reads a bounded raw file range; requires the item's downstream peer and its current hop permission. |
+| `/fed/v2/attachment/{query}` | `POST` | Answers a peer-bound mailbox attachment query with raw bytes or a JSON error. |
 | `/fed/v2/list/{query}` | `POST` | Posts a leaf or outbound-linked node's answer to a mailbox `list` query. |
 | `/fed/v2/handoff`, `/fed/v2/handoff/ack` | `POST` | Transfers and acknowledges a parked Claude conversation queue across a user's machines. |
 
-Mailbox control polling is planned for the next release. `GET /fed/v2/inbox?control=true&wait=30`
+Mailbox control polling: `GET /fed/v2/inbox?control=true&wait=30`
 long-polls only peer-bound list and attachment controls, never a durable message. It uses a
 separate bucket of 120 requests per minute (burst 120, refill two per second), with the same
 current-peer and `leaf: true` admission as mailbox reads. `control=false` selects only durable
@@ -585,7 +585,7 @@ can establish whether they were removed. A snapshot with incomplete activity
 coverage cannot establish freshness.
 The collector still requests snapshots independently of event replay.
 
-The planned conversation history response sets `end_of_available_history` at
+The conversation history response sets `end_of_available_history` at
 the end of an authorized source page when there is no continuation or replay
 gap. That marks exhaustion of the available observation index for this source
 and thread. The index projection uses a seven-day window. Body retention is
@@ -609,7 +609,7 @@ ACK or body/transcript readers. Outbound-only leaves are unsupported. See
 | `scope` | absent | If present, 64 lowercase hex characters; required with positive `after`. |
 | `labels` | `false` | Labels require both request opt-in and `observe_labels` on the grant. |
 
-**Planned history pages.** `GET /fed/v2/observe/history?v=1&thread=<id>&limit=100`
+**History pages.** `GET /fed/v2/observe/history?v=1&thread=<id>&limit=100`
 reads the newest retained events for the exact thread from the authenticated
 origin. The response's `v: 1` identifies this history capability. Its node,
 journal epoch and watermark bind the page to one source snapshot. Send the
@@ -732,7 +732,7 @@ Each surface uses the same error codes. HTTP uses `{"error": <code>, "detail": �
     `internal` (`500`).
 
 
-Federated file references and fetch routes are planned for the next release. Message and reply
+Federated file references and fetch routes: message and reply
 envelopes carry an optional `attachments` array; empty arrays are omitted for compatibility.
 A mailbox control item with `kind: "attachment"` carries `query`, `item_id`, `index`, `offset`
 and `length`. Only the authenticated queried peer can answer, once. Raw ranges use the
@@ -855,8 +855,7 @@ operation ID and optionally the revision you reviewed.
 ```
 
 The local adapter implements self-labeling over `agent.sock` JSON frames
-(`capabilities`, `label_show`, `label`). The gRPC `Directory.SetSelfLabel`
-service is planned; read-only collectors omit `OPERATION_SET_SELF_LABEL` and
+(`capabilities`, `label_show`, `label`). Read-only collectors omit `OPERATION_SET_SELF_LABEL` and
 return gRPC `UNIMPLEMENTED`.
 The request has no target or owner selector. A successful receipt gives the
 address, label, source, revision and change flag. The error arm distinguishes
@@ -996,7 +995,7 @@ their WebSocket when the `message_body` capability is offered. The answer has
 type `message_body` and carries `body`, or an error with the code `forbidden`,
 `rate_limited`, `not_found_or_denied`, `unavailable` or `internal`.
 
-### Planned: Codex and Claude live transcript streams
+### Codex and Claude live transcript streams
 
 A direct observation peer with `observe_transcript` can open a registered Codex
 root when activity export and Codex transcript reads are enabled on that node.
@@ -1035,7 +1034,7 @@ with `X-Xmsg-Harness-Timestamps: 1` on direct node requests. Older nodes and old
 rows can omit the timestamp. The incarnation and append offset still identify
 the row and govern replay.
 
-### Planned: batched text reads
+### Batched text reads
 
 A capture-disabled node returns that disposition without body text. A
 single-body read uses HTTP 403 with the `capture_disabled` error code.
@@ -1153,10 +1152,10 @@ refuses non-`list` verbs locally). Every answer is HTTP 200 with a JSON body:
 
 The node forwards `list`, `status` and `result` (`executor_observe`),
 `dispatch` and `stop` (`execute`), `approve` and `approval_review` (`approve`),
-`events` (`live_view`) and `pane` (`pane`). Every other verb is refused with
-`not_found_or_denied`. Planned: `interrupt` and `replace` under `execute`.
+`events` (`live_view`), `pane` (`pane`), `interrupt`, and `replace` (under `execute`). Every other verb is refused with
+`not_found_or_denied`.
 
-`forwarded: false` is always definite: nothing reached the executor. Planned:
+`forwarded: false` is always definite: nothing reached the executor.
 Mission Control reads every `forwarded: false` code other than
 `executor_unreachable` as a refusal that names the node's code, for lifecycle
 commands, remote Decide and approval review alike, and never as
@@ -1220,7 +1219,7 @@ the current activity and transcript grants. It returns only earlier records
 with its normal backward cursor. If the boundary no longer resolves, the
 earlier page is unavailable and the live lane can continue.
 
-## Planned public-selection override transport
+## Public-selection override transport
 
 An authenticated collector can post a bounded JSON request to
 `POST /fed/v2/observe/public-override` on a direct peer (outbound-only relayed
@@ -1321,7 +1320,7 @@ existing exact-pending, freshness, and replay checks.
 | `delegated_rate_ceiling`, `delegated_wildcards` | `5` and `false` |
 | `preview_next` (preview) | `false` |
 
-`preview_next` serves the planned preview client at `/next/`, and its assets,
+`preview_next` serves the preview client at `/next/` (off by default, `preview_next: false`), and its assets,
 behind the same sign-in as `/`. While it is `false`, `/next/` and the preview's
 asset paths answer `404 not found`, like any unknown path.
 
@@ -1365,7 +1364,7 @@ The lease expires at the earliest of the credential's idle expiry, absolute
 expiry, and the connection lease cap. WebSocket close codes include 4401
 for an expired lease and 4403 for revocation or a policy change. The cutoff
 runs from the authority change. The issuer's live registry supplies this
-deadline for the planned WebSocket and SSE writers.
+deadline for the WebSocket and SSE writers.
 
 #### Mission Control v1 messages and resume
 
@@ -1373,7 +1372,7 @@ Every message is a versioned JSON object. WebSocket offers
 `xmsg.mission-control.v1`, then sends `hello` within five seconds before
 `subscribe` or `unsubscribe`. The server accepts text only and ignores
 compression offers. Subscriptions use `fleet`, `attention`, `node`,
-`session`, or (planned, when `executor` capability is granted) `executor` scope.
+`session`, or (when `executor` capability is granted) `executor` scope.
 Both HTTP bindings accept the same scope in the path.
 Percent-encode the session endpoint path segment. The `executor` scope
 delivers `snapshot.executor` and `executor_changed` replacement views
@@ -1417,7 +1416,7 @@ response can use up to 32 KiB including its envelope. Within the shared
 server frame limit, a body or reply over its text limit shows a truncated
 preview. An oversized pane is unavailable while the connection stays open.
 
-#### Planned community roster
+#### Community roster (opt-in)
 
 A Community client may negotiate `public_roster` and subscribe to a `fleet`
 scope without a cursor. The initial `public_roster` frame has the request's
@@ -1442,7 +1441,7 @@ Without the capability, a WebSocket client that requires it gets
 `unsupported`. Native HTTP routes return `unavailable` when the command
 configuration is absent.
 
-| Planned method and path | Message |
+| Method and path | Message |
 | --- | --- |
 | `POST /v1/mission-control/commands/prepare` | `prepare` → `prepared` or an existing receipt |
 | `POST /v1/mission-control/commands/commit` | `commit` → `receipt` |
@@ -1466,7 +1465,7 @@ Mission Control includes that executor ID in its command audit. A prepare
 against an unavailable or stale executor view returns `unavailable` before
 creating an intent, so the client can retry with the same request ID.
 
-The `interrupt` verb is planned and not yet released. It takes a `turn`
+The `interrupt` verb takes a `turn`
 selector, `{"kind":"turn","session_id":S,"generation":G,"turn_id":T}`, and
 empty parameters; any other selector or parameter is `bad_message`, and `stop`
 never takes a `turn` selector. Prepare and commit both bind the selector to the
@@ -1479,7 +1478,7 @@ means the executor recorded it as `requested`; the scope reports what became
 of it. An executor `stale_turn` denial becomes `target_changed`, like
 `stale_generation`.
 
-The `choose` verb is planned and not yet released. It takes a `turn` selector
+The `choose` verb takes a `turn` selector
 and `{"choice_id":C,"answers":{"<select>":["<value>",…]}}`: 1 to 4 selects, 1
 to 16 values each, each value 1 to 4096 bytes with no NUL. There is no text
 field; any other selector or parameter, a missing `answers`, or an extra key is
@@ -1529,7 +1528,7 @@ freed pages that held them are zeroed. `answer_digest` is a replay check, not a
 secret: its salt (the request digest) is stored beside it and a question has at
 most 16 options, so the answer can be recovered by guessing.
 
-#### Planned browser send
+#### Browser send (opt-in)
 
 <Status id="mission-control.browser-send" />
 
@@ -1598,7 +1597,7 @@ settles as `effect_unknown`. Final receipts and consumed intent bindings remain 
 through the configured retention window (30 days by default). Retention
 must exceed the maximum age for a new request (one day by default).
 
-#### Planned command capacity defaults
+#### Command capacity defaults
 
 These settings under `mission_control` apply across HTTP and WebSocket.
 Each per-record limit is bounded by its collector-wide limit. Startup
@@ -1683,7 +1682,7 @@ service name of a different trusted leaf application. The default is
 `mission-control`. The configured peer identity, workload grant, verified
 issuer and subject, and exact endpoint generation must all match.
 
-## Planned direct owner-attested send
+## Direct owner-attested send (opt-in)
 
 The embedded Mission Control leaf can use `POST /fed/v2/messages/owner-attestation` on a
 direct, authenticated peer connection. Ordinary sends still use `POST /fed/v2/messages`.
