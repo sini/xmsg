@@ -322,13 +322,31 @@ pub fn resolve_caller_session_peer(
     }
 }
 
-fn trace_caller_with_steps<F>(
+fn walk_end_not_recipient(peer_pid: u32, end: Option<crate::process::WalkEnd>) -> AppError {
+    use crate::process::WalkEnd;
+    AppError::NotRecipient(match end {
+        Some(WalkEnd::Younger { parent, child }) => {
+            format!("peer PID {peer_pid}: parent {parent} of {child} is not older than it")
+        }
+        Some(WalkEnd::Unreadable(pid)) => format!(
+            "peer PID {peer_pid}: the start time of {pid} cannot be read, so its ancestry is unproven"
+        ),
+        Some(WalkEnd::Reused(pid)) => {
+            format!("peer PID {peer_pid}: PID {pid} was reused while its ancestry was walked")
+        }
+        Some(WalkEnd::Root) | None => {
+            format!("peer PID {peer_pid} does not descend from an active agent session")
+        }
+    })
+}
+
+fn trace_caller_with_steps<I>(
     state: &AppState,
-    peer: &crate::process::PeerCred,
-    steps: F,
-) -> Result<CallerTrace, AppError>
+    peer_pid: u32,
+    steps: I,
+) -> Result<Option<CallerTrace>, AppError>
 where
-    F: FnOnce(&Path, &crate::process::PeerCred) -> Vec<(u32, String)>,
+    I: Iterator<Item = (u32, String)>,
 {
     if state.multi_principal_leaf() {
         return Err(AppError::NotRecipient(
@@ -337,9 +355,9 @@ where
     }
     // In leaf mode the caller's identity is the leaf principal plus the existing uid check, matching http_sender.
     if let Some(p) = state.leaf_principal().filter(|_| state.is_leaf()) {
-        return Ok(CallerTrace::Session(surface::service_session(
+        return Ok(Some(CallerTrace::Session(surface::service_session(
             surface::leaf_service_name(p),
-        )));
+        ))));
     }
     let codex_cfg = {
         let rt_arc = crate::codex::for_state(state);
@@ -349,8 +367,7 @@ where
     };
     let claude_sessions = registry::read_session_entries(&state.sessions_dirs);
     let db = state.db.lock().ok();
-    let walk = steps(&state.agy_config.proc_root, peer);
-    match resolve_caller_session_steps(
+    resolve_caller_session_steps(
         &state.agy_config.proc_root,
         &claude_sessions,
         &state.agy_config,
@@ -359,26 +376,20 @@ where
         &state.svc_store,
         db.as_deref(),
         codex_cfg.as_ref(),
-        peer.pid_or_zero(),
-        walk.into_iter(),
-    )? {
-        Some(trace) => Ok(trace),
-        None => Err(AppError::NotRecipient(format!(
-            "peer PID {} does not descend from an active agent session",
-            peer.pid_or_zero()
-        ))),
-    }
+        peer_pid,
+        steps,
+    )
 }
 
 pub fn trace_caller_or_codex_owner(
     state: &AppState,
     peer: &crate::process::PeerCred,
 ) -> Result<CallerTrace, AppError> {
-    trace_caller_with_steps(state, peer, |proc_root, peer| {
-        crate::process::Ancestry::from_peer(proc_root, peer)
-            .take(32)
-            .collect()
-    })
+    let mut walk = crate::process::Ancestry::from_peer(&state.agy_config.proc_root, peer);
+    match trace_caller_with_steps(state, peer.pid_or_zero(), walk.by_ref().take(32))? {
+        Some(trace) => Ok(trace),
+        None => Err(walk_end_not_recipient(peer.pid_or_zero(), walk.end())),
+    }
 }
 
 fn trace_caller_or_codex_owner_from_ancestry(
@@ -386,9 +397,14 @@ fn trace_caller_or_codex_owner_from_ancestry(
     peer: &crate::process::PeerCred,
     accept_ancestry: &[(u32, String)],
 ) -> Result<CallerTrace, AppError> {
-    trace_caller_with_steps(state, peer, |_, _| {
-        accept_ancestry.iter().take(32).cloned().collect()
-    })
+    match trace_caller_with_steps(
+        state,
+        peer.pid_or_zero(),
+        accept_ancestry.iter().take(32).cloned(),
+    )? {
+        Some(trace) => Ok(trace),
+        None => Err(walk_end_not_recipient(peer.pid_or_zero(), None)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
