@@ -8043,8 +8043,8 @@ pub(crate) async fn send_federated_message_with_mark(
     live_only: bool,
     mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
-    let peers_snapshot = fed_state.current_peers();
-    let peer = peers_snapshot
+    let current_peers = fed_state.current_peers();
+    let peer = current_peers
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
     let peer = &peer;
