@@ -26,11 +26,13 @@ def commands(job):
             yield step["run"][len(prefix) :]
 
 
-def schedule(workflow, docs):
+def schedule(workflow, docs, staging):
     jobs = workflow["jobs"]
     assert "pull_request" not in workflow["on"]
     assert "github.run_id" not in workflow["concurrency"]["group"]
     assert workflow["concurrency"]["cancel-in-progress"] == "false"
+    assert "github.run_id" not in staging["concurrency"]["group"]
+    assert staging["concurrency"]["cancel-in-progress"] == "false"
     assert "pull_request" not in docs["on"]
     assert docs["concurrency"]["group"] != workflow["concurrency"]["group"]
     assert "needs" not in docs["jobs"]["docs"]
@@ -136,7 +138,7 @@ def receipts():
 
 
 workflow = load("ci")
-schedule(workflow, load("docs-pages"))
+schedule(workflow, load("docs-pages"), load("macos-staging"))
 for mutation in (
     "missing",
     "duplicate",
@@ -145,9 +147,11 @@ for mutation in (
     "wrong-sha",
     "ungated-mutants",
     "cancels-active-main",
+    "cancels-active-staging",
 ):
     changed = load("ci")
     docs = load("docs-pages")
+    staging = load("macos-staging")
     checks = changed["jobs"]["linux"]["strategy"]["matrix"]["include"]
     if mutation == "missing":
         checks.pop()
@@ -161,10 +165,12 @@ for mutation in (
         changed["jobs"]["linux-mutants"]["if"] = "github.event_name != 'schedule'"
     elif mutation == "cancels-active-main":
         changed["concurrency"]["cancel-in-progress"] = "true"
+    elif mutation == "cancels-active-staging":
+        staging["concurrency"]["cancel-in-progress"] = "true"
     else:
         docs["jobs"]["pages"]["if"] = "github.event_name == 'push'"
     try:
-        schedule(changed, docs)
+        schedule(changed, docs, staging)
     except (AssertionError, KeyError):
         continue
     raise AssertionError(f"scheduler accepted {mutation}")
