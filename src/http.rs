@@ -199,6 +199,7 @@ pub fn build_unix_router_with_enrollment(
                 .route("/v1/pairing/start", post(pairing_start_handler))
                 .route("/v1/pairing/cancel", post(pairing_cancel_handler))
                 .route("/v1/pairing/remove", post(pairing_remove_handler))
+                .route("/v1/pairing/set-addr", post(pairing_set_addr_handler))
                 .route("/v1/pairing/block", post(pairing_block_handler))
                 .route("/v1/pairing/unblock", post(pairing_unblock_handler))
                 .layer(DefaultBodyLimit::max(4096))
@@ -351,9 +352,15 @@ struct PairingIntentBody {
     principals: Vec<String>,
     grant_not_after: Option<i64>,
     #[serde(default)]
-    addresses: Vec<std::net::SocketAddr>,
+    addresses: Vec<String>,
     #[serde(default)]
     wait: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PairingSetAddrBody {
+    peer_id: String,
+    address: String,
 }
 
 fn default_pairing_profile() -> String {
@@ -419,9 +426,14 @@ async fn pairing_accept_handler(
         Ok(p) => p,
         Err(e) => return AppError::BadRequest(e.to_string()).into_response(),
     };
+    let explicit_addr = body
+        .addresses
+        .first()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let (intent, _reconfirmed) = match rt
         .service
-        .create_intent(
+        .create_intent_with_addr(
             &fed,
             &body.peer_id,
             crate::pairing::service::IntentRole::Responder,
@@ -429,6 +441,7 @@ async fn pairing_accept_handler(
             body.targets,
             body.principals,
             body.grant_not_after,
+            explicit_addr,
         )
         .await
     {
@@ -463,9 +476,14 @@ async fn pairing_start_handler(
         Ok(p) => p,
         Err(e) => return AppError::BadRequest(e.to_string()).into_response(),
     };
+    let explicit_addr = body
+        .addresses
+        .first()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let (intent, _reconfirmed) = match rt
         .service
-        .create_intent(
+        .create_intent_with_addr(
             &fed,
             &body.peer_id,
             crate::pairing::service::IntentRole::Initiator,
@@ -473,16 +491,31 @@ async fn pairing_start_handler(
             body.targets,
             body.principals,
             body.grant_not_after,
+            explicit_addr,
         )
         .await
     {
         Ok(v) => v,
         Err(e) => return pairing_error_response(e),
     };
-    let addrs = if body.addresses.is_empty() {
+    let addrs: Vec<std::net::SocketAddr> = if body.addresses.is_empty() {
         fed.discovery.candidates.read().unwrap().addresses()
     } else {
-        body.addresses
+        let mut resolved = Vec::new();
+        for raw in &body.addresses {
+            match tokio::net::lookup_host(raw.trim()).await {
+                Ok(iter) => resolved.extend(iter),
+                Err(e) => {
+                    let _ = rt
+                        .service
+                        .cancel_intent(&fed, &hex::encode(intent.intent_id))
+                        .await;
+                    return AppError::BadRequest(format!("invalid address '{raw}': {e}"))
+                        .into_response();
+                }
+            }
+        }
+        resolved
     };
     match rt.service.run_initiator_and_wait(&fed, intent, addrs).await {
         Ok(summary) => Json(serde_json::to_value(summary).unwrap()).into_response(),
@@ -519,6 +552,28 @@ async fn pairing_remove_handler(
     };
     match rt.service.remove_grant(&fed, &body.target).await {
         Ok(out) => Json(out).into_response(),
+        Err(e) => pairing_error_response(e),
+    }
+}
+
+async fn pairing_set_addr_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    Json(body): Json<PairingSetAddrBody>,
+) -> axum::response::Response {
+    if let Err(e) = require_local_positive_non_plugin_owner(&state, &peer, "pair set-addr") {
+        return e.into_response();
+    }
+    let (fed, rt) = match pairing_fed_and_runtime(&state) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match rt
+        .service
+        .set_peer_addr(&fed, &body.peer_id, &body.address)
+        .await
+    {
+        Ok(out) => Json(serde_json::to_value(out).unwrap()).into_response(),
         Err(e) => pairing_error_response(e),
     }
 }

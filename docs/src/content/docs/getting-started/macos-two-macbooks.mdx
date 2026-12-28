@@ -20,18 +20,18 @@ This quickstart is planned and has **not been verified end-to-end on two clean n
 
 Choose one of the two documented non-Nix paths on **both** MacBooks (neither is a public zero-pin release yet):
 
-- **Homebrew staging (when an approved staging run pin is published):** follow [macOS Staging](/getting-started/macos-staging/) to run `verify_staging.py preflight`, install via the disposable local tap, prepare the LaunchAgent, and start the service with `brew services start`.
-- **Cargo from source (unverified on this release):** follow [macOS](/getting-started/macos/) to install with `cargo install --locked --git ... xmsg`, run `xmsg serve` (or load the `launchd` LaunchAgent), and check `xmsg list --json` and `xmsg doctor --json`.
+- **Homebrew staging (when an approved staging run pin is published):** follow [macOS Staging](/getting-started/macos-staging/) to run `verify_staging.py preflight`, install via the disposable local tap, prepare the LaunchAgent, and start the service with `brew services start`. Note that `prepare_staging.py prepare` currently emits `serve` without `--fed-listen`, `--fed-cert`, `--fed-key`, or `--peers-file`.
+- **Cargo from source (unverified on this release):** follow [macOS](/getting-started/macos/) to install with `cargo install --locked --git ... xmsg`, generate the Ed25519 certificate/key and `peers.json`, run `xmsg serve --fed-listen ...` (or load the `launchd` LaunchAgent), and check `xmsg list --json` and `xmsg doctor --json`.
 
 To connect a coding harness (Claude Code, Codex, Antigravity, Pi, OpenCode, or Hermes), follow the [macOS harness notes](/getting-started/macos/#connect-claude-code) or the [macOS Staging harness table](/getting-started/macos-staging/).
 
 ## 2. Pair the two MacBooks
 
-With `--fed-listen` enabled on each daemon, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
+With `--fed-listen`, `--fed-cert`, `--fed-key`, and `--peers-file` enabled on each daemon, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
 
 1. Print each MacBook's `xmsg-spki1:` device ID with `xmsg pair id`.
-2. On the responder MacBook, open a `120`-second pairing window for your own second device with `xmsg pair accept <peer-id> --profile owner-device` (if pairing with someone else instead, use `--profile contact --target <recipient>`). If `discovery.mdns` is enabled, this opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
-3. On the initiator MacBook, run `xmsg pair start <peer-id> --profile owner-device` (with `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery, or `--profile contact --target <recipient>` when pairing with someone else), then verify the grant with `xmsg pair list --json`.
+2. On the responder MacBook, open a `120`-second pairing window for your own second device with `xmsg pair accept <peer-id> --profile owner-device` (if pairing with someone else instead, use `--profile contact --target <recipient>`). *(Planned / unreleased)* Pass `--address <HOST:PORT>` if you also want this MacBook to persist the initiator's dial address without relying on LAN mDNS or `tailscaled`; if you omit `--address` and no discovery source is active, `pair accept` prints a notice that this MacBook can receive and answer and to run `xmsg pair set-addr <peer-id> <HOST:PORT>` before starting a new message. If `discovery.mdns` is enabled, this also opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
+3. On the initiator MacBook, run `xmsg pair start <peer-id> --profile owner-device` (with `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery, or `--profile contact --target <recipient>` when pairing with someone else), then verify the grant with `xmsg pair list --json`. *(Planned / unreleased)* The `--address` passed to `pair start` or `pair accept` (or set later with `xmsg pair set-addr`) is persisted in SQLite across daemon restarts.
 
 ## 3. Tailscale fallback on macOS
 
@@ -44,9 +44,9 @@ If the two MacBooks are on different networks and you use Tailscale:
 
 Once paired (or joined to a shared hub), verify messaging from either MacBook using the [CLI & MCP Reference](/reference/cli-and-mcp/):
 
-- Check local and peer visibility: `xmsg list --json` (and `xmsg list --node <remote-node> --json` when paired with `--profile owner-device`, or when a routed hub grant allows `list`).
+- Check local and peer visibility: `xmsg list --json` (and `xmsg list --node <peer-id> --json` when paired with `--profile owner-device`, or when a routed hub grant allows `list`).
 - If both MacBooks connect through a shared hub rather than directly, routed directory discovery (`list` / `xmsg list --node <member>`) requires `"list"` to be opted into the route's `allow` policy on the hub; see [Federation](/concepts/federation/).
-- Send messages with `xmsg send`, inspect message status or replies with `xmsg show` and `xmsg replies <message-id>`, and receive incoming messages through your connected harness or MCP tools.
+- Send messages with `xmsg send <recipient>@<peer-id> "hello"`, inspect message status or replies with `xmsg show <message-id> --json` and `xmsg replies <message-id> --wait 5 --json`, and receive incoming messages through your connected harness or MCP tools.
 
 ## 5. Open Mission Control
 

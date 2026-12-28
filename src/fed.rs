@@ -715,6 +715,8 @@ pub struct PeersMap {
     pub manual_removed: std::collections::HashSet<crate::pairing::auth::GrantId>,
     /// Blocked device IDs merged from the store snapshot.
     pub manual_blocked: std::collections::HashSet<crate::pairing::auth::DeviceId>,
+    /// Persisted dial addresses for manually paired peers (`pairing_peer_addrs`).
+    pub manual_addrs: std::collections::HashMap<crate::pairing::auth::DeviceId, String>,
     /// Shared generation token for §5.4 mark retirement.
     pub generation_token: Arc<crate::pairing::store::GenerationToken>,
 }
@@ -1374,7 +1376,7 @@ impl PeersMap {
         }
         Some(PeerConfig {
             name: name.to_string(),
-            address: crate::pairing::service::known_peer_address(&dev.0).unwrap_or_default(),
+            address: self.manual_addrs.get(&dev.0).cloned().unwrap_or_default(),
             pin: Some(hex_pin),
             ca: None,
             identities: None,
@@ -1389,6 +1391,25 @@ impl PeersMap {
             targets: None,
             dial: None,
         })
+    }
+
+    /// Returns canonical device-ID strings (`xmsg-spki1:...`) for all actively granted
+    /// manual peers not already shadowed by a `peers_by_name` or `name_by_pin` entry.
+    pub fn manual_peer_ids(&self) -> Vec<String> {
+        let now = crate::storage::now_epoch_secs();
+        let mut seen = std::collections::BTreeSet::new();
+        for g in &self.manual_grants {
+            if self.has_active_manual_grant(&g.subject, now) {
+                let id_str = crate::pairing::codec::SpkiDeviceId(g.subject).to_device_id_string();
+                let hex_pin = hex::encode(g.subject);
+                if !self.peers_by_name.contains_key(&id_str)
+                    && !self.name_by_pin.contains_key(&hex_pin)
+                {
+                    seen.insert(id_str);
+                }
+            }
+        }
+        seen.into_iter().collect()
     }
 
     pub fn get_peer_config(&self, name: &str) -> Option<PeerConfig> {
@@ -8363,7 +8384,7 @@ pub async fn poll_federated_replies(
 ) -> Result<Vec<storage::ReplyRecord>, AppError> {
     let current_peers = fed_state.current_peers();
     let peer = current_peers
-        .get(peer_name)
+        .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
     let peer_name = peer.name.as_str();
 
@@ -8371,7 +8392,7 @@ pub async fn poll_federated_replies(
         let crate::discovery::dial::PreparedDirect {
             stream: tls_stream,
             authority,
-        } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fed_state, &peer)
             .await?
             .into_direct()?;
         let io = hyper_util::rt::TokioIo::new(tls_stream);

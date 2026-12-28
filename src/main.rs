@@ -4046,6 +4046,8 @@ enum PairCommand {
         principals: Vec<String>,
         #[arg(long)]
         expires: Option<String>,
+        #[arg(long = "address")]
+        addresses: Vec<String>,
         #[arg(long)]
         no_wait: bool,
         #[arg(long)]
@@ -4063,7 +4065,14 @@ enum PairCommand {
         #[arg(long)]
         expires: Option<String>,
         #[arg(long = "address")]
-        addresses: Vec<std::net::SocketAddr>,
+        addresses: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record or update the dial address for an already paired peer
+    SetAddr {
+        peer_id: String,
+        address: String,
         #[arg(long)]
         json: bool,
     },
@@ -4158,9 +4167,32 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
             targets,
             principals,
             expires,
+            addresses,
             no_wait,
             json,
         } => {
+            if addresses.is_empty() {
+                let diag_active = match client
+                    .get("http://localhost/v1/diagnostics/pairing")
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("pairing.discovery_active").and_then(|b| b.as_bool()))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if !diag_active {
+                    eprintln!(
+                        "No --address provided and no discovery source is active.\n\
+                         This Mac can receive and answer messages from {peer_id}, but cannot start a new message to it yet.\n\
+                         Run `xmsg pair set-addr {peer_id} <HOST:PORT>` before starting a message."
+                    );
+                }
+            }
             let grant_not_after = match expires {
                 Some(ref spec) => Some(now_utc + parse_duration_secs(spec)?),
                 None => None,
@@ -4171,6 +4203,7 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
                 "targets": targets,
                 "principals": principals,
                 "grant_not_after": grant_not_after,
+                "addresses": addresses,
                 "wait": !no_wait,
             });
             (
@@ -4236,6 +4269,18 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
             client
                 .post("http://localhost/v1/pairing/block")
                 .json(&serde_json::json!({ "target": peer_id }))
+                .send()
+                .await?,
+            json,
+        ),
+        PairCommand::SetAddr {
+            peer_id,
+            address,
+            json,
+        } => (
+            client
+                .post("http://localhost/v1/pairing/set-addr")
+                .json(&serde_json::json!({ "peer_id": peer_id, "address": address }))
                 .send()
                 .await?,
             json,

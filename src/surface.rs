@@ -430,6 +430,7 @@ fn nodes_in_view(state: &AppState) -> Vec<String> {
         }
         set.extend(peers.admitted_names());
         set.extend(peers.routed_members());
+        set.extend(peers.manual_peer_ids());
     }
     set.into_iter().collect()
 }
@@ -587,14 +588,18 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
         (Some(n), _) => return Ok(no_route_list_result(n, query.tag.is_some())),
         (None, Some(fs)) => {
             routed.clone_from(&routed_members);
-            (
-                true,
-                fs.current_peers()
-                    .iter()
-                    .filter(|(_, cfg)| listed_peer(cfg))
-                    .map(|(k, _)| k.clone())
-                    .collect(),
-            )
+            let peers_map = fs.current_peers();
+            let mut peer_names: Vec<String> = peers_map
+                .iter()
+                .filter(|(_, cfg)| listed_peer(cfg))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id_str in peers_map.manual_peer_ids() {
+                if !peer_names.contains(&id_str) {
+                    peer_names.push(id_str);
+                }
+            }
+            (true, peer_names)
         }
         (None, None) => (true, Vec::new()),
     };

@@ -32,23 +32,19 @@ use super::store::{
 };
 use crate::fed::{CredentialReloader, FedState};
 
-static PEER_ADDRS: OnceLock<Mutex<HashMap<DeviceId, String>>> = OnceLock::new();
-
-pub(crate) fn record_peer_address(peer: DeviceId, addr: SocketAddr) {
-    PEER_ADDRS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap()
-        .insert(peer, addr.to_string());
-}
-
-pub(crate) fn known_peer_address(peer: &DeviceId) -> Option<String> {
-    PEER_ADDRS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap()
-        .get(peer)
-        .cloned()
+fn validate_host_port(raw: &str) -> Result<String, PairingError> {
+    let trimmed = raw.trim();
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return Err(PairingError::InvalidDeviceId(format!(
+            "invalid peer address '{raw}': expected <HOST:PORT>"
+        )));
+    };
+    if host.is_empty() || port_str.parse::<u16>().is_err() {
+        return Err(PairingError::InvalidDeviceId(format!(
+            "invalid peer address '{raw}': expected <HOST:PORT>"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Process-wide registry mapping each `FedState` (by its DB `Arc`) to its `PairingRuntime`,
@@ -237,6 +233,7 @@ pub struct LiveIntent {
     pub role: IntentRole,
     pub exposure: ExposurePolicy,
     pub grant_not_after: Option<i64>,
+    pub explicit_addr: Option<String>,
     pub deadline: tokio::time::Instant,
     pub start_mono_secs: u64,
     pub cancel_notify: Arc<Notify>,
@@ -395,7 +392,10 @@ impl PairingService {
                 PairingError::UnblockWouldRestore(reasons.join("; "))
             }
             StoreError::IntentUnavailable => PairingError::Expired(err.to_string()),
-            StoreError::Removed => PairingError::NotFound(err.to_string()),
+            StoreError::Removed | StoreError::NoActiveGrant => {
+                PairingError::NotFound(err.to_string())
+            }
+            StoreError::Invalid(m) => PairingError::InvalidDeviceId(m.to_string()),
             other => PairingError::Internal(other.to_string()),
         }
     }
@@ -411,6 +411,32 @@ impl PairingService {
         targets: Vec<String>,
         principals: Vec<String>,
         grant_not_after: Option<i64>,
+    ) -> Result<(LiveIntent, bool), PairingError> {
+        self.create_intent_with_addr(
+            fed,
+            peer_id_str,
+            role,
+            profile,
+            targets,
+            principals,
+            grant_not_after,
+            None,
+        )
+        .await
+    }
+
+    /// Creates or reconfirms a responder (`accept`) or initiator (`start`) intent with an optional explicit dial address.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_intent_with_addr(
+        self: &Arc<Self>,
+        fed: &Arc<FedState>,
+        peer_id_str: &str,
+        role: IntentRole,
+        profile: PairingProfile,
+        targets: Vec<String>,
+        principals: Vec<String>,
+        grant_not_after: Option<i64>,
+        explicit_addr: Option<String>,
     ) -> Result<(LiveIntent, bool), PairingError> {
         // Carry-in N2: retry startup cancel at the start of every accept/start.
         if !self.is_startup_cancel_done() {
@@ -479,6 +505,7 @@ impl PairingService {
                 if existing.role == role
                     && existing.exposure == exposure
                     && existing.grant_not_after == grant_not_after
+                    && existing.explicit_addr == explicit_addr
                 {
                     return Ok((existing.clone(), true));
                 }
@@ -516,6 +543,7 @@ impl PairingService {
             role,
             exposure,
             grant_not_after,
+            explicit_addr,
             deadline,
             start_mono_secs: self.mono_secs(),
             cancel_notify: Arc::new(Notify::new()),
@@ -815,17 +843,29 @@ impl PairingService {
                             .map_err(Self::map_store_error)?;
                     let fed_act = fed.clone();
                     let intent_id = intent.intent_id;
+                    let peer_id = intent.peer_id;
+                    let explicit_addr = intent.explicit_addr.clone();
                     let now_i64 = i64::from(now_utc);
                     let (_, committed_rev) = tokio::task::spawn_blocking(move || {
                         let db = fed_act.db.lock().unwrap_or_else(|e| e.into_inner());
-                        store::activate(&db, &own_id, &intent_id, &verified, now_i64)
+                        let (act, mut rev) =
+                            store::activate(&db, &own_id, &intent_id, &verified, now_i64)?;
+                        if let Some(ref addr_str) = explicit_addr {
+                            rev = store::set_peer_addr(
+                                &db,
+                                &peer_id,
+                                addr_str,
+                                "pair_start",
+                                now_i64,
+                            )?;
+                        }
+                        Ok::<_, StoreError>((act, rev))
                     })
                     .await
                     .map_err(|e| PairingError::Internal(e.to_string()))?
                     .map_err(Self::map_store_error)?;
 
                     self.remove_live_intent(fed, &intent.intent_id);
-                    record_peer_address(intent.peer_id, addr);
                     let installed_rev = fed.publish_pairing_update(committed_rev).await?;
                     return Ok(ActivationSummary {
                         grant_id: hex::encode(intent.grant_id),
@@ -976,7 +1016,7 @@ impl PairingService {
                     VerifiedReceipts::verify(&artifacts.receipt_r, &artifacts.receipt_i, &ctx)
                         .map_err(Self::map_store_error)?;
                 let db = fed_act.db.lock().unwrap_or_else(|e| e.into_inner());
-                let (_, rev) = store::activate(
+                let (_, mut rev) = store::activate(
                     &db,
                     &own_id,
                     &intent.intent_id,
@@ -984,6 +1024,16 @@ impl PairingService {
                     i64::from(now_utc),
                 )
                 .map_err(Self::map_store_error)?;
+                if let Some(ref addr_str) = intent.explicit_addr {
+                    rev = store::set_peer_addr(
+                        &db,
+                        &intent.peer_id,
+                        addr_str,
+                        "pair_accept",
+                        i64::from(now_utc),
+                    )
+                    .map_err(Self::map_store_error)?;
+                }
                 committed_rev_out = Some(rev);
                 Ok(())
             },
@@ -1125,6 +1175,34 @@ impl PairingService {
             self.finish_cancelled_live_intent(fed, &id, "device blocked");
         }
 
+        let installed_rev = fed.publish_pairing_update(committed_rev).await?;
+        Ok(MutationOutcome {
+            committed: true,
+            committed_revision: committed_rev,
+            installed_revision: installed_rev,
+            error: None,
+        })
+    }
+
+    pub async fn set_peer_addr(
+        &self,
+        fed: &Arc<FedState>,
+        peer_id_str: &str,
+        addr_raw: &str,
+    ) -> Result<MutationOutcome, PairingError> {
+        let peer_id = SpkiDeviceId::parse_device_id_string(peer_id_str)
+            .map_err(|e| PairingError::InvalidDeviceId(e.to_string()))?;
+        let addr = validate_host_port(addr_raw)?;
+        let now = unix_now_u32() as i64;
+        let fed_db = fed.clone();
+        let pid = peer_id.0;
+        let committed_rev = tokio::task::spawn_blocking(move || {
+            let db = fed_db.db.lock().unwrap_or_else(|e| e.into_inner());
+            store::set_peer_addr(&db, &pid, &addr, "set_addr", now)
+        })
+        .await
+        .map_err(|e| PairingError::Internal(e.to_string()))?
+        .map_err(Self::map_store_error)?;
         let installed_rev = fed.publish_pairing_update(committed_rev).await?;
         Ok(MutationOutcome {
             committed: true,
@@ -1381,8 +1459,12 @@ impl PairingService {
             })
             .collect();
 
+        let discovery_active =
+            peers_map.discovery.mdns.is_some() || peers_map.discovery.tailnet.is_some();
+
         Ok(serde_json::json!({
             "pairing.device_id": device_id,
+            "pairing.discovery_active": discovery_active,
             "pairing.listener": listener,
             "pairing.receive_path": receive_path,
             "pairing.startup": startup,

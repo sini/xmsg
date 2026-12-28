@@ -264,6 +264,10 @@ addresses. These rules hold once the pairing ceremony and its local controls arr
   `unblock` is permitted only when the interim no-restore proof holds. Revocation takes effect at
   commit via in-memory marks (`M > installed_revision`) checked at permit issuance, and
   initiator-only nodes have no inbound receive path (`pairing.receive_path` doctor warning).
+- **Persisted peer addresses (planned / unreleased).** Dial addresses recorded via `--address`
+  on `pair start`/`pair accept` or `xmsg pair set-addr` are stored only for peers with an active
+  manual grant; observed inbound connection IPs are never persisted. Block, removal, and expiry
+  always win over any stored address, including when dialing by full device ID.
 
 ### Authority generations
 
