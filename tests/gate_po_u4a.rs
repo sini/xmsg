@@ -1893,6 +1893,7 @@ async fn u5b_direct_reply_audit_before_release() {
         record_msg(&db, "m1", "pub-1@node-a", "priv-1@node-a", "t1");
         xmsg::storage::insert_reply(&db, "m1", "priv-1@node-a", &canary, None, None).unwrap();
     }
+    fed_on.set_epoch_secs_for_test(Some(1_700_000_040));
     let (st, body) = get_reply(&fed_on, "m1", "public", "label").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(u5b_count(&body, &canary), 1);
@@ -1908,6 +1909,7 @@ async fn u5b_direct_reply_audit_before_release() {
             "{r:?}"
         );
     }
+    fed_on.set_epoch_secs_for_test(Some(1_700_000_040));
     let (st2, body2) = get_reply(&fed_on, "m1", "public", "label").await;
     assert_eq!(st2, StatusCode::OK);
     let rows2 = u5b_rows(&fed_on);
@@ -1915,6 +1917,24 @@ async fn u5b_direct_reply_audit_before_release() {
     for r in &rows2 {
         assert_eq!((r.4, r.5), (2, (body.len() + body2.len()) as i64), "{r:?}");
     }
+    fed_on.set_epoch_secs_for_test(Some(1_700_000_100));
+    let (st3, body3) = get_reply(&fed_on, "m1", "public", "label").await;
+    assert_eq!(st3, StatusCode::OK);
+    let rows3 = u5b_rows(&fed_on);
+    assert_eq!(
+        rows3.len(),
+        rows.len() * 2,
+        "next-minute read must create a new row"
+    );
+    let total_count: i64 = rows3.iter().map(|r| r.4).sum();
+    let total_bytes: i64 = rows3.iter().map(|r| r.5).sum();
+    assert_eq!(
+        (total_count, total_bytes),
+        (
+            3 * rows.len() as i64,
+            (body.len() + body2.len() + body3.len()) as i64 * rows.len() as i64
+        )
+    );
     let dump = u5b_dump(&fed_on);
     assert_eq!(u5b_count(&dump, &canary), 0);
     assert!(u5b_count(&dump, "pub-1") > 0, "scan instrument control");

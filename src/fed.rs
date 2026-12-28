@@ -4328,7 +4328,40 @@ pub struct FedState {
     pub plugin_snapshot_cache: crate::observe_snapshot::PluginSnapshotCache,
 }
 
+static TEST_FED_EPOCH_SECS: std::sync::OnceLock<Mutex<HashMap<usize, i64>>> =
+    std::sync::OnceLock::new();
+
 impl FedState {
+    pub(crate) fn epoch_secs(&self) -> i64 {
+        let key = Arc::as_ptr(&self.db) as usize;
+        if let Some(&ts) = TEST_FED_EPOCH_SECS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap()
+            .get(&key)
+        {
+            return ts;
+        }
+        crate::storage::now_epoch_secs()
+    }
+
+    #[doc(hidden)]
+    pub fn set_epoch_secs_for_test(&self, epoch_secs: Option<i64>) {
+        let key = Arc::as_ptr(&self.db) as usize;
+        let mut map = TEST_FED_EPOCH_SECS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap();
+        match epoch_secs {
+            Some(ts) => {
+                map.insert(key, ts);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+
     /// Startup and peer reload share the same eligibility and one worker per peer.
     pub fn start_inbox_pulls(
         self: &Arc<Self>,

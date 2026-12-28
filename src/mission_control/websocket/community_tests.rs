@@ -3143,7 +3143,8 @@ mod u5b_audit {
         let _ = receive(&mut socket).await;
 
         // Two reads in the same minute coalesce into one row in community_reads.
-        avoid_minute_boundary().await;
+        let base_now = crate::storage::now_epoch_secs().div_euclid(60) * 60 + 10;
+        issuer.authority.set_epoch_secs_for_test(Some(base_now));
         for id in [2u32, 3u32] {
             send_json(
                 &mut socket,
@@ -3169,6 +3170,30 @@ mod u5b_audit {
             assert_eq!(rows, 1, "reads in the same minute must coalesce");
             assert_eq!(count, 2);
             assert!(bytes > 0);
+        }
+        issuer
+            .authority
+            .set_epoch_secs_for_test(Some(1_700_000_100));
+        send_json(
+            &mut socket,
+            json!({"v":1,"type":"transcript","id":4u32,"node":"node-a","message_id":"m-d1"}),
+        )
+        .await;
+        let frame4 = receive(&mut socket).await;
+        assert_eq!(frame4["type"], "transcript", "{frame4}");
+        {
+            let state = issuer.authority.locked().unwrap();
+            let (rows_next, count_next): (i64, i64) = state
+                .conn
+                .query_row(
+                    "SELECT COUNT(*), SUM(count) FROM community_reads
+                     WHERE principal=?1 AND path='transcript' AND node='node-a' AND target='m-d1' AND outcome='ok'",
+                    [&issued.record.principal],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(rows_next, 2, "next-minute read must create a new row");
+            assert_eq!(count_next, 3);
             let owner_audit_rows: i64 = state
                 .conn
                 .query_row(
@@ -3718,7 +3743,8 @@ mod u5b_audit {
             .record;
 
         // M6 + M14: two `ok` reads in the same minute coalesce and sum bytes; minute = last_at / 60 (not seconds).
-        avoid_minute_boundary().await;
+        let base_now = crate::storage::now_epoch_secs().div_euclid(60) * 60 + 10;
+        issuer.authority.set_epoch_secs_for_test(Some(base_now));
         issuer
             .authority
             .audit_community_read(&record, "transcript", "node-a", "m-coal", 111, "ok")
@@ -3877,7 +3903,8 @@ mod u5b_audit {
         )
         .await;
         let _ = receive(&mut socket).await;
-        avoid_minute_boundary().await;
+        let base_now = crate::storage::now_epoch_secs().div_euclid(60) * 60 + 10;
+        issuer.authority.set_epoch_secs_for_test(Some(base_now));
         for i in 0..30 {
             send_json(
                 &mut socket,
@@ -4162,12 +4189,5 @@ mod u5b_audit {
         let denied = receive(&mut fenced_socket).await;
         assert_eq!(denied["type"], "error", "{denied}");
         assert_eq!(denied["code"], "not_found_or_denied", "{denied}");
-    }
-
-    async fn avoid_minute_boundary() {
-        let rem = crate::storage::now_epoch_secs().rem_euclid(60);
-        if rem >= 54 {
-            tokio::time::sleep(std::time::Duration::from_secs((61 - rem) as u64)).await;
-        }
     }
 }

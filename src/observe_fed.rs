@@ -1591,7 +1591,7 @@ async fn reply_inner(
         let audit_peer = admission.peer.clone();
         tokio::task::spawn_blocking(move || {
             let db = audit_reader.db.lock().map_err(|_| unavailable())?;
-            let now = crate::storage::now_epoch_secs();
+            let now = audit_reader.epoch_secs();
             for k in &audited_keys {
                 crate::public_selection::record_public_read(
                     &db,
