@@ -112,12 +112,14 @@ pub(crate) async fn launch(
     intent: Option<(String, String)>,
 ) -> Result<Value, AppError> {
     let unsupported = || json!({"status":"refused","code":"cross_host_teams_unsupported"});
-    let Some(target_node) = state
-        .current_peers()
-        .canonical_name(target)
-        .map(str::to_owned)
-    else {
-        return Ok(unsupported());
+    let peers = state.current_peers();
+    let target_node = match peers.resolve_local_alias(target) {
+        crate::fed::LocalAliasResolution::DeviceId(id_str) => id_str,
+        crate::fed::LocalAliasResolution::Refused(_) => return Ok(unsupported()),
+        crate::fed::LocalAliasResolution::NotLocalAlias => match peers.canonical_name(target) {
+            Some(name) => name.to_owned(),
+            None => return Ok(unsupported()),
+        },
     };
     if !can_receive(state, &target_node, &parent) {
         return Err(AppError::Denied("Teams return path unavailable".into()));

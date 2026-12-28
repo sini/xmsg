@@ -591,55 +591,68 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
     let mut routed = Vec::new();
     let (local, peers): (bool, Vec<String>) = match (query.node.as_deref(), fed_state) {
         (Some(n), _) if n == node => (true, Vec::new()),
-        (Some(n), Some(fs))
-            if fs
-                .current_peers()
-                .check_host_alias_collision(n, node)
-                .is_some() =>
-        {
-            return Err(AppError::BadRequest(
-                fs.current_peers()
-                    .check_host_alias_collision(n, node)
-                    .unwrap(),
-            ));
-        }
-        (Some(n), Some(fs)) if fs.current_peers().contains_name(n) => {
+        (Some(n), Some(fs)) => {
             let current = fs.current_peers();
-            let key = current
-                .resolved_key_for(n)
-                .unwrap_or_else(|| current.key_for(n).unwrap_or(n).to_string());
-            let peers = if current
-                .get_peer_config(&key)
-                .is_some_and(|cfg| !listed_peer(&cfg))
-            {
-                Vec::new()
-            } else {
-                vec![key]
-            };
-            (false, peers)
+            match current.resolve_local_alias_for_list(n, node) {
+                crate::fed::LocalAliasResolution::Refused(err) => {
+                    return Err(AppError::BadRequest(err));
+                }
+                crate::fed::LocalAliasResolution::DeviceId(id_str) => {
+                    let peers = if current
+                        .get_peer_config(&id_str)
+                        .is_some_and(|cfg| !listed_peer(&cfg))
+                    {
+                        Vec::new()
+                    } else {
+                        vec![id_str]
+                    };
+                    (false, peers)
+                }
+                crate::fed::LocalAliasResolution::NotLocalAlias => {
+                    if current.contains_name(n) {
+                        let key = current
+                            .resolved_key_for(n)
+                            .unwrap_or_else(|| current.key_for(n).unwrap_or(n).to_string());
+                        let peers = if current
+                            .get_peer_config(&key)
+                            .is_some_and(|cfg| !listed_peer(&cfg))
+                        {
+                            Vec::new()
+                        } else {
+                            vec![key]
+                        };
+                        (false, peers)
+                    } else if routed_members.iter().any(|m| m == n) {
+                        routed.push(n.to_string());
+                        (false, Vec::new())
+                    } else if !n.contains('.') {
+                        let local_match = host_part(node) == Some(n);
+                        let peer_matches = peer_keys_for_host(&current, n);
+                        routed.extend(
+                            routed_members
+                                .iter()
+                                .filter(|m| host_part(m) == Some(n))
+                                .cloned(),
+                        );
+                        if local_match || !peer_matches.is_empty() || !routed.is_empty() {
+                            (local_match, peer_matches)
+                        } else {
+                            return Err(unknown_node_in_view(state, n));
+                        }
+                    } else {
+                        return Ok(no_route_list_result(n, query.tag.is_some()));
+                    }
+                }
+            }
         }
-        (Some(n), _) if routed_members.iter().any(|m| m == n) => {
-            routed.push(n.to_string());
-            (false, Vec::new())
-        }
-        (Some(n), _) if !n.contains('.') => {
-            let local_match = host_part(node) == Some(n);
-            let peer_matches = fed_state
-                .map(|fs| peer_keys_for_host(&fs.current_peers(), n))
-                .unwrap_or_default();
-            routed.extend(
-                routed_members
-                    .iter()
-                    .filter(|m| host_part(m) == Some(n))
-                    .cloned(),
-            );
-            if local_match || !peer_matches.is_empty() || !routed.is_empty() {
-                (local_match, peer_matches)
+        (Some(n), None) if !n.contains('.') => {
+            if host_part(node) == Some(n) {
+                (true, Vec::new())
             } else {
                 return Err(unknown_node_in_view(state, n));
             }
         }
-        (Some(n), _) => return Ok(no_route_list_result(n, query.tag.is_some())),
+        (Some(n), None) => return Ok(no_route_list_result(n, query.tag.is_some())),
         (None, Some(fs)) => {
             routed.clone_from(&routed_members);
             let peers_map = fs.current_peers();
@@ -3270,32 +3283,51 @@ fn resolve_send_node(state: &AppState, node: Option<&str>) -> Result<Option<Stri
     // matching more than one is `ambiguous`, naming the candidates.
     Ok(match (node, state.fed_state.as_ref()) {
         (Some(n), _) if n == state.node_name => Some(state.node_name.clone()),
-        (Some(n), Some(fs)) if fs.current_peers().contains_name(n) => Some(n.to_string()),
-        (Some(n), fed_opt) if !n.contains('.') => {
-            let mut candidates = std::collections::BTreeSet::new();
-            if host_part(&state.node_name) == Some(n) {
-                candidates.insert(state.node_name.clone());
-            }
-            if let Some(fs) = fed_opt {
-                for k in peer_keys_for_host(&fs.current_peers(), n) {
-                    candidates.insert(k);
+        (Some(n), Some(fs)) => {
+            let peers = fs.current_peers();
+            match peers.resolve_local_alias(n) {
+                crate::fed::LocalAliasResolution::Refused(err) => {
+                    return Err(AppError::BadRequest(err));
+                }
+                crate::fed::LocalAliasResolution::DeviceId(id_str) => Some(id_str),
+                crate::fed::LocalAliasResolution::NotLocalAlias => {
+                    if peers.contains_name(n) {
+                        Some(n.to_string())
+                    } else if !n.contains('.') {
+                        let mut candidates = std::collections::BTreeSet::new();
+                        if host_part(&state.node_name) == Some(n) {
+                            candidates.insert(state.node_name.clone());
+                        }
+                        for k in peer_keys_for_host(&peers, n) {
+                            candidates.insert(k);
+                        }
+                        let candidates: Vec<String> = candidates.into_iter().collect();
+                        if candidates.len() > 1 {
+                            return Err(AppError::Ambiguous(format!(
+                                "ambiguous node '{n}': {}",
+                                candidates.join(", ")
+                            )));
+                        }
+                        Some(
+                            candidates
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| n.to_string()),
+                        )
+                    } else {
+                        Some(n.to_string())
+                    }
                 }
             }
-            let candidates: Vec<String> = candidates.into_iter().collect();
-            if candidates.len() > 1 {
-                return Err(AppError::Ambiguous(format!(
-                    "ambiguous node '{n}': {}",
-                    candidates.join(", ")
-                )));
-            }
-            Some(
-                candidates
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| n.to_string()),
-            )
         }
-        (Some(n), _) => Some(n.to_string()),
+        (Some(n), None) if !n.contains('.') => {
+            if host_part(&state.node_name) == Some(n) {
+                Some(state.node_name.clone())
+            } else {
+                Some(n.to_string())
+            }
+        }
+        (Some(n), None) => Some(n.to_string()),
         (None, _) => None,
     })
 }

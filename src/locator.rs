@@ -370,23 +370,41 @@ pub async fn locate(state: &AppState, query: &Query) -> Result<Located, AppError
     if let Some(fs) = &state.fed_state {
         let current_peers = fs.current_peers();
         let peers: Vec<String> = match node {
-            Some(name) if current_peers.contains_name(name) => {
-                let key = current_peers.key_for(name).unwrap_or(name);
-                if current_peers
-                    .get_peer_config(key)
-                    .is_some_and(|cfg| cfg.is_observe_only())
-                {
-                    Vec::new()
-                } else {
-                    vec![key.to_owned()]
+            Some(name) => match current_peers.resolve_local_alias(name) {
+                crate::fed::LocalAliasResolution::Refused(err) => {
+                    return Err(AppError::BadRequest(err));
                 }
-            }
+                crate::fed::LocalAliasResolution::DeviceId(id_str) => {
+                    if current_peers
+                        .get_peer_config(&id_str)
+                        .is_some_and(|cfg| cfg.is_observe_only())
+                    {
+                        Vec::new()
+                    } else {
+                        vec![id_str]
+                    }
+                }
+                crate::fed::LocalAliasResolution::NotLocalAlias => {
+                    if current_peers.contains_name(name) {
+                        let key = current_peers.key_for(name).unwrap_or(name);
+                        if current_peers
+                            .get_peer_config(key)
+                            .is_some_and(|cfg| cfg.is_observe_only())
+                        {
+                            Vec::new()
+                        } else {
+                            vec![key.to_owned()]
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                }
+            },
             None => current_peers
                 .iter()
                 .filter(|(_, cfg)| !cfg.is_observe_only())
                 .map(|(k, _)| k.clone())
                 .collect(),
-            _ => Vec::new(),
         };
         let mut requests = tokio::task::JoinSet::new();
         // A peer answers only the entry asked for, so a large peer still answers whole.

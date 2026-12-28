@@ -122,7 +122,12 @@ impl Node {
         let mut ready = false;
         for _ in 0..600 {
             if let Ok(Some(status)) = child.try_wait() {
-                panic!("xmsg serve exited early ({status})");
+                let mut err = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    use tokio::io::AsyncReadExt;
+                    let _ = se.read_to_string(&mut err).await;
+                }
+                panic!("xmsg serve exited early ({status}): {err}");
             }
             if fed_port.is_none() {
                 fed_port =
@@ -1192,4 +1197,187 @@ async fn oracle5_name_fixes_a_through_f() {
     );
     let _ = m_child2.kill().await;
     let _ = m_child2.wait().await;
+}
+
+#[tokio::test]
+async fn oracle6_hub_never_resolves_local_aliases_and_expired_refused_locally() {
+    let hub = Node::start("hub").await;
+    let b = Node::start("bob").await;
+    let d = Node::start("dave").await;
+    let id_hub = hub.pair_id().await;
+    let id_b = b.pair_id().await;
+    let id_d = d.pair_id().await;
+
+    let pin_hub = format!(
+        "sha256:{}",
+        hex::encode(
+            xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_hub)
+                .unwrap()
+                .0
+        )
+    );
+    let a_tmp = TempDir::new().unwrap();
+    fs::set_permissions(a_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let a_peers = serde_json::json!({
+        "peers": {
+            "hub-h": {
+                "address": hub.fed_addr(),
+                "pin": pin_hub,
+                "default_route": true,
+                "allow": ["forward", "list", "send", "reply"]
+            }
+        }
+    });
+    fs::write(a_tmp.path().join("peers.json"), a_peers.to_string()).unwrap();
+    let a = Node::start_in(a_tmp, "alice", None).await;
+    let id_a = a.pair_id().await;
+    let pin_a = format!(
+        "sha256:{}",
+        hex::encode(
+            xmsg::pairing::codec::SpkiDeviceId::parse_device_id_string(&id_a)
+                .unwrap()
+                .0
+        )
+    );
+
+    // Configure hub.c to accept forward/list/send/reply from alice.local and reload.
+    let hub_peers = serde_json::json!({
+        "peers": {
+            "alice": {
+                "address": a.fed_addr(),
+                "pin": pin_a,
+                "allow": ["forward", "list", "send", "reply"]
+            }
+        }
+    });
+    fs::write(hub.tmp.path().join("peers.json"), hub_peers.to_string()).unwrap();
+    if let Some(pid) = hub.child.0.as_ref().and_then(|ch| ch.id()) {
+        unsafe { libc::kill(pid as i32, libc::SIGHUP) };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Register target on dave and pair hub <-> dave with --name mac-b on hub.
+    let (_dr, mut dw) = register_svc(&d).await;
+    dw.flush().await.unwrap();
+    pair_named(&hub, &d, &id_hub, &id_d, "hub-on-d", "mac-b", None).await;
+
+    // Pair alice <-> bob with --name mac-b --expires 1s on alice.
+    let acc_b = b
+        .cli(&[
+            "pair",
+            "accept",
+            &id_a,
+            "--profile",
+            "owner-device",
+            "--address",
+            &a.fed_addr(),
+            "--name",
+            "alice-on-b",
+            "--expires",
+            "1s",
+            "--no-wait",
+            "--json",
+        ])
+        .await;
+    assert!(
+        String::from_utf8_lossy(&acc_b.stderr).contains("pairing.pending"),
+        "expected pairing.pending: {}",
+        String::from_utf8_lossy(&acc_b.stderr)
+    );
+    a.cli_ok(&[
+        "pair",
+        "start",
+        &id_b,
+        "--profile",
+        "owner-device",
+        "--address",
+        &b.fed_addr(),
+        "--name",
+        "mac-b",
+        "--expires",
+        "1s",
+        "--json",
+    ])
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Oracle A1: expired local alias is refused locally on A, names id_b + how to pair/free,
+    // and never forwards to hub.c or reaches dave.
+    let send_exp = a
+        .cli(&[
+            "send",
+            "--from",
+            "alice",
+            "dave@mac-b",
+            "should-not-forward-expired",
+            "--json",
+        ])
+        .await;
+    assert!(!send_exp.status.success(), "expired name must be refused");
+    let exp_err = String::from_utf8_lossy(&send_exp.stderr);
+    assert!(
+        exp_err.contains("expired")
+            && exp_err.contains(&id_b)
+            && exp_err.contains("xmsg pair start")
+            && exp_err.contains("xmsg pair remove")
+            && exp_err.contains("xmsg pair block"),
+        "expired refusal must name device ID and how to pair/free: {exp_err}"
+    );
+    assert!(
+        !exp_err.contains(&id_d),
+        "must never name third device D: {exp_err}"
+    );
+
+    // Oracle A2: after pair remove on A, mac-b is unknown on A and may go to default_route hub.c;
+    // hub.c must NOT resolve mac-b through its own local pairing aliases and must return unknown peer
+    // with no third-device ID.
+    let list_a: Value = serde_json::from_str(&a.cli_ok(&["pair", "list", "--json"]).await).unwrap();
+    let grant_id = list_a["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["peer_id"] == id_b)
+        .unwrap()["grant_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.cli_ok(&["pair", "remove", &grant_id, "--json"]).await;
+
+    let send_rm = a
+        .cli(&[
+            "send",
+            "--from",
+            "alice",
+            "dave@mac-b",
+            "should-not-reach-d",
+            "--json",
+        ])
+        .await;
+    assert!(!send_rm.status.success(), "removed name must fail at hub");
+    let rm_err = String::from_utf8_lossy(&send_rm.stderr);
+    assert!(
+        rm_err.contains("unknown node 'mac-b'"),
+        "hub must report unknown node 'mac-b': {rm_err}"
+    );
+    assert!(
+        !rm_err.contains("xmsg-spki1:"),
+        "remote refusal must never leak a device ID: {rm_err}"
+    );
+
+    // Oracle B: relayed `list --node mac-b` to hub.c (via default_route/hub) must not resolve hub's local mac-b.
+    let list_relayed = a.cli(&["list", "--node", "mac-b", "--json"]).await;
+    assert!(
+        !list_relayed.status.success()
+            || !String::from_utf8_lossy(&list_relayed.stdout).contains(&id_d),
+        "list --node mac-b must never expose hub's local alias target {id_d}: out={} err={}",
+        String::from_utf8_lossy(&list_relayed.stdout),
+        String::from_utf8_lossy(&list_relayed.stderr)
+    );
+
+    // Confirm dave received nothing.
+    let conn_d = rusqlite::Connection::open(d.tmp.path().join("node.db")).unwrap();
+    let msg_count: i64 = conn_d
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(msg_count, 0, "dave must receive nothing");
 }
