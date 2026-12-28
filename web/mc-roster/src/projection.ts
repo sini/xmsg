@@ -50,6 +50,7 @@ export interface LiveState {
   rows: LiveRow[];
   available: string | null;
   ended: string | null;
+  retrying?: string | null;
 }
 
 export interface SubRecord {
@@ -766,6 +767,7 @@ export class RosterStore {
         if (!live || live.sub !== msg.sub || live.generation !== msg.generation || live.ended) return false;
         live.rows = appendLiveRows(live.rows, msg.rows);
         live.available = msg.available;
+        live.retrying = null;
         return true;
       }
       case "error": {

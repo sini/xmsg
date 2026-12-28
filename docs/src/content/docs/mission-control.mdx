@@ -632,9 +632,15 @@ when you return. Transient pane read failures (`unavailable`, `rate_limited`, or
 an 8-second timeout) clear any prior snapshot and retry with capped exponential
 backoff and jitter; refusals (`not_found_or_denied` and other terminal errors)
 stop retrying for that watch. After reconnect, Next checks the new connection's permissions
-before offering Watch or reading the pane. Adapter activity also opens a fresh
-subscription on reconnect and deduplicates rows within that subscription. The current server does not resume
-a live subscription from a browser cursor. Workspace cannot send terminal input.
+before offering Watch or reading the pane. Adapter activity (`live_view`) retries
+transient failures (`unavailable`, `rate_limited`, `deferred`), missed-row gaps
+(`cursor_invalid`, `cursor_expired`, `epoch_changed`, `slow_consumer`,
+`coalesced`), and an 8-second silence with capped exponential backoff and jitter,
+unsubscribing the old subscription before opening a new one; generation changes
+(`generation_changed`), policy/scope withdrawals (`scope_changed`), unrecognized
+gap reasons, and refusals stay final (and in Next fence the pane). The current
+server does not resume a live subscription from a browser cursor. Workspace
+cannot send terminal input.
 
 ### Account in Next
 

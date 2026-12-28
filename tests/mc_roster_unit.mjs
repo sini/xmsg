@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, bodyTextKey, selectReceiptBody } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeDescriptor, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { endpointStatus, formatPendingAction, STALE_WORKING_SECS } from "../web/mc-roster/src/status.ts";
+import { isTransientClientError, isTransientLiveGap } from "../web/mc-roster/src/socket-retry.ts";
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
 import { ConversationsView, endpointHasFallbackShortId, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
 
@@ -2189,4 +2190,19 @@ test("attention decodes no_listener snapshot+delta and tolerates unknown kinds/d
       item: { id: "bad", kind: "no_listener", node: "n1", since: -1, detail: {} },
     },
   })), DecodeError);
+});
+
+test("transient error and live gap classifiers keep refusals and policy/generation gaps final", () => {
+  for (const code of ["unavailable", "rate_limited", "deferred"]) {
+    assert.equal(isTransientClientError(code), true, code);
+  }
+  for (const code of ["not_found_or_denied", "forbidden", "capability_unavailable", "invalid_request", "revoked"]) {
+    assert.equal(isTransientClientError(code), false, code);
+  }
+  for (const reason of ["cursor_invalid", "cursor_expired", "epoch_changed", "slow_consumer", "coalesced"]) {
+    assert.equal(isTransientLiveGap(reason), true, reason);
+  }
+  for (const reason of ["generation_changed", "scope_changed", "revoked", "policy_changed", "unclassified_reason"]) {
+    assert.equal(isTransientLiveGap(reason), false, reason);
+  }
 });

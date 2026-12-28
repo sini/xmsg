@@ -1,6 +1,6 @@
 import { ATTENTION_CAPABILITIES } from "../../mc-roster/src/attention_schema.ts";
 import { ExecutorRetry } from "../../mc-roster/src/executor-retry.ts";
-import { reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
+import { isTransientClientError, reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
 import { probeUpgradeAuth, SessionClient } from "../../mc-roster/src/session-client.ts";
 import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/src/harness-pages.ts";
 /**
@@ -264,6 +264,8 @@ export class Client {
   private decideByRequest = new Map<string, { key: string; choice: "approve" | "deny" }>();
   /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
   private lookupById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny" }>();
+  private lookupRetryTimers = new Map<string, number>();
+  private lookupAttempts = new Map<string, number>();
   private readonly reconciled = new Set<string>();
   /** Browser sends by conversation key; their frames by correlation id and by request id. */
   readonly sends = new Map<string, SendState>();
@@ -781,6 +783,7 @@ export class Client {
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
+    this.clearLookupRetries();
     this.reconciled.clear();
   }
 
@@ -1093,6 +1096,7 @@ export class Client {
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
+    this.clearLookupRetries();
     for (const [key, state] of this.sessionActions) {
       if (state.stage === "committing") this.sessionActions.set(key, { ...state, stage: "unknown" });
       if (state.stage === "preparing" || state.stage === "review") this.sessionActions.delete(key);
@@ -1363,10 +1367,28 @@ export class Client {
    * receipt is looked up once on this connection; if that does not settle it, the card says to
    * answer in the session.
    */
+  private clearLookupRetries(): void {
+    for (const timer of this.lookupRetryTimers.values()) window.clearTimeout(timer);
+    this.lookupRetryTimers.clear();
+    this.lookupAttempts.clear();
+  }
+
+  private scheduleLookupRetry(requestId: string): void {
+    if (this.lookupRetryTimers.has(requestId)) return;
+    const attempt = this.lookupAttempts.get(requestId) ?? 0;
+    this.lookupAttempts.set(requestId, attempt + 1);
+    const timer = window.setTimeout(() => {
+      this.lookupRetryTimers.delete(requestId);
+      this.reconcile();
+    }, reconnectDelay(attempt));
+    this.lookupRetryTimers.set(requestId, timer);
+  }
+
   private reconcile(): void {
     if (!this.store.wsOpen || !this.has("commands")) return;
     for (const [key, d] of this.store.executorDecisions) {
       if (d.state !== "effect_unknown" || this.reconciled.has(d.requestId)) continue;
+      if (this.lookupRetryTimers.has(d.requestId)) continue;
       if ([...this.lookupById.values()].some((l) => l.requestId === d.requestId)) continue;
       const id = this.nextId++;
       this.lookupById.set(id, { key, requestId: d.requestId, choice: d.choice });
@@ -1455,6 +1477,7 @@ export class Client {
       const l = this.lookupById.get(msg.re)!;
       this.lookupById.delete(msg.re);
       if (msg.request_id !== l.requestId) return true;
+      this.lookupAttempts.delete(l.requestId);
       const base = { choice: l.choice, requestId: l.requestId };
       if (msg.outcome === "admitted") this.store.executorDecisions.set(l.key, { ...base, state: "admitted" });
       else if (msg.outcome === "refused") this.store.executorDecisions.set(l.key, { ...base, state: "refused", code: msg.code ?? "denied" });
@@ -1463,8 +1486,14 @@ export class Client {
       return true;
     }
     if (msg.type === "error" && msg.re !== undefined && this.lookupById.has(msg.re)) {
-      this.reconciled.add(this.lookupById.get(msg.re)!.requestId);
+      const l = this.lookupById.get(msg.re)!;
       this.lookupById.delete(msg.re);
+      if (isTransientClientError(msg.code)) {
+        this.scheduleLookupRetry(l.requestId);
+      } else {
+        this.lookupAttempts.delete(l.requestId);
+        this.reconciled.add(l.requestId);
+      }
       this.emit("data");
       return true;
     }
