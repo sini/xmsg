@@ -309,7 +309,7 @@ fn compaction_receipt_to_result(
             return Ok(CommandResult::Prepared(Approval {
                 command,
                 intent: review.digest()?.into_bytes(),
-                expires_unix_ms: 0,
+                expires_unix_ms: u64::try_from(review.expires).unwrap_or(0),
             }));
         }
         compaction::Receipt::Submitting | compaction::Receipt::Unknown => {

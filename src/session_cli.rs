@@ -18,7 +18,7 @@ use std::{
 pub enum Session {
     /// Show the verified context epoch and compact capability
     Status(Target),
-    /// Review in-place compaction (planned, currently unsupported)
+    /// Compact a managed Codex session's context in place when enabled
     Compact(Target),
 }
 #[derive(clap::Args, Debug)]
@@ -105,18 +105,264 @@ trait Controls {
     fn lookup(&mut self, key: &OperationKey) -> Result<CommandResult, String>;
 }
 
-// No qualified adapter exists on the local lifecycle channel yet.
-struct Local;
-impl Controls for Local {
+pub(crate) struct ExecutorControls {
+    pub(crate) socket: PathBuf,
+}
+
+fn to_ctrl_command(command: &Command) -> Result<crate::client::session_controls::Command, String> {
+    use crate::client::session_controls as ctrl;
+    let key = command
+        .key
+        .as_ref()
+        .map(|k| k.operation_id.clone())
+        .filter(|id| !id.is_empty())
+        .ok_or("missing operation key")?;
+    let Some(Action::Compact(args)) = &command.action else {
+        return Err("unsupported action".into());
+    };
+    let exec = args.execution.as_ref().ok_or("missing exact execution")?;
+    let session = exec.session.as_ref().ok_or("missing session reference")?;
+    let reason = match wire::compact_args::Reason::try_from(args.reason) {
+        Ok(wire::compact_args::Reason::ContextPressure) => "context_pressure",
+        _ => "operator",
+    };
+    Ok(ctrl::Command {
+        operation_id: key,
+        action: ctrl::CommandAction::Compact(Box::new(ctrl::CompactCommandArgs {
+            execution: ctrl::ExecutionRef {
+                node: session.node.clone(),
+                session_id: session.session_id.clone(),
+                generation: exec.generation,
+                turn_id: exec.turn_id.clone(),
+            },
+            expected_context_epoch: args.expected_context_epoch,
+            capability_revision: args.capability_revision.clone(),
+            reason: reason.to_owned(),
+        })),
+    })
+}
+
+fn to_ctrl_approval(
+    approval: &Approval,
+) -> Result<crate::client::session_controls::Approval, String> {
+    let cmd = approval
+        .command
+        .as_ref()
+        .ok_or("missing approval command")?;
+    Ok(crate::client::session_controls::Approval {
+        command: to_ctrl_command(cmd)?,
+        intent: approval.intent.clone(),
+        expires_unix_ms: approval.expires_unix_ms,
+    })
+}
+
+fn to_wire_command(cmd: &crate::client::session_controls::Command) -> Result<Command, String> {
+    use crate::client::session_controls as ctrl;
+    let ctrl::CommandAction::Compact(args) = &cmd.action else {
+        return Err("unexpected control action".into());
+    };
+    let reason = if args.reason == "context_pressure" {
+        wire::compact_args::Reason::ContextPressure
+    } else {
+        wire::compact_args::Reason::Operator
+    };
+    Ok(Command {
+        key: Some(OperationKey {
+            operation_id: cmd.operation_id.clone(),
+        }),
+        action: Some(Action::Compact(wire::CompactArgs {
+            execution: Some(ExecutionRef {
+                session: Some(wire::SessionRef {
+                    node: args.execution.node.clone(),
+                    session_id: args.execution.session_id.clone(),
+                }),
+                generation: args.execution.generation,
+                turn_id: args.execution.turn_id.clone(),
+            }),
+            expected_context_epoch: args.expected_context_epoch,
+            capability_revision: args.capability_revision.clone(),
+            reason: reason.into(),
+        })),
+    })
+}
+
+fn to_wire_compaction_result(
+    result: crate::client::session_controls::CommandResult,
+) -> Result<CommandResult, String> {
+    use crate::client::session_controls as ctrl;
+    match result {
+        ctrl::CommandResult::Prepared(approval) => {
+            let wire_cmd = to_wire_command(&approval.command)?;
+            let ctrl::CommandAction::Compact(args) = &approval.command.action else {
+                return Err("unexpected control action".into());
+            };
+            let decision_id = String::from_utf8(approval.intent.clone())
+                .ok()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            Ok(CommandResult {
+                result: Some(Reply::Prepared(Approval {
+                    command: Some(wire_cmd.clone()),
+                    intent: approval.intent,
+                    expires_unix_ms: approval.expires_unix_ms,
+                })),
+                compaction: Some(wire::CompactionDetail {
+                    key: wire_cmd.key,
+                    execution: wire_cmd.action.and_then(|a| match a {
+                        Action::Compact(c) => c.execution,
+                        _ => None,
+                    }),
+                    expected_context_epoch: args.expected_context_epoch,
+                    receipt_revision: None,
+                    outcome: Some(Outcome::Prepared(wire::CompactPrepared {
+                        expires_unix_ms: approval.expires_unix_ms,
+                        decision_id,
+                    })),
+                }),
+                review_detail: None,
+            })
+        }
+        ctrl::CommandResult::Compaction(receipt) => {
+            let wire_cmd = to_wire_command(&receipt.command)?;
+            let ctrl::CommandAction::Compact(args) = &receipt.command.action else {
+                return Err("unexpected control action".into());
+            };
+            let execution = wire_cmd.action.clone().and_then(|a| match a {
+                Action::Compact(c) => c.execution,
+                _ => None,
+            });
+            let key = wire_cmd.key.clone();
+            match receipt.outcome {
+                ctrl::CompactionOutcome::Submitted { .. } => Ok(CommandResult {
+                    result: Some(Reply::Receipt(wire::CommandReceipt {
+                        command: Some(wire_cmd),
+                        effect: wire::Effect::Admitted.into(),
+                    })),
+                    compaction: Some(wire::CompactionDetail {
+                        key,
+                        execution,
+                        expected_context_epoch: args.expected_context_epoch,
+                        receipt_revision: None,
+                        outcome: Some(Outcome::Admitted(wire::CompactAdmitted {
+                            phase: wire::compact_admitted::Phase::Submitted.into(),
+                        })),
+                    }),
+                    review_detail: None,
+                }),
+                ctrl::CompactionOutcome::Completed {
+                    previous_context_epoch,
+                    context_epoch,
+                    marker_id,
+                    observed_unix_ms,
+                } => Ok(CommandResult {
+                    result: Some(Reply::Receipt(wire::CommandReceipt {
+                        command: Some(wire_cmd),
+                        effect: wire::Effect::Confirmed.into(),
+                    })),
+                    compaction: Some(wire::CompactionDetail {
+                        key,
+                        execution: execution.clone(),
+                        expected_context_epoch: args.expected_context_epoch,
+                        receipt_revision: None,
+                        outcome: Some(Outcome::Completed(wire::CompactCompleted {
+                            previous_context_epoch,
+                            context_epoch,
+                            marker: Some(wire::ContextMarkerRef {
+                                execution,
+                                marker_id: marker_id.to_vec(),
+                            }),
+                            observed_unix_ms,
+                        })),
+                    }),
+                    review_detail: None,
+                }),
+                ctrl::CompactionOutcome::NotWritten
+                | ctrl::CompactionOutcome::Refused(_)
+                | ctrl::CompactionOutcome::Unsupported(_) => Ok(CommandResult {
+                    result: Some(Reply::Failure(wire::CommandFailure::Denied.into())),
+                    compaction: None,
+                    review_detail: None,
+                }),
+                ctrl::CompactionOutcome::Unknown | ctrl::CompactionOutcome::Prepared { .. } => {
+                    Ok(CommandResult {
+                        result: Some(Reply::Receipt(wire::CommandReceipt {
+                            command: Some(wire_cmd),
+                            effect: wire::Effect::Unknown.into(),
+                        })),
+                        compaction: None,
+                        review_detail: None,
+                    })
+                }
+            }
+        }
+        ctrl::CommandResult::Failure(_) => Ok(CommandResult {
+            result: Some(Reply::Failure(wire::CommandFailure::Denied.into())),
+            compaction: None,
+            review_detail: None,
+        }),
+        ctrl::CommandResult::Receipt { .. } => Err("unexpected control receipt".into()),
+    }
+}
+
+impl ExecutorControls {
+    fn send(
+        &self,
+        op: crate::client::session_controls::SessionControlOp,
+    ) -> Result<crate::client::session_controls::SessionControlReply, String> {
+        let frame = crate::client::session_controls::SessionControlFrame {
+            session_control: op,
+            caller_context: None,
+            remote: None,
+        };
+        let value = serde_json::to_value(&frame).map_err(|_| "invalid control frame")?;
+        let raw = crate::session_launches::executor_exchange(&self.socket, value)
+            .map_err(|_| "executor control unavailable".to_owned())?;
+        serde_json::from_value(raw).map_err(|_| "invalid executor control reply".to_owned())
+    }
+}
+
+impl Controls for ExecutorControls {
     fn prepare(&mut self, command: &Command) -> Result<CommandResult, String> {
-        crate::session_reads::unsupported_compaction(command)
-            .ok_or_else(|| "unsupported action".into())
+        let ctrl_cmd = to_ctrl_command(command)?;
+        match self.send(crate::client::session_controls::SessionControlOp::Prepare(
+            ctrl_cmd,
+        ))? {
+            crate::client::session_controls::SessionControlReply::Ok { result } => {
+                to_wire_compaction_result(result)
+            }
+            crate::client::session_controls::SessionControlReply::Error { code } => {
+                Err(format!("compaction prepare refused: {code}"))
+            }
+        }
     }
-    fn commit(&mut self, _: &Approval) -> Result<CommandResult, String> {
-        Err("unsupported (no adapter)".into())
+    fn commit(&mut self, approval: &Approval) -> Result<CommandResult, String> {
+        let ctrl_approval = to_ctrl_approval(approval)?;
+        match self.send(crate::client::session_controls::SessionControlOp::Commit(
+            ctrl_approval,
+        )) {
+            Ok(crate::client::session_controls::SessionControlReply::Ok { result }) => {
+                to_wire_compaction_result(result)
+            }
+            Ok(crate::client::session_controls::SessionControlReply::Error { .. }) => {
+                Ok(CommandResult {
+                    result: Some(Reply::Failure(wire::CommandFailure::Denied.into())),
+                    compaction: None,
+                    review_detail: None,
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
-    fn lookup(&mut self, _: &OperationKey) -> Result<CommandResult, String> {
-        Err("unsupported (no adapter)".into())
+    fn lookup(&mut self, key: &OperationKey) -> Result<CommandResult, String> {
+        match self.send(crate::client::session_controls::SessionControlOp::Lookup {
+            operation_id: key.operation_id.clone(),
+        })? {
+            crate::client::session_controls::SessionControlReply::Ok { result } => {
+                to_wire_compaction_result(result)
+            }
+            crate::client::session_controls::SessionControlReply::Error { code } => {
+                Err(format!("compaction lookup refused: {code}"))
+            }
+        }
     }
 }
 fn now() -> u64 {
@@ -295,7 +541,10 @@ impl Session {
                 capability(&status)
             );
         } else {
-            let result = compact(&status, &mut Local, |decision| {
+            let mut controls = ExecutorControls {
+                socket: target.socket.clone(),
+            };
+            let result = compact(&status, &mut controls, |decision| {
                 eprint!("Compacting {} may lose detail and cost quota. Approve {decision} through the approval channel, then type yes to commit: ",target.execution);
                 let mut answer = String::new();
                 io::stderr().flush().is_ok()
@@ -566,5 +815,172 @@ mod tests {
         server.join().unwrap();
         assert_eq!(capability(&status), "unsupported (no adapter)");
         assert_eq!(status.context.unwrap().context_epoch, Some(4));
+    }
+
+    #[test]
+    fn executor_controls_recovers_dropped_commit_and_refuses_r15_or_unready() {
+        use crate::client::session_controls as ctrl;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().canonicalize().unwrap().join("lifecycle.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let status = ExecutionStatus {
+            execution: Some(ExecutionRef {
+                session: Some(wire::SessionRef {
+                    node: "local".into(),
+                    session_id: "sess-1".into(),
+                }),
+                generation: 1,
+                turn_id: None,
+            }),
+            state: ExecutionState::Running.into(),
+            context: Some(wire::ContextStatus {
+                context_epoch: Some(1),
+                compact: Some(wire::CompactCapability {
+                    support: Support::Supported.into(),
+                    readiness: Readiness::Idle.into(),
+                    approval_required: Some(true),
+                    capability_revision: vec![1],
+                    ..Default::default()
+                }),
+                last_marker: None,
+                occupancy: None,
+            }),
+        };
+
+        // Oracle 3: DisabledByConfig, Busy, and r15 expires_unix_ms=0 refuse without Commit.
+        let mut disabled = status.clone();
+        disabled.context.as_mut().unwrap().compact = Some(wire::CompactCapability {
+            support: Support::Unsupported.into(),
+            reason: wire::CompactUnsupportedReason::DisabledByConfig.into(),
+            ..Default::default()
+        });
+        let mut ctrls = ExecutorControls {
+            socket: sock.clone(),
+        };
+        assert!(compact(&disabled, &mut ctrls, |_| true)
+            .unwrap_err()
+            .contains("compact_codex_enabled is false"));
+
+        let mut busy = status.clone();
+        busy.context
+            .as_mut()
+            .unwrap()
+            .compact
+            .as_mut()
+            .unwrap()
+            .readiness = Readiness::Busy.into();
+        assert_eq!(
+            compact(&busy, &mut ctrls, |_| true),
+            Err("execution not ready".into())
+        );
+
+        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let commits_srv = commits.clone();
+        let server = std::thread::spawn(move || {
+            // 1. r15-like Prepare with expires_unix_ms: 0 -> client refuses before Commit
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                let ctrl::SessionControlOp::Prepare(cmd) = frame.session_control else {
+                    panic!()
+                };
+                let reply = ctrl::SessionControlReply::Ok {
+                    result: ctrl::CommandResult::Prepared(ctrl::Approval {
+                        command: cmd,
+                        intent: b"a".repeat(64),
+                        expires_unix_ms: 0,
+                    }),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+            // 2. GrantDenied on Prepare -> client refuses before Commit
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let reply = ctrl::SessionControlReply::Error {
+                    code: "grant_denied".into(),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+            // 3. Dropped Commit reply -> settled by Lookup with 1 Commit total
+            let saved_cmd = {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                let ctrl::SessionControlOp::Prepare(cmd) = frame.session_control else {
+                    panic!()
+                };
+                let reply = ctrl::SessionControlReply::Ok {
+                    result: ctrl::CommandResult::Prepared(ctrl::Approval {
+                        command: cmd.clone(),
+                        intent: b"b".repeat(64),
+                        expires_unix_ms: now() + 30_000,
+                    }),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                cmd
+            };
+            {
+                // Commit connection: drop EOF without replying
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                assert!(matches!(
+                    frame.session_control,
+                    ctrl::SessionControlOp::Commit(_)
+                ));
+                commits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+            {
+                // Lookup settles the lost Commit reply
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let frame: ctrl::SessionControlFrame = serde_json::from_str(&line).unwrap();
+                let ctrl::SessionControlOp::Lookup { operation_id } = frame.session_control else {
+                    panic!()
+                };
+                assert_eq!(operation_id, saved_cmd.operation_id);
+                let reply = ctrl::SessionControlReply::Ok {
+                    result: ctrl::CommandResult::Compaction(Box::new(ctrl::CompactionReceipt {
+                        command: saved_cmd,
+                        actor: "owner".into(),
+                        effect: ctrl::Effect::Confirmed,
+                        outcome: ctrl::CompactionOutcome::Completed {
+                            previous_context_epoch: 1,
+                            context_epoch: 2,
+                            marker_id: [9u8; 16],
+                            observed_unix_ms: now(),
+                        },
+                    })),
+                };
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+        });
+
+        assert_eq!(
+            compact(&status, &mut ctrls, |_| true),
+            Err("invalid or expired review".into())
+        );
+        assert_eq!(
+            compact(&status, &mut ctrls, |_| true),
+            Err("compaction prepare refused: grant_denied".into())
+        );
+        let out = compact(&status, &mut ctrls, |d| d == "b".repeat(64)).unwrap();
+        assert!(out.contains("context compacted (epoch 2)"), "{out}");
+        assert_eq!(commits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.join().unwrap();
     }
 }

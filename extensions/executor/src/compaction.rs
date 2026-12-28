@@ -43,9 +43,9 @@ pub(crate) struct Review {
     identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<String>,
-    policy: u64,
+    pub(crate) policy: u64,
     gated: bool,
-    expires: i64,
+    pub(crate) expires: i64,
     nonce: [u8; 16],
 }
 impl Review {
@@ -329,16 +329,106 @@ pub(crate) fn prepare(
     Ok(Receipt::Prepared(Box::new(review)))
 }
 
-// Called only by the trusted decision channel. Commit carries no decision field.
-pub(crate) fn decide(
-    j: &mut Journal,
+pub(crate) fn prepared_review_by_digest(tx: &Transaction, digest: &str) -> Result<Option<Review>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT review FROM compactions WHERE digest=? AND state='prepared'",
+            [digest],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    raw.map(|r| serde_json::from_str(&r).map_err(storage))
+        .transpose()
+}
+
+pub(crate) fn pending_for_approval(
+    tx: &rusqlite::Connection,
+    session_id: &str,
+    generation: u64,
+    digest_filter: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<crate::approval::NativePending>> {
+    let cfg = config(tx)?;
+    let row: Option<(String, String)> = match digest_filter {
+        Some(digest) => tx
+            .query_row(
+                "SELECT digest, review FROM compactions
+                 WHERE digest=?1 AND session_id=?2 AND generation=?3 AND state='prepared'
+                   AND NOT EXISTS(SELECT 1 FROM compact_decisions WHERE digest=compactions.digest)",
+                params![digest, session_id, sql_u64(generation)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(metadata_error)?,
+        None => tx
+            .query_row(
+                "SELECT digest, review FROM compactions
+                 WHERE session_id=?1 AND generation=?2 AND state='prepared'
+                   AND NOT EXISTS(SELECT 1 FROM compact_decisions WHERE digest=compactions.digest)
+                 ORDER BY rowid ASC LIMIT 1",
+                params![session_id, sql_u64(generation)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(metadata_error)?,
+    };
+    let Some((digest, raw)) = row else {
+        return Ok(None);
+    };
+    let review: Review = serde_json::from_str(&raw).map_err(storage)?;
+    if !review.gated || review.expires <= now_ms || review.policy != cfg.revision {
+        return Ok(None);
+    }
+    let binding = crate::lifecycle::binding(tx, session_id, generation)?;
+    Ok(Some(crate::approval::NativePending {
+        approval_id: digest.clone(),
+        admission_id: 0,
+        request_id: crate::framing::RequestId::Text(review.command.op.clone()),
+        binding,
+        turn_id: "compact".to_owned(),
+        tool_call_id: review.command.op.clone(),
+        operation_digest: digest,
+        policy_revision: review.policy,
+        expires_at: review.expires / 1000,
+        options: vec![
+            crate::acp::PermissionOption {
+                option_id: "allow_once".to_owned(),
+                name: "Approve compaction".to_owned(),
+                kind: crate::acp::PermissionKind::AllowOnce,
+            },
+            crate::acp::PermissionOption {
+                option_id: "reject_once".to_owned(),
+                name: "Deny compaction".to_owned(),
+                kind: crate::acp::PermissionKind::RejectOnce,
+            },
+        ],
+        raw: serde_json::json!({
+            "kind": "context_compaction",
+            "session_id": session_id,
+            "generation": generation,
+            "expected_context_epoch": review.command.epoch,
+            "reason": review.command.reason,
+            "summary": format!(
+                "Compact Codex session {}@{} context in place (epoch {} -> {})",
+                session_id,
+                generation,
+                review.command.epoch,
+                review.command.epoch + 1
+            ),
+        }),
+        approval_required_provenance: crate::acp::ApprovalRequiredProvenance::Unproven,
+    }))
+}
+
+pub(crate) fn decide_in_tx(
+    tx: &Transaction,
     digest: &str,
     authority: &DecisionAuthority,
     allow: bool,
     clock: &dyn WallClock,
 ) -> Result<()> {
-    let tx = immediate(j)?;
-    let cfg = config(&tx)?;
+    let cfg = config(tx)?;
     if !matches!(
         authority,
         DecisionAuthority::ApprovalChannel {
@@ -353,16 +443,7 @@ pub(crate) fn decide(
     {
         return Err(ErrorCode::GrantDenied);
     }
-    let raw: String = tx
-        .query_row(
-            "SELECT review FROM compactions WHERE digest=? AND state='prepared'",
-            [digest],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(metadata_error)?
-        .ok_or(ErrorCode::PendingMismatch)?;
-    let review: Review = serde_json::from_str(&raw).map_err(storage)?;
+    let review = prepared_review_by_digest(tx, digest)?.ok_or(ErrorCode::PendingMismatch)?;
     if !review.gated || review.policy != cfg.revision {
         return Err(ErrorCode::PendingMismatch);
     }
@@ -383,8 +464,21 @@ pub(crate) fn decide(
         return Err(ErrorCode::AlreadyConsumed);
     }
     if !allow {
-        transition(&tx, &review, "prepared", "not_written")?
+        transition(tx, &review, "prepared", "not_written")?
     }
+    Ok(())
+}
+
+// Called only by the trusted decision channel. Commit carries no decision field.
+pub(crate) fn decide(
+    j: &mut Journal,
+    digest: &str,
+    authority: &DecisionAuthority,
+    allow: bool,
+    clock: &dyn WallClock,
+) -> Result<()> {
+    let tx = immediate(j)?;
+    decide_in_tx(&tx, digest, authority, allow, clock)?;
     tx.commit().map_err(metadata_error)
 }
 

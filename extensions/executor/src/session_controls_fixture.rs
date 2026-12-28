@@ -682,3 +682,610 @@ fn session_control_socket_requires_protected_path_and_enforces_remote_stop_oracl
     );
     assert_eq!(f.count_admissions("remote-stop-stale"), 0);
 }
+
+#[test]
+fn compaction_approval_channel_oracles() {
+    use crate::approval::{
+        ApprovalChannelConfirmation, ApprovalChannelDecisionCall, ApprovalChannelPendingQuery,
+        ApprovalChannelQueryKind, ApprovalPolicy,
+    };
+    use crate::capability::{
+        ProfileContract, ProtectionReport, ProtectionState, QualificationKey, ResolvedDispatch,
+        ReviewMode, TrustProfile,
+    };
+    use crate::execution::{journal_reports, ExecutionIdentity};
+    use crate::multiplexer::drain_managed_codex_telemetry;
+    use crate::multiplexer::managed_codex::TelemetryRecorder;
+    use crate::protocol::{
+        Action, ApproveArgs, ControlRequest, Decision, EnvironmentBackend, EnvironmentDescriptor,
+        Harness, Model, MultiplexerKind, ResourceBudget, Target, TerminalAttach, Verb,
+        WorkspaceSpec, CONTROL_VERSION,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use xmsg::client::session_controls::{
+        Command as ControlsCommand, CommandAction, CommandResult, CompactCommandArgs,
+        CompactionOutcome, Effect, ExecutionRef, SessionControlFrame, SessionControlOp,
+        SessionControlReply,
+    };
+
+    struct TestClock(std::sync::atomic::AtomicI64);
+    impl crate::control::WallClock for TestClock {
+        fn now(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst).saturating_mul(1000)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let runtime = root.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let h_tmp = replace_harness_with(false, |_| {});
+    let cfg = {
+        let j = h_tmp.service.journal.lock().unwrap();
+        let mut c = crate::journal::config(&j.db).unwrap();
+        c.compact_codex_enabled = true;
+        c.approval = Some(ApprovalPolicy::default());
+        for verb in [Verb::Status, Verb::Compact] {
+            c.grants.push(Grant {
+                principal: "worker".into(),
+                verb,
+                target: GrantTarget::NodeSessions {},
+            });
+        }
+        j.db.execute(
+            "UPDATE configuration SET body=?1 WHERE singleton=1",
+            [serde_json::to_string(&c).unwrap()],
+        )
+        .unwrap();
+        c
+    };
+    let mut rc = h_tmp
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .runtime_policy
+        .as_ref()
+        .unwrap()
+        .configuration
+        .clone();
+    rc.paths.runtime_root = runtime.clone();
+    let exe = Arc::new(
+        crate::runtime_config::ExecutableArtifact::observe(&std::env::current_exe().unwrap())
+            .unwrap(),
+    );
+    let rp = Arc::new(crate::runtime_policy::RuntimePolicy::fixture(
+        rc,
+        vec![],
+        exe,
+    ));
+    h_tmp.service.journal.lock().unwrap().runtime_policy = Some(rp.clone());
+    let model = Model {
+        name: "gpt-5.4".into(),
+        provider: "openai".into(),
+    };
+    let resolved = ResolvedDispatch {
+        program_mode: None,
+        harness: Harness::Codex,
+        model: model.clone(),
+        environment: EnvironmentDescriptor {
+            id: "env".into(),
+            executor: "local".into(),
+            host: "cortex".into(),
+            backend: EnvironmentBackend::Multiplexer {
+                adapter: MultiplexerKind::Tmux,
+            },
+            project: "proj".into(),
+            profile: "safe".into(),
+        },
+        profile: ProfileContract {
+            mode: TrustProfile::Safe,
+            owner_selection_required: false,
+            protections: ProtectionReport {
+                hard_denials: ProtectionState::Unknown {
+                    reason: "test".into(),
+                },
+                approval_checkpoints: ProtectionState::Unknown {
+                    reason: "test".into(),
+                },
+            },
+        },
+        qualification: QualificationKey {
+            pin_id: "codex-0.169.1".into(),
+            adapter_version: "0.169.1".into(),
+            runtime_version: "0.169.1".into(),
+            protocol_version: 1,
+            profile: TrustProfile::Safe,
+            native_mode: "default".into(),
+            review_mode: ReviewMode::ApprovalChannelOnly,
+            protocol_schema: "fixture-schema".into(),
+            model,
+            effective_config_digest: "a".repeat(64),
+        },
+        workspace: WorkspaceSpec {
+            repo_identity: "repo".into(),
+            base_revision: "b".repeat(40),
+            destination_selector: "owned".into(),
+            context_refs: vec![],
+            patch_ref: None,
+        },
+        required_capabilities: vec![],
+        budget: ResourceBudget {
+            worker_slots: 1,
+            reviewer_slots: 0,
+            max_wall_ms: 60000,
+            max_content_bytes: 1024 * 1024,
+            max_prompt_turns: Some(4),
+        },
+    };
+    let id = ExecutionIdentity {
+        session_id: "sess-c".into(),
+        generation: 1,
+        launch_nonce: "nonce-c".into(),
+        protocol_version: 1,
+        build_version: "1".into(),
+        policy_revision: 1,
+    };
+    let mut rec = TelemetryRecorder::default();
+    {
+        let mut journal = h_tmp.service.journal.lock().unwrap();
+        journal.db.execute(
+            "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(1,'owner','req-c','\"dispatch\"','{}',1,'{}',?1,'sess-c')",
+            rusqlite::params![serde_json::to_string(&resolved).unwrap()],
+        ).unwrap();
+        journal.db.execute(
+            "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES('sess-c','team',1,NULL,'running','safe')",
+            [],
+        ).unwrap();
+        journal.db.execute(
+            "INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,cursor,diagnostic_pid) VALUES('sess-c',1,1,?1,'svc','spawn_intent',0,1234)",
+            rusqlite::params![serde_json::to_string(&id).unwrap()],
+        ).unwrap();
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Tmux,
+            session: "xmsg-sess-c".into(),
+            pane: "%0".into(),
+            pid: std::process::id(),
+            socket: Some(root.join("tmux.sock")),
+            command: "tmux attach".into(),
+        };
+        journal.record_terminal(&id, &attach, None, None).unwrap();
+        journal
+            .db
+            .execute(
+                "UPDATE executions SET state='running' WHERE session_id='sess-c' AND generation=1",
+                [],
+            )
+            .unwrap();
+
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({"method": "thread/started", "params": {"thread": {"id": "thr-c-1"}}}),
+            1000,
+        );
+        rec.set_commit_path_live(&runtime, true, 1001);
+        drain_managed_codex_telemetry(&mut journal, &id, &runtime).unwrap();
+    }
+
+    // Supervisor socket listener counting thread/compact/start submissions
+    let sup_sock = crate::supervisor::supervisor_socket(&runtime, "sess-c", 1);
+    std::fs::create_dir_all(sup_sock.parent().unwrap()).unwrap();
+    let sup_listener = std::os::unix::net::UnixListener::bind(&sup_sock).unwrap();
+    let compact_starts = Arc::new(AtomicUsize::new(0));
+    let compact_starts_srv = compact_starts.clone();
+    let id_sup = id.clone();
+    let sup_handle = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = sup_listener.accept() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let req: crate::supervisor::SupervisorRequest =
+                crate::supervisor::read_frame_until(&mut stream, deadline).unwrap();
+            if matches!(req, crate::supervisor::SupervisorRequest::Compact { .. }) {
+                compact_starts_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            let hello = crate::supervisor::SupervisorHello {
+                identity: id_sup.clone(),
+                event_cursor: 0,
+                diagnostic_pid: std::process::id(),
+                stopped: false,
+                running: true,
+                events: vec![],
+            };
+            crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
+        }
+    });
+
+    struct SharedClock(Arc<std::sync::atomic::AtomicI64>);
+    impl crate::control::WallClock for SharedClock {
+        fn now(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst).saturating_mul(1000)
+        }
+    }
+    let clock_val = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000));
+    let mut service = h_tmp.service;
+    service.owner_trust = true;
+    service.clock = Box::new(SharedClock(clock_val.clone()));
+
+    let send_lifecycle = |svc: &crate::control::ControlService,
+                          frame: &SessionControlFrame|
+     -> SessionControlReply {
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut bytes = serde_json::to_vec(frame).unwrap();
+        bytes.push(b'\n');
+        client.write_all(&bytes).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let res = svc.session_control_from_frame(&server, frame.clone());
+        match res {
+            Ok(result) => SessionControlReply::Ok { result },
+            Err(code) => SessionControlReply::Error {
+                code: serde_json::to_value(code)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            },
+        }
+    };
+
+    let mk_cmd = |op: &str| ControlsCommand {
+        operation_id: op.into(),
+        action: CommandAction::Compact(Box::new(CompactCommandArgs {
+            execution: ExecutionRef {
+                node: cfg.local_host.clone(),
+                session_id: "sess-c".into(),
+                generation: 1,
+                turn_id: None,
+            },
+            expected_context_epoch: 1,
+            capability_revision: vec![1],
+            reason: "operator".into(),
+        })),
+    };
+
+    let peer = crate::auth::PeerWitness {
+        uid: xmsg::client::current_uid(),
+        pid: Some(std::process::id()),
+    };
+
+    // 1. Prepare returns real expires_unix_ms > 0 and 64-hex digest
+    let prep1 = match send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(mk_cmd("op-1")),
+            caller_context: None,
+            remote: None,
+        },
+    ) {
+        SessionControlReply::Ok {
+            result: CommandResult::Prepared(a),
+        } => a,
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    assert_eq!(prep1.expires_unix_ms, 1_700_000_030_000);
+    let digest1 = String::from_utf8(prep1.intent.clone()).unwrap();
+    assert_eq!(digest1.len(), 64);
+
+    // Operator visibility: pending_approval and journal_reports show the compaction
+    let pending = service
+        .pending_approval(
+            peer,
+            APPROVAL_PROOF,
+            ApprovalChannelPendingQuery {
+                operation: ApprovalChannelQueryKind::Pending,
+                session_id: "sess-c".into(),
+                generation: 1,
+                review_ref: None,
+            },
+        )
+        .unwrap()
+        .expect("compaction pending approval should be visible");
+    assert_eq!(pending.approval_id, digest1);
+    assert_eq!(pending.raw["kind"], "context_compaction");
+    assert_eq!(pending.raw["session_id"], "sess-c");
+    {
+        let j = service.journal.lock().unwrap();
+        let (st, _) = journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "sess-c".into(),
+            },
+            clock_val.load(Ordering::SeqCst),
+        )
+        .unwrap();
+        assert_eq!(
+            st.attention
+                .pending_approval
+                .as_ref()
+                .unwrap()
+                .approval_ref
+                .as_deref(),
+            Some(digest1.as_str())
+        );
+    }
+
+    // Extra oracle: Commit without decision -> refused, nothing sent
+    let no_dec = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep1.clone()),
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
+        matches!(no_dec, SessionControlReply::Error { ref code } if code == "approval_channel_required"),
+        "{no_dec:?}"
+    );
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 0);
+
+    // Extra oracle: wrong credential / agent carrier cannot decide
+    let mk_decide_call =
+        |req_id: &str, approval_id: &str, decision: Decision| ApprovalChannelDecisionCall {
+            carrier: None,
+            request: ControlRequest {
+                version: CONTROL_VERSION,
+                request_id: req_id.into(),
+                target: Some(Target::Turn {
+                    session_id: "sess-c".into(),
+                    generation: 1,
+                    turn_id: "compact".into(),
+                }),
+                action: Action::Approve(ApproveArgs {
+                    approval_id: approval_id.into(),
+                    operation_digest: approval_id.into(),
+                    policy_revision: "1".into(),
+                    option_id: "allow_once".into(),
+                    decision,
+                    expires_at: clock_val.load(Ordering::SeqCst) + 30,
+                }),
+                deadline: None,
+            },
+            confirmation: ApprovalChannelConfirmation {
+                approval_id: approval_id.into(),
+                operation_digest: approval_id.into(),
+                confirmed_at: clock_val.load(Ordering::SeqCst),
+            },
+        };
+    assert_eq!(
+        service
+            .native_approval(
+                peer,
+                b"wrong-proof",
+                mk_decide_call("dec-bad-cred", &digest1, Decision::AllowOnce)
+            )
+            .unwrap_err(),
+        crate::control::ErrorCode::CredentialDenied
+    );
+    let mut agent_call = mk_decide_call("dec-agent", &digest1, Decision::AllowOnce);
+    agent_call.carrier = Some(crate::approval::ApprovalChannelCarrier::MissionControl {
+        issuer: "https://issuer.test".into(),
+        subject: "agent-1".into(),
+        actor: "remote:agent/https://issuer.test#agent-1".into(),
+    });
+    assert_eq!(
+        service
+            .native_approval(peer, APPROVAL_PROOF, agent_call)
+            .unwrap_err(),
+        crate::control::ErrorCode::GrantDenied
+    );
+
+    // Extra oracle: Denial refuses Commit and sends nothing
+    service
+        .native_approval(
+            peer,
+            APPROVAL_PROOF,
+            mk_decide_call("dec-deny", &digest1, Decision::Deny),
+        )
+        .unwrap();
+    let denied_commit = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep1),
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
+        matches!(
+            denied_commit,
+            SessionControlReply::Ok { result: CommandResult::Compaction(ref r) }
+                if r.outcome == CompactionOutcome::NotWritten && r.effect == Effect::Refused
+        ),
+        "{denied_commit:?}"
+    );
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 0);
+
+    // Extra oracle: Decision for another review (op-other) does not authorize op-target
+    let prep_other = match send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(mk_cmd("op-other")),
+            caller_context: None,
+            remote: None,
+        },
+    ) {
+        SessionControlReply::Ok {
+            result: CommandResult::Prepared(a),
+        } => a,
+        other => panic!("{other:?}"),
+    };
+    let digest_other = String::from_utf8(prep_other.intent.clone()).unwrap();
+    let prep_target = match send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(mk_cmd("op-target")),
+            caller_context: None,
+            remote: None,
+        },
+    ) {
+        SessionControlReply::Ok {
+            result: CommandResult::Prepared(a),
+        } => a,
+        other => panic!("{other:?}"),
+    };
+    let digest_target = String::from_utf8(prep_target.intent.clone()).unwrap();
+    service
+        .native_approval(
+            peer,
+            APPROVAL_PROOF,
+            mk_decide_call("dec-other", &digest_other, Decision::AllowOnce),
+        )
+        .unwrap();
+    let wrong_rev = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep_target.clone()),
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
+        matches!(wrong_rev, SessionControlReply::Error { ref code } if code == "approval_channel_required"),
+        "{wrong_rev:?}"
+    );
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 0);
+
+    // Extra oracle: Decision + Commit on op-target -> Submitted -> Completed (1 start on wire), and second use refused
+    service
+        .native_approval(
+            peer,
+            APPROVAL_PROOF,
+            mk_decide_call("dec-target", &digest_target, Decision::AllowOnce),
+        )
+        .unwrap();
+    // Second decision on same digest is refused
+    assert_eq!(
+        service
+            .native_approval(
+                peer,
+                APPROVAL_PROOF,
+                mk_decide_call("dec-target-2", &digest_target, Decision::AllowOnce)
+            )
+            .unwrap_err(),
+        crate::control::ErrorCode::AlreadyConsumed
+    );
+    let committed = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep_target),
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
+        matches!(
+            committed,
+            SessionControlReply::Ok { result: CommandResult::Compaction(ref r) }
+                if r.effect == Effect::Submitted && matches!(r.outcome, CompactionOutcome::Submitted { .. })
+        ),
+        "{committed:?}"
+    );
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 1);
+
+    // Complete compaction via telemetry -> Lookup returns Completed epoch 1 -> 2
+    rec.observe_frame(
+        &runtime,
+        &serde_json::json!({"method": "turn/started", "params": {"threadId": "thr-c-1", "turn": {"id": "turn-c-1", "status": "inProgress"}}}),
+        1_700_000_002_000,
+    );
+    rec.observe_frame(
+        &runtime,
+        &serde_json::json!({"method": "item/started", "params": {"threadId": "thr-c-1", "turnId": "turn-c-1", "startedAtMs": 1_700_000_003_000_i64, "item": {"id": "cc-1", "type": "contextCompaction"}}}),
+        1_700_000_003_000,
+    );
+    rec.observe_frame(
+        &runtime,
+        &serde_json::json!({"method": "item/completed", "params": {"threadId": "thr-c-1", "turnId": "turn-c-1", "completedAtMs": 1_700_000_004_000_i64, "item": {"id": "cc-1", "type": "contextCompaction"}}}),
+        1_700_000_004_000,
+    );
+    rec.observe_frame(
+        &runtime,
+        &serde_json::json!({"method": "turn/completed", "params": {"threadId": "thr-c-1", "turn": {"id": "turn-c-1", "status": "completed"}}}),
+        1_700_000_005_000,
+    );
+    {
+        let mut j = service.journal.lock().unwrap();
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+    }
+    let looked = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Lookup {
+                operation_id: "op-target".into(),
+            },
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
+        matches!(
+            looked,
+            SessionControlReply::Ok { result: CommandResult::Compaction(ref r) }
+                if r.effect == Effect::Confirmed && matches!(r.outcome, CompactionOutcome::Completed { previous_context_epoch: 1, context_epoch: 2, .. })
+        ),
+        "{looked:?}"
+    );
+
+    // Extra oracle: Expired review/decision refuses Commit and sends nothing
+    let prep_exp = match send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(ControlsCommand {
+                operation_id: "op-exp".into(),
+                action: CommandAction::Compact(Box::new(CompactCommandArgs {
+                    execution: ExecutionRef {
+                        node: cfg.local_host.clone(),
+                        session_id: "sess-c".into(),
+                        generation: 1,
+                        turn_id: None,
+                    },
+                    expected_context_epoch: 2,
+                    capability_revision: vec![1],
+                    reason: "operator".into(),
+                })),
+            }),
+            caller_context: None,
+            remote: None,
+        },
+    ) {
+        SessionControlReply::Ok {
+            result: CommandResult::Prepared(a),
+        } => a,
+        other => panic!("{other:?}"),
+    };
+    let digest_exp = String::from_utf8(prep_exp.intent.clone()).unwrap();
+    clock_val.fetch_add(31, Ordering::SeqCst);
+    assert_eq!(
+        service
+            .native_approval(
+                peer,
+                APPROVAL_PROOF,
+                mk_decide_call("dec-exp", &digest_exp, Decision::AllowOnce)
+            )
+            .unwrap_err(),
+        crate::control::ErrorCode::DeadlineExpired
+    );
+    let exp_commit = send_lifecycle(
+        &service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep_exp),
+            caller_context: None,
+            remote: None,
+        },
+    );
+    assert!(
+        matches!(exp_commit, SessionControlReply::Error { ref code } if code == "approval_channel_required" || code == "deadline_expired"),
+        "{exp_commit:?}"
+    );
+    assert_eq!(compact_starts.load(Ordering::SeqCst), 1);
+
+    let _ = sup_handle;
+}

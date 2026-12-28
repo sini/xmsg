@@ -858,16 +858,33 @@ impl crate::journal::Journal {
             )
             .optional()
             .map_err(crate::journal::metadata_error)?;
-        let Some(raw) = raw else {
-            return Ok(None);
+        let pending = match raw {
+            Some(raw) => {
+                let pending: NativePending =
+                    serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
+                if pending.binding.identity.session_id != query.session_id
+                    || pending.binding.identity.generation != query.generation
+                    || pending.approval_id != query.approval_id
+                {
+                    return Err(ErrorCode::PendingMismatch);
+                }
+                pending
+            }
+            None => {
+                let now_ms = clock()?.saturating_mul(1000);
+                let Some(pending) = crate::journal::compaction::pending_for_approval(
+                    &tx,
+                    &query.session_id,
+                    query.generation,
+                    Some(&query.approval_id),
+                    now_ms,
+                )?
+                else {
+                    return Ok(None);
+                };
+                pending
+            }
         };
-        let pending: NativePending = serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
-        if pending.binding.identity.session_id != query.session_id
-            || pending.binding.identity.generation != query.generation
-            || pending.approval_id != query.approval_id
-        {
-            return Err(ErrorCode::PendingMismatch);
-        }
         let configuration = crate::journal::config(&tx)?;
         if configuration.approval.as_ref().is_some_and(|policy| {
             !policy
@@ -955,6 +972,16 @@ impl crate::journal::Journal {
                 ) => {}
                 Err(code) => return Err(code),
             }
+        }
+        if result.is_none() {
+            let now_ms = now.saturating_mul(1000);
+            result = crate::journal::compaction::pending_for_approval(
+                &tx,
+                &query.session_id,
+                query.generation,
+                query.review_ref.as_deref(),
+                now_ms,
+            )?;
         }
         tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(result)

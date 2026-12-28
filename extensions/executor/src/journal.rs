@@ -1119,6 +1119,121 @@ impl Journal {
         if runtime_disabled(&tx)? {
             return Err(ErrorCode::ProfileDenied);
         }
+        if let Some(review) = compaction::prepared_review_by_digest(&tx, &args.approval_id)? {
+            let (target_session, target_generation) = match &request.target {
+                Some(Target::Turn {
+                    session_id,
+                    generation,
+                    turn_id,
+                }) if turn_id == "compact" => (session_id, *generation),
+                Some(Target::Execution {
+                    session_id,
+                    generation,
+                }) => (session_id, *generation),
+                _ => return Err(ErrorCode::PendingMismatch),
+            };
+            if target_session != &review.command.execution.session_id
+                || target_generation != review.command.execution.generation
+            {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            let current = session(&tx, target_session)?;
+            if current.0 != target_generation {
+                return Err(ErrorCode::StaleGeneration);
+            }
+            profile(&configuration, &current.2)?;
+            if let Some(actor) = asserted_actor {
+                match crate::control::forwarded_namespace(actor) {
+                    Some(crate::control::ForwardedNamespace::Human) => {
+                        let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
+                        crate::approval::require_remote_approve(&tx, actor, target)?;
+                    }
+                    Some(crate::control::ForwardedNamespace::Agent) => {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                    None => {}
+                }
+            }
+            let confirmation = confirmation
+                .as_ref()
+                .ok_or(ErrorCode::ApprovalChannelRequired)?;
+            confirmation.validate(&request, now)?;
+            if args.operation_digest != args.approval_id
+                || args.policy_revision != review.policy.to_string()
+            {
+                return Err(ErrorCode::PendingMismatch);
+            }
+            let allow = match args.decision {
+                crate::protocol::Decision::AllowOnce => true,
+                crate::protocol::Decision::Deny => false,
+                crate::protocol::Decision::Escalate => return Err(ErrorCode::MalformedFrame),
+            };
+            struct MsClock(i64);
+            impl crate::control::WallClock for MsClock {
+                fn now(&self) -> i64 {
+                    self.0 / 1000
+                }
+                fn now_ms(&self) -> i64 {
+                    self.0
+                }
+            }
+            let decider = crate::approval::DecisionAuthority::ApprovalChannel {
+                door: crate::approval::DecisionDoor::ApprovalChannel,
+                carrier: carrier.clone(),
+            };
+            let now_ms = now.saturating_mul(1000);
+            compaction::decide_in_tx(&tx, &args.approval_id, &decider, allow, &MsClock(now_ms))?;
+            let reply = ControlReply {
+                request_id: request.request_id.clone(),
+                replayed: false,
+                historical: false,
+                dispatch: None,
+                lead_address: None,
+                initial_message_id: None,
+                decision: Some(args.clone()),
+                pre_launch_failure: None,
+                status: None,
+                result: None,
+                reconnect: None,
+                turn_budget_refusal: None,
+                list: None,
+                events: None,
+                handoff_receipt: None,
+                choice: None,
+                receipt: OperationReceipt {
+                    request_id: request.request_id.clone(),
+                    target: request.target.clone(),
+                    authorization: Authorization::Allowed {
+                        policy_revision: configuration.revision.to_string(),
+                    },
+                    admission: Admission::Durable {
+                        admission_id: format!("decision-{}", args.approval_id),
+                        generation: target_generation,
+                    },
+                    submission: Submission::NotAttempted,
+                    observed_effect: ObservedEffect::NotObserved,
+                },
+            };
+            tx.execute(
+                "INSERT INTO requests VALUES('approval-channel',?1,?2,?3,?4)",
+                params![
+                    request.request_id,
+                    input,
+                    fingerprint("approval-channel", &input, &args.operation_digest),
+                    serde_json::to_string(&reply).map_err(storage)?
+                ],
+            )
+            .map_err(metadata_error)?;
+            approval_audit(
+                &tx,
+                asserted_actor,
+                &request.request_id,
+                "compaction_decision_recorded",
+                now,
+            )?;
+            tx.commit().map_err(metadata_error)?;
+            return Ok(reply);
+        }
         let Some(Target::Turn {
             session_id,
             generation,
