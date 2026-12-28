@@ -487,7 +487,7 @@ pub(crate) async fn send(
                         return Err(error);
                     }
                     return Err(AppError::OpDenied(
-                        "nothing was sent: watched mail (awaits_reply) was refused by the peer; send again without awaits_reply, and the reply still arrives".into(),
+                        "nothing was sent: watched mail (awaits_reply) was refused by the peer; an ordinary send without awaits_reply is only worth trying if the peer allows sends to this target".into(),
                     ));
                 }
                 _ => {

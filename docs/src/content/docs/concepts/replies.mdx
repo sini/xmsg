@@ -227,13 +227,13 @@ answer travel independently. Use `replies` to read the actual reply. A missing
 record after reconnection cannot establish that the work finished.
 
 If the peer cannot watch the assignment, the send returns `Unsupported`
-before delivery. xmsg will not silently send an untracked copy.
+before delivery. xmsg will not silently send an untracked copy. If the
+request may already have committed, keep the original ID and reconcile
+that request instead of sending the work again.
 
 **When to use it:** Replies are pushed to your session without `awaits_reply`.
 Use `awaits_reply: true` only when you need idle/completion tracking for a
 Claude, Codex, or Antigravity session on the same node or a direct gRPC peer.
 Omit it for services and for outbound-only or hub-routed nodes (such as a
 hosted gateway): they refuse `awaits_reply: true` without sending, and an
-ordinary `send` delivers the message and still brings the reply back. If the
-request may already have committed, keep the original ID and reconcile
-that request instead of sending the work again.
+ordinary `send` delivers the message and still brings the reply back.

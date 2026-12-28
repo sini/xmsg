@@ -3484,6 +3484,7 @@ async fn send_impl(
         let key = idempotency_key.map(str::to_string);
         let claim_request = crate::claim::ClaimRequest::current(&state.db);
         let key_msg_id = message_id.clone();
+        let is_watched = matches!(mode, SendMode::Ordinary { awaits_reply: true });
         tokio::spawn(async move {
             let res = crate::claim::in_claim_request(
                 claim_request,
@@ -3493,10 +3494,13 @@ async fn send_impl(
             )
             .await;
             if let Some(key) = key {
-                let clear_refusal = matches!(
-                    &res,
-                    Err(AppError::Unsupported(_) | AppError::BadRequest(_) | AppError::OpDenied(_))
-                );
+                let clear_refusal = is_watched
+                    && matches!(
+                        &res,
+                        Err(AppError::Unsupported(_)
+                            | AppError::BadRequest(_)
+                            | AppError::OpDenied(_))
+                    );
                 let settled = if clear_refusal {
                     state.db.lock().map_err(db_err).and_then(|db| {
                         db.execute(
