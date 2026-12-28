@@ -149,6 +149,8 @@ brew services start xmsg --file "$PLIST"
 "$OPT_XMSG" doctor
 ```
 
+Note: `prepare_staging.py prepare` currently emits `serve` with `--db-path` only; it does not yet expose `--fed-listen`, `--fed-cert`, `--fed-key`, or `--peers-file` flags for direct two-MacBook pairing.
+
 For foreground diagnosis, stop the service first (`brew services stop xmsg`), run `"$OPT_XMSG" serve`
 in the foreground, stop it cleanly with Control-C, and only then restart via `brew services start`.
 
