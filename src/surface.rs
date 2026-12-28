@@ -3364,7 +3364,7 @@ async fn send_impl(
         && matches!(sender, Sender::Anonymous(_))
     {
         return Err(AppError::BadRequest(
-            "awaits_reply requires a local reply-capable sender".into(),
+            "nothing was sent: awaits_reply requires a local reply-capable sender; send again without awaits_reply".into(),
         ));
     }
     let from_name = sender.label(&state.node_name)?;
@@ -3483,6 +3483,7 @@ async fn send_impl(
         );
         let key = idempotency_key.map(str::to_string);
         let claim_request = crate::claim::ClaimRequest::current(&state.db);
+        let key_msg_id = message_id.clone();
         tokio::spawn(async move {
             let res = crate::claim::in_claim_request(
                 claim_request,
@@ -3492,14 +3493,29 @@ async fn send_impl(
             )
             .await;
             if let Some(key) = key {
-                let (address, outcome) = match &res {
-                    Ok(r) => (r.address.as_str(), r.outcome.as_str()),
-                    Err(_) => ("", storage::KEY_FAILED),
-                };
-                let settled = state.db.lock().map_err(db_err).and_then(|db| {
-                    storage::settle_idempotency_key(&db, &principal, &key, address, outcome)
+                let clear_refusal = matches!(
+                    &res,
+                    Err(AppError::Unsupported(_) | AppError::BadRequest(_) | AppError::OpDenied(_))
+                );
+                let settled = if clear_refusal {
+                    state.db.lock().map_err(db_err).and_then(|db| {
+                        db.execute(
+                            "DELETE FROM idempotency_keys WHERE principal = ?1 AND key = ?2 AND message_id = ?3",
+                            rusqlite::params![&principal, &key, &key_msg_id],
+                        )
+                        .map(|_| ())
                         .map_err(db_err)
-                });
+                    })
+                } else {
+                    let (address, outcome) = match &res {
+                        Ok(r) => (r.address.as_str(), r.outcome.as_str()),
+                        Err(_) => ("", storage::KEY_FAILED),
+                    };
+                    state.db.lock().map_err(db_err).and_then(|db| {
+                        storage::settle_idempotency_key(&db, &principal, &key, address, outcome)
+                            .map_err(db_err)
+                    })
+                };
                 if let Err(e) = settled {
                     tracing::warn!(target: "xmsg", message_id = %res.as_ref().map_or("", |r| r.message_id.as_str()), "idempotency key not settled: {e}");
                 }
@@ -3620,7 +3636,7 @@ async fn deliver_send(
 
                 if awaits_reply && (!is_direct || peers.grpc_address(n).is_none()) {
                     return Err(AppError::Unsupported(
-                        "watched mail requires a direct gRPC peer".into(),
+                        "nothing was sent: watched mail (awaits_reply) requires a direct gRPC peer, not an outbound-only node or one reached through a hub; send again without awaits_reply, and the reply still arrives".into(),
                     ));
                 }
                 if is_direct {
@@ -3657,7 +3673,7 @@ async fn deliver_send(
             }
             (Some(_), None) if awaits_reply => {
                 return Err(AppError::Unsupported(
-                    "watched mail requires federation".into(),
+                    "nothing was sent: watched mail (awaits_reply) requires federation; send again without awaits_reply".into(),
                 ));
             }
             (Some(n), _) => return Err(unknown_node_in_view(state, node.unwrap_or(n))),
@@ -3673,7 +3689,9 @@ async fn deliver_send(
         if matches!(dest, Dest::Local) {
             prepare_attachment_refs(state, sender, refs).await?;
         } else if !refs.is_empty() {
-            return Err(AppError::Unsupported("watched remote attachments".into()));
+            return Err(AppError::Unsupported(
+                "nothing was sent: watched mail (awaits_reply) across nodes does not support attachments; send again without awaits_reply, and the reply still arrives".into(),
+            ));
         }
     }
     let capture_on_local_resolution = matches!(&dest, Dest::Local);
@@ -3851,10 +3869,14 @@ async fn deliver_send(
                 .clone();
             if awaits_reply {
                 if key.contains('@') {
-                    return Err(AppError::Unsupported("watched mail requires a direct peer".into()));
+                    return Err(AppError::Unsupported(
+                        "nothing was sent: watched mail (awaits_reply) requires a direct gRPC peer; send again without awaits_reply, and the reply still arrives".into(),
+                    ));
                 }
                 #[cfg(not(feature="mail-grpc"))]
-                return Err(AppError::Unsupported("watched mail requires mail-grpc".into()));
+                return Err(AppError::Unsupported(
+                    "nothing was sent: watched mail (awaits_reply) across nodes requires mail-grpc; send again without awaits_reply, and the reply still arrives".into(),
+                ));
                 #[cfg(feature="mail-grpc")]
                 {
                     let session=body_sender.ok_or_else(||AppError::BadRequest("sender required".into()))?;

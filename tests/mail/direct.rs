@@ -1538,3 +1538,226 @@ async fn federated_label_send_rename_same_key_retry_returns_same_receipt() {
     assert_eq!(receipt2, receipt1);
     assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn watched_send_refusal_reports_recovery_and_ordinary_retry_delivers() {
+    let (b, b_addr, creds) = setup().await;
+    let sender = "11111111-1111-4111-8111-111111111111";
+    let mut back = config(&b.pin);
+    back.name = "peer-b".into();
+    back.address = b.fed_addr.to_string();
+    back.allow.push("reply".into());
+
+    let hub_pin = b.pin.clone();
+    let a = create_test_node("node-a", sender, "lead", vec![back], Some(creds)).await;
+    let fs_a = a.state.fed_state.as_ref().unwrap();
+
+    // Helper to count messages, watches, and mailbox rows on both nodes.
+    let table_count = |db: &std::sync::Mutex<rusqlite::Connection>, sql: &str| -> i64 {
+        db.lock().unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let assert_clean_state = |phase: &str, expected_msgs_a: i64, expected_msgs_b: i64| {
+        assert_eq!(
+            table_count(&a.db, "SELECT COUNT(*) FROM messages"),
+            expected_msgs_a,
+            "{phase}: a.messages"
+        );
+        assert_eq!(
+            table_count(&a.db, "SELECT COUNT(*) FROM awaited_sender_records"),
+            0,
+            "{phase}: a.awaited_sender_records"
+        );
+        assert_eq!(
+            table_count(&a.db, "SELECT COUNT(*) FROM peer_mailbox"),
+            0,
+            "{phase}: a.peer_mailbox"
+        );
+        assert_eq!(
+            table_count(&b.db, "SELECT COUNT(*) FROM messages"),
+            expected_msgs_b,
+            "{phase}: b.messages"
+        );
+        assert_eq!(
+            table_count(&b.db, "SELECT COUNT(*) FROM awaited_replies"),
+            0,
+            "{phase}: b.awaited_replies"
+        );
+        assert_eq!(
+            table_count(&b.db, "SELECT COUNT(*) FROM peer_mailbox"),
+            0,
+            "{phase}: b.peer_mailbox"
+        );
+    };
+
+    // Case 1: Node reached through a hub (hub named "secret-hub-name").
+    // Also set up `a` -> `b` on HTTP so ordinary send via hub (or direct) works; here we test refusal
+    // when `peer-b` is configured with `route: "secret-hub-name"`.
+    let hub_peers = json!({
+        "secret-hub-name": {
+            "address": b.fed_addr.to_string(),
+            "grpc_address": b_addr.to_string(),
+            "pin": hub_pin,
+            "allow": ["send", "reply"],
+            "route": {
+                "members": ["peer-b"],
+                "allow": ["send", "reply"]
+            }
+        }
+    });
+    fs_a.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(&hub_peers.to_string()).unwrap(),
+    ));
+    let refused_hub = watched_call(
+        &a,
+        "send",
+        json!({"to": format!("{TARGET}@peer-b"), "text": "via hub", "awaits_reply": true}),
+    )
+    .await;
+    assert_eq!(refused_hub["isError"], true, "{refused_hub}");
+    let hub_detail = refused_hub["content"][0]["text"].as_str().unwrap();
+    assert!(
+        hub_detail.contains("unsupported")
+            && hub_detail.contains("nothing was sent")
+            && hub_detail.contains("without awaits_reply"),
+        "unexpected hub refusal detail: {hub_detail}"
+    );
+    assert!(
+        !hub_detail.contains("secret-hub-name"),
+        "refusal leaked hub name: {hub_detail}"
+    );
+    assert_clean_state("hub", 0, 0);
+
+    // Case 2: Outbound-only peer.
+    let outbound_peers = json!({
+        "peer-b": {
+            "address": b.fed_addr.to_string(),
+            "grpc_address": b_addr.to_string(),
+            "pin": b.pin,
+            "dial": "outbound",
+            "allow": ["send", "reply"]
+        }
+    });
+    fs_a.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(&outbound_peers.to_string()).unwrap(),
+    ));
+    let refused_out = watched_call(
+        &a,
+        "send",
+        json!({"to": format!("{TARGET}@peer-b"), "text": "outbound", "awaits_reply": true}),
+    )
+    .await;
+    assert_eq!(refused_out["isError"], true, "{refused_out}");
+    let out_detail = refused_out["content"][0]["text"].as_str().unwrap();
+    assert!(
+        out_detail.contains("unsupported")
+            && out_detail.contains("nothing was sent")
+            && out_detail.contains("without awaits_reply"),
+        "unexpected outbound refusal detail: {out_detail}"
+    );
+    assert_clean_state("hub", 0, 0);
+
+    // Case 3: Direct peer with no gRPC address.
+    let no_grpc_peers = json!({
+        "peer-b": {
+            "address": b.fed_addr.to_string(),
+            "pin": b.pin,
+            "allow": ["send", "reply"]
+        }
+    });
+    fs_a.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(&no_grpc_peers.to_string()).unwrap(),
+    ));
+    let refused_nogrpc = watched_call(
+        &a,
+        "send",
+        json!({"to": format!("{TARGET}@peer-b"), "text": "no grpc", "awaits_reply": true}),
+    )
+    .await;
+    assert_eq!(refused_nogrpc["isError"], true, "{refused_nogrpc}");
+    let nogrpc_detail = refused_nogrpc["content"][0]["text"].as_str().unwrap();
+    assert!(
+        nogrpc_detail.contains("unsupported")
+            && nogrpc_detail.contains("nothing was sent")
+            && nogrpc_detail.contains("without awaits_reply"),
+        "unexpected no-grpc refusal detail: {nogrpc_detail}"
+    );
+    assert_clean_state("hub", 0, 0);
+
+    // Idempotency-key check via agent.sock: a refused watched send with idempotency_key "k-nogrpc"
+    // must not make a retry with the same idempotency_key and awaits_reply: false a Conflict.
+    let agent_sock_a = a.agent_sock_path.clone();
+    let refused_idem = tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &agent_sock_a,
+            &json!({
+                "action": "send",
+                "to": format!("{TARGET}@peer-b"),
+                "text": "no grpc",
+                "idempotency_key": "k-nogrpc",
+                "awaits_reply": true
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(refused_idem.contains("nothing was sent"), "{refused_idem}");
+    assert_clean_state("hub", 0, 0);
+
+    // Ordinary retry with the SAME idempotency_key ("k-nogrpc") and awaits_reply: false delivers once,
+    // and the reply still comes back to node-a!
+    let mut back_b = config(&a.pin);
+    back_b.name = "node-a".into();
+    back_b.address = a.fed_addr.to_string();
+    back_b.allow.push("reply".into());
+    b.state
+        .fed_state
+        .as_ref()
+        .unwrap()
+        .fixture_replace_initial_peers(Arc::new(
+            PeersMap::load_from_json(&json!({"node-a": {"address": a.fed_addr.to_string(), "pin": a.pin, "allow": ["send", "reply"]}}).to_string()).unwrap(),
+        ));
+
+    let agent_sock_a2 = a.agent_sock_path.clone();
+    let ordinary_retry = tokio::task::spawn_blocking(move || {
+        xmsg::mcp::call_agent_sock(
+            &agent_sock_a2,
+            &json!({
+                "action": "send",
+                "to": format!("{TARGET}@peer-b"),
+                "text": "no grpc",
+                "idempotency_key": "k-nogrpc",
+                "awaits_reply": false
+            }),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("ordinary retry with same idempotency key must succeed");
+    assert_eq!(ordinary_retry["outcome"], "delivered", "{ordinary_retry}");
+    let msg_id = ordinary_retry["message_id"].as_str().unwrap().to_string();
+    assert_eq!(b.inbox_rx.lock().unwrap().len(), 1);
+    assert_clean_state("ordinary_retry", 1, 1);
+
+    // Reply from peer-b arrives at node-a without awaits_reply.
+    let reply_res = watched_call(
+        &b,
+        "reply",
+        json!({"message_id": msg_id, "text": "ordinary reply arrives"}),
+    )
+    .await;
+    assert_eq!(reply_res["isError"], false, "{reply_res}");
+    let reply_body: Value =
+        serde_json::from_str(reply_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reply_body["outcome"], "pushed", "{reply_body}");
+    let reply_text: String =
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT text FROM replies WHERE message_id=?1",
+                [&msg_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(reply_text, "ordinary reply arrives");
+}

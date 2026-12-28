@@ -853,7 +853,10 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "to": { "type": "string", "description": "<id or name>[@<node>]" },
                     "text": { "type": "string", "description": "Message content" },
-                    "awaits_reply": { "type": "boolean" },
+                    "awaits_reply": {
+                        "type": "boolean",
+                        "description": "Track completion and warn if the recipient goes idle. Replies are pushed to you without it. Across nodes it needs a direct gRPC peer and a Claude, Codex, or Antigravity session, not a service or a node reached through a hub."
+                    },
                     "attachments": attachments_prop,
                     "as_agent": as_agent_prop
                 },
@@ -863,11 +866,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "release_awaited",
-            "description": "Release an awaited reply assignment you sent.",
+            "description": "Release an awaited reply assignment you sent so idle/stall tracking stops.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "message_id": { "type": "string" },
+                    "message_id": {
+                        "type": "string",
+                        "description": "ID of the watched message sent with awaits_reply: true"
+                    },
                     "as_agent": as_agent_prop
                 },
                 "required": ["message_id"],
@@ -882,7 +888,10 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "message_id": { "type": "string", "description": "ID of the message being replied to" },
                     "text": { "type": "string", "description": "Reply text" },
-                    "completes": { "type": "boolean" },
+                    "completes": {
+                        "type": "boolean",
+                        "description": "Optional completion hint for a watched assignment sent with awaits_reply: true."
+                    },
                     "attachments": attachments_prop,
                     "as_agent": as_agent_prop
                 },

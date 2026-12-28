@@ -371,6 +371,50 @@ async fn test_mcp_initialize_and_tools_list() {
 }
 
 #[tokio::test]
+async fn test_mcp_send_awaits_reply_schema_description() {
+    let harness = start_mcp_harness().await;
+    let config = harness.mcp_config();
+    let list_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/list",
+        "params": {}
+    });
+    let list_resp = call_mcp_single(&config, list_req)
+        .await
+        .expect("response to tools/list");
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let send = tools.iter().find(|t| t["name"] == "send").unwrap();
+    let awaits_desc = send["inputSchema"]["properties"]["awaits_reply"]["description"]
+        .as_str()
+        .expect("send.awaits_reply must have a description");
+    assert!(
+        awaits_desc.contains("idle")
+            && awaits_desc.contains("without it")
+            && awaits_desc.contains("direct")
+            && awaits_desc.contains("hub"),
+        "unexpected awaits_reply description: {awaits_desc}"
+    );
+    let release = tools
+        .iter()
+        .find(|t| t["name"] == "release_awaited")
+        .unwrap();
+    assert!(
+        release["inputSchema"]["properties"]["message_id"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "release_awaited.message_id must have a description"
+    );
+    let reply = tools.iter().find(|t| t["name"] == "reply").unwrap();
+    assert!(
+        reply["inputSchema"]["properties"]["completes"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "reply.completes must have a description"
+    );
+}
+
+#[tokio::test]
 async fn test_mcp_send_rejects_from_argument() {
     let harness = start_mcp_harness().await;
     let config = harness.mcp_config();
