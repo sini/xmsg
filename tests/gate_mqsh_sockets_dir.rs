@@ -623,7 +623,10 @@ fn p6_bind_mounted_consumer_reconnects_across_restart() {
     };
     fs::create_dir(&pins.dir).unwrap();
     fs::set_permissions(&pins.dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let inode = fs::metadata(&pins.dir).unwrap().ino();
+    // Hold the directory open across the restart so overlayfs dentry-cache drops cannot recycle st_ino.
+    let pinned_handle = fs::File::open(&pins.dir).unwrap();
+    let before = pinned_handle.metadata().unwrap();
+    let (dev, inode) = (before.dev(), before.ino());
 
     // The consumer's view: the directory bind-mounted into its own mount namespace.
     let view = acct.root().join("view");
@@ -665,7 +668,8 @@ fn p6_bind_mounted_consumer_reconnects_across_restart() {
     }
     stop(daemon);
     let daemon = start();
-    let inode_after = fs::metadata(&pins.dir).unwrap().ino();
+    let after = fs::metadata(&pins.dir).unwrap();
+    let (dev_after, inode_after) = (after.dev(), after.ino());
     fs::write(&restarted, b"").unwrap();
     // The bind-mount cell, where a runner arm exists: the consumer reconnects without restarting.
     if let Some((arm, mut child)) = consumer {
@@ -680,9 +684,11 @@ fn p6_bind_mounted_consumer_reconnects_across_restart() {
     }
     // The portable cell: the daemon keeps the directory across a restart.
     assert_eq!(
-        inode_after, inode,
-        "the pinned directory's inode must survive a daemon restart"
+        (dev_after, inode_after),
+        (dev, inode),
+        "the pinned directory's (dev, ino) must survive a daemon restart"
     );
+    drop(pinned_handle);
     stop(daemon);
 }
 
