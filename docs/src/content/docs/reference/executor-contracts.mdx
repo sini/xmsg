@@ -44,7 +44,7 @@ represented native session/root; it is not identity or qualification. Unknown
 fields, caller-provided principals, role proofs and qualification record IDs are
 refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
 
-Planned for the next release, `call` uses one 30.15 s recovery budget
+`call` uses one 30.15 s recovery budget
 with at most 10 s per attempt. An earlier request deadline or approval
 expiry shortens the wait. Transient connection failures before writing
 back off with jitter from a 50 ms base up to 1 s. They consume time
@@ -91,7 +91,7 @@ before recording the label. An unregistered adapter or an older daemon
 without that witness cannot publish it. Inherited environment alone is
 insufficient. The label does not grant permission to send or operate.
 
-### Planned local teams tools
+### Local teams tools
 
 <Status id="teams.local-tools" />
 
@@ -108,7 +108,7 @@ A parent agent can call `spawn` with a configured `team_id`, a `brief`, and a
 `request_id`. Use the returned `execution` reference with a new request ID
 to check `status`, read `result`, or `stop` that generation. A returned spawn
 receipt can precede readiness. Status includes the journaled stall
-attention. Omit `executor` for local execution or name a [direct peer](#planned-direct-peer-launch).
+attention. Omit `executor` for local execution or name a [direct peer](#direct-peer-launch).
 `lead` defaults to `"self"`. The executor binds the verified caller as the
 recipient for brief replies and stall notices. The spawn reply includes
 `lead.address`, `lead.state` (`live` or `stale`), and the durable
@@ -137,7 +137,7 @@ read-only, and `stop` is marked destructive, so they still ask for approval
 unless the operator pre-approves the xmsg MCP server or those tools in the
 harness configuration.
 
-#### Planned direct peer launch
+#### Direct peer launch
 
 <Status id="teams.cross-host-handback" />
 
@@ -317,7 +317,7 @@ separate opt-in layer.
 
 ## Demo programs
 
-The planned `demo-v1` pin uses the compiled `xmsg-executor-demo` installed
+The `demo-v1` pin uses the compiled `xmsg-executor-demo` installed
 with the executor. Provision it explicitly. Set the program's `adapter` and
 `native` to that same absolute executable path and its SHA-256 digest. The
 driver pin versions are both `"1"` (ACP protocol version 1). Use harness
@@ -359,7 +359,7 @@ isolation can provide an additional boundary.
 <Status id="teams.control-journal" />
 
 The verbs are `dispatch`, `send`, `steer`, `interrupt`, `resume`, `stop`, `replace`,
-`status`, `result` and policy-gated `approve` (`replace` is planned). Lifecycle calls need peer UID, per-call
+`status`, `result`, `replace`, and policy-gated `approve`. Lifecycle calls need peer UID, per-call
 attribution and current owner verb/target grants. Owner/approval credentials do not
 substitute for that attribution; no per-agent control credential is minted.
 
@@ -379,7 +379,7 @@ returns historical information, not fresh authority or another execution.
 Different input under the same ID conflicts. Status/result identify provenance;
 a finished ACP turn or a model saying “done” is not a verified completed task.
 
-#### Planned native submission receipts
+#### Native submission receipts
 
 | Submission | What to do |
 | --- | --- |
@@ -468,7 +468,7 @@ For example, a test reader that disconnects after row 8 resumes Watch
 after 8 and sees the marker at 9 once. Paging before 9 still returns
 the previous rows. Missing continuity or retention produces an explicit
 gap. These executor reads require both `events` and `status` on every
-read. The planned History v1 marker carries the exact executor source, marker ID,
+read. The History v1 marker carries the exact executor source, marker ID,
 epochs, position, time and cause. Readers that know the field display one
 divider in place of the fallback message. Older protobuf readers see just
 the message. The source and consumer tests use a fake adapter.
@@ -484,7 +484,7 @@ grant and human approval where policy requires it. Submission alone
 cannot prove completion. If the outcome is uncertain, look up the original
 operation ID without resubmitting the effect.
 
-### Planned typed session controls
+### Typed session controls
 
 The staged in-process Controls adapter prepares execution-scoped Stop and
 turn-scoped Interrupt against the executor journal. It binds the exact execution
@@ -1164,7 +1164,7 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 | `last_decision` | The newest decision recorded for this generation: `approval_id`, `decision` (`allow_once` or `deny`), `decider` ([who decided](#who-decided)), `decided_at` (`null` for a decision recorded before that time was kept) and optional `delivery` (`submitted`, `unknown` or `not_submitted`; omitted when absent or from an older executor); otherwise `null` |
 | `pending_approval` | When `state` is `awaiting_approval`, a coarse `{ tool_label, expires_at, approval_ref }` summary of the oldest pending request, plus an optional [`action`](#pending-approval-action) (omitted otherwise; never carries `operation_digest`, `options`, the title or free-text tool arguments) |
 | `blocked` | A terminal starter held back before its composer: `{ reason, screen }` with `reason` `owner_onboarding_required` and `screen` `theme`, `terms` or `login`, for an Antigravity pane at a first-run screen only the owner can answer. It names the screen kind and never its text, belongs to that generation, and clears once the composer appears; omitted otherwise |
-| `stall` | Planned. The latest applicable teammate stall reason (`provider_refusal`, `awaiting_approval`, `process_exit`, `idle_unfinished` or `awaiting_choice`) and last activity time, omitted until the stall's due time. `awaiting_choice` appears while `state` is `working`; `idle_unfinished` with `turn_ended` or `context_exhausted`. `notice_registration_refused` is present when the lead notice is pending and the daemon has refused registration. |
+| `stall` | The latest applicable teammate stall reason (`provider_refusal`, `awaiting_approval`, `process_exit`, `idle_unfinished` or `awaiting_choice`) and last activity time, omitted until the stall's due time. `awaiting_choice` appears while `state` is `working`; `idle_unfinished` with `turn_ended` or `context_exhausted`. `notice_registration_refused` is present when the lead notice is pending and the daemon has refused registration. |
 
 `turn_ended` is not a verified completed task, and no attention state is ever
 derived from message text.
@@ -1216,14 +1216,14 @@ Mission Control releases first: an older Mission Control refuses the new
 field and shows that node's executor as unreadable, so upgrade every Mission
 Control before the executor, and before the node's executor forward.
 
-### Planned teammate stall signals
+### Teammate stall signals
 
 Managed sessions can report a typed ACP refusal, a parked approval, or an
 unexpected process exit. The executor journals the reason with the last activity
 time. A tool permission denial alone is separate from an ACP refusal. Planned
 stops and graceful closes leave no process-exit alert.
 
-Two more reasons are planned for headless (ACP) teammates <Status id="teams.idle-choice-stalls" />. tmux-mode teammates have
+Two more reasons apply to headless (ACP) teammates <Status id="teams.idle-choice-stalls" />. tmux-mode teammates have
 no turn events, so neither applies to them:
 
 - `idle_unfinished`: a turn ended with a stop reason other than `refusal` or
@@ -1295,7 +1295,7 @@ The executor prunes settled or ended stall rows after
 It keeps at most 16 rows per reason and generation so a flapping
 session also has bounded storage within the retention window.
 
-### Planned initial brief reply
+### Initial brief reply
 
 MCP `spawn` prepares the replyable brief at the daemon before requesting
 admission. A caller whose live identity cannot be resolved receives
@@ -1377,7 +1377,7 @@ launch tag with the new registration without submitting a prompt.
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the
 supervisor registers the teammate as an ordinary service named
 `team_<id>`, then journals the address the daemon assigned. Readiness requires
-a running execution and an active registration. For a [replyable initial brief](#planned-initial-brief-reply),
+a running execution and an active registration. For a [replyable initial brief](#initial-brief-reply),
 it also requires confirmed submission. When the
 registration connection drops, the supervisor clears `address` and reports
 `ready: false`. It retries registration and records the address returned by the
@@ -1418,7 +1418,7 @@ unreadable stored report is left out of status rather than failing it.
 
 ### Lane replacement
 
-Lane replacement is planned and not yet released.
+Lane replacement replaces an open or interrupted execution with a new generation:
 
 When an execution's context is spent (`context_exhausted`) or an operator requests
 a fresh generation, `replace` targets `Target::Execution { session_id, generation: N }`
@@ -1452,14 +1452,14 @@ admitted `stop` on the same generation cancels a pending replacement.
 `launch_unknown`, or `cancelled`. `NormalizedResult` for generation `N + 1`
 carries the `replacement` record (`repo_identity`, `worktree`, `base_revision`,
 `result_revision`, `dirty`, `task`, `last_result`, `last_stop_reason`, `reason`,
-`note`, `from_generation`, `to_generation`, planned `prior_generation`, `recorded_at`).
+`note`, `from_generation`, `to_generation`, `prior_generation`, `recorded_at`).
 `prior_generation` is set only when generation `N` was itself produced by a
 replacement: it is that replacement's `from_generation`, so `N - 1`. It is
 absent when `N` came from a dispatch.
 
 ### Interrupt record and readiness for work
 
-The interrupt record and `ready_for_work` are planned and not yet released.
+The interrupt record and `ready_for_work` are part of the session status:
 
 `ready` says only that the teammate is registered on the bus, so it never
 means "ready for new work". After an interrupt leaves the turn unknown, `ready`
@@ -1509,7 +1509,7 @@ a serve restart.
 While an interrupt is open and the state is `unknown`, the result's remaining
 work reads "replace (interrupted) to continue; the conversation restarts".
 
-The route to new work is `replace` with `reason: "interrupted"` (planned for
+The route to new work is `replace` with `reason: "interrupted"` (for
 Mission Control **Restart** on open interrupts, via `lifecycle_verbs`
 delegation only). It runs the
 lane-replacement fence, so generation `N + 1` launches only once `N` is proved
@@ -1524,7 +1524,7 @@ Interrupting a turn also answers everything the adapter is waiting on, before
 
 ### Worktree BEADS_DIR settings env
 
-Worktree `BEADS_DIR` injection is planned and not yet released.
+Worktree `BEADS_DIR` injection isolates per-worktree bead state:
 
 An owner Claude profile opts in with
 `claude_settings_env: { beads_dir_in_worktree: true }` (default `false`). When
@@ -1546,7 +1546,7 @@ harness starts.
 
 ### Claude auto without bypass
 
-Claude `auto` without bypass is planned and not yet released.
+Claude `auto` without bypass is opt-in (`claude_auto_without_bypass`, default `false`).
 
 An owner-selected UNSAFE Claude profile whose program's `native_mode` is `auto`
 opts in with `claude_auto_without_bypass: true` (default `false`). When enabled,
@@ -1585,7 +1585,7 @@ launch.
 ### Claude ACP session MCP (`xmsg-session`)
 
 Claude ACP session MCP registration and `harness_addresses` resolution are
-planned and not yet released.
+opt-in (`claude_session_mcp`, default `false`).
 
 An owner headless Claude ACP profile opts in with
 `claude_session_mcp: true` (default `false`). When enabled, `check-config` and
@@ -1669,7 +1669,7 @@ upgrade together.
 ### Handoff verification (`verify_handoff`)
 
 Handoff verification (`verify_handoff`), `bus.list_socket`, and
-`control.defaults[].chain_tag` are planned and not yet released.
+`control.defaults[].chain_tag` are supported:
 
 An owner or lineage-attested caller verifies an ACP successor handoff in two
 phases (`pre_exit` and `after_exit`) with `verb: "verify_handoff"` targeting
@@ -1704,7 +1704,7 @@ the successor `Execution { session_id, generation }`:
 
 ### Read-only request lookup (`lookup`)
 
-Read-only request lookup (`lookup`) is planned and not yet released.
+Read-only request lookup (`lookup`) returns the recorded receipt for an operation ID:
 
 An owner or attested caller looks up a previously recorded request without
 triggering new admission or launch by sending `verb: "lookup"` with no
@@ -1720,7 +1720,7 @@ triggering new admission or launch by sending `verb: "lookup"` with no
 
 ### Typed choices
 
-Typed choices are planned and not yet released. The `typed_choice` capability
+Typed choices are opt-in (`typed_choices`, default `false`). The `typed_choice` capability
 is reported `unproven` for every pinned adapter until a runtime witness exists;
 it reports only, and never gates `choose`.
 
@@ -1781,7 +1781,7 @@ expiry and policy revision, and the current policy. Refusals write no frame:
 `choose` is a grant verb of its own. It is in no default template's
 `lifecycle_verbs`; grant it per session. Taking it on a `{"kind":
 "node_sessions"}` grant and in a template's `lifecycle_verbs`, the two routes
-`interrupt` has, is planned and not yet released. Whoever holds the grant may
+`interrupt` has: whoever holds the grant may
 answer, agents included. A replayed `choose` (the same request id) returns the
 recorded receipt and writes nothing.
 
@@ -1793,10 +1793,9 @@ options and answer. The message and labels stay with the live runtime. The
 (recorded, or its frame being written), including across a restart. Once the
 choice is answered, withdrawn, expired, cancelled by an interrupt, ended with
 its turn or lost with its transport, the admission's `answers` are emptied in
-the same transaction and the overwritten bytes are zeroed (planned, with typed
-choices). Transport loss settles a choice that is pending or recorded. A choice
+the same transaction and the overwritten bytes are zeroed. Transport loss settles a choice that is pending or recorded. A choice
 whose answer frame is being written when the transport is lost keeps its
-answers until planned submit recovery settles it. The request's replay digest stays, so an exact retry still returns
+answers until submit recovery settles it. The request's replay digest stays, so an exact retry still returns
 the recorded receipt and a changed request under the same id is still refused
 `request_conflict`.
 
@@ -1805,9 +1804,9 @@ written, the executor cannot tell whether the agent received it. The choice
 then reads `unknown` ("delivery unknown: check the session"), its answer is
 emptied, and the answer is never sent again. A recorded answer whose runtime
 stops before writing begins reads `cancelled`, as does a choice still waiting
-for an answer when its runtime stops (planned, with typed choices).
+for an answer when its runtime stops.
 
-The following parts are planned and not yet released.
+With `typed_choices` enabled:
 
 **Pending choice in `status`.** A session's `status` (and its `list` row) carries
 `attention.pending_choice` while a choice of the current generation is pending
@@ -1849,7 +1848,7 @@ send `choice` or `choose`: the remote gate refuses both `not_supported`.
 
 ### Live events read
 
-The `events` verb is planned. It is a read-only page of one generation's
+The `events` verb returns a read-only page of one generation's
 journaled ACP events, for the owner's Mission Control live view. Its target is
 `{"kind":"execution","session_id":…,"generation":…}` and its arguments are
 `{"after":<cursor>,"max_events":1..32,"max_text_bytes":1..65536}`.
@@ -1928,7 +1927,7 @@ SAFE/approval-channel-only is the baseline. The future reviewer/overseer and UNS
 administration stages are not enabled here; owner trust's UNSAFE native posture
 is the only UNSAFE path. Budgeting has two layers: an
 owner-provisioned hard provider account/project cap and executor wall-clock,
-content-byte, and per-generation prompt-turn (`max_prompt_turns`, planned; real
+content-byte, and per-generation prompt-turn (`max_prompt_turns`; real
 execution remains unavailable) limits. Byte and turn limits are not token
 limits; no estimator fills that gap. Adapter-native token enforcement is proved
 or unsupported per pin.
@@ -2037,18 +2036,17 @@ caller receipt (`record_id: "remote"`, `scope: {"source": "remote", "peer"}`)
 name it, and the effect-time recheck accepts exactly the owner receipt or this
 remote shape. A receipt rewritten to `owner` fails both. Revoking the caller
 record `remote` ends every remote admission. `requested_at` is in Unix
-milliseconds. The node requires the original value on `dispatch` and `stop`
-(planned: also on `interrupt` and `replace`).
+milliseconds. The node requires the original value on `dispatch`, `stop`,
+`interrupt`, and `replace`.
 The collector stores that value once and uses the stored value when submitting.
 It does not automatically retry submissions. The executor checks
 replay first, then refuses new
 effect requests older than `remote_request_max_age_secs` (default 86400) or
-more than `remote_clock_skew_secs` into the future (default 30). Planned remote `events` requires
+more than `remote_clock_skew_secs` into the future (default 30). Remote `events` requires
 an explicit `events` grant and a current remote caller record on every read.
 
-A remote frame may carry only `list`, `status`, `result`, `dispatch`, `stop`
-and `events`; any other verb is `not_supported` before admission. Planned:
-`interrupt`, and `replace` only with `reason: "interrupted"`. Both are remote
+A remote frame may carry `list`, `status`, `result`, `dispatch`, `stop`,
+`events`, `interrupt`, and `replace` (only with `reason: "interrupted"`); any other verb is `not_supported` before admission. Both `interrupt` and `replace` are remote
 effects, with the same replay, age and skew checks as `stop`. The executor's
 reason check is the only hop that restricts a remote `replace` reason: the node
 forwards `replace` with any reason, so widening it here widens it everywhere.
@@ -2119,7 +2117,7 @@ only the sessions it dispatched. The opt-in grant target
 whoever dispatched it; it loads only with `status`, `result`, `stop`, `interrupt`, `approve`, `choose`, `events`, or `pane`, so a
 `node_sessions` grant with any other verb, `dispatch` included, is a
 configuration error. It never makes the caller `owner`. Accepting
-`interrupt` and `choose` on `node_sessions` is planned and not yet released. A
+`interrupt` and `choose` on `node_sessions` works as follows. A
 remote principal still cannot send `interrupt` or `choose`: the remote gate
 refuses them `not_supported` before admission.
 
@@ -2140,7 +2138,7 @@ the corresponding policy. The collector withholds the command capability
 until it verifies an allowed observation. The executor independently checks
 each request and rechecks effect-time authority.
 
-Mission Control `interrupt` is planned and not yet released. With
+Mission Control `interrupt` routes through the same command channel. With
 `interrupt` in the node's `mission_control.executor.commands`, the collector
 submits `interrupt` on the `turn` target it displayed (session, generation and
 turn), with empty `args`. The executor admits it under either grant route:
@@ -2158,7 +2156,7 @@ stopped; Mission Control reads what became of it from `interrupt` and
 `ready_for_work` in later `list` replies. Remote nodes and pane sessions are
 not offered interrupt. `resume` stays outside the Mission Control boundary.
 
-Mission Control `choose` is planned and not yet released. With `choose` in the
+Mission Control `choose` routes through the same command channel. With `choose` in the
 node's `mission_control.executor.commands`, the collector reads a pending
 choice's form with `choice` and submits `choose` on the `turn` target it
 displayed. Its arguments are the `choice_id`, `request_digest`,
