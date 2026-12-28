@@ -717,6 +717,10 @@ pub struct PeersMap {
     pub manual_blocked: std::collections::HashSet<crate::pairing::auth::DeviceId>,
     /// Persisted dial addresses for manually paired peers (`pairing_peer_addrs`).
     pub manual_addrs: std::collections::HashMap<crate::pairing::auth::DeviceId, String>,
+    /// Local operator aliases for manually paired peers (`pairing_aliases`).
+    pub manual_aliases: std::collections::HashMap<String, crate::pairing::auth::DeviceId>,
+    /// Reverse lookup from device ID to local alias (`pairing_aliases`).
+    pub manual_alias_by_id: std::collections::HashMap<crate::pairing::auth::DeviceId, String>,
     /// Shared generation token for §5.4 mark retirement.
     pub generation_token: Arc<crate::pairing::store::GenerationToken>,
 }
@@ -1013,9 +1017,24 @@ impl PeersMap {
 
     /// The entry key for a typed `@node`: a local nickname, or a canonical name.
     pub fn key_for<'a>(&'a self, typed: &'a str) -> Option<&'a str> {
+        if self.check_alias_collision(typed).is_some() {
+            return None;
+        }
         self.get(typed)
             .map(|p| p.name.as_str())
             .or_else(|| self.manual_peer_config(typed).map(|_| typed))
+    }
+
+    /// Resolves a typed `@node` to the owned storage/wire key: for a manual peer (by alias or
+    /// device ID), always returns the canonical `xmsg-spki1:...` device ID.
+    pub fn resolved_key_for(&self, typed: &str) -> Option<String> {
+        if self.check_alias_collision(typed).is_some() {
+            return None;
+        }
+        if let Some(p) = self.get(typed) {
+            return Some(p.name.clone());
+        }
+        self.manual_peer_config(typed).map(|cfg| cfg.name)
     }
 
     /// The canonical node name of the entry keyed `key`; this is what crosses the wire.
@@ -1361,22 +1380,147 @@ impl PeersMap {
         })
     }
 
-    /// Synthesizes a dial-only `PeerConfig` for an active manual grant (`xmsg-spki1:...`).
-    /// Never overrides or widens a peers-file entry of the same name or pin, and disappears
-    /// at the next generation after `remove` or `block`.
-    pub fn manual_peer_config(&self, name: &str) -> Option<PeerConfig> {
-        let dev = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name).ok()?;
-        let hex_pin = hex::encode(dev.0);
-        if self.peers_by_name.contains_key(name) || self.name_by_pin.contains_key(&hex_pin) {
+    /// Returns an ambiguous-name error if `name` is an active local alias AND also matches
+    /// a `peers.json` or CA-enrolled entry with a different key. Same key is not a collision.
+    pub fn check_alias_collision(&self, name: &str) -> Option<String> {
+        let now = crate::storage::now_epoch_secs();
+        let canon = name.to_ascii_lowercase();
+        let alias_dev = self.manual_aliases.get(&canon)?;
+        if !self.has_active_manual_grant(alias_dev, now) {
             return None;
         }
+        let alias_id = crate::pairing::codec::SpkiDeviceId(*alias_dev).to_device_id_string();
+        let alias_hex = hex::encode(alias_dev);
+        for (k, cfg) in self.iter() {
+            let peer_canon = self.canonical_name(k).unwrap_or(cfg.name.as_str());
+            if k.eq_ignore_ascii_case(&canon) || peer_canon.eq_ignore_ascii_case(&canon) {
+                let entry_pin = cfg.pin.as_deref().map(normalize_pin);
+                if entry_pin.as_deref() != Some(alias_hex.as_str()) {
+                    return Some(format!(
+                        "ambiguous peer name '{name}': matches paired peer {alias_id} and peers.json entry '{}' (pin {}); use the full device ID",
+                        cfg.name,
+                        entry_pin.as_deref().unwrap_or("ca")
+                    ));
+                }
+            }
+        }
+        for admitted in self.admitted_names() {
+            if admitted.eq_ignore_ascii_case(&canon) {
+                return Some(format!(
+                    "ambiguous peer name '{name}': matches paired peer {alias_id} and CA-enrolled peer '{admitted}'; use the full device ID"
+                ));
+            }
+        }
+        for member in self
+            .route
+            .iter()
+            .flat_map(|r| r.members.iter())
+            .chain(self.routed.iter())
+        {
+            if member.eq_ignore_ascii_case(&canon) {
+                return Some(format!(
+                    "ambiguous peer name '{name}': matches paired peer {alias_id} and routed peer '{member}'; use the full device ID"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Returns an ambiguous-name error if `name` is an active local alias AND also matches
+    /// the host part of `own_node` or any known peer/CA-enrolled/routed node (for `list --node`).
+    pub fn check_host_alias_collision(&self, name: &str, own_node: &str) -> Option<String> {
+        if let Some(err) = self.check_alias_collision(name) {
+            return Some(err);
+        }
+        let now = crate::storage::now_epoch_secs();
+        let canon = name.to_ascii_lowercase();
+        let alias_dev = self.manual_aliases.get(&canon)?;
+        if !self.has_active_manual_grant(alias_dev, now) {
+            return None;
+        }
+        let alias_id = crate::pairing::codec::SpkiDeviceId(*alias_dev).to_device_id_string();
+        if own_node
+            .rsplit_once('.')
+            .is_some_and(|(_, h)| h.eq_ignore_ascii_case(&canon))
+        {
+            return Some(format!(
+                "ambiguous peer name '{name}': matches paired peer {alias_id} and host name of local node '{own_node}'; use the full device ID"
+            ));
+        }
+        for (k, cfg) in self.iter() {
+            let peer_canon = self.canonical_name(k).unwrap_or(cfg.name.as_str());
+            if peer_canon
+                .rsplit_once('.')
+                .is_some_and(|(_, h)| h.eq_ignore_ascii_case(&canon))
+                || k.rsplit_once('.')
+                    .is_some_and(|(_, h)| h.eq_ignore_ascii_case(&canon))
+            {
+                return Some(format!(
+                    "ambiguous peer name '{name}': matches paired peer {alias_id} and host name of peer '{peer_canon}'; use the full device ID"
+                ));
+            }
+        }
+        for admitted in self.admitted_names() {
+            if admitted
+                .rsplit_once('.')
+                .is_some_and(|(_, h)| h.eq_ignore_ascii_case(&canon))
+            {
+                return Some(format!(
+                    "ambiguous peer name '{name}': matches paired peer {alias_id} and host name of CA-enrolled peer '{admitted}'; use the full device ID"
+                ));
+            }
+        }
+        for member in self
+            .route
+            .iter()
+            .flat_map(|r| r.members.iter())
+            .chain(self.routed.iter())
+        {
+            if member
+                .rsplit_once('.')
+                .is_some_and(|(_, h)| h.eq_ignore_ascii_case(&canon))
+            {
+                return Some(format!(
+                    "ambiguous peer name '{name}': matches paired peer {alias_id} and host name of routed peer '{member}'; use the full device ID"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Returns the local alias for `id_str` (`xmsg-spki1:...`), if any active manual grant has one.
+    pub fn manual_alias_for_id_str(&self, id_str: &str) -> Option<&str> {
+        let dev = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(id_str).ok()?;
         let now = crate::storage::now_epoch_secs();
         if !self.has_active_manual_grant(&dev.0, now) {
             return None;
         }
+        self.manual_alias_by_id.get(&dev.0).map(String::as_str)
+    }
+
+    /// Synthesizes a dial-only `PeerConfig` for an active manual grant (`xmsg-spki1:...` or local alias).
+    /// Never overrides or widens a peers-file entry of the same name or pin, and disappears
+    /// at the next generation after `remove` or `block`.
+    pub fn manual_peer_config(&self, name: &str) -> Option<PeerConfig> {
+        if self.check_alias_collision(name).is_some() {
+            return None;
+        }
+        let dev_id = match crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name) {
+            Ok(d) => d.0,
+            Err(_) => *self.manual_aliases.get(&name.to_ascii_lowercase())?,
+        };
+        let canon_id = crate::pairing::codec::SpkiDeviceId(dev_id).to_device_id_string();
+        let hex_pin = hex::encode(dev_id);
+        if self.peers_by_name.contains_key(name) || self.name_by_pin.contains_key(&hex_pin) {
+            return None;
+        }
+        let now = crate::storage::now_epoch_secs();
+        if !self.has_active_manual_grant(&dev_id, now) {
+            return None;
+        }
         Some(PeerConfig {
-            name: name.to_string(),
-            address: self.manual_addrs.get(&dev.0).cloned().unwrap_or_default(),
+            name: canon_id,
+            address: self.manual_addrs.get(&dev_id).cloned().unwrap_or_default(),
             pin: Some(hex_pin),
             ca: None,
             identities: None,
@@ -1414,6 +1558,9 @@ impl PeersMap {
     }
 
     pub fn get_peer_config(&self, name: &str) -> Option<PeerConfig> {
+        if self.check_alias_collision(name).is_some() {
+            return None;
+        }
         if let Some(peer) = self.get(name) {
             return Some(peer.clone());
         }
@@ -8049,6 +8196,9 @@ pub(crate) async fn send_federated_message_with_mark(
     mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
     let current_peers = fed_state.current_peers();
+    if let Some(collision) = current_peers.check_alias_collision(peer_name) {
+        return Err(AppError::BadRequest(collision));
+    }
     let peer = current_peers
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
@@ -8396,6 +8546,9 @@ pub async fn poll_federated_replies(
         ));
     }
     let peers_snapshot = fed_state.current_peers();
+    if let Some(collision) = peers_snapshot.check_alias_collision(peer_name) {
+        return Err(AppError::BadRequest(collision));
+    }
     let peer = peers_snapshot
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;

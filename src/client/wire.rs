@@ -626,6 +626,8 @@ pub struct NodeStatus {
     pub node: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
@@ -634,6 +636,7 @@ impl NodeStatus {
         Self {
             node: node.to_string(),
             status: "ok".to_string(),
+            alias: None,
             detail: None,
         }
     }
@@ -643,6 +646,7 @@ impl NodeStatus {
         Self {
             node: node.to_string(),
             status: status.to_string(),
+            alias: None,
             detail: Some(detail),
         }
     }

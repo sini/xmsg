@@ -1370,6 +1370,7 @@ mod tests {
                     NodeStatus {
                         node: "local.node".into(),
                         status: "healthy".into(),
+                        alias: None,
                         detail: None,
                     },
                 )],

@@ -108,6 +108,110 @@ pub fn validate_host_port(raw: &str) -> Result<String, PairingError> {
     Ok(raw.to_string())
 }
 
+/// Validates a local `--name <alias>` before opening a pairing ceremony.
+pub fn validate_alias(
+    raw: &str,
+    fed: &FedState,
+    peer_id: Option<&DeviceId>,
+) -> Result<String, PairingError> {
+    let mut chars = raw.chars();
+    let valid_chars = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !valid_chars {
+        return Err(PairingError::InvalidAlias(format!(
+            "invalid peer name '{raw}': must start with an ASCII letter or digit and contain only ASCII letters, digits, '-' and '_' (no dots, spaces, '@' or '/')"
+        )));
+    }
+    if raw.starts_with("xmsg-spki1:") || SpkiDeviceId::parse_device_id_string(raw).is_ok() {
+        return Err(PairingError::InvalidAlias(format!(
+            "invalid peer name '{raw}': cannot be shaped like a device ID"
+        )));
+    }
+    if crate::node::is_key_name_shaped(raw) {
+        return Err(PairingError::InvalidAlias(format!(
+            "invalid peer name '{raw}': cannot be shaped like a key-derived node name"
+        )));
+    }
+    let canon = raw.to_ascii_lowercase();
+    if canon == fed.node_name.to_ascii_lowercase() {
+        return Err(PairingError::InvalidAlias(format!(
+            "peer name '{raw}' collides with this node's own name"
+        )));
+    }
+    if let Some((_, own_host)) = fed.node_name.rsplit_once('.') {
+        if own_host.eq_ignore_ascii_case(&canon) {
+            return Err(PairingError::InvalidAlias(format!(
+                "peer name '{raw}' collides with this node's host name '{own_host}'"
+            )));
+        }
+    }
+    let peers = fed.current_peers();
+    for (k, cfg) in peers.iter() {
+        let peer_canon = peers.canonical_name(k).unwrap_or(cfg.name.as_str());
+        if k.eq_ignore_ascii_case(&canon) || peer_canon.eq_ignore_ascii_case(&canon) {
+            return Err(PairingError::InvalidAlias(format!(
+                "peer name '{raw}' collides with an existing peers.json entry '{k}'"
+            )));
+        }
+        if let Some((_, host)) = peer_canon.rsplit_once('.') {
+            if host.eq_ignore_ascii_case(&canon) {
+                return Err(PairingError::InvalidAlias(format!(
+                    "peer name '{raw}' collides with host name of peers.json entry '{peer_canon}'"
+                )));
+            }
+        }
+        if let Some((_, host)) = k.rsplit_once('.') {
+            if host.eq_ignore_ascii_case(&canon) {
+                return Err(PairingError::InvalidAlias(format!(
+                    "peer name '{raw}' collides with host name of peers.json entry '{k}'"
+                )));
+            }
+        }
+    }
+    for n in peers.admitted_names() {
+        if n.eq_ignore_ascii_case(&canon) {
+            return Err(PairingError::InvalidAlias(format!(
+                "peer name '{raw}' collides with a CA-enrolled peer '{n}'"
+            )));
+        }
+        if let Some((_, host)) = n.rsplit_once('.') {
+            if host.eq_ignore_ascii_case(&canon) {
+                return Err(PairingError::InvalidAlias(format!(
+                    "peer name '{raw}' collides with host name of CA-enrolled peer '{n}'"
+                )));
+            }
+        }
+    }
+    for member in peers
+        .route
+        .iter()
+        .flat_map(|r| r.members.iter())
+        .chain(peers.routed.iter())
+    {
+        if member.eq_ignore_ascii_case(&canon) {
+            return Err(PairingError::InvalidAlias(format!(
+                "peer name '{raw}' collides with routed peer '{member}'"
+            )));
+        }
+        if let Some((_, host)) = member.rsplit_once('.') {
+            if host.eq_ignore_ascii_case(&canon) {
+                return Err(PairingError::InvalidAlias(format!(
+                    "peer name '{raw}' collides with host name of routed peer '{member}'"
+                )));
+            }
+        }
+    }
+    if let Some(existing_dev) = peers.manual_aliases.get(&canon) {
+        if peer_id.is_none_or(|p| p != existing_dev) {
+            return Err(PairingError::InvalidAlias(format!(
+                "peer name '{raw}' collides with another peer's alias ({}); run 'xmsg pair remove' or 'xmsg pair block' to free this name",
+                SpkiDeviceId(*existing_dev).to_device_id_string()
+            )));
+        }
+    }
+    Ok(canon)
+}
+
 /// Process-wide registry mapping each `FedState` (by its DB `Arc`) to its `PairingRuntime`,
 /// avoiding structural churn across `FedState` literals in existing tests.
 pub struct PairingRuntime {
@@ -295,6 +399,7 @@ pub struct LiveIntent {
     pub exposure: ExposurePolicy,
     pub grant_not_after: Option<i64>,
     pub explicit_addr: Option<String>,
+    pub alias: Option<String>,
     pub deadline: tokio::time::Instant,
     pub start_mono_secs: u64,
     pub cancel_notify: Arc<Notify>,
@@ -470,6 +575,9 @@ impl PairingService {
                 PairingError::NotFound(err.to_string())
             }
             StoreError::Invalid(m) => PairingError::InvalidAddress(m.to_string()),
+            StoreError::AliasInUse(m, owner) => PairingError::InvalidAlias(format!(
+                "peer name '{m}' collides with another peer's alias or pending pairing ({owner}); run 'xmsg pair remove' or 'xmsg pair block' to free this name"
+            )),
             other => PairingError::Internal(other.to_string()),
         }
     }
@@ -495,11 +603,12 @@ impl PairingService {
             principals,
             grant_not_after,
             None,
+            None,
         )
         .await
     }
 
-    /// Creates or reconfirms a responder (`accept`) or initiator (`start`) intent with an optional explicit dial address.
+    /// Creates or reconfirms a responder (`accept`) or initiator (`start`) intent with an optional explicit dial address and local alias.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_intent_with_addr(
         self: &Arc<Self>,
@@ -511,6 +620,7 @@ impl PairingService {
         principals: Vec<String>,
         grant_not_after: Option<i64>,
         explicit_addr: Option<String>,
+        alias: Option<String>,
     ) -> Result<(LiveIntent, bool), PairingError> {
         if crate::fed_identity::runtime_for(&fed.db).is_some_and(|s| *s.reset_tx.borrow() > 0) {
             return Err(PairingError::RestartRequired(
@@ -585,6 +695,7 @@ impl PairingService {
                     && existing.exposure == exposure
                     && existing.grant_not_after == grant_not_after
                     && existing.explicit_addr == explicit_addr
+                    && existing.alias == alias
                 {
                     return Ok((existing.clone(), true));
                 }
@@ -605,9 +716,10 @@ impl PairingService {
             replaces: None,
         };
         let fed_db = fed.clone();
+        let alias_res = alias.clone();
         let reserved = tokio::task::spawn_blocking(move || {
             let db = fed_db.db.lock().unwrap_or_else(|e| e.into_inner());
-            store::reserve_intent(&db, &req, now_utc)
+            store::reserve_intent_with_alias(&db, &req, now_utc, alias_res.as_deref())
         })
         .await
         .map_err(|e| PairingError::Internal(e.to_string()))?
@@ -623,6 +735,7 @@ impl PairingService {
             exposure,
             grant_not_after,
             explicit_addr,
+            alias,
             deadline,
             start_mono_secs: self.mono_secs(),
             cancel_notify: Arc::new(Notify::new()),
@@ -934,6 +1047,7 @@ impl PairingService {
                     let fed_act = fed.clone();
                     let intent_id = intent.intent_id;
                     let explicit_addr = raw_addr_hint.or_else(|| intent.explicit_addr.clone());
+                    let alias = intent.alias.clone();
                     let now_i64 = i64::from(now_utc);
                     let (_, committed_rev) = tokio::task::spawn_blocking(move || {
                         let db = fed_act.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -944,6 +1058,7 @@ impl PairingService {
                             &verified,
                             now_i64,
                             explicit_addr.as_deref().map(|s| (s, "pair_start")),
+                            alias.as_deref(),
                         )
                     })
                     .await
@@ -1108,6 +1223,7 @@ impl PairingService {
                     &verified,
                     i64::from(now_utc),
                     intent.explicit_addr.as_deref().map(|s| (s, "pair_accept")),
+                    intent.alias.as_deref(),
                 )
                 .map_err(Self::map_store_error)?;
                 committed_rev_out = Some(rev);
@@ -1330,16 +1446,18 @@ impl PairingService {
 
     pub async fn list_state(&self, fed: &Arc<FedState>) -> Result<serde_json::Value, PairingError> {
         let fed_db = fed.clone();
-        let (committed_rev, grants, blocks, slots_used) = tokio::task::spawn_blocking(move || {
-            let db = fed_db.db.lock().unwrap_or_else(|e| e.into_inner());
-            let rev = store::authority_revision(&db).map_err(Self::map_store_error)?;
-            let grants = store::list_grants_summary(&db).map_err(Self::map_store_error)?;
-            let blocks = store::list_blocks(&db).map_err(Self::map_store_error)?;
-            let slots = store::count_slots_used(&db).map_err(Self::map_store_error)?;
-            Ok::<_, PairingError>((rev, grants, blocks, slots))
-        })
-        .await
-        .map_err(|e| PairingError::Internal(e.to_string()))??;
+        let (committed_rev, grants, blocks, slots_used, aliases) =
+            tokio::task::spawn_blocking(move || {
+                let db = fed_db.db.lock().unwrap_or_else(|e| e.into_inner());
+                let rev = store::authority_revision(&db).map_err(Self::map_store_error)?;
+                let grants = store::list_grants_summary(&db).map_err(Self::map_store_error)?;
+                let blocks = store::list_blocks(&db).map_err(Self::map_store_error)?;
+                let slots = store::count_slots_used(&db).map_err(Self::map_store_error)?;
+                let aliases = store::list_aliases(&db).map_err(Self::map_store_error)?;
+                Ok::<_, PairingError>((rev, grants, blocks, slots, aliases))
+            })
+            .await
+            .map_err(|e| PairingError::Internal(e.to_string()))??;
 
         let installed_rev = fed.current_peers().authority_revision;
         let now_inst = tokio::time::Instant::now();
@@ -1373,6 +1491,7 @@ impl PairingService {
                 serde_json::json!({
                     "grant_id": hex::encode(g.grant_id),
                     "peer_id": SpkiDeviceId(g.peer_id).to_device_id_string(),
+                    "alias": aliases.get(&g.peer_id),
                     "provenance": g.provenance,
                     "profile": g.profile,
                     "grant_not_after": g.not_after,

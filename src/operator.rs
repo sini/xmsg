@@ -342,15 +342,15 @@ pub fn list(args: ListArgs) -> Result<()> {
     }
     println!("\nNODE\tSTATUS");
     for row in value["nodes"].as_array().ok_or("missing nodes")? {
-        println!(
-            "{}\t{}{}",
-            text(&row["node"]),
-            text(&row["status"]),
-            row["detail"]
-                .as_str()
-                .map(|detail| format!(" ({detail})"))
-                .unwrap_or_default()
-        );
+        let alias = row["alias"].as_str();
+        let detail = row["detail"].as_str();
+        let extra = match (alias, detail) {
+            (Some(a), Some(d)) => format!(" (alias: {a}; {d})"),
+            (Some(a), None) => format!(" (alias: {a})"),
+            (None, Some(d)) => format!(" ({d})"),
+            (None, None) => String::new(),
+        };
+        println!("{}\t{}{}", text(&row["node"]), text(&row["status"]), extra);
     }
     if value["truncated"] == true {
         println!(
