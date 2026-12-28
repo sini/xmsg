@@ -88,6 +88,16 @@ CREATE TABLE IF NOT EXISTS pairing_peer_addrs (
     updated_at INTEGER NOT NULL,
     source TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pairing_aliases (
+    alias TEXT PRIMARY KEY,
+    device_id BLOB NOT NULL UNIQUE CHECK (length(device_id) = 32),
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pairing_alias_reservations (
+    alias TEXT PRIMARY KEY,
+    intent_id BLOB NOT NULL UNIQUE CHECK (length(intent_id) = 16),
+    peer_id BLOB NOT NULL CHECK (length(peer_id) = 32)
+);
 CREATE TABLE IF NOT EXISTS pairing_meta (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     authority_revision INTEGER NOT NULL
@@ -121,6 +131,8 @@ pub enum StoreError {
     WouldRestore(Vec<String>),
     #[error("no active manual grant for peer")]
     NoActiveGrant,
+    #[error("alias already assigned to another peer: {0}")]
+    AliasInUse(String),
 }
 
 /// A local OOB intent: the expected peer ID and directional profile, fixed before dialing.
@@ -267,6 +279,17 @@ pub fn reserve_intent(
     req: &IntentRequest,
     now: i64,
 ) -> Result<Intent, StoreError> {
+    reserve_intent_with_alias(conn, req, now, None)
+}
+
+/// Persists an OOB intent, durably reserves its one grant ID, and atomically reserves `alias`
+/// (if provided) so concurrent ceremonies racing for the same name fail before opening.
+pub fn reserve_intent_with_alias(
+    conn: &Connection,
+    req: &IntentRequest,
+    now: i64,
+    alias: Option<&str>,
+) -> Result<Intent, StoreError> {
     req.exposure
         .validate()
         .map_err(|_| StoreError::Invalid("exposure policy"))?;
@@ -279,6 +302,29 @@ pub fn reserve_intent(
     let tx = immediate(conn)?;
     if blocked_in(&tx, &req.peer)? {
         return Err(StoreError::Blocked);
+    }
+    tx.execute(
+        "DELETE FROM pairing_alias_reservations
+         WHERE intent_id IN (SELECT intent_id FROM pairing_intents WHERE state != 'open' OR expires_at <= ?1)",
+        [now],
+    )?;
+    if let Some(name) = alias {
+        let taken_committed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairing_aliases WHERE alias = ?1 AND device_id != ?2)",
+            params![name, &req.peer[..]],
+            |r| r.get(0),
+        )?;
+        if taken_committed {
+            return Err(StoreError::AliasInUse(name.to_string()));
+        }
+        let taken_reserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairing_alias_reservations WHERE alias = ?1 AND peer_id != ?2)",
+            params![name, &req.peer[..]],
+            |r| r.get(0),
+        )?;
+        if taken_reserved {
+            return Err(StoreError::AliasInUse(name.to_string()));
+        }
     }
     let pending: Vec<Vec<u8>> = tx
         .prepare("SELECT peer_id FROM pairing_intents WHERE state = 'open' AND expires_at > ?1")?
@@ -336,6 +382,12 @@ pub fn reserve_intent(
             now
         ],
     )?;
+    if let Some(name) = alias {
+        tx.execute(
+            "INSERT INTO pairing_alias_reservations (alias, intent_id, peer_id) VALUES (?1, ?2, ?3)",
+            params![name, &intent.intent_id[..], &req.peer[..]],
+        )?;
+    }
     tx.commit()?;
     Ok(intent)
 }
@@ -413,12 +465,12 @@ pub fn activate(
     receipts: &VerifiedReceipts,
     now: i64,
 ) -> Result<(Activated, u64), StoreError> {
-    activate_with_addr(conn, issuer, intent_id, receipts, now, None)
+    activate_with_addr(conn, issuer, intent_id, receipts, now, None, None)
 }
 
-/// Activates the locally issued grant of `intent` and updates `pairing_peer_addrs` in the same
-/// transaction: `Some((addr, source))` upserts the address; `None` clears any stale address
-/// unless the peer already holds another active, non-removed, non-expired manual grant.
+/// Activates the locally issued grant of `intent` and updates `pairing_peer_addrs` and
+/// `pairing_aliases` in the same transaction: `Some(...)` upserts; `None` clears any stale
+/// address/alias unless the peer already holds another active, non-removed, non-expired manual grant.
 pub fn activate_with_addr(
     conn: &Connection,
     issuer: &DeviceId,
@@ -426,6 +478,7 @@ pub fn activate_with_addr(
     receipts: &VerifiedReceipts,
     now: i64,
     explicit_addr: Option<(&str, &str)>,
+    alias: Option<&str>,
 ) -> Result<(Activated, u64), StoreError> {
     let tx = immediate(conn)?;
     let row = tx
@@ -579,6 +632,23 @@ pub fn activate_with_addr(
         "UPDATE pairing_intents SET state = 'consumed' WHERE intent_id = ?1",
         [&intent_id[..]],
     )?;
+    tx.execute(
+        "DELETE FROM pairing_alias_reservations WHERE intent_id = ?1",
+        [&intent_id[..]],
+    )?;
+    let had_other_active: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM pairing_grants g
+            WHERE g.subject = ?1
+              AND g.grant_id != ?2
+              AND g.provenance = 'manual_authenticated_oob'
+              AND g.active = 1
+              AND NOT EXISTS (SELECT 1 FROM pairing_removed_grants r WHERE r.grant_id = g.grant_id)
+              AND (g.not_after IS NULL OR ?3 < g.not_after)
+        )",
+        params![&peer[..], &grant_id[..], now],
+        |r| r.get(0),
+    )?;
     if let Some((addr, source)) = explicit_addr {
         if addr.trim().is_empty() {
             return Err(StoreError::Invalid("peer address must be non-empty"));
@@ -592,26 +662,34 @@ pub fn activate_with_addr(
                source = excluded.source",
             params![&peer[..], addr, now, source],
         )?;
-    } else {
-        let had_other_active: bool = tx.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM pairing_grants g
-                WHERE g.subject = ?1
-                  AND g.grant_id != ?2
-                  AND g.provenance = 'manual_authenticated_oob'
-                  AND g.active = 1
-                  AND NOT EXISTS (SELECT 1 FROM pairing_removed_grants r WHERE r.grant_id = g.grant_id)
-                  AND (g.not_after IS NULL OR ?3 < g.not_after)
-            )",
-            params![&peer[..], &grant_id[..], now],
+    } else if !had_other_active {
+        tx.execute(
+            "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
+            [&peer[..]],
+        )?;
+    }
+    if let Some(name) = alias {
+        let taken_by_other: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairing_aliases WHERE alias = ?1 AND device_id != ?2)",
+            params![name, &peer[..]],
             |r| r.get(0),
         )?;
-        if !had_other_active {
-            tx.execute(
-                "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
-                [&peer[..]],
-            )?;
+        if taken_by_other {
+            return Err(StoreError::AliasInUse(name.to_string()));
         }
+        tx.execute(
+            "INSERT INTO pairing_aliases (alias, device_id, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET
+               alias = excluded.alias,
+               updated_at = excluded.updated_at",
+            params![name, &peer[..], now],
+        )?;
+    } else if !had_other_active {
+        tx.execute(
+            "DELETE FROM pairing_aliases WHERE device_id = ?1",
+            [&peer[..]],
+        )?;
     }
     let revision = bump(&tx)?;
     tx.commit()?;
@@ -676,6 +754,10 @@ pub fn remove_with_marks(
         if !has_other_active {
             tx.execute(
                 "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
+                [&dev[..]],
+            )?;
+            tx.execute(
+                "DELETE FROM pairing_aliases WHERE device_id = ?1",
                 [&dev[..]],
             )?;
         }
@@ -773,6 +855,10 @@ pub fn block_device_with_marks(
     )?;
     tx.execute(
         "DELETE FROM pairing_peer_addrs WHERE device_id = ?1",
+        [&device[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM pairing_aliases WHERE device_id = ?1",
         [&device[..]],
     )?;
     let revision = bump(&tx)?;
@@ -1066,6 +1152,40 @@ pub fn peer_addr(conn: &Connection, device_id: &DeviceId) -> Result<Option<Strin
         .optional()?)
 }
 
+/// Returns the device ID holding `alias`, if any.
+pub fn alias_owner(conn: &Connection, alias: &str) -> Result<Option<DeviceId>, StoreError> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT device_id FROM pairing_aliases WHERE alias = ?1",
+            [alias],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(blob.and_then(|b| b.try_into().ok()))
+}
+
+/// Returns all `(device_id, alias)` entries from `pairing_aliases`.
+pub fn list_aliases(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<DeviceId, String>, StoreError> {
+    let rows = conn
+        .prepare("SELECT device_id, alias FROM pairing_aliases")?
+        .query_map([], |r| {
+            let blob: Vec<u8> = r.get(0)?;
+            let alias: String = r.get(1)?;
+            let dev: DeviceId = blob.try_into().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    0,
+                    "device_id".into(),
+                    rusqlite::types::Type::Blob,
+                )
+            })?;
+            Ok((dev, alias))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// Imports each pinned peers-file entry as a `legacy_unilateral` grant with its exact
 /// predicates. An entry already recorded with the same predicates, active or removed, is not
 /// imported again, so a removal survives reloads; a changed entry is a new explicit record.
@@ -1311,6 +1431,27 @@ pub fn merge_snapshot(conn: &Connection, peers: &mut PeersMap) -> Result<u64, St
             Ok((dev, addr))
         })?
         .collect::<Result<_, _>>()?;
+    let alias_rows: Vec<(String, DeviceId)> = tx
+        .prepare("SELECT alias, device_id FROM pairing_aliases")?
+        .query_map([], |r| {
+            let alias: String = r.get(0)?;
+            let blob: Vec<u8> = r.get(1)?;
+            let dev: DeviceId = blob.try_into().map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    1,
+                    "device_id".into(),
+                    rusqlite::types::Type::Blob,
+                )
+            })?;
+            Ok((alias, dev))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut manual_aliases = std::collections::HashMap::with_capacity(alias_rows.len());
+    let mut manual_alias_by_id = std::collections::HashMap::with_capacity(alias_rows.len());
+    for (alias, dev) in alias_rows {
+        manual_aliases.insert(alias.clone(), dev);
+        manual_alias_by_id.insert(dev, alias);
+    }
     tx.commit()?;
     let mut blocked: Vec<String> = blocked_set.iter().map(hex::encode).collect();
     blocked.sort();
@@ -1323,6 +1464,8 @@ pub fn merge_snapshot(conn: &Connection, peers: &mut PeersMap) -> Result<u64, St
     peers.manual_removed = removed_set;
     peers.manual_grants = manual_grants;
     peers.manual_addrs = manual_addrs;
+    peers.manual_aliases = manual_aliases;
+    peers.manual_alias_by_id = manual_alias_by_id;
     peers.authority_revision = revision;
     Ok(revision)
 }
@@ -1366,6 +1509,10 @@ pub fn cancel_intent_by_id(conn: &Connection, intent_id: &[u8; 16]) -> Result<bo
         "UPDATE pairing_intents SET state = 'cancelled' WHERE intent_id = ?1 AND state = 'open'",
         [&intent_id[..]],
     )?;
+    tx.execute(
+        "DELETE FROM pairing_alias_reservations WHERE intent_id = ?1",
+        [&intent_id[..]],
+    )?;
     tx.commit()?;
     Ok(n > 0)
 }
@@ -1388,6 +1535,10 @@ pub fn cancel_open_intents_for_peer(
     if !ids.is_empty() {
         tx.execute(
             "UPDATE pairing_intents SET state = 'cancelled' WHERE peer_id = ?1 AND state = 'open'",
+            [&peer[..]],
+        )?;
+        tx.execute(
+            "DELETE FROM pairing_alias_reservations WHERE peer_id = ?1",
             [&peer[..]],
         )?;
     }

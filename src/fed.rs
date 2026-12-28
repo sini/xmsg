@@ -717,6 +717,10 @@ pub struct PeersMap {
     pub manual_blocked: std::collections::HashSet<crate::pairing::auth::DeviceId>,
     /// Persisted dial addresses for manually paired peers (`pairing_peer_addrs`).
     pub manual_addrs: std::collections::HashMap<crate::pairing::auth::DeviceId, String>,
+    /// Local operator aliases for manually paired peers (`pairing_aliases`).
+    pub manual_aliases: std::collections::HashMap<String, crate::pairing::auth::DeviceId>,
+    /// Reverse lookup from device ID to local alias (`pairing_aliases`).
+    pub manual_alias_by_id: std::collections::HashMap<crate::pairing::auth::DeviceId, String>,
     /// Shared generation token for §5.4 mark retirement.
     pub generation_token: Arc<crate::pairing::store::GenerationToken>,
 }
@@ -1013,9 +1017,24 @@ impl PeersMap {
 
     /// The entry key for a typed `@node`: a local nickname, or a canonical name.
     pub fn key_for<'a>(&'a self, typed: &'a str) -> Option<&'a str> {
+        if self.check_alias_collision(typed).is_some() {
+            return None;
+        }
         self.get(typed)
             .map(|p| p.name.as_str())
             .or_else(|| self.manual_peer_config(typed).map(|_| typed))
+    }
+
+    /// Resolves a typed `@node` to the owned storage/wire key: for a manual peer (by alias or
+    /// device ID), always returns the canonical `xmsg-spki1:...` device ID.
+    pub fn resolved_key_for(&self, typed: &str) -> Option<String> {
+        if self.check_alias_collision(typed).is_some() {
+            return None;
+        }
+        if let Some(p) = self.get(typed) {
+            return Some(p.name.clone());
+        }
+        self.manual_peer_config(typed).map(|cfg| cfg.name)
     }
 
     /// The canonical node name of the entry keyed `key`; this is what crosses the wire.
@@ -1361,22 +1380,67 @@ impl PeersMap {
         })
     }
 
-    /// Synthesizes a dial-only `PeerConfig` for an active manual grant (`xmsg-spki1:...`).
-    /// Never overrides or widens a peers-file entry of the same name or pin, and disappears
-    /// at the next generation after `remove` or `block`.
-    pub fn manual_peer_config(&self, name: &str) -> Option<PeerConfig> {
-        let dev = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name).ok()?;
-        let hex_pin = hex::encode(dev.0);
-        if self.peers_by_name.contains_key(name) || self.name_by_pin.contains_key(&hex_pin) {
+    /// Returns an ambiguous-name error if `name` is an active local alias AND also matches
+    /// a `peers.json` or CA-enrolled entry with a different key. Same key is not a collision.
+    pub fn check_alias_collision(&self, name: &str) -> Option<String> {
+        let now = crate::storage::now_epoch_secs();
+        let alias_dev = self.manual_aliases.get(name)?;
+        if !self.has_active_manual_grant(alias_dev, now) {
             return None;
         }
+        let alias_id = crate::pairing::codec::SpkiDeviceId(*alias_dev).to_device_id_string();
+        let alias_hex = hex::encode(alias_dev);
+        if let Some(cfg) = self.get(name) {
+            let entry_pin = cfg.pin.as_deref().map(normalize_pin);
+            if entry_pin.as_deref() != Some(alias_hex.as_str()) {
+                return Some(format!(
+                    "ambiguous peer name '{name}': matches paired peer {alias_id} and peers.json entry '{}' (pin {}); use the full device ID",
+                    cfg.name,
+                    entry_pin.as_deref().unwrap_or("ca")
+                ));
+            }
+        }
+        if self.admitted_names().iter().any(|n| n == name) {
+            return Some(format!(
+                "ambiguous peer name '{name}': matches paired peer {alias_id} and CA-enrolled peer '{name}'; use the full device ID"
+            ));
+        }
+        None
+    }
+
+    /// Returns the local alias for `id_str` (`xmsg-spki1:...`), if any active manual grant has one.
+    pub fn manual_alias_for_id_str(&self, id_str: &str) -> Option<&str> {
+        let dev = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(id_str).ok()?;
         let now = crate::storage::now_epoch_secs();
         if !self.has_active_manual_grant(&dev.0, now) {
             return None;
         }
+        self.manual_alias_by_id.get(&dev.0).map(String::as_str)
+    }
+
+    /// Synthesizes a dial-only `PeerConfig` for an active manual grant (`xmsg-spki1:...` or local alias).
+    /// Never overrides or widens a peers-file entry of the same name or pin, and disappears
+    /// at the next generation after `remove` or `block`.
+    pub fn manual_peer_config(&self, name: &str) -> Option<PeerConfig> {
+        if self.check_alias_collision(name).is_some() {
+            return None;
+        }
+        let dev_id = match crate::pairing::codec::SpkiDeviceId::parse_device_id_string(name) {
+            Ok(d) => d.0,
+            Err(_) => *self.manual_aliases.get(name)?,
+        };
+        let canon_id = crate::pairing::codec::SpkiDeviceId(dev_id).to_device_id_string();
+        let hex_pin = hex::encode(dev_id);
+        if self.peers_by_name.contains_key(&canon_id) || self.name_by_pin.contains_key(&hex_pin) {
+            return None;
+        }
+        let now = crate::storage::now_epoch_secs();
+        if !self.has_active_manual_grant(&dev_id, now) {
+            return None;
+        }
         Some(PeerConfig {
-            name: name.to_string(),
-            address: self.manual_addrs.get(&dev.0).cloned().unwrap_or_default(),
+            name: canon_id,
+            address: self.manual_addrs.get(&dev_id).cloned().unwrap_or_default(),
             pin: Some(hex_pin),
             ca: None,
             identities: None,
@@ -1414,6 +1478,9 @@ impl PeersMap {
     }
 
     pub fn get_peer_config(&self, name: &str) -> Option<PeerConfig> {
+        if self.check_alias_collision(name).is_some() {
+            return None;
+        }
         if let Some(peer) = self.get(name) {
             return Some(peer.clone());
         }
@@ -8044,6 +8111,9 @@ pub(crate) async fn send_federated_message_with_mark(
     mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
     let current_peers = fed_state.current_peers();
+    if let Some(collision) = current_peers.check_alias_collision(peer_name) {
+        return Err(AppError::BadRequest(collision));
+    }
     let peer = current_peers
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
@@ -8384,6 +8454,9 @@ pub async fn poll_federated_replies(
     wait_secs: u64,
 ) -> Result<Vec<storage::ReplyRecord>, AppError> {
     let peers_snapshot = fed_state.current_peers();
+    if let Some(collision) = peers_snapshot.check_alias_collision(peer_name) {
+        return Err(AppError::BadRequest(collision));
+    }
     let peer = peers_snapshot
         .get_peer_config(peer_name)
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;

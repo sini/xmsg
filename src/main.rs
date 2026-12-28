@@ -4049,6 +4049,8 @@ enum PairCommand {
         #[arg(long = "address")]
         address: Option<String>,
         #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
         no_wait: bool,
         #[arg(long)]
         json: bool,
@@ -4066,6 +4068,8 @@ enum PairCommand {
         expires: Option<String>,
         #[arg(long = "address")]
         addresses: Vec<String>,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -4168,6 +4172,7 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
             principals,
             expires,
             address,
+            name,
             no_wait,
             json,
         } => {
@@ -4205,6 +4210,7 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
                 "principals": principals,
                 "grant_not_after": grant_not_after,
                 "addresses": addresses,
+                "name": name,
                 "wait": !no_wait,
             });
             (
@@ -4223,6 +4229,7 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
             principals,
             expires,
             addresses,
+            name,
             json,
         } => {
             let grant_not_after = match expires {
@@ -4236,6 +4243,7 @@ async fn run_pair_command(args: PairArgs) -> Result<(), Box<dyn std::error::Erro
                 "principals": principals,
                 "grant_not_after": grant_not_after,
                 "addresses": addresses,
+                "name": name,
             });
             (
                 client

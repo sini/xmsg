@@ -306,6 +306,7 @@
       {"tests": 1, "desc": "routed list omits #927 label fields for pre-#927 leaf askers"},
       {"tests": 1, "desc": "eac9136-shape gateway leaf routed send, reply, wake, and mailbox persistence vs r15 hub"},
       {"tests": 7, "desc": "persisted manual peer address store, lifecycle, validation, and pinned-peer tests"},
+      {"tests": 5, "desc": "local paired-peer alias store upgrade, T3, T4, validation, race, and lifecycle tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -427,6 +428,7 @@
     "tests/observe_arrival.rs",
     "tests/observe_http.rs",
     "tests/operator_cli.rs",
+    "tests/pairing_aliases.rs",
     "tests/pairing_ceremony.rs",
     "tests/pairing_peer_addrs.rs",
     "tests/pairing_vectors.rs",
@@ -448,12 +450,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 136
+      "summaries": 137
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 136
+      "summaries": 137
     }
   }
 }

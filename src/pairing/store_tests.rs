@@ -1203,3 +1203,64 @@ fn pre_change_db_without_pairing_peer_addrs_opens_keeps_grants_and_accepts_set_a
         Some("127.0.0.1:7449")
     );
 }
+
+#[test]
+fn r15_and_slice1_dbs_open_keep_grants_and_accept_named_pairing() {
+    for drop_peer_addrs in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        let us = Device::new();
+        let peer1 = Device::new();
+        let peer2 = Device::new();
+
+        let conn = Connection::open(&path).unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let req1 = request(&peer1, PairingProfile::Contact);
+        let res1 = reserve_intent(&conn, &req1, NOW).unwrap();
+        reserve_capacity(&conn, &res1.intent_id, NOW).unwrap();
+        let v1 = Ceremony {
+            us: &us,
+            peer: &peer1,
+            grant_id: res1.grant_id,
+            profile: PairingProfile::Contact,
+            exporter: [1; 32],
+        }
+        .receipts();
+        activate(&conn, &us.id, &res1.intent_id, &v1, NOW).unwrap();
+
+        if drop_peer_addrs {
+            conn.execute_batch("DROP TABLE pairing_peer_addrs;")
+                .unwrap();
+        }
+        conn.execute_batch("DROP TABLE pairing_aliases; DROP TABLE pairing_alias_reservations;")
+            .unwrap();
+        drop(conn);
+
+        let conn = Connection::open(&path).unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        assert_eq!(grants_for(&conn, &us.id, &peer1.id).unwrap().len(), 1);
+
+        let req2 = request(&peer2, PairingProfile::Contact);
+        let res2 = reserve_intent_with_alias(&conn, &req2, NOW + 1, Some("mac-two")).unwrap();
+        reserve_capacity(&conn, &res2.intent_id, NOW + 1).unwrap();
+        let v2 = Ceremony {
+            us: &us,
+            peer: &peer2,
+            grant_id: res2.grant_id,
+            profile: PairingProfile::Contact,
+            exporter: [2; 32],
+        }
+        .receipts();
+        activate_with_addr(
+            &conn,
+            &us.id,
+            &res2.intent_id,
+            &v2,
+            NOW + 1,
+            Some(("127.0.0.1:7450", "pair_start")),
+            Some("mac-two"),
+        )
+        .unwrap();
+        assert_eq!(alias_owner(&conn, "mac-two").unwrap(), Some(peer2.id));
+    }
+}

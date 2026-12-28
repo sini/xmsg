@@ -308,6 +308,7 @@ fn map_pairing_error(err: crate::pairing::budgets::PairingError) -> AppError {
         PairingError::NotFound(_) => AppError::NotFoundDetail(err.to_string()),
         PairingError::InvalidDeviceId(_)
         | PairingError::InvalidAddress(_)
+        | PairingError::InvalidAlias(_)
         | PairingError::TargetsRequired(_)
         | PairingError::KeyAlgorithm(_)
         | PairingError::LegacyConfigOwned(_)
@@ -354,6 +355,7 @@ struct PairingIntentBody {
     grant_not_after: Option<i64>,
     #[serde(default)]
     addresses: Vec<String>,
+    name: Option<String>,
     #[serde(default)]
     wait: bool,
 }
@@ -439,6 +441,17 @@ async fn pairing_accept_handler(
         },
         None => None,
     };
+    let peer_dev_id = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(&body.peer_id)
+        .ok()
+        .map(|d| d.0);
+    let alias = match body.name.as_deref() {
+        Some(raw) => match crate::pairing::service::validate_alias(raw, &fed, peer_dev_id.as_ref())
+        {
+            Ok(v) => Some(v),
+            Err(e) => return pairing_error_response(e),
+        },
+        None => None,
+    };
     let (intent, _reconfirmed) = match rt
         .service
         .create_intent_with_addr(
@@ -450,6 +463,7 @@ async fn pairing_accept_handler(
             body.principals,
             body.grant_not_after,
             explicit_addr,
+            alias,
         )
         .await
     {
@@ -492,6 +506,17 @@ async fn pairing_start_handler(
         }
     }
     let explicit_addr = validated_addrs.first().cloned();
+    let peer_dev_id = crate::pairing::codec::SpkiDeviceId::parse_device_id_string(&body.peer_id)
+        .ok()
+        .map(|d| d.0);
+    let alias = match body.name.as_deref() {
+        Some(raw) => match crate::pairing::service::validate_alias(raw, &fed, peer_dev_id.as_ref())
+        {
+            Ok(v) => Some(v),
+            Err(e) => return pairing_error_response(e),
+        },
+        None => None,
+    };
     let (intent, _reconfirmed) = match rt
         .service
         .create_intent_with_addr(
@@ -503,6 +528,7 @@ async fn pairing_start_handler(
             body.principals,
             body.grant_not_after,
             explicit_addr,
+            alias,
         )
         .await
     {

@@ -671,6 +671,11 @@ path = "tests/pairing_peer_addrs.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "pairing_aliases"
+path = "tests/pairing_aliases.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "test_write_exe_guard"
 path = "tests/test_write_exe_guard.rs"
 required-features = ["daemon"]
