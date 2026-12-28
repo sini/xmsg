@@ -651,3 +651,247 @@ async fn test_e2e_post_message_pi_queue_full_503() {
         .unwrap()
         .contains("queue is full"));
 }
+
+#[tokio::test]
+async fn test_e2e_post_message_label_rename_same_key_retry_returns_same_receipt() {
+    let harness = start_harness(65536).await;
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "to": "my-worker",
+        "from": "claude",
+        "text": "hello before rename",
+        "idempotency_key": "label-rename-retry-1"
+    });
+
+    let res1 = client
+        .post(format!("{}/v1/messages", harness.base_url))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), reqwest::StatusCode::ACCEPTED);
+    let receipt1: serde_json::Value = res1.json().await.unwrap();
+    assert_eq!(receipt1["outcome"], "delivered");
+
+    for _ in 0..250 {
+        if !harness.received_lines.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(harness.received_lines.lock().await.len(), 1);
+
+    // Rename the holder from my-worker -> renamed-worker.
+    let my_pid = std::process::id();
+    let my_proc_start = get_self_proc_start();
+    let sock_path = harness._sock_dir.path().join("inbox.sock");
+    let renamed_json = serde_json::json!({
+        "pid": my_pid,
+        "sessionId": "0199cecf-1234-7000-8000-000000001234",
+        "name": "renamed-worker",
+        "cwd": "/workspace/project-a/renamed-worker",
+        "status": "idle",
+        "kind": "interactive",
+        "startedAt": 1000,
+        "updatedAt": 3000,
+        "procStart": my_proc_start,
+        "messagingSocketPath": sock_path.display().to_string(),
+    });
+    fs::write(
+        harness._sess_dir.path().join(format!("{my_pid}.json")),
+        renamed_json.to_string(),
+    )
+    .unwrap();
+
+    // Retry with the same idempotency_key after rename: must return the same receipt and deliver once total.
+    let res2 = client
+        .post(format!("{}/v1/messages", harness.base_url))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), reqwest::StatusCode::ACCEPTED);
+    let receipt2: serde_json::Value = res2.json().await.unwrap();
+    assert_eq!(receipt2, receipt1);
+    assert_eq!(harness.received_lines.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_e2e_post_message_stale_candidate_replaced_between_resolution_and_admission() {
+    let harness = start_harness(65536).await;
+    let client = reqwest::Client::new();
+    let my_pid = std::process::id();
+    let my_proc_start = get_self_proc_start();
+    let label = "pi-replace-label";
+    let pi_old_id = xmsg::claim::mint_uuid_v4();
+    let pi_new_id = xmsg::claim::mint_uuid_v4();
+
+    {
+        let mut store = harness.app_state.pi_store.write().unwrap();
+        store.insert(
+            pi_old_id.clone(),
+            xmsg::pi::PiSessionInfo {
+                session_id: pi_old_id.clone(),
+                name: Some(label.to_string()),
+                pid: my_pid,
+                starttime: my_proc_start.clone(),
+                registered_at: 1000,
+                cwd: "/tmp".to_string(),
+                reg: "mint:full".into(),
+            },
+        );
+    }
+
+    {
+        let db = harness.app_state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO label_pins(harness,id,witness,label,source,revision) VALUES('pi',?,'mint:full',?,'launch',1)",
+            [&pi_old_id, label],
+        )
+        .unwrap();
+    }
+
+    let (entered_rx, release_tx) =
+        xmsg::surface::pause_after_resolve_for_test(&harness.app_state.node_name, label);
+    let base_url = harness.base_url.clone();
+    let mut send_task = tokio::spawn(async move {
+        client
+            .post(format!("{base_url}/v1/messages"))
+            .json(&serde_json::json!({
+                "to": label,
+                "from": "claude",
+                "text": "must not hit replacement"
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let paused_target = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(5), entered_rx) => {
+            res.expect("timed out waiting for post-resolve pause")
+                .expect("send reached post-resolve pause")
+        }
+        early = &mut send_task => {
+            let resp = early.unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            panic!("send finished before post-resolve pause: {status} {body}");
+        }
+    };
+    assert_eq!(paused_target, label);
+
+    // Replace the holder with a different session bearing the same label before admission.
+    {
+        let mut store = harness.app_state.pi_store.write().unwrap();
+        store.remove(&pi_old_id);
+        store.insert(
+            pi_new_id.clone(),
+            xmsg::pi::PiSessionInfo {
+                session_id: pi_new_id.clone(),
+                name: Some(label.to_string()),
+                pid: my_pid,
+                starttime: my_proc_start,
+                registered_at: 2000,
+                cwd: "/tmp".to_string(),
+                reg: "mint:full".into(),
+            },
+        );
+    }
+
+    release_tx.send(()).expect("release post-resolve pause");
+    let res = send_task.await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let err_val: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(err_val["error"], "unavailable");
+    assert!(err_val["detail"]
+        .as_str()
+        .unwrap()
+        .contains("label registration changed before admission"));
+
+    let delivered_count: i64 = {
+        let db = harness.app_state.db.lock().unwrap();
+        db.query_row(
+            "SELECT COUNT(*) FROM pi_pending_messages WHERE session_id IN (?1, ?2)",
+            [&pi_old_id, &pi_new_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(delivered_count, 0);
+}
+
+#[tokio::test]
+async fn test_e2e_frozen_9830f495d_http_send_single_and_ambiguous_holders() {
+    let harness = start_harness(65536).await;
+    let client = reqwest::Client::new();
+
+    // Exact frozen pre-labels-v2 SendRequest shape from commit 9830f495d.
+    let frozen_req = serde_json::json!({
+        "to": "my-worker",
+        "from": "old-client",
+        "text": "hello from 9830f495d"
+    });
+
+    // 1. Single holder -> delivers once.
+    let res_ok = client
+        .post(format!("{}/v1/messages", harness.base_url))
+        .json(&frozen_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_ok.status(), reqwest::StatusCode::ACCEPTED);
+    let body_ok: serde_json::Value = res_ok.json().await.unwrap();
+    assert_eq!(body_ok["outcome"], "delivered");
+
+    for _ in 0..250 {
+        if !harness.received_lines.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(harness.received_lines.lock().await.len(), 1);
+
+    // 2. Add a second holder with the same label -> ambiguous refusal in old-client-parseable shape, no delivery.
+    let my_pid = std::process::id();
+    let my_proc_start = get_self_proc_start();
+    let sock_path = harness._sock_dir.path().join("inbox.sock");
+    let second_holder = serde_json::json!({
+        "pid": my_pid,
+        "sessionId": "0199cecf-3333-7000-8000-000000003333",
+        "name": "my-worker",
+        "cwd": "/workspace/project-b/my-worker",
+        "status": "idle",
+        "kind": "interactive",
+        "startedAt": 1000,
+        "updatedAt": 2500,
+        "procStart": my_proc_start,
+        "messagingSocketPath": sock_path.display().to_string(),
+    });
+    fs::write(
+        harness._sess_dir.path().join("second_holder.json"),
+        second_holder.to_string(),
+    )
+    .unwrap();
+
+    let res_ambig = client
+        .post(format!("{}/v1/messages", harness.base_url))
+        .json(&frozen_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_ambig.status(), reqwest::StatusCode::CONFLICT);
+
+    #[derive(serde::Deserialize)]
+    struct OldClientErrorBody {
+        error: String,
+        detail: String,
+    }
+    let parsed_err: OldClientErrorBody = res_ambig
+        .json()
+        .await
+        .expect("ambiguous refusal must deserialize into pre-labels-v2 error shape");
+    assert_eq!(parsed_err.error, "ambiguous");
+    assert!(!parsed_err.detail.is_empty());
+    assert_eq!(harness.received_lines.lock().await.len(), 1);
+}

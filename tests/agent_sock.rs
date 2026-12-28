@@ -1409,3 +1409,216 @@ async fn test_usage_tap_short_lived_process_records_occupancy() {
     assert_eq!(used_tokens, Some(50_000));
     assert_eq!(window_tokens, Some(200_000));
 }
+
+#[tokio::test]
+async fn test_frozen_9830f495d_agent_sock_send_single_and_ambiguous_holders() {
+    let tmp = tempdir().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let sock_dir = tmp.path().join("xmsg");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let agent_sock_path = sock_dir.join("agent.sock");
+    let proc_root = tmp.path().join("proc");
+    let sessions_dir = tmp.path().join("sessions");
+    let presence_dir = tmp.path().join("presence");
+    let proc_locks_path = tmp.path().join("locks");
+
+    fs::create_dir_all(&proc_root).unwrap();
+    fs::create_dir_all(&sessions_dir).unwrap();
+    fs::create_dir_all(&presence_dir).unwrap();
+    fs::write(&proc_locks_path, "").unwrap();
+
+    let my_pid = std::process::id();
+    let my_uid = current_uid();
+    let my_proc_start = get_self_proc_start();
+
+    let pid_dir = proc_root.join(my_pid.to_string());
+    fs::create_dir_all(&pid_dir).unwrap();
+    fs::write(
+        pid_dir.join("stat"),
+        format!("{my_pid} (test) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {my_proc_start} 0 0\n"),
+    )
+    .unwrap();
+
+    let target_sock = tmp.path().join("target.sock");
+    let target_listener = tokio::net::UnixListener::bind(&target_sock).unwrap();
+    let deliveries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deliveries_clone = deliveries.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = target_listener.accept().await {
+            let mut buf = Vec::new();
+            let mut temp = [0u8; 1024];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut temp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&temp[..n]);
+                if buf.ends_with(b"\n") {
+                    break;
+                }
+            }
+            if let Ok(line) = String::from_utf8(buf) {
+                deliveries_clone.lock().unwrap().push(line);
+            }
+        }
+    });
+
+    // Attested caller session (must stay distinct from the target label).
+    fs::write(
+        sessions_dir.join(format!("{my_pid}.json")),
+        serde_json::json!({
+            "pid": my_pid,
+            "sessionId": "0199cecf-0123-7000-8000-000000000123",
+            "cwd": "/workspace/sender-session",
+            "status": "idle",
+            "kind": "interactive",
+            "startedAt": 1000,
+            "updatedAt": 2000,
+            "procStart": my_proc_start,
+            "messagingSocketPath": target_sock.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // First holder of "legacy-worker".
+    fs::write(
+        sessions_dir.join("holder1.json"),
+        serde_json::json!({
+            "pid": my_pid,
+            "sessionId": "0199cecf-0456-7000-8000-000000000456",
+            "name": "legacy-worker",
+            "cwd": "/workspace/project-a/legacy-worker",
+            "status": "idle",
+            "kind": "interactive",
+            "startedAt": 1000,
+            "updatedAt": 2000,
+            "procStart": my_proc_start,
+            "messagingSocketPath": target_sock.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let db = Arc::new(Mutex::new(conn));
+    let (notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let (pi_notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let app_state = Arc::new(AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![sessions_dir.clone()],
+        agy_config: AgyConfig {
+            presence_dir,
+            proc_locks_path,
+            proc_root: proc_root.clone(),
+            agy_bin: "agy".to_string(),
+            trusted_agy_exes: Vec::new(),
+            brain_dir: std::path::PathBuf::new(),
+            ..Default::default()
+        },
+        agy_store: new_agy_store(),
+        pi_store: new_pi_store(),
+        pi_notify_tx,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "test-host".to_string(),
+        max_body: 65536,
+        request_counter: AtomicU64::new(1),
+        db,
+        notify_tx,
+        reply_ttl: Duration::from_secs(3600),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    });
+
+    let s_path = agent_sock_path.clone();
+    let s_state = app_state.clone();
+    tokio::spawn(async move {
+        let _ = run_agent_server(s_path, s_state, my_uid).await;
+    });
+
+    for _ in 0..1500 {
+        if std::os::unix::net::UnixStream::connect(&agent_sock_path).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(std::os::unix::net::UnixStream::connect(&agent_sock_path).is_ok());
+
+    let stream = UnixStream::connect(&agent_sock_path).await.unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+
+    // Exact frozen pre-labels-v2 AgentFrame::Send shape from commit 9830f495d.
+    let frozen_send = serde_json::json!({
+        "action": "send",
+        "to": "legacy-worker",
+        "text": "hello from 9830f495d"
+    });
+
+    // 1. Single holder -> delivers once.
+    writer
+        .write_all(format!("{frozen_send}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let ok_resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ok_resp["status"], "ok", "{ok_resp}");
+    assert_eq!(
+        ok_resp["address"],
+        "0199cecf-0456-7000-8000-000000000456@test-host"
+    );
+    assert_eq!(ok_resp["outcome"], "delivered");
+
+    for _ in 0..250 {
+        if !deliveries.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(deliveries.lock().unwrap().len(), 1);
+
+    // 2. Two holders -> ambiguous refusal in old-client-parseable shape, no delivery.
+    fs::write(
+        sessions_dir.join("holder2.json"),
+        serde_json::json!({
+            "pid": my_pid,
+            "sessionId": "0199cecf-0789-7000-8000-000000000789",
+            "name": "legacy-worker",
+            "cwd": "/workspace/project-b/legacy-worker",
+            "status": "idle",
+            "kind": "interactive",
+            "startedAt": 1000,
+            "updatedAt": 2500,
+            "procStart": my_proc_start,
+            "messagingSocketPath": target_sock.display().to_string(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    writer
+        .write_all(format!("{frozen_send}\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+
+    #[derive(serde::Deserialize)]
+    struct OldAgentError {
+        status: String,
+        error: String,
+        detail: String,
+    }
+    let err_resp: OldAgentError = serde_json::from_str(&line)
+        .expect("ambiguous refusal must deserialize into pre-labels-v2 agent.sock error shape");
+    assert_eq!(err_resp.status, "error");
+    assert_eq!(err_resp.error, "ambiguous");
+    assert!(!err_resp.detail.is_empty());
+    assert_eq!(deliveries.lock().unwrap().len(), 1);
+}
