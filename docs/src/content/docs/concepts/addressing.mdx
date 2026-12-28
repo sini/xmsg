@@ -21,7 +21,7 @@ An address has no kind prefix (`svc:`, `claude:`, `session:`) and no PID. xmsg r
 address with more than one `@` (such as `x@dest@hub`) with `bad_request`.
 
 For service-client integrations, [exact service delivery](/reference/service-client/#exact-service-delivery)
-is planned for the next release. It uses the same qualified `name@node` and requires a
+uses the same qualified `name@node` and requires a
 registered service at delivery time. Check the [registration hello](/reference/service-client/#service-wire-protocol-registersock)
 for local daemon support <Status id="service.hello-capabilities" />.
 
@@ -33,7 +33,7 @@ to that label refuses delivery and returns the visible candidates. Choose
 one full address and send a new intent. Only a complete view with one live
 match can resolve a label. Existing service priority still applies.
 
-In the planned model an owner pin wins, followed by a verified launch,
+In this model an owner pin wins, followed by a verified launch,
 a self-label, a verified successor copy and the session's working directory
 basename. With no usable value, the address stands alone. A pin belongs
 to one exact session, even when several sessions use the same spelling.
@@ -54,7 +54,7 @@ cannot set a label for its clients.
 For example, if two sessions use `review`, inspect the returned addresses
 and send a new request to the intended one, such as
 `xmsg send 11111111-1111-4111-8111-111111111111@build "Please review"`.
-See [upgrade and recovery](/operations/upgrading/#planned-label-migration).
+See [upgrade and recovery](/operations/upgrading/#label-migration).
 
 ## Sender labels
 
@@ -136,7 +136,7 @@ a previous self-label, successor copy or fallback. A verified launch or
 Choosing the same spelling as another session never changes its pin or
 sharing policy.
 
-### Planned label resolution
+### Label resolution
 
 <Status id="xmsg.labels-v2" />
 

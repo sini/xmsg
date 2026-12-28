@@ -7,7 +7,7 @@ import { Aside } from '@astrojs/starlight/components';
 import Status from '../../../components/Status.astro';
 
 <Aside type="note" title="On main, not yet in a release">
-Local attachments are on the main branch. Federated fetching is planned for the next release.
+Local attachments and federated fetching are supported on the main branch.
 An older daemon refuses attachment fields and operations. Hosted gateway attachment tools
 follow separately.
 </Aside>
@@ -79,7 +79,7 @@ returned reference in `attachments`.
 
 ## Files between nodes
 
-Federated attachment fetching is planned and is not in a tagged release yet. Send and reply
+Federated attachment fetching is available on the main branch. Send and reply
 use the same references across [federation](/concepts/federation/). Both nodes must support
 attachments. The receiving node fetches a file when someone first reads it, checks the whole
 file's size and SHA-256, then serves the requested range. A failed integrity check stores no
