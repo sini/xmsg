@@ -30,8 +30,8 @@ To connect a coding harness (Claude Code, Codex, Antigravity, Pi, OpenCode, or H
 With `--fed-listen` enabled on each daemon, pair the two devices directly using [Manual pairing (`xmsg pair`)](/reference/cli-and-mcp/#manual-pairing-xmsg-pair):
 
 1. Print each MacBook's `xmsg-spki1:` device ID with `xmsg pair id`.
-2. On the responder MacBook, open a `120`-second pairing window with `xmsg pair accept <peer-id>` (pass `--profile owner-device` if both MacBooks belong to you and need remote `xmsg list --node` access; the default `--profile contact` grants `send` and `reply` only). If `discovery.mdns` is enabled, this opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
-3. On the initiator MacBook, run `xmsg pair start <peer-id>` (with the matching `--profile`, plus `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery), then verify the grant with `xmsg pair list --json`.
+2. On the responder MacBook, open a `120`-second pairing window for your own second device with `xmsg pair accept <peer-id> --profile owner-device` (if pairing with someone else instead, use `--profile contact --target <recipient>`). If `discovery.mdns` is enabled, this opens the bounded `_xmsg._tcp.local.` LAN announcement window (browse-only at rest); see [Peer & LAN discovery](/concepts/discovery/).
+3. On the initiator MacBook, run `xmsg pair start <peer-id> --profile owner-device` (with `--address HOST:PORT` if not relying on LAN mDNS or `tailscaled` discovery, or `--profile contact --target <recipient>` when pairing with someone else), then verify the grant with `xmsg pair list --json`.
 
 ## 3. Tailscale fallback on macOS
 
