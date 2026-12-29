@@ -2260,3 +2260,55 @@ fn test_agent_sock_senders_absent_socket_fails_immediately() {
     let chk_out = chk.wait_with_output().unwrap();
     assert_eq!(chk_out.status.code(), Some(0));
 }
+
+#[test]
+fn test_agent_sock_hook_frame_reaches_listener_in_0755_dir() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempdir().unwrap();
+    let sock_dir = tmp.path().join("sock755");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let sock_path = sock_dir.join("agent.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(s.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(!line.is_empty());
+        s.write_all(b"{\"ok\":true}\n").unwrap();
+        s.flush().unwrap();
+    });
+
+    let frame = sample_activity_frame();
+    let ok = xmsg::activity::hook::send_frame_with_deadline(
+        &sock_path,
+        &frame,
+        std::time::Instant::now() + Duration::from_secs(2),
+    );
+    assert!(ok, "hook frame must reach listener in 0755 directory");
+    srv.join().unwrap();
+}
+
+#[test]
+fn test_agent_sock_sender_missing_dir_returns_without_creating_it() {
+    let tmp = tempdir().unwrap();
+    let missing_dir = tmp.path().join("missing_dir");
+    let sock_path = missing_dir.join("agent.sock");
+    assert!(!missing_dir.exists());
+
+    let frame = sample_activity_frame();
+    assert!(!xmsg::activity::hook::send_frame_with_deadline(
+        &sock_path,
+        &frame,
+        std::time::Instant::now() + Duration::from_secs(2),
+    ));
+    assert!(
+        !missing_dir.exists(),
+        "short-lived sender must not create missing socket directory"
+    );
+}

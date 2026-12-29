@@ -16,12 +16,12 @@ use crate::surface;
 
 pub(crate) mod connection;
 
-/// Connects to `agent.sock` within `deadline` without retrying absent/refused sockets.
+/// Connects to `agent.sock` within `deadline` without directory checks or retries.
 pub fn connect_unix_within(
     path: &Path,
     deadline: std::time::Instant,
 ) -> io::Result<std::os::unix::net::UnixStream> {
-    connection::connect(path, deadline, false)
+    connection::connect_within(path, deadline)
 }
 mod leaf;
 

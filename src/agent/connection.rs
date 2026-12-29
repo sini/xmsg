@@ -22,6 +22,18 @@ pub(crate) fn interrupted(error: &io::Error) -> bool {
     )
 }
 
+pub(crate) fn connect_within(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    let address = socket2::SockAddr::unix(path)?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining < Duration::from_micros(1) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    socket.set_write_timeout(Some(remaining.min(Duration::from_secs(5))))?;
+    socket.connect(&address)?;
+    Ok(socket.into())
+}
+
 pub(crate) fn connect(path: &Path, deadline: Instant, retry: bool) -> io::Result<UnixStream> {
     connect_with(path, deadline, retry, std::thread::sleep)
 }
@@ -32,7 +44,6 @@ fn connect_with(
     retry: bool,
     mut pause: impl FnMut(Duration),
 ) -> io::Result<UnixStream> {
-    let address = socket2::SockAddr::unix(path)?;
     let mut backoff =
         crate::backoff::Backoff::new(Duration::from_millis(50), Duration::from_millis(500));
     loop {
@@ -40,21 +51,14 @@ fn connect_with(
             super::ensure_secure_socket_dir(parent, super::current_uid())
                 .map_err(|e| io::Error::other(format!("insecure agent socket directory: {e}")))?;
         }
-        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining < Duration::from_micros(1) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        socket.set_write_timeout(Some(remaining.min(Duration::from_secs(5))))?;
-        match socket.connect(&address) {
-            Ok(()) => return Ok(socket.into()),
+        match connect_within(path, deadline) {
+            Ok(stream) => return Ok(stream),
             Err(error) if retry && interrupted(&error) => {
                 let delay = backoff.delay();
                 if delay >= deadline.saturating_duration_since(Instant::now()) {
                     return Err(error);
                 }
                 tracing::debug!("retrying agent connection before submission");
-                drop(socket);
                 pause(delay);
             }
             Err(error) => return Err(error),
