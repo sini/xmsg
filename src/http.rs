@@ -1130,6 +1130,28 @@ pub(crate) async fn resolve_target(
         };
         let parent_session = parent_target.session().clone();
         let parent_addr = parent_session.session_id.clone();
+        if let ResolvedTarget::ParkedCodex {
+            ref session,
+            generation,
+        } = parent_target
+        {
+            let fb = crate::codex::resolve_parked_codex_subagent_fallback(
+                db,
+                session,
+                child_ref,
+                Some(generation),
+                now,
+                ttl_secs,
+            )
+            .await
+            .map_err(|_| AppError::NotFound(format!("{ref_str} (parent '{parent_addr}')")))?;
+            return Ok(ResolvedTarget::SubagentFallback {
+                session: fb.session,
+                parent: Box::new(parent_target),
+                subagent_header: fb.subagent_header,
+                expires_at: now + ttl_secs,
+            });
+        }
         let (binding, codex_in_turn) = if matches!(parent_target, ResolvedTarget::Codex(_, _)) {
             let (_snap, child_state, b) =
                 crate::codex::admit_codex_subagent(db, &parent_addr, child_ref, None).map_err(

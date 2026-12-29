@@ -1597,6 +1597,43 @@ pub(crate) async fn deliver_until(
     .map_err(AppError::without_inbox_write_phase)
 }
 
+async fn enqueue_and_recover_parked_codex(
+    local: &Local<'_>,
+    root_id: &str,
+    generation: u64,
+    queued: &storage::PiPendingMessage,
+) -> Result<&'static str, AppError> {
+    {
+        let db = local.db.lock().map_err(db_err)?;
+        if !storage::enqueue_parked_codex_message(
+            &db,
+            root_id,
+            generation,
+            queued,
+            local.reply_ttl.as_secs() as i64,
+        )
+        .map_err(db_err)?
+        {
+            return Err(AppError::ServiceUnavailable(
+                "codex session queue unavailable".into(),
+            ));
+        }
+    }
+    crate::codex::recover_restart_root(local, root_id).await;
+    let db = local.db.lock().map_err(db_err)?;
+    Ok(
+        match storage::get_codex_handoff_state(&db, &queued.id)
+            .map_err(db_err)?
+            .as_ref()
+            .map(|(state, _, _)| state.as_str())
+        {
+            Some("accepted") => "delivered",
+            Some("unknown") => "delivery_unknown",
+            _ => "queued",
+        },
+    )
+}
+
 /// Delivers a message or a pulled leaf-mailbox reply (`in_reply_to = Some(...)`) to a
 /// resolved local target.
 pub async fn deliver_with_in_reply_to(
@@ -2044,35 +2081,9 @@ async fn deliver_impl(
                 envelope: envelope_text(),
                 delivered_at: None,
             };
-            {
-                let db = local.db.lock().map_err(db_err)?;
-                if !storage::enqueue_parked_codex_message(
-                    &db,
-                    &session.session_id,
-                    *generation,
-                    &queued,
-                    local.reply_ttl.as_secs() as i64,
-                )
-                .map_err(db_err)?
-                {
-                    return Err(AppError::ServiceUnavailable(
-                        "codex session queue unavailable".into(),
-                    ));
-                }
-            }
-            crate::codex::recover_restart_root(local, &session.session_id).await;
-            let outcome = {
-                let db = local.db.lock().map_err(db_err)?;
-                match storage::get_codex_handoff_state(&db, message_id)
-                    .map_err(db_err)?
-                    .as_ref()
-                    .map(|(state, _, _)| state.as_str())
-                {
-                    Some("accepted") => "delivered",
-                    Some("unknown") => "delivery_unknown",
-                    _ => "queued",
-                }
-            };
+            let outcome =
+                enqueue_and_recover_parked_codex(local, &session.session_id, *generation, &queued)
+                    .await?;
             Ok((session.session_id.clone(), "codex".to_string(), outcome))
         }
         ResolvedTarget::Codex(root_snap, session) => {
@@ -2296,18 +2307,61 @@ pub(crate) async fn push_reply_presented(
     let mut effective_text = text.to_string();
 
     // D4: Recognise a sub-address `<P>/<child>` BEFORE dispatching on harness.
+    let mut parked_codex_gen: Option<u64> = None;
     if let Some((parent_ref, child_ref)) = crate::claim::split_subaddress(ret_session_id) {
         let now = storage::now_epoch_secs();
         let ttl_secs = local.reply_ttl.as_secs() as i64;
         let (binding, in_turn) = if ret_harness == "codex" {
-            let Ok((_snap, child_state, b)) =
+            if let Ok((_snap, child_state, b)) =
                 crate::codex::admit_codex_subagent(local.db, parent_ref, child_ref, None)
-            else {
-                return ("sender_gone", None);
-            };
-            let active = !child_state.active_turns.is_empty()
-                && crate::claim::is_subagent_in_turn(&local.agy_config.proc_root, &b);
-            (b, active)
+            {
+                let active = !child_state.active_turns.is_empty()
+                    && crate::claim::is_subagent_in_turn(&local.agy_config.proc_root, &b);
+                (b, active)
+            } else {
+                let dummy_parent = crate::registry::Session {
+                    session_id: parent_ref.to_string(),
+                    name: None,
+                    pid: 0,
+                    cwd: "/".to_string(),
+                    status: "parked".to_string(),
+                    kind: "interactive".to_string(),
+                    entrypoint: None,
+                    version: None,
+                    started_at: 0,
+                    updated_at: 0,
+                    harness: "codex".to_string(),
+                    registered: Some(false),
+                };
+                let Ok(fb) = crate::codex::resolve_parked_codex_subagent_fallback(
+                    local.db,
+                    &dummy_parent,
+                    child_ref,
+                    None,
+                    now,
+                    ttl_secs,
+                )
+                .await
+                else {
+                    return ("sender_gone", None);
+                };
+                parked_codex_gen = Some(fb.generation);
+                (
+                    storage::SubagentBinding {
+                        parent: parent_ref.to_string(),
+                        agent_id: child_ref.to_string(),
+                        name: None,
+                        agent_type: fb.session.name,
+                        tool_use_id: None,
+                        bound_at: 0,
+                        turn_pid: None,
+                        turn_start: None,
+                        last_active: 0,
+                        stopped_at: None,
+                    },
+                    false,
+                )
+            }
         } else {
             let b = {
                 let Ok(db) = local.db.lock() else {
@@ -2535,7 +2589,38 @@ pub(crate) async fn push_reply_presented(
         }
         "codex" => {
             let Some(root_snap) = crate::codex::resolve_codex_root(local.db, ret_session_id) else {
-                return ("sender_gone", None);
+                let parked_gen = parked_codex_gen.or_else(|| {
+                    local.db.lock().ok().and_then(|db| {
+                        storage::parked_codex_generation(
+                            &db,
+                            ret_session_id,
+                            storage::now_epoch_secs(),
+                            local.reply_ttl.as_secs() as i64,
+                        )
+                        .ok()
+                        .flatten()
+                    })
+                });
+                let Some(gen) = parked_gen else {
+                    return ("sender_gone", None);
+                };
+                let pi_msg = storage::PiPendingMessage {
+                    id: reply_id.to_string(),
+                    session_id: ret_session_id.to_string(),
+                    created_at: storage::now_epoch_secs(),
+                    from_name: replier_label.to_string(),
+                    bytes: text.len(),
+                    text: text.to_string(),
+                    envelope,
+                    delivered_at: None,
+                };
+                return match enqueue_and_recover_parked_codex(local, ret_session_id, gen, &pi_msg)
+                    .await
+                {
+                    Ok("delivered" | "queued") => ("pushed", None),
+                    Ok("delivery_unknown") => ("push_failed", None),
+                    _ => ("sender_gone", None),
+                };
             };
             let pi_msg = storage::PiPendingMessage {
                 id: reply_id.to_string(),
