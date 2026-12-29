@@ -68,7 +68,8 @@ fn codex_compact_two_terminal_pty_e2e() {
 
     let dir = tempfile::Builder::new()
         .prefix("xmsg-compact-e2e-")
-        .tempdir()
+        // Short base: socket paths stay inside the sun_path budget.
+        .tempdir_in("/tmp")
         .expect("tempdir");
     let root = dir.path().canonicalize().expect("canonicalize");
     let driver = root.join("e2e_driver.py");
