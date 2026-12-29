@@ -3553,7 +3553,7 @@ pub fn admit_codex_subagent(
             let existing = crate::storage::get_subagent(&conn, root_id, child_id)
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             if !child_state.active_turns.is_empty() {
-                if existing.as_ref().is_none_or(|b| b.turn_pid.is_none()) {
+                if existing.is_none() {
                     crate::storage::subagent_start_turn(
                         &conn,
                         root_id,
