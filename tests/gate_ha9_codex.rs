@@ -12151,9 +12151,11 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
         1,
         "reply in window must be delivered exactly once: {ctx}"
     );
-    assert!(
-        ctx.contains(&format!("to={root_p}/{child_x} agent_id={child_x}")),
-        "fallback header must be present: {ctx}"
+    assert_eq!(
+        ctx.matches(&format!("to={root_p}/{child_x} agent_id={child_x}"))
+            .count(),
+        2,
+        "fallback header must be present on both send and reply: {ctx}"
     );
     {
         let db = env.state.db.lock().unwrap();
