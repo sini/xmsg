@@ -12201,6 +12201,11 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
         1,
         "idempotent send must be delivered exactly once across restarts: {ctx}"
     );
+    assert_eq!(
+        ctx.matches("reply-during-restart").count(),
+        1,
+        "reply in window must be delivered exactly once: {ctx}"
+    );
     assert!(
         ctx.contains("att-parked.txt"),
         "reply attachment must be preserved across restarts: {ctx}"
@@ -12222,6 +12227,10 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
             rec.push_outcome.as_deref(),
             Some("pushed"),
             "reply push_outcome must transition to pushed after handoff: {rec:?}"
+        );
+        assert_eq!(
+            rec.text, "reply-during-restart",
+            "stored reply text (with attachment) must remain raw without fallback header: {rec:?}"
         );
     }
 
@@ -12474,11 +12483,16 @@ async fn codex_child_parked_parent_federated_reply() {
             Some("pushed"),
             "federated reply push_outcome must transition to pushed after handoff: {rec:?}"
         );
+        assert_eq!(
+            rec.text, "FED_REPLY_IN_WINDOW",
+            "stored reply text (without attachment) must remain raw without fallback header: {rec:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn codex_child_parked_parent_return_race_send_and_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let env = CodexTestEnv::new();
     let root_p = "019a0000-0000-7000-8000-000000007331";
     let child_x = "019a0000-0000-7000-8000-000000007332";
@@ -12546,9 +12560,12 @@ async fn codex_child_parked_parent_return_race_send_and_reply() {
     )
     .await
     .unwrap();
+    let send_hook_ran = Arc::new(AtomicBool::new(false));
     {
         let state = env.state.clone();
-        xmsg::codex::set_after_parked_rollout_verify_hook(move || {
+        let hook_ran = Arc::clone(&send_hook_ran);
+        xmsg::codex::set_after_parked_rollout_verify_hook(root_p, move || {
+            hook_ran.store(true, Ordering::SeqCst);
             let rt_arc = xmsg::codex::for_state(&state);
             let mut rt = rt_arc.lock().unwrap();
             let cfg = rt.config.clone();
@@ -12579,6 +12596,10 @@ async fn codex_child_parked_parent_return_race_send_and_reply() {
     )
     .await
     .unwrap();
+    assert!(
+        send_hook_ran.load(Ordering::SeqCst),
+        "send race test hook must have executed"
+    );
     assert_eq!(send_race["status"], json!("ok"), "{send_race}");
     let stop_after_send = handle_codex_hook_frame(
         &env.state,
@@ -12614,9 +12635,12 @@ async fn codex_child_parked_parent_return_race_send_and_reply() {
     )
     .await
     .unwrap();
+    let reply_hook_ran = Arc::new(AtomicBool::new(false));
     {
         let state = env.state.clone();
-        xmsg::codex::set_after_parked_rollout_verify_hook(move || {
+        let hook_ran = Arc::clone(&reply_hook_ran);
+        xmsg::codex::set_after_parked_rollout_verify_hook(root_p, move || {
+            hook_ran.store(true, Ordering::SeqCst);
             let rt_arc = xmsg::codex::for_state(&state);
             let mut rt = rt_arc.lock().unwrap();
             let cfg = rt.config.clone();
@@ -12647,6 +12671,10 @@ async fn codex_child_parked_parent_return_race_send_and_reply() {
     )
     .await
     .unwrap();
+    assert!(
+        reply_hook_ran.load(Ordering::SeqCst),
+        "reply race test hook must have executed"
+    );
     assert_eq!(reply_race["status"], json!("ok"), "{reply_race}");
     assert_eq!(
         reply_race["reply"]["pushOutcome"],
