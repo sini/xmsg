@@ -387,7 +387,7 @@ pub fn send_frame_with_deadline(
         return false;
     }
 
-    let mut stream = match crate::agent::connection::connect(sock_path, deadline, false) {
+    let mut stream = match crate::agent::connection::connect_within(sock_path, deadline) {
         Ok(s) => s,
         Err(_) => return false,
     };
