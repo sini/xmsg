@@ -314,7 +314,6 @@
       {"tests": 3, "desc": "usage tap with a late, silent or full-backlog daemon"},
       {"tests": 1, "platforms": ["linux"], "desc": "usage tap waits for backlog space"},
       {"tests": 1, "desc": "identity reset never passes to a database at a reused address"},
-      {"tests": 2, "desc": "watched send refusal schema description, clean state, and ordinary idempotency retry tests"},
       {"tests": 1, "desc": "MCP send awaits_reply schema description test"},
       {"tests": 8, "desc": "managed Claude compaction end-to-end two-terminal PTY rehearsals and oracles"},
       {"tests": 0, "desc": "append above this sentinel"}
