@@ -314,6 +314,7 @@
       {"tests": 3, "desc": "usage tap with a late, silent or full-backlog daemon"},
       {"tests": 1, "platforms": ["linux"], "desc": "usage tap waits for backlog space"},
       {"tests": 1, "desc": "identity reset never passes to a database at a reused address"},
+      {"tests": 2, "desc": "activity runtime and unverified hook status maps do not inherit freed database entries"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

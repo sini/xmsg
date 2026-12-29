@@ -223,12 +223,24 @@ pub struct ActivityRuntime {
     pub tx: tokio::sync::mpsc::Sender<ActivityFrame>,
 }
 
-static RUNTIMES: LazyLock<Mutex<HashMap<usize, ActivityRuntime>>> =
+struct RuntimeEntry {
+    db: std::sync::Weak<Mutex<Connection>>,
+    runtime: ActivityRuntime,
+}
+
+static RUNTIMES: LazyLock<Mutex<HashMap<usize, RuntimeEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn register_runtime(db: &Arc<Mutex<Connection>>, runtime: ActivityRuntime) {
     if let Ok(mut map) = RUNTIMES.lock() {
-        map.insert(Arc::as_ptr(db) as usize, runtime);
+        map.retain(|_, entry| entry.db.strong_count() > 0);
+        map.insert(
+            Arc::as_ptr(db) as usize,
+            RuntimeEntry {
+                db: Arc::downgrade(db),
+                runtime,
+            },
+        );
     }
 }
 
@@ -239,10 +251,10 @@ pub fn unregister_runtime(db: &Arc<Mutex<Connection>>) {
 }
 
 pub fn runtime_for_db(db: &Arc<Mutex<Connection>>) -> Option<ActivityRuntime> {
-    RUNTIMES
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&(Arc::as_ptr(db) as usize)).cloned())
+    RUNTIMES.lock().ok().and_then(|map| {
+        map.get(&(Arc::as_ptr(db) as usize))
+            .map(|e| e.runtime.clone())
+    })
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -411,6 +423,7 @@ pub const INTERNAL_UNVERIFIED_ACTIVITY_HINT_TTL: std::time::Duration =
 
 #[derive(Default)]
 struct UnverifiedHookStatus {
+    db: std::sync::Weak<Mutex<Connection>>,
     hints: HashMap<String, std::time::Instant>,
     drops: u64,
 }
@@ -426,7 +439,11 @@ pub fn record_internal_unverified_hook_hint(
 ) {
     let key = Arc::as_ptr(db) as usize;
     if let Ok(mut map) = UNVERIFIED_HOOK_STATUS.lock() {
-        let entry = map.entry(key).or_default();
+        map.retain(|_, entry| entry.db.strong_count() > 0);
+        let entry = map.entry(key).or_insert_with(|| UnverifiedHookStatus {
+            db: Arc::downgrade(db),
+            ..Default::default()
+        });
         entry.hints.retain(|_, exp| *exp > now);
         entry.hints.insert(
             session_id.to_owned(),
@@ -455,7 +472,11 @@ pub fn internal_unverified_hook_hint(
 pub fn record_unverified_hook_drop(db: &Arc<Mutex<Connection>>) {
     let key = Arc::as_ptr(db) as usize;
     if let Ok(mut map) = UNVERIFIED_HOOK_STATUS.lock() {
-        let entry = map.entry(key).or_default();
+        map.retain(|_, entry| entry.db.strong_count() > 0);
+        let entry = map.entry(key).or_insert_with(|| UnverifiedHookStatus {
+            db: Arc::downgrade(db),
+            ..Default::default()
+        });
         entry.drops = entry.drops.saturating_add(1);
     }
 }
@@ -467,4 +488,57 @@ pub fn unverified_hook_drops(db: &Arc<Mutex<Connection>>) -> u64 {
         .ok()
         .and_then(|map| map.get(&key).map(|e| e.drops))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn runtimes_new_database_never_inherits_a_freed_ones_runtime() {
+        for _ in 0..64 {
+            let freed = Arc::new(Mutex::new(test_db()));
+            let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
+            let (tx, _rx) = tokio::sync::mpsc::channel(4);
+            register_runtime(&freed, ActivityRuntime { engine, tx });
+            assert!(runtime_for_db(&freed).is_some());
+            drop(freed);
+
+            let fresh = Arc::new(Mutex::new(test_db()));
+            assert!(
+                runtime_for_db(&fresh).is_none(),
+                "fresh database inherited freed database's activity runtime"
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_hook_status_new_database_never_inherits_a_freed_ones_entry() {
+        let now = std::time::Instant::now();
+        for _ in 0..64 {
+            let freed = Arc::new(Mutex::new(test_db()));
+            record_internal_unverified_hook_hint(&freed, "sess-1", now);
+            record_unverified_hook_drop(&freed);
+            assert!(internal_unverified_hook_hint(&freed, "sess-1", now).is_some());
+            assert_eq!(unverified_hook_drops(&freed), 1);
+            drop(freed);
+
+            let fresh = Arc::new(Mutex::new(test_db()));
+            assert!(
+                internal_unverified_hook_hint(&fresh, "sess-1", now).is_none(),
+                "fresh database inherited freed database's unverified hook hint"
+            );
+            assert_eq!(
+                unverified_hook_drops(&fresh),
+                0,
+                "fresh database inherited freed database's unverified hook drops"
+            );
+        }
+    }
 }
