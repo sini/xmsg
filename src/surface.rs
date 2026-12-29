@@ -1597,47 +1597,6 @@ pub(crate) async fn deliver_until(
     .map_err(AppError::without_inbox_write_phase)
 }
 
-fn enqueue_parked_codex(
-    local: &Local<'_>,
-    root_id: &str,
-    generation: u64,
-    queued: &storage::PiPendingMessage,
-) -> Result<(), AppError> {
-    let db = local.db.lock().map_err(db_err)?;
-    if !storage::enqueue_parked_codex_message(
-        &db,
-        root_id,
-        generation,
-        queued,
-        local.reply_ttl.as_secs() as i64,
-    )
-    .map_err(db_err)?
-    {
-        return Err(AppError::ServiceUnavailable(
-            "codex session queue unavailable".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn read_parked_codex_outcome(
-    local: &Local<'_>,
-    message_id: &str,
-) -> Result<&'static str, AppError> {
-    let db = local.db.lock().map_err(db_err)?;
-    Ok(
-        match storage::get_codex_handoff_state(&db, message_id)
-            .map_err(db_err)?
-            .as_ref()
-            .map(|(state, _, _)| state.as_str())
-        {
-            Some("accepted") => "delivered",
-            Some("unknown") => "delivery_unknown",
-            _ => "queued",
-        },
-    )
-}
-
 /// Delivers a message or a pulled leaf-mailbox reply (`in_reply_to = Some(...)`) to a
 /// resolved local target.
 pub async fn deliver_with_in_reply_to(
@@ -2085,9 +2044,52 @@ async fn deliver_impl(
                 envelope: envelope_text(),
                 delivered_at: None,
             };
-            enqueue_parked_codex(local, &session.session_id, *generation, &queued)?;
+            let enqueued = {
+                let db = local.db.lock().map_err(db_err)?;
+                storage::enqueue_parked_codex_message(
+                    &db,
+                    &session.session_id,
+                    *generation,
+                    &queued,
+                    local.reply_ttl.as_secs() as i64,
+                )
+                .map_err(db_err)?
+            };
+            if !enqueued {
+                if let Some(live_snap) =
+                    crate::codex::resolve_codex_root(local.db, &session.session_id)
+                {
+                    let live_target = ResolvedTarget::Codex(live_snap, session.clone());
+                    return Box::pin(deliver_with_in_reply_to_until(
+                        local,
+                        &live_target,
+                        from_name,
+                        message_id,
+                        body,
+                        origin,
+                        in_reply_to,
+                        expires_at,
+                        via,
+                    ))
+                    .await;
+                }
+                return Err(AppError::ServiceUnavailable(
+                    "codex session queue unavailable".into(),
+                ));
+            }
             crate::codex::recover_restart_root(local, &session.session_id).await;
-            let outcome = read_parked_codex_outcome(local, message_id)?;
+            let outcome = {
+                let db = local.db.lock().map_err(db_err)?;
+                match storage::get_codex_handoff_state(&db, message_id)
+                    .map_err(db_err)?
+                    .as_ref()
+                    .map(|(state, _, _)| state.as_str())
+                {
+                    Some("accepted") => "delivered",
+                    Some("unknown") => "delivery_unknown",
+                    _ => "queued",
+                }
+            };
             Ok((session.session_id.clone(), "codex".to_string(), outcome))
         }
         ResolvedTarget::Codex(root_snap, session) => {
@@ -2311,61 +2313,18 @@ pub(crate) async fn push_reply_presented(
     let mut effective_text = text.to_string();
 
     // D4: Recognise a sub-address `<P>/<child>` BEFORE dispatching on harness.
-    let mut parked_codex_gen: Option<u64> = None;
     if let Some((parent_ref, child_ref)) = crate::claim::split_subaddress(ret_session_id) {
         let now = storage::now_epoch_secs();
         let ttl_secs = local.reply_ttl.as_secs() as i64;
         let (binding, in_turn) = if ret_harness == "codex" {
-            if let Ok((_snap, child_state, b)) =
+            let Ok((_snap, child_state, b)) =
                 crate::codex::admit_codex_subagent(local.db, parent_ref, child_ref, None)
-            {
-                let active = !child_state.active_turns.is_empty()
-                    && crate::claim::is_subagent_in_turn(&local.agy_config.proc_root, &b);
-                (b, active)
-            } else {
-                let dummy_parent = crate::registry::Session {
-                    session_id: parent_ref.to_string(),
-                    name: None,
-                    pid: 0,
-                    cwd: "/".to_string(),
-                    status: "parked".to_string(),
-                    kind: "interactive".to_string(),
-                    entrypoint: None,
-                    version: None,
-                    started_at: 0,
-                    updated_at: 0,
-                    harness: "codex".to_string(),
-                    registered: Some(false),
-                };
-                let Ok(fb) = crate::codex::resolve_parked_codex_subagent_fallback(
-                    local.db,
-                    &dummy_parent,
-                    child_ref,
-                    None,
-                    now,
-                    ttl_secs,
-                )
-                .await
-                else {
-                    return ("sender_gone", None);
-                };
-                parked_codex_gen = Some(fb.generation);
-                (
-                    storage::SubagentBinding {
-                        parent: parent_ref.to_string(),
-                        agent_id: child_ref.to_string(),
-                        name: None,
-                        agent_type: fb.session.name,
-                        tool_use_id: None,
-                        bound_at: 0,
-                        turn_pid: None,
-                        turn_start: None,
-                        last_active: 0,
-                        stopped_at: None,
-                    },
-                    false,
-                )
-            }
+            else {
+                return ("sender_gone", None);
+            };
+            let active = !child_state.active_turns.is_empty()
+                && crate::claim::is_subagent_in_turn(&local.agy_config.proc_root, &b);
+            (b, active)
         } else {
             let b = {
                 let Ok(db) = local.db.lock() else {
@@ -2593,40 +2552,7 @@ pub(crate) async fn push_reply_presented(
         }
         "codex" => {
             let Some(root_snap) = crate::codex::resolve_codex_root(local.db, ret_session_id) else {
-                let parked_gen = parked_codex_gen.or_else(|| {
-                    local.db.lock().ok().and_then(|db| {
-                        storage::parked_codex_generation(
-                            &db,
-                            ret_session_id,
-                            storage::now_epoch_secs(),
-                            local.reply_ttl.as_secs() as i64,
-                        )
-                        .ok()
-                        .flatten()
-                    })
-                });
-                let Some(gen) = parked_gen else {
-                    return ("sender_gone", None);
-                };
-                let pi_msg = storage::PiPendingMessage {
-                    id: reply_id.to_string(),
-                    session_id: ret_session_id.to_string(),
-                    created_at: storage::now_epoch_secs(),
-                    from_name: replier_label.to_string(),
-                    bytes: text.len(),
-                    text: text.to_string(),
-                    envelope,
-                    delivered_at: None,
-                };
-                if enqueue_parked_codex(local, ret_session_id, gen, &pi_msg).is_err() {
-                    return ("sender_gone", None);
-                }
-                crate::codex::recover_restart_root(local, ret_session_id).await;
-                return match read_parked_codex_outcome(local, reply_id) {
-                    Ok("delivered" | "queued") => ("pushed", None),
-                    Ok("delivery_unknown") => ("push_failed", None),
-                    _ => ("sender_gone", None),
-                };
+                return ("sender_gone", None);
             };
             let pi_msg = storage::PiPendingMessage {
                 id: reply_id.to_string(),
@@ -4559,6 +4485,53 @@ struct ReplyDelivery<'a> {
     completes: bool,
 }
 
+/// Resolve a Codex reply target for `stage_codex_reply`: returns `Some((root_id, text))`
+/// for a root `P` or for a verified parked-parent fallback `<P>/<child>` (prepending the
+/// `to=<P>/<child> agent_id=<child>` header). Returns `None` when `<P>/<child>` is handled
+/// by `deliver_reply_to_sender` (live parent / in-turn / gone).
+pub(crate) async fn resolve_codex_reply_target(
+    local: &Local<'_>,
+    ret_session_id: &str,
+    text: &str,
+) -> Option<(String, String)> {
+    let Some((parent_ref, child_ref)) = crate::claim::split_subaddress(ret_session_id) else {
+        return Some((ret_session_id.to_string(), text.to_string()));
+    };
+    if crate::codex::admit_codex_subagent(local.db, parent_ref, child_ref, None).is_ok() {
+        return None;
+    }
+    let dummy_parent = crate::registry::Session {
+        session_id: parent_ref.to_string(),
+        name: None,
+        pid: 0,
+        cwd: "/".to_string(),
+        status: "parked".to_string(),
+        kind: "interactive".to_string(),
+        entrypoint: None,
+        version: None,
+        started_at: 0,
+        updated_at: 0,
+        harness: "codex".to_string(),
+        registered: Some(false),
+    };
+    let now = storage::now_epoch_secs();
+    let ttl_secs = local.reply_ttl.as_secs() as i64;
+    let fb = crate::codex::resolve_parked_codex_subagent_fallback(
+        local.db,
+        &dummy_parent,
+        child_ref,
+        None,
+        now,
+        ttl_secs,
+    )
+    .await
+    .ok()?;
+    Some((
+        parent_ref.to_string(),
+        format!("{}\n{text}", fb.subagent_header),
+    ))
+}
+
 /// Commit reply recovery and definite non-handoff custody together before any relay.
 /// Historical reply rows without a matching handoff remain pull-only.
 #[allow(clippy::too_many_arguments)]
@@ -4631,7 +4604,7 @@ pub(crate) async fn stage_codex_reply(
             envelope,
             delivered_at: None,
         };
-        let (mut record, held_for_parked) = {
+        let staged: Option<(ReplyRecord, bool)> = {
             let db = local.db.lock().map_err(db_err)?;
             let tx = crate::observe_effects::transaction(local.db, &db).map_err(db_err)?;
             if live.is_some() {
@@ -4654,124 +4627,150 @@ pub(crate) async fn stage_codex_reply(
                 .map_err(db_err)?
                     != Some(generation)
             {
-                return Err(AppError::Gone {
-                    session_id: ret_session_id,
-                    pid: 0,
-                });
-            }
-            if let Some((refs, upstream, created_at)) = received_attachments {
-                let held = attachments::list_rows(&tx, &reply_id)?;
-                if held.is_empty() {
-                    attachments::insert_rows(
-                        &tx,
-                        &reply_id,
-                        refs,
-                        attachment_expiry(created_at, local.reply_ttl),
-                        upstream,
-                        "",
-                    )?;
-                } else if held.iter().map(|row| &row.attachment).ne(refs.iter())
-                    || held.iter().any(|row| row.upstream != upstream)
+                None
+            } else {
+                if let Some((refs, upstream, created_at)) = received_attachments {
+                    let held = attachments::list_rows(&tx, &reply_id)?;
+                    if held.is_empty() {
+                        attachments::insert_rows(
+                            &tx,
+                            &reply_id,
+                            refs,
+                            attachment_expiry(created_at, local.reply_ttl),
+                            upstream,
+                            "",
+                        )?;
+                    } else if held.iter().map(|row| &row.attachment).ne(refs.iter())
+                        || held.iter().any(|row| row.upstream != upstream)
+                    {
+                        return Err(AppError::Conflict(
+                            "reply attachment provenance differs".into(),
+                        ));
+                    }
+                }
+                let pushed = MessageRecord {
+                    id: reply_id.clone(),
+                    created_at: now,
+                    session_id: ret_session_id.clone(),
+                    from_name: replier_label.clone(),
+                    bytes: text.len(),
+                    outcome: "queued".into(),
+                    recipient_harness: "codex".into(),
+                    return_harness: Some(replier.0.to_string()),
+                    return_session_id: Some(replier.1.to_string()),
+                    thread_id: if msg.thread_id.is_empty() {
+                        msg.id.clone()
+                    } else {
+                        msg.thread_id.clone()
+                    },
+                    return_host: return_host.map(str::to_string),
+                };
+                if let Some(existing) = storage::get_message(&tx, &reply_id).map_err(db_err)? {
+                    if existing.session_id != pushed.session_id
+                        || existing.return_harness != pushed.return_harness
+                        || existing.return_session_id != pushed.return_session_id
+                        || existing.return_host.as_deref().unwrap_or("")
+                            != pushed.return_host.as_deref().unwrap_or("")
+                    {
+                        return Err(AppError::Conflict("reply return provenance differs".into()));
+                    }
+                } else if return_host.is_none() {
+                    insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
+                } else {
+                    storage::insert_message(&tx, &pushed).map_err(db_err)?;
+                }
+                storage::purge_pi_messages(&tx, local.reply_ttl.as_secs()).map_err(db_err)?;
+                if !storage::enqueue_codex_root_message_in(
+                    &tx,
+                    &ret_session_id,
+                    generation,
+                    &queued,
+                )
+                .map_err(db_err)?
                 {
-                    return Err(AppError::Conflict(
-                        "reply attachment provenance differs".into(),
+                    return Err(AppError::ServiceUnavailable(
+                        "codex session message queue is full".into(),
                     ));
                 }
-            }
-            let pushed = MessageRecord {
-                id: reply_id.clone(),
-                created_at: now,
-                session_id: ret_session_id.clone(),
-                from_name: replier_label.clone(),
-                bytes: text.len(),
-                outcome: "queued".into(),
-                recipient_harness: "codex".into(),
-                return_harness: Some(replier.0.to_string()),
-                return_session_id: Some(replier.1.to_string()),
-                thread_id: if msg.thread_id.is_empty() {
-                    msg.id.clone()
+                let held_for_parked = match live.as_ref() {
+                    Some(snap) => {
+                        storage::codex_startup_pending_generation(
+                            &tx,
+                            &ret_session_id,
+                            snap.owner_pid,
+                            &snap.owner_starttime,
+                        )
+                        .map_err(db_err)?
+                            == Some(generation)
+                    }
+                    None => true,
+                };
+                let outcome = if held_for_parked {
+                    "queued_for_parked"
                 } else {
-                    msg.thread_id.clone()
-                },
-                return_host: return_host.map(str::to_string),
-            };
-            if let Some(existing) = storage::get_message(&tx, &reply_id).map_err(db_err)? {
-                if existing.session_id != pushed.session_id
-                    || existing.return_harness != pushed.return_harness
-                    || existing.return_session_id != pushed.return_session_id
-                    || existing.return_host.as_deref().unwrap_or("")
-                        != pushed.return_host.as_deref().unwrap_or("")
+                    "sender_gone"
+                };
+                let record = if let Some(mut existing) =
+                    storage::get_reply_by_pushed_id(&tx, &reply_id).map_err(db_err)?
                 {
-                    return Err(AppError::Conflict("reply return provenance differs".into()));
-                }
-            } else if return_host.is_none() {
-                insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
-            } else {
-                storage::insert_message(&tx, &pushed).map_err(db_err)?;
-            }
-            storage::purge_pi_messages(&tx, local.reply_ttl.as_secs()).map_err(db_err)?;
-            if !storage::enqueue_codex_root_message_in(&tx, &ret_session_id, generation, &queued)
-                .map_err(db_err)?
-            {
-                return Err(AppError::ServiceUnavailable(
-                    "codex session message queue is full".into(),
-                ));
-            }
-            let held_for_parked = match live.as_ref() {
-                Some(snap) => {
-                    storage::codex_startup_pending_generation(
+                    if existing.push_outcome.as_deref() != Some("pending") {
+                        return Ok(Some(reply_attachments(&db, existing)?));
+                    }
+                    storage::update_reply_push_outcome(&tx, &reply_id, outcome).map_err(db_err)?;
+                    existing.push_outcome = Some(outcome.into());
+                    existing
+                } else {
+                    storage::insert_reply(
                         &tx,
-                        &ret_session_id,
-                        snap.owner_pid,
-                        &snap.owner_starttime,
+                        message_id,
+                        replier.1,
+                        text,
+                        Some(outcome),
+                        Some(&reply_id),
                     )
                     .map_err(db_err)?
-                        == Some(generation)
-                }
-                None => true,
-            };
-            let outcome = if held_for_parked {
-                "queued_for_parked"
-            } else {
-                "sender_gone"
-            };
-            let record = if let Some(mut existing) =
-                storage::get_reply_by_pushed_id(&tx, &reply_id).map_err(db_err)?
-            {
-                if existing.push_outcome.as_deref() != Some("pending") {
-                    return Ok(Some(reply_attachments(&db, existing)?));
-                }
-                storage::update_reply_push_outcome(&tx, &reply_id, outcome).map_err(db_err)?;
-                existing.push_outcome = Some(outcome.into());
-                existing
-            } else {
-                storage::insert_reply(
-                    &tx,
-                    message_id,
-                    replier.1,
-                    text,
-                    Some(outcome),
-                    Some(&reply_id),
-                )
-                .map_err(db_err)?
-            };
-            #[cfg(feature = "mail-grpc")]
-            if let (Some(_), Some(id)) = (return_host, origin.id.as_deref()) {
-                crate::awaited_sender::record_reply(
-                    &tx,
-                    message_id,
-                    &origin.node,
-                    &format!("i:{id}"),
-                    &reply_id,
-                )
-                .map_err(db_err)?;
-            }
-            if completes {
-                crate::awaited_reply::complete(&tx, message_id, replier.0, replier.1)
+                };
+                #[cfg(feature = "mail-grpc")]
+                if let (Some(_), Some(id)) = (return_host, origin.id.as_deref()) {
+                    crate::awaited_sender::record_reply(
+                        &tx,
+                        message_id,
+                        &origin.node,
+                        &format!("i:{id}"),
+                        &reply_id,
+                    )
                     .map_err(db_err)?;
+                }
+                if completes {
+                    crate::awaited_reply::complete(&tx, message_id, replier.0, replier.1)
+                        .map_err(db_err)?;
+                }
+                tx.commit().map_err(db_err)?;
+                Some((record, held_for_parked))
             }
-            tx.commit().map_err(db_err)?;
-            (record, held_for_parked)
+        };
+        let Some((mut record, held_for_parked)) = staged else {
+            if crate::codex::resolve_codex_root(local.db, &ret_session_id).is_some() {
+                return Box::pin(stage_codex_reply(
+                    local,
+                    msg,
+                    recipient,
+                    id,
+                    label,
+                    text,
+                    replier,
+                    origin,
+                    presentation,
+                    return_host,
+                    completes,
+                    received_attachments,
+                ))
+                .await;
+            }
+            return Err(AppError::Gone {
+                session_id: ret_session_id,
+                pid: 0,
+            });
         };
         crate::codex::recover_restart_root(local, &ret_session_id).await;
         {
@@ -4949,32 +4948,31 @@ async fn deliver_reply(
     // The pushed reply's `messages` (and `outbound`) row is recorded before the push
     // (XF2), so a recipient that replies the instant it is woken finds the row before
     // `deliver_reply` returns; if the push fails, the row is deleted below.
-    if remote_host.is_none()
-        && !is_forwarded
-        && has_inbox
-        && ret_harness == "codex"
-        && !ret_session_id.contains('/')
-    {
-        if let Some(record) = stage_codex_reply(
-            &state.local(),
-            &msg,
-            &ret_session_id,
-            &reply_id,
-            &replier_label,
-            text,
-            (&caller.harness, &caller.session_id),
-            &Sender::Session(caller.clone()).origin(&state.node_name),
-            ReplyPresentation {
-                sent_at: early_reply.as_ref().map(|row| row.created_at),
-                via: None,
-            },
-            None,
-            completes,
-            None,
-        )
-        .await?
+    if remote_host.is_none() && !is_forwarded && has_inbox && ret_harness == "codex" {
+        if let Some((target_root, effective_text)) =
+            resolve_codex_reply_target(&state.local(), &ret_session_id, text).await
         {
-            return Ok(record);
+            if let Some(record) = stage_codex_reply(
+                &state.local(),
+                &msg,
+                &target_root,
+                &reply_id,
+                &replier_label,
+                &effective_text,
+                (&caller.harness, &caller.session_id),
+                &Sender::Session(caller.clone()).origin(&state.node_name),
+                ReplyPresentation {
+                    sent_at: early_reply.as_ref().map(|row| row.created_at),
+                    via: None,
+                },
+                None,
+                completes,
+                None,
+            )
+            .await?
+            {
+                return Ok(record);
+            }
         }
     }
     let (push_outcome, push_error) = match remote_host.as_deref() {

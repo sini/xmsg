@@ -12038,7 +12038,9 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
     .unwrap();
     let child_msg_id = child_out["message_id"].as_str().unwrap().to_string();
 
-    // First daemon restart: root_p is parked, subagents rows deleted.
+    // First daemon restart while root_p's owner is not yet back: root_p is parked, subagents deleted.
+    let proc_dir = env.proc_root.join(pid.to_string());
+    let _ = std::fs::remove_dir_all(&proc_dir);
     restart_codex_fixture(&env);
     handle_codex_hook_frame(
         &env.state,
@@ -12103,16 +12105,38 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
     .unwrap();
     assert_eq!(send_retry["message_id"], send_1["message_id"]);
 
-    // Reply in the window to the child's message.
+    // Reply in the window to the child's message (with an attachment) -> queued_for_parked.
+    let att_out = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Attach {
+            schema_version: None,
+            name: Some("att-parked.txt".to_string()),
+            media_type: Some("text/plain".to_string()),
+            data: Some("cGFya2VkLXJlcGx5LWF0dGFjaG1lbnQ=".to_string()),
+            path: None,
+            upload: None,
+            offset: None,
+            sha256: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    let att_ref: xmsg::client::AttachmentRef =
+        serde_json::from_value(att_out["attachment"].clone()).unwrap();
     let reply_out = handle_agent_frame(
         &env.state,
         &sender_peer,
         AgentFrame::Reply {
-            message_id: child_msg_id,
+            message_id: child_msg_id.clone(),
             text: "reply-during-restart".to_string(),
-            attachments: Vec::new(),
+            attachments: vec![att_ref.clone()],
             completes: false,
-            idempotency_key: None,
+            idempotency_key: Some("idem-reply-1".to_string()),
             schema_version: None,
             as_agent: None,
             codex_session: Some(sender_p.to_string()),
@@ -12123,11 +12147,42 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
     .await
     .unwrap();
     assert_eq!(reply_out["status"], json!("ok"), "{reply_out}");
+    assert_eq!(
+        reply_out["reply"]["pushOutcome"],
+        json!("queued_for_parked"),
+        "{reply_out}"
+    );
+    let reply_id_1 = reply_out["reply"]["pushedMessageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Retry of the same reply idempotency_key returns the same pushedMessageId without duplicating.
+    let reply_retry = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Reply {
+            message_id: child_msg_id,
+            text: "reply-during-restart".to_string(),
+            attachments: vec![att_ref],
+            completes: false,
+            idempotency_key: Some("idem-reply-1".to_string()),
+            schema_version: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_retry["reply"]["pushedMessageId"], json!(reply_id_1));
 
     // Second daemon restart before root_p returns.
     restart_codex_fixture(&env);
 
     // root_p returns -> both queued messages are delivered once with fallback headers.
+    env.write_fake_proc(pid, 1, "7301", &env.codex_exe);
+    env.recreate_writer_lock(&env.codex_home, pid, root_p, 4);
     let resume_out = handle_codex_hook_frame(
         &env.state,
         &peer,
@@ -12146,10 +12201,9 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
         1,
         "idempotent send must be delivered exactly once across restarts: {ctx}"
     );
-    assert_eq!(
-        ctx.matches("reply-during-restart").count(),
-        1,
-        "reply in window must be delivered exactly once: {ctx}"
+    assert!(
+        ctx.contains("att-parked.txt"),
+        "reply attachment must be preserved across restarts: {ctx}"
     );
     assert_eq!(
         ctx.matches(&format!("to={root_p}/{child_x} agent_id={child_x}"))
@@ -12161,6 +12215,14 @@ async fn codex_child_send_and_reply_between_restart_and_parent_reattestation() {
         let db = env.state.db.lock().unwrap();
         xmsg::storage::complete_codex_handoff_accepted(&db, root_p, &resume_out.handoff_ids)
             .unwrap();
+        let rec = xmsg::storage::get_reply_by_pushed_id(&db, &reply_id_1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.push_outcome.as_deref(),
+            Some("pushed"),
+            "reply push_outcome must transition to pushed after handoff: {rec:?}"
+        );
     }
 
     // Subsequent Stop must not re-deliver anything.
@@ -12380,7 +12442,7 @@ async fn codex_child_parked_parent_federated_reply() {
     )
     .await
     .unwrap();
-    assert_eq!(status, "pushed");
+    assert_eq!(status, "queued_for_parked");
 
     let resume_out = handle_codex_hook_frame(
         &env.state,
@@ -12399,5 +12461,297 @@ async fn codex_child_parked_parent_federated_reply() {
         ctx.contains("FED_REPLY_IN_WINDOW")
             && ctx.contains(&format!("to={root_p}/{child_x} agent_id={child_x}")),
         "federated reply in window must reach returning parent with fallback header: {ctx}"
+    );
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::storage::complete_codex_handoff_accepted(&db, root_p, &resume_out.handoff_ids)
+            .unwrap();
+        let rec = xmsg::storage::get_reply_by_pushed_id(&db, "fed-reply-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.push_outcome.as_deref(),
+            Some("pushed"),
+            "federated reply push_outcome must transition to pushed after handoff: {rec:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_child_parked_parent_return_race_send_and_reply() {
+    let env = CodexTestEnv::new();
+    let root_p = "019a0000-0000-7000-8000-000000007331";
+    let child_x = "019a0000-0000-7000-8000-000000007332";
+    let sender_p = "019a0000-0000-7000-8000-000000007333";
+    let pid = 7331u32;
+    let sender_pid = 7333u32;
+    env.write_fake_proc(pid, 1, "7331", &env.codex_exe);
+    env.write_fake_proc(sender_pid, 1, "7333", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root_p, 3);
+    env.create_writer_lock(&env.codex_home, sender_pid, sender_p, 4);
+    env.write_root_rollout(&env.codex_home, root_p, "/workspace");
+    env.write_root_rollout(&env.codex_home, sender_p, "/workspace");
+    env.write_child_rollout(&env.codex_home, child_x, root_p, Some(root_p));
+    let peer = env.peer(pid);
+    let sender_peer = env.peer(sender_pid);
+
+    for (p, r) in [(&peer, root_p), (&sender_peer, sender_p)] {
+        handle_codex_hook_frame(
+            &env.state,
+            p,
+            "SessionStart",
+            None,
+            &json!({"session_id": r, "source": "startup", "cwd": "/workspace"}),
+        )
+        .await
+        .unwrap();
+    }
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SubagentStart",
+        None,
+        &json!({"session_id": root_p, "agent_id": child_x, "turn_id": "turn-1"}),
+    )
+    .await
+    .unwrap();
+    let child_out = handle_agent_frame(
+        &env.state,
+        &peer,
+        AgentFrame::Send {
+            awaits_reply: false,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: sender_p.to_string(),
+            text: "race-question".to_string(),
+            idempotency_key: None,
+            as_agent: None,
+            codex_session: Some(root_p.to_string()),
+            codex_thread: Some(child_x.to_string()),
+            codex_turn: Some("turn-1".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let child_msg_id = child_out["message_id"].as_str().unwrap().to_string();
+
+    // 1. Send race: root_p returns while child rollout is being verified.
+    restart_codex_fixture(&env);
+    handle_codex_hook_frame(
+        &env.state,
+        &sender_peer,
+        "UserPromptSubmit",
+        None,
+        &json!({"session_id": sender_p}),
+    )
+    .await
+    .unwrap();
+    {
+        let state = env.state.clone();
+        xmsg::codex::set_after_parked_rollout_verify_hook(move || {
+            let rt_arc = xmsg::codex::for_state(&state);
+            let mut rt = rt_arc.lock().unwrap();
+            let cfg = rt.config.clone();
+            let snap = rt
+                .store
+                .rebind_resumed_root(&cfg, pid, "7331", root_p, Some("/workspace"), None)
+                .unwrap();
+            drop(rt);
+            let db = state.db.lock().unwrap();
+            storage::rebind_codex_root(&db, &snap).unwrap();
+        });
+    }
+    let send_race = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Send {
+            awaits_reply: false,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: format!("{root_p}/{child_x}"),
+            text: "race-send-msg".to_string(),
+            idempotency_key: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(send_race["status"], json!("ok"), "{send_race}");
+    let stop_after_send = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "Stop",
+        None,
+        &json!({"session_id": root_p}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        stop_after_send.stdout.contains("race-send-msg")
+            && stop_after_send
+                .stdout
+                .contains(&format!("to={root_p}/{child_x} agent_id={child_x}")),
+        "send race must deliver to live parent: {}",
+        stop_after_send.stdout
+    );
+    {
+        let db = env.state.db.lock().unwrap();
+        storage::complete_codex_handoff_accepted(&db, root_p, &stop_after_send.handoff_ids)
+            .unwrap();
+    }
+
+    // 2. Reply race: root_p returns while child rollout is being verified.
+    restart_codex_fixture(&env);
+    handle_codex_hook_frame(
+        &env.state,
+        &sender_peer,
+        "UserPromptSubmit",
+        None,
+        &json!({"session_id": sender_p}),
+    )
+    .await
+    .unwrap();
+    {
+        let state = env.state.clone();
+        xmsg::codex::set_after_parked_rollout_verify_hook(move || {
+            let rt_arc = xmsg::codex::for_state(&state);
+            let mut rt = rt_arc.lock().unwrap();
+            let cfg = rt.config.clone();
+            let snap = rt
+                .store
+                .rebind_resumed_root(&cfg, pid, "7331", root_p, Some("/workspace"), None)
+                .unwrap();
+            drop(rt);
+            let db = state.db.lock().unwrap();
+            storage::rebind_codex_root(&db, &snap).unwrap();
+        });
+    }
+    let reply_race = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Reply {
+            message_id: child_msg_id,
+            text: "race-reply-msg".to_string(),
+            attachments: Vec::new(),
+            completes: false,
+            idempotency_key: None,
+            schema_version: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_race["status"], json!("ok"), "{reply_race}");
+    assert_eq!(
+        reply_race["reply"]["pushOutcome"],
+        json!("pushed"),
+        "{reply_race}"
+    );
+    let stop_after_reply = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "Stop",
+        None,
+        &json!({"session_id": root_p}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        stop_after_reply.stdout.contains("race-reply-msg")
+            && stop_after_reply
+                .stdout
+                .contains(&format!("to={root_p}/{child_x} agent_id={child_x}")),
+        "reply race must deliver to live parent: {}",
+        stop_after_reply.stdout
+    );
+}
+
+#[tokio::test]
+async fn codex_parked_root_reply_unchanged() {
+    let env = CodexTestEnv::new();
+    let root_p = "019a0000-0000-7000-8000-000000007341";
+    let sender_p = "019a0000-0000-7000-8000-000000007342";
+    let pid = 7341u32;
+    let sender_pid = 7342u32;
+    env.write_fake_proc(pid, 1, "7341", &env.codex_exe);
+    env.write_fake_proc(sender_pid, 1, "7342", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root_p, 3);
+    env.create_writer_lock(&env.codex_home, sender_pid, sender_p, 4);
+    env.write_root_rollout(&env.codex_home, root_p, "/workspace");
+    env.write_root_rollout(&env.codex_home, sender_p, "/workspace");
+    let peer = env.peer(pid);
+    let sender_peer = env.peer(sender_pid);
+
+    for (p, r) in [(&peer, root_p), (&sender_peer, sender_p)] {
+        handle_codex_hook_frame(
+            &env.state,
+            p,
+            "SessionStart",
+            None,
+            &json!({"session_id": r, "source": "startup", "cwd": "/workspace"}),
+        )
+        .await
+        .unwrap();
+    }
+    let root_msg = handle_agent_frame(
+        &env.state,
+        &peer,
+        AgentFrame::Send {
+            awaits_reply: false,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: sender_p.to_string(),
+            text: "root-question".to_string(),
+            idempotency_key: None,
+            as_agent: None,
+            codex_session: Some(root_p.to_string()),
+            codex_thread: Some(root_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    let root_msg_id = root_msg["message_id"].as_str().unwrap().to_string();
+
+    let _ = std::fs::remove_dir_all(env.proc_root.join(pid.to_string()));
+    restart_codex_fixture(&env);
+    handle_codex_hook_frame(
+        &env.state,
+        &sender_peer,
+        "UserPromptSubmit",
+        None,
+        &json!({"session_id": sender_p}),
+    )
+    .await
+    .unwrap();
+
+    let reply_out = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Reply {
+            message_id: root_msg_id,
+            text: "reply-to-parked-root".to_string(),
+            attachments: Vec::new(),
+            completes: false,
+            idempotency_key: None,
+            schema_version: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply_out["reply"]["pushOutcome"],
+        json!("queued_for_parked"),
+        "{reply_out}"
     );
 }

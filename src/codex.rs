@@ -3610,8 +3610,16 @@ pub fn admit_codex_subagent(
 
 pub(crate) struct ParkedCodexSubagentFallback {
     pub session: crate::registry::Session,
-    pub generation: u64,
     pub subagent_header: String,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static AFTER_PARKED_ROLLOUT_VERIFY: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_after_parked_rollout_verify_hook(hook: impl FnOnce() + Send + 'static) {
+    *AFTER_PARKED_ROLLOUT_VERIFY.lock().unwrap() = Some(Box::new(hook));
 }
 
 /// Verify a direct Codex child `child_id` under a parked root `root_id` off the async threads
@@ -3663,7 +3671,7 @@ pub(crate) async fn resolve_parked_codex_subagent_fallback(
         )));
     }
 
-    let (generation, codex_home) = {
+    let (_generation, codex_home) = {
         use rusqlite::OptionalExtension as _;
         let conn = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;
         let Some(parked_gen) =
@@ -3714,6 +3722,11 @@ pub(crate) async fn resolve_parked_codex_subagent_fallback(
         AppError::NotRecipient(format!("admit_codex({root_id}, {child_id}) refused: {e}"))
     })?;
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(hook) = AFTER_PARKED_ROLLOUT_VERIFY.lock().unwrap().take() {
+        hook();
+    }
+
     let label = meta
         .agent_type
         .as_deref()
@@ -3734,7 +3747,6 @@ pub(crate) async fn resolve_parked_codex_subagent_fallback(
     };
     Ok(ParkedCodexSubagentFallback {
         session: sub_session,
-        generation,
         subagent_header: format!("to={root_id}/{child_id} agent_id={child_id}"),
     })
 }

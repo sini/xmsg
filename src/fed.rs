@@ -5980,47 +5980,53 @@ async fn deliver_federated_reply_presented(
     ret_session_id: &str,
     presentation: crate::surface::ReplyPresentation<'_>,
 ) -> Result<&'static str, AppError> {
-    if ret_harness == "codex" && !ret_session_id.contains('/') {
-        let original = {
-            let db = fed_state
-                .db
-                .lock()
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            storage::get_message(&db, in_reply_to).map_err(|e| AppError::Internal(e.to_string()))?
-        };
-        if let (Some(original), Some(replier_id)) = (original, replier_origin.key()) {
-            let refs = {
+    if ret_harness == "codex" {
+        let local = fed_state.local();
+        if let Some((target_root, effective_text)) =
+            crate::surface::resolve_codex_reply_target(&local, ret_session_id, text).await
+        {
+            let original = {
                 let db = fed_state
                     .db
                     .lock()
                     .map_err(|e| AppError::Internal(e.to_string()))?;
-                attachments::list_rows(&db, reply_id)?
-                    .into_iter()
-                    .map(|row| row.attachment)
-                    .collect::<Vec<_>>()
+                storage::get_message(&db, in_reply_to)
+                    .map_err(|e| AppError::Internal(e.to_string()))?
             };
-            if let Some(record) = crate::surface::stage_codex_reply(
-                &fed_state.local(),
-                &original,
-                ret_session_id,
-                reply_id,
-                replier_badge,
-                text,
-                ("fed", replier_id),
-                &replier_origin,
-                presentation,
-                Some(peer_name),
-                false,
-                Some((&refs, peer_name, storage::now_epoch_secs())),
-            )
-            .await?
-            {
-                return Ok(match record.push_outcome.as_deref() {
-                    Some("pushed" | "accepted") => "pushed",
-                    Some("queued_for_parked") => "queued_for_parked",
-                    Some("push_failed") => "push_failed",
-                    _ => "sender_gone",
-                });
+            if let (Some(original), Some(replier_id)) = (original, replier_origin.key()) {
+                let refs = {
+                    let db = fed_state
+                        .db
+                        .lock()
+                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                    attachments::list_rows(&db, reply_id)?
+                        .into_iter()
+                        .map(|row| row.attachment)
+                        .collect::<Vec<_>>()
+                };
+                if let Some(record) = crate::surface::stage_codex_reply(
+                    &local,
+                    &original,
+                    &target_root,
+                    reply_id,
+                    replier_badge,
+                    &effective_text,
+                    ("fed", replier_id),
+                    &replier_origin,
+                    presentation,
+                    Some(peer_name),
+                    false,
+                    Some((&refs, peer_name, storage::now_epoch_secs())),
+                )
+                .await?
+                {
+                    return Ok(match record.push_outcome.as_deref() {
+                        Some("pushed" | "accepted") => "pushed",
+                        Some("queued_for_parked") => "queued_for_parked",
+                        Some("push_failed") => "push_failed",
+                        _ => "sender_gone",
+                    });
+                }
             }
         }
     }
