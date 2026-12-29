@@ -592,7 +592,10 @@ pub(crate) async fn run(args: Args) -> Result<(), Error> {
             _ = terminate.recv() => {},
         }
     });
-    let Some(mut service) = crate::service_exec::reconnect(&options, &mut shutdown).await? else {
+    let mut backoff = crate::service_exec::registration_backoff();
+    let Some(mut service) =
+        crate::service_exec::reconnect(&options, &mut backoff, &mut shutdown).await?
+    else {
         return Ok(());
     };
     loop {
@@ -616,7 +619,8 @@ pub(crate) async fn run(args: Args) -> Result<(), Error> {
             }
             tracing::info!("owner notifier reconnecting");
             drop(service);
-            let Some(registered) = crate::service_exec::reconnect(&options, &mut shutdown).await?
+            let Some(registered) =
+                crate::service_exec::reconnect(&options, &mut backoff, &mut shutdown).await?
             else {
                 return Ok(());
             };
