@@ -1582,13 +1582,10 @@ impl Journal {
             .map_err(journal::metadata_error)
     }
 
-    pub(crate) fn ingest_managed_codex_telemetry(
+    pub(crate) fn ingest_managed_codex_telemetry_events(
         &mut self,
         id: &ExecutionIdentity,
-        thread_id: Option<&str>,
-        commit_path_live: Option<bool>,
-        frames: &[(i64, serde_json::Value)],
-        compact_frames: &[serde_json::Value],
+        events: &[crate::multiplexer::ManagedCodexTelemetryEvent],
         now_ms: i64,
     ) -> Result<(), ErrorCode> {
         let mut active_binding =
@@ -1614,58 +1611,117 @@ impl Journal {
             journal::compaction::history::baseline(j, &stored)?;
             Ok(stored)
         };
-        if active_binding.is_none() {
-            if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
-                active_binding = Some(bind_thread(self, tid)?);
+        let next_pos = |j: &Self| -> i64 {
+            j.db.query_row(
+                "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
+                params![id.session_id, integer(id.generation).unwrap_or(0)],
+                |r| r.get(0),
+            )
+            .unwrap_or(1)
+        };
+        let mut pending_compact_frames: Vec<serde_json::Value> = Vec::new();
+        let flush_compact = |j: &mut Self,
+                             binding: &Option<crate::lifecycle::NativeBinding>,
+                             pending: &mut Vec<serde_json::Value>|
+         -> Result<(), ErrorCode> {
+            if pending.is_empty() {
+                return Ok(());
             }
-        }
-        if let Some(live) = commit_path_live {
-            journal::compaction::history::set_codex_commit_path_live(
-                self,
-                &id.session_id,
-                id.generation,
-                live,
-                now_ms,
-            )?;
-        }
-        if !compact_frames.is_empty() {
-            if let Some(ref binding) = active_binding {
-                let pos: i64 = self
-                    .db
-                    .query_row(
-                        "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
-                        params![id.session_id, integer(id.generation)?],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1);
+            if let Some(ref b) = binding {
+                let pos = next_pos(j);
                 let _ = journal::compaction::history::observe_open_codex_compaction(
-                    self,
-                    binding,
-                    pos,
-                    compact_frames,
+                    j, b, pos, pending,
                 )?;
             }
-        }
-        for (observed_at_ms, frame) in frames {
-            if active_binding.is_none() {
-                if let Some(tid) = frame
-                    .pointer("/params/threadId")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    active_binding = Some(bind_thread(self, tid)?);
+            pending.clear();
+            Ok(())
+        };
+
+        for ev in events {
+            match ev {
+                crate::multiplexer::ManagedCodexTelemetryEvent::ThreadStarted(tid) => {
+                    if active_binding.is_none() && !tid.is_empty() {
+                        active_binding = Some(bind_thread(self, tid)?);
+                    }
+                }
+                crate::multiplexer::ManagedCodexTelemetryEvent::CommitPath(live) => {
+                    journal::compaction::history::set_codex_commit_path_live(
+                        self,
+                        &id.session_id,
+                        id.generation,
+                        *live,
+                        now_ms,
+                    )?;
+                }
+                crate::multiplexer::ManagedCodexTelemetryEvent::TokenUsage(
+                    observed_at_ms,
+                    frame,
+                ) => {
+                    flush_compact(self, &active_binding, &mut pending_compact_frames)?;
+                    if active_binding.is_none() {
+                        if let Some(tid) = frame
+                            .pointer("/params/threadId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            active_binding = Some(bind_thread(self, tid)?);
+                        }
+                    }
+                    if let Some(ref binding) = active_binding {
+                        let _ = journal::compaction::history::record_codex_thread_token_usage(
+                            self,
+                            binding,
+                            frame,
+                            *observed_at_ms,
+                            now_ms,
+                        )?;
+                    }
+                }
+                crate::multiplexer::ManagedCodexTelemetryEvent::CompactFrame(frame) => {
+                    pending_compact_frames.push(frame.clone());
+                    if frame.get("method").and_then(serde_json::Value::as_str)
+                        == Some("turn/completed")
+                    {
+                        flush_compact(self, &active_binding, &mut pending_compact_frames)?;
+                    }
+                }
+                crate::multiplexer::ManagedCodexTelemetryEvent::CompactBaseline {
+                    thread_id,
+                    item_ids,
+                    turn_ids,
+                } => {
+                    journal::compaction::history::record_codex_compact_baseline(
+                        self,
+                        &id.session_id,
+                        id.generation,
+                        thread_id,
+                        item_ids,
+                        turn_ids,
+                    )?;
+                }
+                crate::multiplexer::ManagedCodexTelemetryEvent::ThreadReadRecovery {
+                    thread_id,
+                    turns,
+                } => {
+                    flush_compact(self, &active_binding, &mut pending_compact_frames)?;
+                    if let Some(ref binding) = active_binding {
+                        if binding.native_session_id == *thread_id {
+                            let pos = next_pos(self);
+                            let _ = journal::compaction::history::reconcile_open_codex_from_turns(
+                                self, binding, pos, turns,
+                            )?;
+                        }
+                    }
+                }
+                crate::multiplexer::ManagedCodexTelemetryEvent::CompactRecoveryExhausted => {
+                    flush_compact(self, &active_binding, &mut pending_compact_frames)?;
+                    if let Some(ref binding) = active_binding {
+                        journal::compaction::history::mark_open_codex_unknown(self, binding)?;
+                    }
                 }
             }
-            if let Some(ref binding) = active_binding {
-                let _ = journal::compaction::history::record_codex_thread_token_usage(
-                    self,
-                    binding,
-                    frame,
-                    *observed_at_ms,
-                    now_ms,
-                )?;
-            }
         }
+        flush_compact(self, &active_binding, &mut pending_compact_frames)?;
         Ok(())
     }
 

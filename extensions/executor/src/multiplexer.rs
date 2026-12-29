@@ -1690,6 +1690,23 @@ impl BusyJournal {
     }
 }
 
+pub(crate) enum ManagedCodexTelemetryEvent {
+    ThreadStarted(String),
+    CommitPath(bool),
+    TokenUsage(i64, serde_json::Value),
+    CompactFrame(serde_json::Value),
+    CompactBaseline {
+        thread_id: String,
+        item_ids: Vec<String>,
+        turn_ids: Vec<String>,
+    },
+    ThreadReadRecovery {
+        thread_id: String,
+        turns: Vec<serde_json::Value>,
+    },
+    CompactRecoveryExhausted,
+}
+
 pub(crate) fn drain_managed_codex_telemetry(
     journal: &mut Journal,
     identity: &ExecutionIdentity,
@@ -1700,95 +1717,96 @@ pub(crate) fn drain_managed_codex_telemetry(
     let ingest_exists = std::fs::symlink_metadata(&ingest_path)
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() > 0);
     if !ingest_exists {
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            return Ok(());
-        };
-        if meta.file_type().is_symlink() || meta.len() == 0 {
-            return Ok(());
-        }
-        if std::fs::rename(&path, &ingest_path).is_err() {
-            return Ok(());
-        }
-    }
-    let Ok(raw) = std::fs::read_to_string(&ingest_path) else {
-        return Ok(());
-    };
-    let mut thread_id: Option<String> = None;
-    let mut commit_path_live: Option<bool> = None;
-    let mut frames: Vec<(i64, serde_json::Value)> = Vec::new();
-    let mut compact_frames: Vec<serde_json::Value> = Vec::new();
-    for line in raw.lines() {
-        let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if thread_id.is_none() {
-            thread_id = item["thread_id"].as_str().map(str::to_owned);
-        }
-        if item["kind"] == "commit_path" {
-            commit_path_live = item["live"].as_bool();
-        } else if item["kind"] == "token_usage" {
-            let observed = item["observed_at_ms"].as_i64().unwrap_or(0);
-            if let Some(frame) = item.get("frame").cloned() {
-                frames.push((observed, frame));
-            }
-        } else if item["kind"] == "compact_frame" {
-            if let Some(frame) = item.get("frame").cloned() {
-                compact_frames.push(frame);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.len() > 0 {
+                let _ = std::fs::rename(&path, &ingest_path);
             }
         }
     }
-    if !frames.is_empty()
-        || !compact_frames.is_empty()
-        || thread_id.is_some()
-        || commit_path_live.is_some()
-    {
-        // Serve marks the execution running only after it reads our hello: keep the file until then.
-        if !journal.execution_running(identity)? {
-            return Ok(());
-        }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        journal.ingest_managed_codex_telemetry(
-            identity,
-            thread_id.as_deref(),
-            commit_path_live,
-            &frames,
-            &compact_frames,
-            now_ms,
-        )?;
-    }
-    let _ = std::fs::remove_file(&ingest_path);
-    if let Ok(Some(open_tid)) = journal.open_codex_compaction_thread_id(identity) {
-        if journal.execution_running(identity)?
-            && crate::journal::compaction::history::is_codex_commit_path_live(
-                &journal.db,
-                &identity.session_id,
-                identity.generation,
-            )
-        {
-            let compact_sock = directory.join(managed_codex::COMPACT_SOCKET);
-            if let Ok(mut cs) = UnixStream::connect(&compact_sock) {
-                let _ = cs.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = cs.set_write_timeout(Some(Duration::from_secs(1)));
-                let req = serde_json::json!({"action": "thread_read", "thread_id": open_tid});
-                if writeln!(cs, "{req}").is_ok() {
-                    let mut line = String::new();
-                    let n = {
-                        use std::io::BufRead;
-                        std::io::BufReader::new(&cs).read_line(&mut line)
-                    }
-                    .unwrap_or(0);
-                    if n > 0 {
-                        if let Ok(thread_read) = serde_json::from_str::<serde_json::Value>(&line) {
-                            let _ = journal
-                                .reconcile_open_codex_from_thread_read(identity, &thread_read)?;
-                        }
-                    }
+    if let Ok(raw) = std::fs::read_to_string(&ingest_path) {
+        let mut events: Vec<ManagedCodexTelemetryEvent> = Vec::new();
+        for line in raw.lines() {
+            let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let Some(tid) = item["thread_id"].as_str().filter(|s| !s.is_empty()) {
+                if item["kind"] == "thread_started" {
+                    events.push(ManagedCodexTelemetryEvent::ThreadStarted(tid.to_owned()));
                 }
             }
+            if item["kind"] == "commit_path" {
+                if let Some(live) = item["live"].as_bool() {
+                    events.push(ManagedCodexTelemetryEvent::CommitPath(live));
+                }
+            } else if item["kind"] == "token_usage" {
+                let observed = item["observed_at_ms"].as_i64().unwrap_or(0);
+                if let Some(frame) = item.get("frame").cloned() {
+                    events.push(ManagedCodexTelemetryEvent::TokenUsage(observed, frame));
+                }
+            } else if item["kind"] == "compact_frame" {
+                if let Some(frame) = item.get("frame").cloned() {
+                    events.push(ManagedCodexTelemetryEvent::CompactFrame(frame));
+                }
+            } else if item["kind"] == "compact_baseline" {
+                if let Some(tid) = item["thread_id"].as_str().filter(|s| !s.is_empty()) {
+                    let item_ids: Vec<String> = item["item_ids"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let turn_ids: Vec<String> = item["turn_ids"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    events.push(ManagedCodexTelemetryEvent::CompactBaseline {
+                        thread_id: tid.to_owned(),
+                        item_ids,
+                        turn_ids,
+                    });
+                }
+            } else if item["kind"] == "thread_read_recovery" {
+                if let (Some(tid), Some(turns)) = (
+                    item["thread_id"].as_str().filter(|s| !s.is_empty()),
+                    item["turns"].as_array(),
+                ) {
+                    events.push(ManagedCodexTelemetryEvent::ThreadReadRecovery {
+                        thread_id: tid.to_owned(),
+                        turns: turns.clone(),
+                    });
+                }
+            } else if item["kind"] == "compact_recovery_exhausted" {
+                events.push(ManagedCodexTelemetryEvent::CompactRecoveryExhausted);
+            }
         }
+        if !events.is_empty() {
+            // Serve marks the execution running only after it reads our hello: keep the file until then.
+            if !journal.execution_running(identity)? {
+                return Ok(());
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            journal.ingest_managed_codex_telemetry_events(identity, &events, now_ms)?;
+        }
+        let _ = std::fs::remove_file(&ingest_path);
+    }
+
+    // Non-blocking recovery signal for the managed process (never blocks supervision on a socket).
+    let req_path = directory.join(managed_codex::COMPACT_RECOVERY_REQ);
+    if journal.open_codex_compaction_thread_id(identity)?.is_some() {
+        if journal.execution_running(identity)? && !req_path.exists() {
+            let _ = std::fs::write(&req_path, b"1");
+        }
+    } else if req_path.exists() {
+        let _ = std::fs::remove_file(&req_path);
     }
     Ok(())
 }

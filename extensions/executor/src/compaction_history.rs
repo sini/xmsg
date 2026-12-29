@@ -362,14 +362,107 @@ pub(crate) fn observe_open_codex_compaction(
     observe_codex(j, native, &digest, turn_id.as_deref(), position, frames)
 }
 
-/// Reconciles an open (`submitted` or `unknown`) compaction from `thread/read` (`includeTurns: true`),
-/// reusing `observe_codex` on the matching finished compaction turn and ignoring already-recorded or
-/// unrelated turns.
-pub(crate) fn reconcile_open_codex_from_thread_read(
+pub(crate) fn record_codex_compact_baseline(
+    j: &mut Journal,
+    session_id: &str,
+    generation: u64,
+    thread_id: &str,
+    item_ids: &[String],
+    turn_ids: &[String],
+) -> Result<()> {
+    let gen = sql_u64(generation)?;
+    let tx = immediate(j)?;
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS codex_compact_baselines(
+            session_id TEXT NOT NULL,
+            generation INTEGER NOT NULL,
+            thread_id TEXT NOT NULL,
+            item_ids TEXT NOT NULL,
+            turn_ids TEXT NOT NULL,
+            PRIMARY KEY(session_id, generation)
+        )",
+        [],
+    )
+    .map_err(metadata_error)?;
+    tx.execute(
+        "INSERT INTO codex_compact_baselines(session_id, generation, thread_id, item_ids, turn_ids)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_id, generation) DO UPDATE SET
+           thread_id=excluded.thread_id,
+           item_ids=excluded.item_ids,
+           turn_ids=excluded.turn_ids",
+        params![
+            session_id,
+            gen,
+            thread_id,
+            serde_json::to_string(item_ids).map_err(storage)?,
+            serde_json::to_string(turn_ids).map_err(storage)?,
+        ],
+    )
+    .map_err(metadata_error)?;
+    tx.commit().map_err(metadata_error)
+}
+
+pub(crate) fn mark_open_codex_unknown(j: &mut Journal, native: &NativeBinding) -> Result<()> {
+    let gen = sql_u64(native.identity.generation)?;
+    let tx = immediate(j)?;
+    tx.execute(
+        "UPDATE compactions SET state='unknown' WHERE session_id=?1 AND generation=?2 AND state='submitted'",
+        params![&native.identity.session_id, gen],
+    )
+    .map_err(metadata_error)?;
+    tx.commit().map_err(metadata_error)
+}
+
+fn load_codex_compact_baseline(
+    j: &Journal,
+    session_id: &str,
+    generation: u64,
+    thread_id: &str,
+) -> Result<(
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+)> {
+    let gen = sql_u64(generation)?;
+    let exists: bool = j
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='codex_compact_baselines')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Ok((Default::default(), Default::default()));
+    }
+    let row: Option<(String, String, String)> = j
+        .db
+        .query_row(
+            "SELECT thread_id, item_ids, turn_ids FROM codex_compact_baselines WHERE session_id=?1 AND generation=?2",
+            params![session_id, gen],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    let Some((btid, items_raw, turns_raw)) = row else {
+        return Ok((Default::default(), Default::default()));
+    };
+    if btid != thread_id {
+        return Ok((Default::default(), Default::default()));
+    }
+    let items: Vec<String> = serde_json::from_str(&items_raw).unwrap_or_default();
+    let turns: Vec<String> = serde_json::from_str(&turns_raw).unwrap_or_default();
+    Ok((items.into_iter().collect(), turns.into_iter().collect()))
+}
+
+/// Reconciles an open (`submitted` or `unknown`) compaction from `thread/turns/list` or `thread/read`,
+/// reusing `observe_codex` only when there is a single new completed `contextCompaction` turn
+/// after the recorded pre-submission baseline.
+pub(crate) fn reconcile_open_codex_from_turns(
     j: &mut Journal,
     native: &NativeBinding,
     position: i64,
-    thread_read: &serde_json::Value,
+    turns: &[serde_json::Value],
 ) -> Result<Option<ContextCompacted>> {
     let gen = sql_u64(native.identity.generation)?;
     let digest: Option<String> = j
@@ -384,13 +477,12 @@ pub(crate) fn reconcile_open_codex_from_thread_read(
     let Some(digest) = digest else {
         return Ok(None);
     };
-    let th = &thread_read["result"]["thread"];
-    if th["id"] != native.native_session_id {
-        return Ok(None);
-    }
-    let Some(turns) = th["turns"].as_array() else {
-        return Ok(None);
-    };
+    let (baseline_items, baseline_turns) = load_codex_compact_baseline(
+        j,
+        &native.identity.session_id,
+        native.identity.generation,
+        &native.native_session_id,
+    )?;
     let mut existing_markers = std::collections::HashSet::<String>::new();
     {
         let mut stmt = j
@@ -406,7 +498,7 @@ pub(crate) fn reconcile_open_codex_from_thread_read(
             existing_markers.insert(row.map_err(metadata_error)?);
         }
     }
-    let mut matched: Option<(&str, &str)> = None;
+    let mut candidates: Vec<(&str, &str)> = Vec::new();
     for turn in turns {
         if turn["status"] != "completed" {
             continue;
@@ -414,20 +506,27 @@ pub(crate) fn reconcile_open_codex_from_thread_read(
         let Some(turn_id) = turn["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
+        if baseline_turns.contains(turn_id) {
+            continue;
+        }
         let Some(items) = turn["items"].as_array() else {
             continue;
         };
-        if let Some(item_id) = items
-            .iter()
-            .find(|it| it["type"] == CODEX_COMPACT_ITEM_TYPE)
-            .and_then(|it| it["id"].as_str())
-            .filter(|s| !s.is_empty() && !existing_markers.contains(*s))
-        {
-            matched = Some((turn_id, item_id));
-            break;
+        for it in items {
+            if it["type"] == CODEX_COMPACT_ITEM_TYPE {
+                if let Some(item_id) = it["id"].as_str().filter(|s| {
+                    !s.is_empty() && !existing_markers.contains(*s) && !baseline_items.contains(*s)
+                }) {
+                    candidates.push((turn_id, item_id));
+                }
+            }
         }
     }
-    let Some((turn_id, item_id)) = matched else {
+    if candidates.len() > 1 {
+        mark_open_codex_unknown(j, native)?;
+        return Ok(None);
+    }
+    let Some(&(turn_id, item_id)) = candidates.first() else {
         return Ok(None);
     };
     let now_ms = std::time::SystemTime::now()
@@ -471,6 +570,25 @@ pub(crate) fn reconcile_open_codex_from_thread_read(
         }),
     ];
     observe_codex(j, native, &digest, Some(turn_id), position, &frames)
+}
+
+/// Reconciles an open (`submitted` or `unknown`) compaction from `thread/read` (`includeTurns: true`),
+/// reusing `observe_codex` on the matching finished compaction turn and ignoring already-recorded or
+/// unrelated turns.
+pub(crate) fn reconcile_open_codex_from_thread_read(
+    j: &mut Journal,
+    native: &NativeBinding,
+    position: i64,
+    thread_read: &serde_json::Value,
+) -> Result<Option<ContextCompacted>> {
+    let th = &thread_read["result"]["thread"];
+    if th["id"] != native.native_session_id {
+        return Ok(None);
+    }
+    let Some(turns) = th["turns"].as_array() else {
+        return Ok(None);
+    };
+    reconcile_open_codex_from_turns(j, native, position, turns)
 }
 
 fn key(native: &NativeBinding) -> Result<String> {

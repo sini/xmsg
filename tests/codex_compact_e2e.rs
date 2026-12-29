@@ -247,6 +247,8 @@ if args[0] == "app-server":
                         }})
                 elif method == "thread/list":
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": [{{"id": "thr-e2e-1"}}], "nextCursor": None}}}})
+                elif method == "thread/turns/list":
+                    write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": [], "nextCursor": None}}}})
                 elif method == "mcpServerStatus/list":
                     write_ws_text(conn, {{
                         "jsonrpc": "2.0",
