@@ -3,6 +3,8 @@
 //! and reply/outbox isolation across alias reuse (T3, T4).
 
 mod agy_env;
+#[path = "support/pair_ready.rs"]
+mod pair_ready;
 mod short_sock;
 #[path = "support/spawn.rs"]
 mod spawn;
@@ -349,7 +351,7 @@ async fn pair_named(
             String::from_utf8_lossy(&out.stderr)
         );
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    pair_ready::wait_for_responder_intent(&responder.http_sock, init_id).await;
     let resp_addr_owned = responder.fed_addr();
     let mut start_args = vec![
         "pair",
@@ -788,7 +790,7 @@ async fn oracle3_command_time_refusals_case_sensitivity_and_concurrent_race() {
             .stderr(Stdio::piped());
         cmd.output().await.unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    pair_ready::wait_for_responder_intent(&a.http_sock, &id_d).await;
     let race_loser = a
         .cli(&[
             "pair",
@@ -1116,7 +1118,7 @@ async fn oracle5_name_fixes_a_through_f() {
             assert!(cmd.output().await.unwrap().status.success());
         }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    pair_ready::wait_for_responder_intent(&b.http_sock, &id_m).await;
     assert!(m_cli(&[
         "pair",
         "start",
@@ -1162,6 +1164,7 @@ async fn oracle5_name_fixes_a_through_f() {
     let c_acc = tokio::spawn({
         let c_http = c.http_sock.clone();
         let c_run = c.tmp.path().join("run");
+        let id_m2 = id_m2.clone();
         async move {
             let mut cmd = spawn::tokio_command(BIN);
             cmd.scrub_agy_env()
@@ -1172,7 +1175,7 @@ async fn oracle5_name_fixes_a_through_f() {
             assert!(cmd.output().await.unwrap().status.success());
         }
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    pair_ready::wait_for_responder_intent(&c.http_sock, &id_m2).await;
     assert!(m_cli(&[
         "pair",
         "start",

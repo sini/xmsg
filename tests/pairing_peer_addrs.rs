@@ -3,6 +3,8 @@
 //! `poll_federated_replies` for manual peers, and block/removal/expiry precedence (T2, T3, T8).
 
 mod agy_env;
+#[path = "support/pair_ready.rs"]
+mod pair_ready;
 mod short_sock;
 #[path = "support/spawn.rs"]
 mod spawn;
@@ -302,18 +304,7 @@ async fn oracle1_t3_pair_with_address_send_reply_restart_and_repeat() {
             .stderr(Stdio::piped());
         cmd.output().await.unwrap()
     });
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let pl: Value = serde_json::from_str(&b.cli_ok(&["pair", "list", "--json"]).await).unwrap();
-        if pl["intents"].as_array().is_some_and(|arr| !arr.is_empty()) {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "responder intent did not open within 15s: {pl}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    pair_ready::wait_for_responder_intent(&b.http_sock, &id_a).await;
     a.cli_ok(&[
         "pair",
         "start",
@@ -439,7 +430,8 @@ async fn oracle2_t2_accept_without_address_prints_notice_no_inbound_row_and_set_
         "unexpected stderr notice: {notice}"
     );
 
-    // Complete pairing from A.
+    // Complete pairing from A. The notice is printed before the intent opens.
+    pair_ready::wait_for_responder_intent(&b.http_sock, &id_a).await;
     a.cli_ok(&[
         "pair",
         "start",
@@ -539,8 +531,10 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
                       profile: Option<&str>,
                       expires: Option<&str>| {
         let sock_r = responder.http_sock.clone();
+        let ready_sock = sock_r.clone();
         let run_r = responder.tmp.path().join("run");
         let id_a_c = id_a.clone();
+        let ready_id = id_a.clone();
         let addr_a_c = addr_a.clone();
         let resp_id_c = resp_id.to_string();
         let resp_addr_c = resp_addr.to_string();
@@ -571,7 +565,7 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
                     .stderr(Stdio::piped());
                 assert!(cmd.output().await.unwrap().status.success());
             });
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            pair_ready::wait_for_responder_intent(&ready_sock, &ready_id).await;
             let mut cmd = spawn::tokio_command(BIN);
             cmd.scrub_agy_env()
                 .env("XDG_RUNTIME_DIR", &run_a)
@@ -871,7 +865,7 @@ async fn oracle4_address_validation_lifecycle_and_multi_address() {
             .stderr(Stdio::piped());
         assert!(cmd.output().await.unwrap().status.success());
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    pair_ready::wait_for_responder_intent(&b.http_sock, &id_a).await;
     a.cli_ok(&[
         "pair",
         "start",
@@ -947,7 +941,7 @@ async fn oracle4_address_validation_lifecycle_and_multi_address() {
             .stderr(Stdio::piped());
         assert!(cmd.output().await.unwrap().status.success());
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    pair_ready::wait_for_responder_intent(&a.http_sock, &id_b).await;
     b.cli_ok(&[
         "pair",
         "start",

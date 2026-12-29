@@ -1,6 +1,8 @@
 //! Integration tests for durable node-managed federation identity (T1, T5, T6, T7, upgrade).
 
 mod agy_env;
+#[path = "support/pair_ready.rs"]
+mod pair_ready;
 mod short_sock;
 #[path = "support/spawn.rs"]
 mod spawn;
@@ -214,7 +216,7 @@ async fn pair_nodes(a: &Node, b: &Node) -> (String, String) {
         );
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    pair_ready::wait_for_responder_intent(&b.http_sock, &id_a).await;
     a.cli_ok(&[
         "pair",
         "start",
