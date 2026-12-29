@@ -13,7 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::watch;
 
@@ -897,20 +897,29 @@ pub struct IdentityRuntimeState {
     pub node_name: String,
 }
 
-static IDENTITY_RUNTIMES: OnceLock<Mutex<HashMap<usize, IdentityRuntimeState>>> = OnceLock::new();
+/// Keyed by the database's address. The held `Weak` keeps that address from being reused.
+type IdentityRuntimes = HashMap<usize, (Weak<Mutex<Connection>>, IdentityRuntimeState)>;
 
-fn runtime_map() -> &'static Mutex<HashMap<usize, IdentityRuntimeState>> {
+static IDENTITY_RUNTIMES: OnceLock<Mutex<IdentityRuntimes>> = OnceLock::new();
+
+fn runtime_map() -> &'static Mutex<IdentityRuntimes> {
     IDENTITY_RUNTIMES.get_or_init(Mutex::default)
 }
 
 pub fn register_runtime(db: &Arc<Mutex<Connection>>, state: IdentityRuntimeState) {
     let key = Arc::as_ptr(db) as usize;
-    runtime_map().lock().unwrap().insert(key, state);
+    let mut map = runtime_map().lock().unwrap();
+    map.retain(|_, (weak, _)| weak.strong_count() > 0);
+    map.insert(key, (Arc::downgrade(db), state));
 }
 
 pub fn runtime_for(db: &Arc<Mutex<Connection>>) -> Option<IdentityRuntimeState> {
     let key = Arc::as_ptr(db) as usize;
-    runtime_map().lock().unwrap().get(&key).cloned()
+    runtime_map()
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|(_, state)| state.clone())
 }
 
 pub fn subscribe_reset(db: &Arc<Mutex<Connection>>) -> Option<watch::Receiver<u64>> {
@@ -919,7 +928,7 @@ pub fn subscribe_reset(db: &Arc<Mutex<Connection>>) -> Option<watch::Receiver<u6
         .lock()
         .unwrap()
         .get(&key)
-        .map(|s| s.reset_tx.subscribe())
+        .map(|(_, s)| s.reset_tx.subscribe())
 }
 
 pub fn is_reset_stopped(db: &Arc<Mutex<Connection>>) -> bool {
@@ -928,7 +937,7 @@ pub fn is_reset_stopped(db: &Arc<Mutex<Connection>>) -> bool {
         .lock()
         .unwrap()
         .get(&key)
-        .is_some_and(|s| *s.reset_tx.borrow() > 0)
+        .is_some_and(|(_, s)| *s.reset_tx.borrow() > 0)
 }
 
 pub fn subscribe_and_check_reset(
@@ -948,11 +957,11 @@ pub fn update_runtime_after_reset(
 ) -> Option<IdentityRuntimeState> {
     let key = Arc::as_ptr(db) as usize;
     let mut map = runtime_map().lock().unwrap();
-    if let Some(entry) = map.get_mut(&key) {
+    if let Some((_, entry)) = map.get_mut(&key) {
         entry.recorded_device_id = Some(new_device_id);
         entry.status_error = status_error;
         let next_gen = *entry.reset_tx.borrow() + 1;
-        let _ = entry.reset_tx.send(next_gen);
+        entry.reset_tx.send_replace(next_gen);
         return Some(entry.clone());
     }
     None
@@ -1632,5 +1641,33 @@ mod tests {
             stopped,
             "reset in window between subscribe and check must be caught"
         );
+    }
+
+    #[test]
+    fn t8b_a_new_database_never_inherits_a_freed_ones_reset() {
+        for _ in 0..64 {
+            let freed = Arc::new(Mutex::new(test_db()));
+            let (reset_tx, _) = watch::channel(0_u64);
+            register_runtime(
+                &freed,
+                IdentityRuntimeState {
+                    state_root: PathBuf::from("/tmp/unused"),
+                    management: IdentityManagement::Managed,
+                    status_error: None,
+                    recorded_device_id: Some([1u8; 32]),
+                    bound_fed_addr: None,
+                    reset_tx,
+                    reloader: None,
+                    node_name: "mac-a".into(),
+                },
+            );
+            update_runtime_after_reset(&freed, [2u8; 32], None);
+            assert!(is_reset_stopped(&freed));
+            drop(freed);
+            let fresh = Arc::new(Mutex::new(test_db()));
+            assert!(!is_reset_stopped(&fresh));
+            assert!(runtime_for(&fresh).is_none());
+            assert!(subscribe_reset(&fresh).is_none());
+        }
     }
 }
