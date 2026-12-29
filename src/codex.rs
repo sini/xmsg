@@ -3607,6 +3607,137 @@ pub fn admit_codex_subagent(
         }
     }
 }
+
+pub(crate) struct ParkedCodexSubagentFallback {
+    pub session: crate::registry::Session,
+    pub generation: u64,
+    pub subagent_header: String,
+}
+
+/// Verify a direct Codex child `child_id` under a parked root `root_id` off the async threads
+/// and without holding the database or Codex runtime locks across the file walk.
+pub(crate) async fn resolve_parked_codex_subagent_fallback(
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    parent_session: &crate::registry::Session,
+    child_id: &str,
+    expected_generation: Option<u64>,
+    now: i64,
+    ttl_secs: i64,
+) -> std::result::Result<ParkedCodexSubagentFallback, AppError> {
+    let root_id = parent_session.session_id.as_str();
+    let child_id = crate::claim::validate_subagent_id(child_id)?;
+    if !crate::claim::is_uuid_shaped(child_id) {
+        return Err(AppError::NotRecipient(format!(
+            "codex child thread id '{child_id}' is not UUID-shaped"
+        )));
+    }
+    if child_id == root_id {
+        return Err(AppError::NotRecipient(
+            "codex child id cannot equal root id".to_string(),
+        ));
+    }
+
+    let rt_arc = for_db(db);
+    let (revoked, is_active_root, child_is_root, stale_info) = {
+        let rt = rt_arc.lock().unwrap();
+        let revoked = rt.store.is_revoked(root_id);
+        let is_active =
+            rt.store.roots.contains_key(root_id) || rt.store.candidates.contains_key(root_id);
+        let child_is_root =
+            rt.store.roots.contains_key(child_id) || rt.store.candidates.contains_key(child_id);
+        let stale = rt
+            .store
+            .stale_roots
+            .get(root_id)
+            .map(|s| (s.generation, s.codex_home.clone()));
+        (revoked, is_active, child_is_root, stale)
+    };
+    if revoked || is_active_root {
+        return Err(AppError::NotRecipient(format!(
+            "codex root {root_id} is not parked"
+        )));
+    }
+    if child_is_root {
+        return Err(AppError::NotRecipient(format!(
+            "codex thread {child_id} is a root session, not a child"
+        )));
+    }
+
+    let (generation, codex_home) = {
+        use rusqlite::OptionalExtension as _;
+        let conn = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;
+        let Some(parked_gen) =
+            crate::storage::parked_codex_generation(&conn, root_id, now, ttl_secs)
+                .map_err(|e| AppError::Internal(e.to_string()))?
+        else {
+            return Err(AppError::NotRecipient(format!(
+                "codex root {root_id} is not parked"
+            )));
+        };
+        if let Some(exp) = expected_generation {
+            if parked_gen != exp {
+                return Err(AppError::NotRecipient(format!(
+                    "codex root {root_id} generation {parked_gen} != expected {exp}"
+                )));
+            }
+        }
+        let home: Option<String> = conn
+            .query_row(
+                "SELECT codex_home FROM codex_roots WHERE root_id = ?1 AND revoked = 0 AND active = 0",
+                rusqlite::params![root_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let home_path = match home.filter(|h| !h.is_empty()) {
+            Some(h) => PathBuf::from(h),
+            None => match stale_info {
+                Some((stale_gen, stale_home)) if stale_gen == parked_gen => stale_home,
+                _ => {
+                    return Err(AppError::NotRecipient(format!(
+                        "codex root {root_id} has no codex_home"
+                    )));
+                }
+            },
+        };
+        (parked_gen, home_path)
+    };
+
+    let root_owned = root_id.to_string();
+    let child_owned = child_id.to_string();
+    let meta = tokio::task::spawn_blocking(move || {
+        verify_codex_rollout(&codex_home, &child_owned, &root_owned, Some(&root_owned))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("verify_codex_rollout task failed: {e}")))?
+    .map_err(|e| {
+        AppError::NotRecipient(format!("admit_codex({root_id}, {child_id}) refused: {e}"))
+    })?;
+
+    let label = meta
+        .agent_type
+        .as_deref()
+        .and_then(crate::inbox::clean_label);
+    let sub_session = crate::registry::Session {
+        session_id: format!("{root_id}/{child_id}"),
+        name: label,
+        pid: 0,
+        cwd: parent_session.cwd.clone(),
+        status: parent_session.status.clone(),
+        kind: "subagent".to_string(),
+        entrypoint: None,
+        version: None,
+        started_at: 0,
+        updated_at: 0,
+        harness: parent_session.harness.clone(),
+        registered: parent_session.registered,
+    };
+    Ok(ParkedCodexSubagentFallback {
+        session: sub_session,
+        generation,
+        subagent_header: format!("to={root_id}/{child_id} agent_id={child_id}"),
+    })
+}
 pub fn readonly_runtime_for_db(
     db: &Arc<Mutex<rusqlite::Connection>>,
     deadline: std::time::Instant,

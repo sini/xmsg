@@ -191,10 +191,12 @@ clears finished Codex children.
   its turn with **`inbox(wait?)`**. The call returns
   `{address, messages: [{id, from, body, created_at}]}` and marks each message `delivered`.
 - **Parent fallback (`to=<P>/<child> agent_id=<id>`):** The subagent's turn is not active between
-  turns, or after `SubagentStop` or `Stop`. Then messages and replies to `<P>/<child>@<node>` go
-  to the parent session `P`. xmsg adds a `to=<P>/<child> agent_id=<agent_id>` header before the
-  message body. If `P` is parked now, the message stays queued on `<P>/<agent_id>`. Then one of two
-  things occurs first:
+  turns, or after `SubagentStop` or `Stop`, or while a Codex parent `P` is parked (including between
+  a daemon restart and `P`'s re-attestation, verified against `P`'s child rollout). Then messages
+  and replies to `<P>/<child>@<node>` go to the parent session `P`. xmsg adds a
+  `to=<P>/<child> agent_id=<agent_id>` header before the message body. If `P` is parked now, the
+  message stays queued on `<P>/<agent_id>` (for Claude) or on `P` with the fallback header (for
+  Codex, delivered once when `P` returns). Then one of two things occurs first:
   - the subagent reads it with its next `inbox` call;
   - xmsg delivers it to `P`, with the fallback header, when `P` returns.
 
