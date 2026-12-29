@@ -155,22 +155,47 @@ pub(crate) fn retryable(error: &ClientError) -> bool {
     }
 }
 
+pub(crate) fn registration_backoff() -> xmsg::backoff::Backoff {
+    xmsg::backoff::Backoff::new(Duration::from_millis(250), Duration::from_secs(10))
+}
+
 pub(crate) async fn reconnect(
     options: &ClientOptions,
+    backoff: &mut xmsg::backoff::Backoff,
     shutdown: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<Option<RegisteredService>, ClientError> {
+    let mut waited = false;
     loop {
-        tokio::select! {
+        let attempt = tokio::select! {
             _ = &mut *shutdown => return Ok(None),
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
-        }
-        tokio::select! {
-            _ = &mut *shutdown => return Ok(None),
-            result = RegisteredService::register(options.clone()) => match result {
-                Ok(service) => return Ok(Some(service)),
-                Err(error) if !retryable(&error) => return Err(error),
-                Err(_) => {},
-            },
+            result = RegisteredService::register(options.clone()) => result,
+        };
+        match attempt {
+            Ok(service) => {
+                backoff.reset();
+                if waited {
+                    eprintln!(
+                        "command service: registered at {}",
+                        options.register_socket.display()
+                    );
+                }
+                return Ok(Some(service));
+            }
+            Err(error) if !retryable(&error) => return Err(error),
+            Err(_) => {
+                if !waited {
+                    waited = true;
+                    eprintln!(
+                        "command service: waiting for daemon at {}",
+                        options.register_socket.display()
+                    );
+                }
+                let delay = backoff.delay();
+                tokio::select! {
+                    _ = &mut *shutdown => return Ok(None),
+                    _ = tokio::time::sleep(delay) => {},
+                }
+            }
         }
     }
 }
@@ -208,9 +233,10 @@ pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
             _ = terminate.recv() => {},
         }
     });
-    let mut service = tokio::select! {
-        _ = &mut shutdown => return Ok(()),
-        result = RegisteredService::register(options.clone()) => result?,
+    let mut backoff = registration_backoff();
+    let mut service = match reconnect(&options, &mut backoff, &mut shutdown).await? {
+        Some(service) => service,
+        None => return Ok(()),
     };
     let mut pending: Option<Pending> = None;
     loop {
@@ -257,7 +283,7 @@ pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 eprintln!("command service: transport interrupted; reconnecting");
                 drop(service);
-                service = match reconnect(&options, &mut shutdown)
+                service = match reconnect(&options, &mut backoff, &mut shutdown)
                     .await
                     .map_err(|_| "command service: registration rejected")?
                 {
@@ -266,5 +292,68 @@ pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    #[test]
+    fn registration_backoff_grows_exponentially_to_ten_seconds_and_resets() {
+        let mut backoff = registration_backoff();
+        let expected = [250, 500, 1000, 2000, 4000, 8000, 10000, 10000];
+        let actual: Vec<u64> = (0..expected.len())
+            .map(|_| backoff.sample(u64::MAX).as_millis() as u64)
+            .collect();
+        assert_eq!(actual, expected);
+
+        backoff.reset();
+        assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn reconnect_resets_backoff_after_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let register_socket = dir.path().join("register.sock");
+        let agent_socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&register_socket).unwrap();
+        let server = tokio::spawn(async move {
+            let mut conn = BufReader::new(listener.accept().await.unwrap().0);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            conn.get_mut()
+                .write_all(
+                    b"{\"status\":\"ok\",\"address\":\"producer@fixture\",\"node\":\"fixture\"}\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let options = ClientOptions {
+            register_socket,
+            agent_socket,
+            max_frame_bytes: 65536,
+            operation_timeout: Duration::from_secs(5),
+            service: "producer".into(),
+            expected_node: None,
+            daemon_uid: xmsg::client::current_uid(),
+        };
+        let mut backoff = registration_backoff();
+        assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(250));
+        assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(500));
+
+        let mut shutdown = std::pin::pin!(std::future::pending::<()>());
+        let registered = reconnect(&options, &mut backoff, &mut shutdown)
+            .await
+            .unwrap();
+        assert!(registered.is_some());
+        assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(250));
+
+        let _ = server.await;
     }
 }

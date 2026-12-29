@@ -403,10 +403,13 @@ On a failure, the runner does not guess a quota or another producer value.
 The runner replies with a stable idempotency key for each message. Then it ACKs the request.
 It keeps one pending response across transport reconnects. It retries an uncertain reply with the
 same key and bytes. The runner keeps pending responses in memory. Thus a command must be safe to
-run again after a process crash. Interrupt and termination signals stop the runner and reap an
-active owned command. A permanent daemon refusal, or a configuration or trust failure, makes the
-runner exit non-zero with a diagnostic that has no content. The runner does not retry the same
-refused response without end.
+run again after a process crash. If the daemon is not ready yet on startup or after a transport
+interruption, the runner retries registration using capped exponential backoff with jitter (up to
+10 s), printing once on stderr that it is waiting for the daemon (naming the registration socket)
+and once when registered after waiting. Interrupt and termination signals end any wait or active
+run at once with exit 0 and reap an active owned command. A permanent daemon refusal, or a
+configuration or trust failure, makes the runner exit non-zero at once with a diagnostic that has no
+content. The runner does not retry the same refused response without end.
 
 For a quota service, the producer owns the account hashes, the measurement age, missing or
 stale readings, and the JSON schema. The transport relays that output as it is. Installation and

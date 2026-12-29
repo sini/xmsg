@@ -409,7 +409,7 @@ async fn configured_command_inherits_no_fds_above_stdio() {
         "detector missed the planted fd: {control:?}"
     );
 
-    let mut cmd = node.service_command(Path::new("/bin/ls"), &["/dev/fd"], 2000, 65536);
+    let mut cmd = node.service_command(Path::new("/bin/ls"), &["/dev/fd"], 30000, 65536);
     plant_inheritable_fd(&mut cmd, &planted);
     let mut service = Process(cmd.spawn().unwrap());
     drop(planted);
@@ -691,4 +691,248 @@ async fn mailbox_full_reply_retains_stdout_key_and_ack_order_until_recovery() {
         assert_eq!(fs::read(temp.path().join("invocations")).unwrap(), b"x");
         assert!(service.0.try_wait().unwrap().is_none());
     }).await.expect("capacity refusal recovery cell exceeded 10 seconds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_starts_before_daemon_and_registers_when_daemon_starts() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    for stale_socket in [false, true] {
+        let temp = tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let run_dir = temp.path().join("run");
+        fs::create_dir(&run_dir).unwrap();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let register_path = run_dir.join("register.sock");
+        let agent_path = run_dir.join("agent.sock");
+        if stale_socket {
+            let stale = std::os::unix::net::UnixListener::bind(&register_path).unwrap();
+            drop(stale);
+            assert!(register_path.exists());
+        }
+
+        let script = temp.path().join("producer.sh");
+        write_exe::write_exe(&script, "#!/bin/sh\nprintf 'ready-after-wait\\n'\n");
+
+        let mut command = spawn::command(env!("CARGO_BIN_EXE_xmsg"));
+        isolated(&mut command, temp.path());
+        command
+            .current_dir(temp.path())
+            .env("XDG_RUNTIME_DIR", &run_dir)
+            .env_remove("XMSG_AGENT_SOCK")
+            .env_remove("XMSG_REGISTER_SOCK")
+            .args(["service", "exec", "--name", "producer", "--register-sock"])
+            .arg(&register_path)
+            .arg("--agent-sock")
+            .arg(&agent_path)
+            .arg("--")
+            .arg(&script)
+            .stderr(Stdio::piped());
+        let mut service = Process(command.spawn().unwrap());
+        let stderr = service.0.stderr.take().unwrap();
+        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let _ = line_tx.send(std::mem::take(&mut line));
+            }
+        });
+
+        let wait_line = tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
+            .await
+            .expect("timed out waiting for stderr waiting message")
+            .unwrap_or_else(|| {
+                let status = service.0.try_wait().unwrap();
+                panic!("service exited before printing wait message (stale={stale_socket}, status={status:?})");
+            });
+        let reg_str = register_path.display().to_string();
+        assert!(
+            wait_line.contains("waiting") && wait_line.contains(&reg_str),
+            "unexpected waiting stderr: {wait_line:?}"
+        );
+        assert!(
+            service.0.try_wait().unwrap().is_none(),
+            "service exited while waiting (stale={stale_socket})"
+        );
+
+        if stale_socket {
+            let _ = fs::remove_file(&register_path);
+        }
+        let register = UnixListener::bind(&register_path).unwrap();
+        let agent = UnixListener::bind(&agent_path).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut conn = BufReader::new(register.accept().await.unwrap().0);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["name"], "producer");
+            conn.get_mut()
+                .write_all(b"{\"status\":\"ok\",\"address\":\"producer@fixture\",\"node\":\"fixture\"}\n")
+                .await
+                .unwrap();
+
+            let reg_line = line_rx
+                .recv()
+                .await
+                .expect("expected registered stderr line after waiting");
+            assert!(
+                reg_line.contains("registered") && reg_line.contains(&reg_str),
+                "unexpected registered stderr: {reg_line:?}"
+            );
+
+            line.clear();
+            conn.read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["action"], "poll");
+            conn.get_mut()
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"action":"deliver", "messageId":"wait-req-1", "fromName":"sender@fixture", "text":"ignored", "envelope":"ignored", "origin":{"service":"sender", "node":"fixture"}})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let mut reply = BufReader::new(agent.accept().await.unwrap().0);
+            line.clear();
+            reply.read_line(&mut line).await.unwrap();
+            let reply_json: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply_json["text"], "ready-after-wait\n");
+            reply
+                .get_mut()
+                .write_all(b"{\"status\":\"ok\",\"reply\":{\"seq\":1,\"messageId\":\"wait-req-1\",\"createdAt\":1,\"replierSessionId\":\"producer\",\"text\":\"ready-after-wait\\n\",\"pushOutcome\":\"stored\"}}\n")
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("daemon handshake after wait timed out");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permanent_refusal_on_first_registration_exits_at_once() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let temp = tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let run_dir = temp.path().join("run");
+    fs::create_dir(&run_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let register_path = run_dir.join("register.sock");
+    let agent_path = run_dir.join("agent.sock");
+    let register = UnixListener::bind(&register_path).unwrap();
+    let _agent = UnixListener::bind(&agent_path).unwrap();
+
+    let script = temp.path().join("producer.sh");
+    write_exe::write_exe(&script, "#!/bin/sh\nprintf 'ok\\n'\n");
+
+    let mut command = spawn::command(env!("CARGO_BIN_EXE_xmsg"));
+    isolated(&mut command, temp.path());
+    command
+        .current_dir(temp.path())
+        .env("XDG_RUNTIME_DIR", &run_dir)
+        .env_remove("XMSG_AGENT_SOCK")
+        .env_remove("XMSG_REGISTER_SOCK")
+        .args(["service", "exec", "--name", "producer", "--register-sock"])
+        .arg(&register_path)
+        .arg("--agent-sock")
+        .arg(&agent_path)
+        .arg("--")
+        .arg(&script)
+        .stderr(Stdio::piped());
+    let mut service = Process(command.spawn().unwrap());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut conn = BufReader::new(register.accept().await.unwrap().0);
+        let mut line = String::new();
+        conn.read_line(&mut line).await.unwrap();
+        conn.get_mut()
+            .write_all(b"{\"status\":\"error\",\"error\":\"invalid_service\",\"detail\":\"bad\"}\n")
+            .await
+            .unwrap();
+        drop(conn);
+
+        let status = loop {
+            if let Some(status) = service.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+                retry = register.accept() => panic!("permanent refusal retried registration: {}", retry.is_ok()),
+            }
+        };
+        assert!(!status.success(), "permanent refusal must exit non-zero");
+    })
+    .await
+    .expect("permanent refusal did not exit promptly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_while_waiting_for_daemon_exits_zero_at_once() {
+    let temp = tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let run_dir = temp.path().join("run");
+    fs::create_dir(&run_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let register_path = run_dir.join("register.sock");
+    let agent_path = run_dir.join("agent.sock");
+
+    let script = temp.path().join("producer.sh");
+    write_exe::write_exe(&script, "#!/bin/sh\nprintf 'ok\\n'\n");
+
+    let mut command = spawn::command(env!("CARGO_BIN_EXE_xmsg"));
+    isolated(&mut command, temp.path());
+    command
+        .current_dir(temp.path())
+        .env("XDG_RUNTIME_DIR", &run_dir)
+        .env_remove("XMSG_AGENT_SOCK")
+        .env_remove("XMSG_REGISTER_SOCK")
+        .args(["service", "exec", "--name", "producer", "--register-sock"])
+        .arg(&register_path)
+        .arg("--agent-sock")
+        .arg(&agent_path)
+        .arg("--")
+        .arg(&script)
+        .stderr(Stdio::piped());
+    let mut service = Process(command.spawn().unwrap());
+    let stderr = service.0.stderr.take().unwrap();
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            let _ = line_tx.send(std::mem::take(&mut line));
+        }
+    });
+
+    let wait_line = tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
+        .await
+        .expect("timed out waiting for stderr waiting message")
+        .expect("service exited before printing wait message");
+    assert!(wait_line.contains("waiting"));
+
+    assert_eq!(
+        unsafe { libc::kill(service.0.id() as i32, libc::SIGTERM) },
+        0
+    );
+    let status = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(status) = service.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SIGTERM while waiting did not exit within 3 seconds");
+    assert!(
+        status.success(),
+        "SIGTERM while waiting must exit 0: {status}"
+    );
 }

@@ -31,7 +31,8 @@ xmsg service exec --name agent-quota -- agent-quota --json
 
 `agent-quota` itself does not open xmsg sockets. When enabled for a user (for example, as a
 user service under systemd), [`xmsg service exec`](/reference/cli-and-mcp/#xmsg-service-exec)
-registers `agent-quota@<node>`, runs `agent-quota --json` on each delivered request while ignoring
+registers `agent-quota@<node>`, waiting with capped exponential backoff and jitter if the daemon
+is still starting, runs `agent-quota --json` on each delivered request while ignoring
 the request text, and replies with the command's UTF-8 JSON output. Service enablement is optional
 per-user deployment configuration, and quota-based dispatch is not built into `xmsg`; check `list`
 rather than assuming `send(to="agent-quota", ...)` has a registered recipient on every node.
