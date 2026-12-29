@@ -58,7 +58,8 @@ fn run_scenario(scenario: &str) {
 
     let dir = tempfile::Builder::new()
         .prefix("xmsg-claude-compact-e2e-")
-        .tempdir()
+        // Short base: socket paths stay inside the sun_path budget.
+        .tempdir_in("/tmp")
         .expect("tempdir");
     let root = dir.path().canonicalize().expect("canonicalize");
     let driver = root.join("e2e_driver.py");
@@ -124,7 +125,7 @@ fn claude_compact_version_mismatch_leaves_session_usable_e2e() {
     run_scenario("version_mismatch");
 }
 
-const E2E_DRIVER_PY: &str = r##"import fcntl, hashlib, json, os, pty, pwd, re, select, socket, subprocess, sys, termios, time
+const E2E_DRIVER_PY: &str = r##"import fcntl, hashlib, json, os, pty, re, select, socket, subprocess, sys, termios, time
 from pathlib import Path
 
 ROOT = Path(os.environ["ROOT_DIR"])
@@ -466,7 +467,6 @@ cfg = {
     ],
     "launch_environment": {
         "search_path": [p for p in os.environ.get("PATH", "/usr/bin:/bin").split(":") if os.path.isabs(p) and os.path.isdir(p)][:32],
-        "account_home": pwd.getpwuid(os.getuid()).pw_dir,
         "pass_env": ["LANG"],
     },
     "multiplexers": [],
