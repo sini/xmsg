@@ -594,7 +594,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Error> {
     });
     let mut backoff = crate::service_exec::registration_backoff();
     let Some(mut service) =
-        crate::service_exec::reconnect(&options, &mut backoff, &mut shutdown).await?
+        crate::service_exec::reconnect(&options, &mut backoff, false, &mut shutdown).await?
     else {
         return Ok(());
     };
@@ -610,21 +610,25 @@ pub(crate) async fn run(args: Args) -> Result<(), Error> {
             _ = &mut shutdown => return Ok(()),
             result = exchange => result,
         };
-        if let Err(error) = result {
-            if !error
-                .downcast_ref::<ClientError>()
-                .is_some_and(crate::service_exec::retryable)
-            {
-                return Err(error);
+        match result {
+            Ok(()) => backoff.reset(),
+            Err(error) => {
+                if !error
+                    .downcast_ref::<ClientError>()
+                    .is_some_and(crate::service_exec::retryable)
+                {
+                    return Err(error);
+                }
+                tracing::info!("owner notifier reconnecting");
+                drop(service);
+                let Some(registered) =
+                    crate::service_exec::reconnect(&options, &mut backoff, true, &mut shutdown)
+                        .await?
+                else {
+                    return Ok(());
+                };
+                service = registered;
             }
-            tracing::info!("owner notifier reconnecting");
-            drop(service);
-            let Some(registered) =
-                crate::service_exec::reconnect(&options, &mut backoff, &mut shutdown).await?
-            else {
-                return Ok(());
-            };
-            service = registered;
         }
     }
 }

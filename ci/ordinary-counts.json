@@ -322,6 +322,7 @@
       {"tests": 2, "desc": "Codex subagent admission non-resurrection and Claude tool-hook throttled activity tests"},
       {"tests": 5, "desc": "Codex child delivery, reply, refusal, race, parked-root, and federated fallback between restart and parent return"},
       {"tests": 5, "desc": "service exec first-registration retry, backoff sequence and reset, permanent refusal, and SIGTERM wait tests"},
+      {"tests": 6, "desc": "service exec first-registration retry, backoff sequence, drop-loop growth and exchange reset, permanent refusal, and SIGTERM wait tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

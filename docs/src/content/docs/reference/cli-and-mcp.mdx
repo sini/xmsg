@@ -405,7 +405,8 @@ It keeps one pending response across transport reconnects. It retries an uncerta
 same key and bytes. The runner keeps pending responses in memory. Thus a command must be safe to
 run again after a process crash. If the daemon is not ready yet on startup or after a transport
 interruption, the runner retries registration using capped exponential backoff with jitter (up to
-10 s), printing once on stderr that it is waiting for the daemon (naming the registration socket)
+10 s, resetting after a successful exchange), printing once on stderr that it is waiting for the
+daemon (naming the registration socket)
 and once when registered after waiting. Interrupt and termination signals end any wait or active
 run at once with exit 0 and reap an active owned command. A permanent daemon refusal, or a
 configuration or trust failure, makes the runner exit non-zero at once with a diagnostic that has no

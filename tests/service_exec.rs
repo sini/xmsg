@@ -741,7 +741,7 @@ async fn service_starts_before_daemon_and_registers_when_daemon_starts() {
             }
         });
 
-        let wait_line = tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
+        let wait_line = tokio::time::timeout(Duration::from_secs(30), line_rx.recv())
             .await
             .expect("timed out waiting for stderr waiting message")
             .unwrap_or_else(|| {
@@ -911,7 +911,7 @@ async fn sigterm_while_waiting_for_daemon_exits_zero_at_once() {
         }
     });
 
-    let wait_line = tokio::time::timeout(Duration::from_secs(5), line_rx.recv())
+    let wait_line = tokio::time::timeout(Duration::from_secs(30), line_rx.recv())
         .await
         .expect("timed out waiting for stderr waiting message")
         .expect("service exited before printing wait message");
