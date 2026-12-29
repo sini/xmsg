@@ -101,7 +101,6 @@ import hashlib
 import json
 import os
 import pty
-import pwd
 import re
 import select
 import socket
@@ -396,7 +395,6 @@ cfg = {
     ],
     "launch_environment": {
         "search_path": [p for p in os.environ.get("PATH", "/usr/bin:/bin").split(":") if os.path.isabs(p) and os.path.isdir(p)][:32],
-        "account_home": pwd.getpwuid(os.getuid()).pw_dir,
         "pass_env": ["LANG"],
     },
     "multiplexers": [
