@@ -581,8 +581,8 @@ pub(super) fn run(
                     reconnect_backoff.reset();
                     recorder.observe_frame(directory, &frame, now_unix_ms());
                     if let Some(tid) = recorder.thread_recorded.clone() {
-                        if attached_thread.as_deref() != Some(tid.as_str()) {
-                            if try_attach_thread(
+                        if attached_thread.as_deref() != Some(tid.as_str())
+                            && try_attach_thread(
                                 client,
                                 &mut next_rpc_id,
                                 &tid,
@@ -591,14 +591,13 @@ pub(super) fn run(
                                 Instant::now() + Duration::from_secs(5),
                             )
                             .is_ok()
-                            {
-                                attached_thread = Some(tid);
-                                recorder.set_commit_path_live(
-                                    directory,
-                                    compact_listener.is_some(),
-                                    now_unix_ms(),
-                                );
-                            }
+                        {
+                            attached_thread = Some(tid);
+                            recorder.set_commit_path_live(
+                                directory,
+                                compact_listener.is_some(),
+                                now_unix_ms(),
+                            );
                         }
                     }
                 }
