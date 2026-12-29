@@ -5091,7 +5091,7 @@ mod tests {
         Option<crate::lifecycle::tests::Fixture>,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("db");
+        let db_path = dir.path().canonicalize().unwrap().join("db");
         let now = 1_700_000_000i64;
         let fixture = crate::lifecycle::tests::fixture_with_turn_budget_at(
             auto_input,
