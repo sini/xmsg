@@ -15,6 +15,14 @@ use crate::registry::{self, Session};
 use crate::surface;
 
 pub(crate) mod connection;
+
+/// Connects to `agent.sock` within `deadline` without retrying absent/refused sockets.
+pub fn connect_unix_within(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    connection::connect(path, deadline, false)
+}
 mod leaf;
 
 pub use crate::client::wire::AgentFrame;

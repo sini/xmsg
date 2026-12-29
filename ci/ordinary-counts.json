@@ -316,6 +316,8 @@
       {"tests": 1, "desc": "identity reset never passes to a database at a reused address"},
       {"tests": 1, "desc": "MCP send awaits_reply schema description test"},
       {"tests": 8, "desc": "managed Claude compaction end-to-end two-terminal PTY rehearsals and oracles"},
+      {"tests": 1, "desc": "agent.sock short-lived senders absent socket fails immediately"},
+      {"tests": 3, "platforms": ["linux"], "desc": "agent.sock short-lived senders full backlog wait, drain, and connect tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
