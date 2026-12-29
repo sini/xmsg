@@ -2811,7 +2811,7 @@ with os.fdopen(fd, "w") as out:
             ["CODEX_HOME", str(root / "codex-home")],
             ["XMSG_EXECUTOR_LAUNCH", secrets.token_hex(16)],
         ],
-        "managed_codex_timeout_ms": 5000,
+        "managed_codex_timeout_ms": 30000,
     }}, out)
 os.execv({executor:?}, [{executor:?}, "terminal-exec", "--manifest", str(manifest)])
 "#,

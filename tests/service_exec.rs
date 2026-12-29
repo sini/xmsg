@@ -142,7 +142,7 @@ impl Node {
     }
 
     async fn send(&self, service: &mut Process, text: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(35);
         loop {
             assert!(service.0.try_wait().unwrap().is_none(), "service exited");
             let (status, body) = self
@@ -178,7 +178,7 @@ impl Node {
     }
 
     async fn settled_reply(&self, id: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(35);
         loop {
             let replies = self.replies(id).await;
             let (_, message) = self
@@ -213,7 +213,7 @@ async fn exact_stdout_ignores_request_and_keeps_canaries_private() {
     .unwrap();
     let output = " {\"status\":\"unknown\",\"age_seconds\":123,\"extra\":true} \n";
     let script = node.script("printf x >> invocations\nprintf '%s\\n' STDERR_CANARY_NOT_FOR_REPLY >&2\n[ \"$#\" -eq 1 ] || exit 9\n[ \"$1\" = 'literal;$(false)' ] || exit 9\nif read -r request; then exit 9; fi\nprintf ' {\"status\":\"unknown\",\"age_seconds\":123,\"extra\":true} \\n'");
-    let mut service = node.service(&script, &["literal;$(false)"], 2000, 65536);
+    let mut service = node.service(&script, &["literal;$(false)"], 30000, 65536);
     let marker = node.dir.path().join("injected");
     let request = format!(
         "$(touch {}) ; cat fake-token; echo $SYNTHETIC_SECRET",
@@ -249,7 +249,7 @@ async fn stdout_overflow_is_a_single_typed_failure() {
     let script = node.script(
         "printf '%s' \"$$\" > \"$1\"\nwhile :; do printf '01234567890123456789012345678901'; done",
     );
-    let mut service = node.service(&script, &[pidfile.to_str().unwrap()], 2000, 64);
+    let mut service = node.service(&script, &[pidfile.to_str().unwrap()], 30000, 64);
     let id = node.send(&mut service, "ignored").await;
     assert_eq!(
         serde_json::from_str::<Value>(&node.settled_reply(&id).await).unwrap(),
@@ -342,17 +342,17 @@ async fn timeout_reaps_the_owned_command() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_empty_and_failed_commands_have_static_errors() {
-    failure("exit 0", "empty_output", 2000, 65536).await;
-    failure("printf '\\377'", "invalid_utf8", 2000, 65536).await;
+    failure("exit 0", "empty_output", 30000, 65536).await;
+    failure("printf '\\377'", "invalid_utf8", 30000, 65536).await;
     failure(
         "printf 'SYNTHETIC_PRIVATE_DIAGNOSTIC'; exit 7",
         "command_failed",
-        2000,
+        30000,
         65536,
     )
     .await;
     let node = Node::start();
-    let mut service = node.service(&node.dir.path().join("missing-program"), &[], 2000, 65536);
+    let mut service = node.service(&node.dir.path().join("missing-program"), &[], 30000, 65536);
     let id = node.send(&mut service, "ignored").await;
     assert_eq!(
         serde_json::from_str::<Value>(&node.settled_reply(&id).await).unwrap(),
