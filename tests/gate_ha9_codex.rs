@@ -11765,3 +11765,208 @@ async fn codex_mcp_and_hook_recover_on_same_thread_after_real_restart() {
         rpc(4, "tools/call", tool("tag", json!({"add":"restart.after"}))).contains("restart.after")
     );
 }
+
+#[tokio::test]
+async fn tia3_unstopped_codex_child_leaves_live_by_ttl_delivers_mailbox_once_and_resumes() {
+    let env = CodexTestEnv::new();
+    let root_p = "019a0000-0000-7000-8000-000000007101";
+    let child_x = "019a0000-0000-7000-8000-000000007102";
+    let sender_p = "019a0000-0000-7000-8000-000000007106";
+    let pid = 7101u32;
+    let sender_pid = 7106u32;
+    env.write_fake_proc(pid, 1, "7101", &env.codex_exe);
+    env.write_fake_proc(sender_pid, 1, "7106", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root_p, 3);
+    env.create_writer_lock(&env.codex_home, sender_pid, sender_p, 4);
+    env.write_root_rollout(&env.codex_home, root_p, "/workspace");
+    env.write_root_rollout(&env.codex_home, sender_p, "/workspace");
+    env.write_child_rollout(&env.codex_home, child_x, root_p, Some(root_p));
+    let peer = env.peer(pid);
+    let sender_peer = env.peer(sender_pid);
+
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root_p, "source": "startup", "cwd": "/workspace"}),
+    )
+    .await
+    .unwrap();
+    handle_codex_hook_frame(
+        &env.state,
+        &sender_peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": sender_p, "source": "startup", "cwd": "/workspace"}),
+    )
+    .await
+    .unwrap();
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SubagentStart",
+        None,
+        &json!({"session_id": root_p, "agent_id": child_x, "turn_id": "turn-1"}),
+    )
+    .await
+    .unwrap();
+
+    // Queue a message in the child's turn mailbox while the turn is active.
+    let queued_send = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Send {
+            awaits_reply: false,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: format!("{root_p}/{child_x}"),
+            text: "queued-before-ttl".to_string(),
+            idempotency_key: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued_send["outcome"], json!("queued"));
+
+    // Age the unstopped child past SUBAGENT_IDLE_TTL_SECS (900s).
+    let old_ts = xmsg::storage::now_epoch_secs() - xmsg::storage::SUBAGENT_IDLE_TTL_SECS - 100;
+    {
+        let db = env.state.db.lock().unwrap();
+        db.execute(
+            "UPDATE subagents SET bound_at = ?1, last_active = ?1 WHERE parent = ?2 AND agent_id = ?3",
+            rusqlite::params![old_ts, root_p, child_x],
+        )
+        .unwrap();
+    }
+
+    // Listing drops the expired child from live, does not resurrect it, and drains its
+    // queued mailbox message to the parent once.
+    for _ in 0..2 {
+        let list = xmsg::surface::list(&env.state, &Default::default())
+            .await
+            .unwrap();
+        let child_entry = list
+            .recipients
+            .iter()
+            .find(|r| r.address.starts_with(&format!("{root_p}/{child_x}")));
+        assert!(
+            child_entry.is_none(),
+            "expired unstopped Codex child must not be listed as live: {child_entry:?}"
+        );
+    }
+    let parent_stop_1 = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "Stop",
+        None,
+        &json!({"session_id": root_p}),
+    )
+    .await
+    .unwrap();
+    let stop_json_1: Value = serde_json::from_str(&parent_stop_1.stdout).unwrap();
+    let reason_1 = stop_json_1["reason"].as_str().unwrap();
+    assert!(
+        reason_1.contains("queued-before-ttl") && reason_1.contains(&format!("agent_id={child_x}")),
+        "queued child mail must reach parent once after TTL: {reason_1}"
+    );
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::storage::complete_codex_handoff_accepted(&db, root_p, &parent_stop_1.handoff_ids)
+            .unwrap();
+    }
+
+    // Further listings neither deliver the queued message again nor revive the child.
+    let list_again = xmsg::surface::list(&env.state, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        !list_again
+            .recipients
+            .iter()
+            .any(|r| r.address.starts_with(&format!("{root_p}/{child_x}"))),
+        "further listing must not revive expired child"
+    );
+    let parent_stop_2 = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "Stop",
+        None,
+        &json!({"session_id": root_p, "stop_hook_active": true}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        parent_stop_2.stdout.is_empty(),
+        "further listings must not re-deliver queued mail: {}",
+        parent_stop_2.stdout
+    );
+
+    // After TTL expiry, sending to the child takes the parent fallback.
+    let fallback_send = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Send {
+            awaits_reply: false,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: format!("{root_p}/{child_x}"),
+            text: "after-ttl-fallback".to_string(),
+            idempotency_key: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback_send["outcome"], json!("queued"));
+    let parent_stop_3 = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "Stop",
+        None,
+        &json!({"session_id": root_p}),
+    )
+    .await
+    .unwrap();
+    let stop_json_3: Value = serde_json::from_str(&parent_stop_3.stdout).unwrap();
+    let reason_3 = stop_json_3["reason"].as_str().unwrap();
+    assert!(
+        reason_3.contains("after-ttl-fallback")
+            && reason_3.contains(&format!("to={root_p}/{child_x} agent_id={child_x}")),
+        "post-TTL send must fall back to parent: {reason_3}"
+    );
+    {
+        let db = env.state.db.lock().unwrap();
+        xmsg::storage::complete_codex_handoff_accepted(&db, root_p, &parent_stop_3.handoff_ids)
+            .unwrap();
+    }
+
+    // The child's own next activity makes it live again.
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "PreModelRequest",
+        None,
+        &json!({"session_id": root_p, "agent_id": child_x, "turn_id": "turn-2"}),
+    )
+    .await
+    .unwrap();
+    let list_resumed = xmsg::surface::list(&env.state, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        list_resumed
+            .recipients
+            .iter()
+            .any(|r| r.address.starts_with(&format!("{root_p}/{child_x}")) && r.status == "live"),
+        "child's own next activity must make it live again: {:?}",
+        list_resumed.recipients
+    );
+}
