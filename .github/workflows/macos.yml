@@ -45,14 +45,16 @@ jobs:
             fallback = true
             extra-substituters = https://cache.numtide.com
             extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      # The profile is a GC root: on macOS a collection sees open files, not PATH, so without
+      # it one that runs during the job can delete the shell's tools.
       - name: Native Darwin checks and executor contracts
         if: github.event_name != 'workflow_dispatch' || !inputs.lock_probe
-        run: nix develop ./ci --command ci identity darwin-nix executor
+        run: nix develop ./ci --profile "$RUNNER_TEMP/ci-devshell" --command ci identity darwin-nix executor
       - name: Writer-lock diagnostic
         if: github.event_name == 'workflow_dispatch' && inputs.lock_probe
         env:
           TEST_FILTER: ${{ inputs.test_filter }}
-        run: nix develop ./ci --command ci identity darwin-lock-probe
+        run: nix develop ./ci --profile "$RUNNER_TEMP/ci-devshell" --command ci identity darwin-lock-probe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && !inputs.lock_probe
         with:
@@ -83,4 +85,4 @@ jobs:
       - name: Native Darwin tests and source controls
         env:
           XMSG_DARWIN_MUTANTS: ${{ inputs.mutants && '1' || '0' }}
-        run: nix develop ./ci --command ci identity darwin-native
+        run: nix develop ./ci --profile "$RUNNER_TEMP/ci-devshell" --command ci identity darwin-native
