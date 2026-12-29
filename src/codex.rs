@@ -3614,8 +3614,11 @@ pub(crate) struct ParkedCodexSubagentFallback {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
+type ParkedRolloutVerifyHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(any(test, feature = "test-hooks"))]
 static AFTER_PARKED_ROLLOUT_VERIFY: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    std::sync::Mutex<HashMap<String, ParkedRolloutVerifyHook>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 #[cfg(any(test, feature = "test-hooks"))]
