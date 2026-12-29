@@ -3952,6 +3952,26 @@ pub async fn handle_subagent_frame(
     }
     let agent_id = crate::claim::validate_subagent_id(agent_id)?;
     let now = crate::storage::now_epoch_secs();
+    if event == "touch" {
+        if agent_id == parent.session_id {
+            return Ok(serde_json::json!({
+                "status": "ok",
+                "role": "parent",
+            }));
+        }
+        let db = state
+            .db
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let _ = crate::storage::subagent_touch_activity_throttled(
+            &db,
+            &parent.session_id,
+            agent_id,
+            now,
+            60,
+        );
+        return Ok(serde_json::json!({ "status": "ok" }));
+    }
     if parent.harness == "agy" {
         return match event {
             "start" | "SubagentStart" | "subagent_start" => {
@@ -4253,6 +4273,20 @@ pub fn run_claude_hook_with_socket(
 
     match event_name {
         "PreToolUse" => {
+            if let Some(agent_id) = obj
+                .get("agent_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let frame = serde_json::json!({
+                    "action": "subagent",
+                    "schema_version": surface::MCP_SCHEMA_VERSION,
+                    "event": "touch",
+                    "agent_id": agent_id,
+                });
+                send_lifecycle_frame(&frame);
+            }
             // Parent-only delivery default: PreToolUse omits permissionDecision and updatedInput
             // (no unverified agent_id stamping, no strip); receiver-side resolve_as_agent enforces
             // verified subagent bindings and rejects unbound claims.

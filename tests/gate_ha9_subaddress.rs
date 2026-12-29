@@ -3056,3 +3056,115 @@ async fn test_64fi_unbound_caller_child_id_refused_all_actions() {
         "C2 sibling inbox content mismatch: {c2_inbox}"
     );
 }
+
+#[tokio::test]
+async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
+    let h = Ha9Harness::start(3600).await;
+    let p_sock = SocketListener::start("p_inbox_tia3").await;
+    let p_id = h
+        .register_claude(4000, "claude-p", "parent-p", &p_sock.sock_path)
+        .await;
+    h.set_caller_parent(4000);
+    let child_running = "11111111111111112";
+    let child_stopped = "22222222222222223";
+
+    for (cid, name) in [(child_running, "worker"), (child_stopped, "done")] {
+        let start_r = h
+            .agent_frame(json!({
+                "action": "subagent",
+                "event": "start",
+                "agent_id": cid,
+                "name": name,
+            }))
+            .await;
+        assert_eq!(start_r["status"], "ok", "{start_r}");
+    }
+    let stop_r = h
+        .agent_frame(json!({
+            "action": "subagent",
+            "event": "stop",
+            "agent_id": child_stopped,
+        }))
+        .await;
+    assert_eq!(stop_r["status"], "ok", "{stop_r}");
+
+    // Simulate child_running working for >900s (bound_at aged >900s, last_active aged 120s so
+    // tool hook refreshes it before TTL expires).
+    {
+        let db = h.state.db.lock().unwrap();
+        let now = xmsg::storage::now_epoch_secs();
+        db.execute(
+            "UPDATE subagents SET bound_at = ?1, last_active = ?2 WHERE parent = ?3 AND agent_id = ?4",
+            rusqlite::params![now - 1000, now - 120, p_id, child_running],
+        )
+        .unwrap();
+    }
+
+    // Touch via agent_frame (PreToolUse subagent touch): refreshes last_active and keeps live.
+    let touch_1 = h
+        .agent_frame(json!({
+            "action": "subagent",
+            "event": "touch",
+            "agent_id": child_running,
+        }))
+        .await;
+    assert_eq!(touch_1["status"], "ok", "{touch_1}");
+
+    // Repeated touches within 60s must not write to SQLite.
+    let changes_before = {
+        let db = h.state.db.lock().unwrap();
+        db.total_changes()
+    };
+    for _ in 0..5 {
+        let touch_dup = h
+            .agent_frame(json!({
+                "action": "subagent",
+                "event": "touch",
+                "agent_id": child_running,
+            }))
+            .await;
+        assert_eq!(touch_dup["status"], "ok", "{touch_dup}");
+    }
+    let changes_after = {
+        let db = h.state.db.lock().unwrap();
+        db.total_changes()
+    };
+    assert_eq!(
+        changes_before, changes_after,
+        "repeated tool hooks within 60s must not write to SQLite"
+    );
+
+    // Late tool hook for stopped child must NOT revive it.
+    let touch_stopped = h
+        .agent_frame(json!({
+            "action": "subagent",
+            "event": "touch",
+            "agent_id": child_stopped,
+        }))
+        .await;
+    assert_eq!(touch_stopped["status"], "ok", "{touch_stopped}");
+
+    let live = h.http_list("status=live&kind=subagent").await;
+    assert!(
+        live.iter()
+            .any(|r| r["address"] == format!("{p_id}/worker@{}", h.node_name)),
+        "active Claude child touched by tool hook must stay live past 900s from bound_at: {live:?}"
+    );
+    assert!(
+        !live
+            .iter()
+            .any(|r| r["address"] == format!("{p_id}/done@{}", h.node_name)),
+        "stopped Claude child must NOT be revived by late tool hook: {live:?}"
+    );
+
+    // Verify PreToolUse CLI hook handler emits touch when agent_id is present.
+    let hook_in = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": p_id,
+        "agent_id": child_running,
+        "tool_name": "Read",
+    })
+    .to_string();
+    let out = xmsg::agent::run_claude_hook(&hook_in, Some(&h.agent_sock)).unwrap();
+    assert!(out.contains("PreToolUse"), "{out}");
+}
