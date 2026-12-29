@@ -4270,23 +4270,26 @@ pub fn run_claude_hook_with_socket(
         Ok(None) => {}
         Err(e) => eprintln!("xmsg: {e}"),
     };
+    let touch_subagent_if_present = || {
+        if let Some(agent_id) = obj
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let frame = serde_json::json!({
+                "action": "subagent",
+                "schema_version": surface::MCP_SCHEMA_VERSION,
+                "event": "touch",
+                "agent_id": agent_id,
+            });
+            send_lifecycle_frame(&frame);
+        }
+    };
 
     match event_name {
         "PreToolUse" => {
-            if let Some(agent_id) = obj
-                .get("agent_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let frame = serde_json::json!({
-                    "action": "subagent",
-                    "schema_version": surface::MCP_SCHEMA_VERSION,
-                    "event": "touch",
-                    "agent_id": agent_id,
-                });
-                send_lifecycle_frame(&frame);
-            }
+            touch_subagent_if_present();
             // Parent-only delivery default: PreToolUse omits permissionDecision and updatedInput
             // (no unverified agent_id stamping, no strip); receiver-side resolve_as_agent enforces
             // verified subagent bindings and rejects unbound claims.
@@ -4328,6 +4331,7 @@ pub fn run_claude_hook_with_socket(
             Ok("{}".to_string())
         }
         "PostToolUse" => {
+            touch_subagent_if_present();
             let tool_name = obj
                 .get("tool_name")
                 .and_then(Value::as_str)

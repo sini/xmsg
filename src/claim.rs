@@ -154,13 +154,9 @@ pub fn validate_subagent_id(agent_id: &str) -> Result<&str, AppError> {
     Ok(agent_id)
 }
 
-/// HA9-A §2.4: whether a bound subagent is currently in an active turn (`turn_pid` and
-/// `turn_start` match a live parent process in `proc_root`, and the subagent is still live
-/// within its idle TTL).
-pub fn is_subagent_in_turn(proc_root: &Path, row: &storage::SubagentBinding) -> bool {
-    if !row.is_live(now_epoch_secs()) {
-        return false;
-    }
+/// Whether `row`'s `turn_pid` and `turn_start` still match a live process in `proc_root`,
+/// ignoring the idle TTL.
+pub fn is_subagent_turn_proc_live(proc_root: &Path, row: &storage::SubagentBinding) -> bool {
     let (Some(pid), Some(start)) = (row.turn_pid, row.turn_start.as_deref()) else {
         return false;
     };
@@ -171,6 +167,13 @@ pub fn is_subagent_in_turn(proc_root: &Path, row: &storage::SubagentBinding) -> 
         Ok(st) => process::claude_start_token_matches(proc_root, &st, start),
         Err(_) => false,
     }
+}
+
+/// HA9-A §2.4: whether a bound subagent is currently in an active turn (`turn_pid` and
+/// `turn_start` match a live parent process in `proc_root`, and the subagent is still live
+/// within its idle TTL).
+pub fn is_subagent_in_turn(proc_root: &Path, row: &storage::SubagentBinding) -> bool {
+    row.is_live(now_epoch_secs()) && is_subagent_turn_proc_live(proc_root, row)
 }
 
 pub fn get_active_claim_for_proc(
@@ -971,11 +974,12 @@ pub fn take_queued_for(
     let ready = subagents
         .into_iter()
         .filter(|sub| !is_subagent_in_turn(proc_root, sub));
-    take_observed_queues(conn, active_pairs, ready)
+    take_observed_queues(conn, proc_root, active_pairs, ready)
 }
 
 fn take_observed_queues(
     conn: &Connection,
+    proc_root: &Path,
     active_pairs: &[(InstanceClaim, SessionFileEntry)],
     ready_subagents: impl IntoIterator<Item = storage::SubagentBinding>,
 ) -> Result<Vec<QueuedDelivery>, AppError> {
@@ -997,7 +1001,7 @@ fn take_observed_queues(
         parents.entry(claim.address()).or_insert(entry);
     }
     for sub in ready_subagents {
-        if sub.turn_pid.is_some() {
+        if sub.turn_pid.is_some() && !is_subagent_turn_proc_live(proc_root, &sub) {
             let _ = storage::subagent_stop_turn(conn, &sub.parent, &sub.agent_id);
         }
         let sub_queue_id = format!("{}/{}", sub.parent, sub.agent_id);
@@ -1266,7 +1270,7 @@ async fn claim_scan<T>(
         #[cfg(test)]
         let after_observation = AFTER_CLAIM_OBSERVATION.try_with(Arc::clone).ok();
         let dirs = dirs.clone();
-        let proc_root = proc_root.to_owned();
+        let obs_proc_root = proc_root.to_owned();
         let Some((claims, subagents, observations, ready, entries, witnesses)) =
             tokio::task::spawn_blocking(move || {
                 let mut witnesses = Vec::new();
@@ -1279,11 +1283,11 @@ async fn claim_scan<T>(
                     |root, entry| roots.observe(root, entry),
                 );
                 let mut observations =
-                    ClaimObservations::collect(&proc_root, entries.clone(), partial, &claims);
+                    ClaimObservations::collect(&obs_proc_root, entries.clone(), partial, &claims);
                 observations.lineage = roots.read(&observations, &settled);
                 let ready = subagents
                     .iter()
-                    .filter(|sub| !is_subagent_in_turn(&proc_root, sub))
+                    .filter(|sub| !is_subagent_in_turn(&obs_proc_root, sub))
                     .cloned()
                     .collect::<Vec<_>>();
                 #[cfg(test)]
@@ -1317,7 +1321,7 @@ async fn claim_scan<T>(
         }
         let complete = !observations.partial && observations.backend != ProbeBackend::Transient;
         let (pairs, notices) = apply_claims(&conn, observations, claims, node_name)?;
-        let queued = take_observed_queues(&conn, &pairs, ready)?;
+        let queued = take_observed_queues(&conn, proc_root, &pairs, ready)?;
         let out = f(&conn, &pairs, &entries);
         if let Some(request) = request.filter(|_| complete) {
             if let (Ok(active), Ok(mut snapshot)) = (active_claims(&conn), request.snapshot.lock())
