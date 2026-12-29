@@ -444,7 +444,49 @@ async fn oracle4_t7f_missing_key_keeps_local_bus_up_and_allows_reset() {
     assert_eq!(reset_out["restart_required"], true);
     assert_ne!(reset_out["device_id"], id1);
     assert!(n2.state_root().join("fed.key").exists());
-    n2.stop().await;
+
+    // No federation listener ran, and the daemon still reports the restart it needs.
+    assert_eq!(
+        restart_state(&n2).await,
+        (reset_out["device_id"].clone(), true, true)
+    );
+
+    // An ordinary restart keeps the new ID and clears that state.
+    let n3 = Node::start_in(
+        n2.stop().await,
+        "alice",
+        &["--fed-listen".into(), "127.0.0.1:0".into()],
+        true,
+    )
+    .await;
+    assert_eq!(
+        restart_state(&n3).await,
+        (reset_out["device_id"].clone(), false, false)
+    );
+    let pid: Value = serde_json::from_str(&n3.cli_ok(&["pair", "id", "--json"]).await).unwrap();
+    assert!(pid["federation_error"].is_null(), "{pid}");
+    n3.stop().await;
+}
+
+/// The device ID and `restart_required` from `pair id`, and `restart_required` from `doctor`.
+async fn restart_state(node: &Node) -> (Value, bool, bool) {
+    let pid: Value = serde_json::from_str(&node.cli_ok(&["pair", "id", "--json"]).await).unwrap();
+    let db = node.tmp.path().join("xmsg.db").display().to_string();
+    let doctor = node.cli(&["doctor", "--db-path", &db, "--json"]).await;
+    let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "pairing.device_id")
+        .unwrap_or_else(|| panic!("no pairing.device_id check: {doctor}"));
+    let message: Value =
+        serde_json::from_str(check["message"].as_str().unwrap()).unwrap_or(Value::Null);
+    (
+        pid["device_id"].clone(),
+        pid["restart_required"] == true,
+        message["restart_required"] == true,
+    )
 }
 
 #[tokio::test]
