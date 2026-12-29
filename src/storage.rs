@@ -3208,6 +3208,24 @@ pub fn subagent_touch_activity(
     Ok(())
 }
 
+/// Refreshes `last_active` on a running (`stopped_at IS NULL`) subagent at most once per
+/// `min_interval_secs` (returning `true` when a row was updated).
+pub fn subagent_touch_activity_throttled(
+    conn: &Connection,
+    parent: &str,
+    agent_id: &str,
+    now: i64,
+    min_interval_secs: i64,
+) -> Result<bool> {
+    let cutoff = now.saturating_sub(min_interval_secs);
+    let changed = conn.execute(
+        "UPDATE subagents SET last_active = MAX(last_active, ?3) \
+         WHERE parent = ?1 AND agent_id = ?2 AND stopped_at IS NULL AND last_active <= ?4",
+        params![parent, agent_id, now, cutoff],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Upserts an agy subagent row `(parent, agent_id)` with its descriptor-computed `name`
 /// and `agent_type`, displacing any other row under `parent` that previously held `name`
 /// without altering `turn_pid` / `turn_start` / `stopped_at` (HA9-A.agy §2.2, §2.3).

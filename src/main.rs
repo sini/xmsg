@@ -2095,14 +2095,15 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
 
     if args.event == AgyHookEvent::PreToolUse {
         let decision = run_hook_agy_pre_tool_use(&input);
-        if decision.get("decision").and_then(|v| v.as_str()) == Some("deny") {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&input) {
-                if let Some(conv_id) = val
-                    .get("conversationId")
-                    .or_else(|| val.get("conversation_id"))
-                    .and_then(|c| c.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&input) {
+            if let Some(conv_id) = val
+                .get("conversationId")
+                .or_else(|| val.get("conversation_id"))
+                .and_then(|c| c.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if decision.get("decision").and_then(|v| v.as_str()) == Some("deny") {
                     if let Some(agent_sock) = resolve_agy_hook_agent_sock(&args) {
                         let frame = xmsg::activity::ActivityFrame {
                             action: "activity".to_owned(),
@@ -2131,6 +2132,16 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
                             &frame,
                             deadline,
                         );
+                    }
+                } else if xmsg::agy::find_agy_subagent_descriptor(conv_id).is_some() {
+                    if let Some(agent_sock) = resolve_agy_hook_agent_sock(&args) {
+                        let frame = serde_json::json!({
+                            "action": "subagent",
+                            "schema_version": xmsg::surface::MCP_SCHEMA_VERSION,
+                            "event": "touch",
+                            "agent_id": conv_id,
+                        });
+                        let _ = xmsg::mcp::call_agent_sock(&agent_sock, &frame);
                     }
                 }
             }
