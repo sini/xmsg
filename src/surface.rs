@@ -1597,32 +1597,36 @@ pub(crate) async fn deliver_until(
     .map_err(AppError::without_inbox_write_phase)
 }
 
-async fn enqueue_and_recover_parked_codex(
+fn enqueue_parked_codex(
     local: &Local<'_>,
     root_id: &str,
     generation: u64,
     queued: &storage::PiPendingMessage,
-) -> Result<&'static str, AppError> {
+) -> Result<(), AppError> {
+    let db = local.db.lock().map_err(db_err)?;
+    if !storage::enqueue_parked_codex_message(
+        &db,
+        root_id,
+        generation,
+        queued,
+        local.reply_ttl.as_secs() as i64,
+    )
+    .map_err(db_err)?
     {
-        let db = local.db.lock().map_err(db_err)?;
-        if !storage::enqueue_parked_codex_message(
-            &db,
-            root_id,
-            generation,
-            queued,
-            local.reply_ttl.as_secs() as i64,
-        )
-        .map_err(db_err)?
-        {
-            return Err(AppError::ServiceUnavailable(
-                "codex session queue unavailable".into(),
-            ));
-        }
+        return Err(AppError::ServiceUnavailable(
+            "codex session queue unavailable".into(),
+        ));
     }
-    crate::codex::recover_restart_root(local, root_id).await;
+    Ok(())
+}
+
+fn read_parked_codex_outcome(
+    local: &Local<'_>,
+    message_id: &str,
+) -> Result<&'static str, AppError> {
     let db = local.db.lock().map_err(db_err)?;
     Ok(
-        match storage::get_codex_handoff_state(&db, &queued.id)
+        match storage::get_codex_handoff_state(&db, message_id)
             .map_err(db_err)?
             .as_ref()
             .map(|(state, _, _)| state.as_str())
@@ -2081,9 +2085,9 @@ async fn deliver_impl(
                 envelope: envelope_text(),
                 delivered_at: None,
             };
-            let outcome =
-                enqueue_and_recover_parked_codex(local, &session.session_id, *generation, &queued)
-                    .await?;
+            enqueue_parked_codex(local, &session.session_id, *generation, &queued)?;
+            crate::codex::recover_restart_root(local, &session.session_id).await;
+            let outcome = read_parked_codex_outcome(local, message_id)?;
             Ok((session.session_id.clone(), "codex".to_string(), outcome))
         }
         ResolvedTarget::Codex(root_snap, session) => {
@@ -2614,9 +2618,11 @@ pub(crate) async fn push_reply_presented(
                     envelope,
                     delivered_at: None,
                 };
-                return match enqueue_and_recover_parked_codex(local, ret_session_id, gen, &pi_msg)
-                    .await
-                {
+                if enqueue_parked_codex(local, ret_session_id, gen, &pi_msg).is_err() {
+                    return ("sender_gone", None);
+                }
+                crate::codex::recover_restart_root(local, ret_session_id).await;
+                return match read_parked_codex_outcome(local, reply_id) {
                     Ok("delivered" | "queued") => ("pushed", None),
                     Ok("delivery_unknown") => ("push_failed", None),
                     _ => ("sender_gone", None),
