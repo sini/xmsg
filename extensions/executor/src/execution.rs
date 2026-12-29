@@ -1628,6 +1628,24 @@ impl Journal {
                 now_ms,
             )?;
         }
+        if !compact_frames.is_empty() {
+            if let Some(ref binding) = active_binding {
+                let pos: i64 = self
+                    .db
+                    .query_row(
+                        "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
+                        params![id.session_id, integer(id.generation)?],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(1);
+                let _ = journal::compaction::history::observe_open_codex_compaction(
+                    self,
+                    binding,
+                    pos,
+                    compact_frames,
+                )?;
+            }
+        }
         for (observed_at_ms, frame) in frames {
             if active_binding.is_none() {
                 if let Some(tid) = frame
@@ -1648,26 +1666,61 @@ impl Journal {
                 )?;
             }
         }
-        if !compact_frames.is_empty() {
-            if let Some(ref binding) = active_binding {
-                let pos: i64 = self
-                    .db
-                    .query_row(
-                        "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
-                        params![id.session_id, integer(id.generation)?],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(1);
-                let _ = journal::compaction::history::observe_open_codex_compaction(
-                    self,
-                    binding,
-                    pos,
-                    compact_frames,
-                )?;
-            }
-        }
         Ok(())
     }
+
+    pub(crate) fn open_codex_compaction_thread_id(
+        &self,
+        id: &ExecutionIdentity,
+    ) -> Result<Option<String>, ErrorCode> {
+        let gen = integer(id.generation)?;
+        let open: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM compactions WHERE session_id=?1 AND generation=?2 AND state IN ('submitted','unknown'))",
+                params![&id.session_id, gen],
+                |r| r.get(0),
+            )
+            .map_err(journal::metadata_error)?;
+        if !open {
+            return Ok(None);
+        }
+        let Ok(binding) = crate::lifecycle::binding(&self.db, &id.session_id, id.generation) else {
+            return Ok(None);
+        };
+        if binding.native_session_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(binding.native_session_id))
+    }
+
+    pub(crate) fn reconcile_open_codex_from_thread_read(
+        &mut self,
+        id: &ExecutionIdentity,
+        thread_read: &serde_json::Value,
+    ) -> Result<bool, ErrorCode> {
+        let Ok(binding) = crate::lifecycle::binding(&self.db, &id.session_id, id.generation) else {
+            return Ok(false);
+        };
+        let pos: i64 = self
+            .db
+            .query_row(
+                "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
+                params![id.session_id, integer(id.generation)?],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        Ok(
+            journal::compaction::history::reconcile_open_codex_from_thread_read(
+                self,
+                &binding,
+                pos,
+                thread_read,
+            )?
+            .is_some(),
+        )
+    }
+
     pub(crate) fn set_bus_address(
         &mut self,
         id: &ExecutionIdentity,

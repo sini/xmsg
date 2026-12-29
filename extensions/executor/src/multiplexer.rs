@@ -1760,6 +1760,36 @@ pub(crate) fn drain_managed_codex_telemetry(
         )?;
     }
     let _ = std::fs::remove_file(&ingest_path);
+    if let Ok(Some(open_tid)) = journal.open_codex_compaction_thread_id(identity) {
+        if journal.execution_running(identity)?
+            && crate::journal::compaction::history::is_codex_commit_path_live(
+                &journal.db,
+                &identity.session_id,
+                identity.generation,
+            )
+        {
+            let compact_sock = directory.join(managed_codex::COMPACT_SOCKET);
+            if let Ok(mut cs) = UnixStream::connect(&compact_sock) {
+                let _ = cs.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = cs.set_write_timeout(Some(Duration::from_secs(1)));
+                let req = serde_json::json!({"action": "thread_read", "thread_id": open_tid});
+                if writeln!(cs, "{req}").is_ok() {
+                    let mut line = String::new();
+                    let n = {
+                        use std::io::BufRead;
+                        std::io::BufReader::new(&cs).read_line(&mut line)
+                    }
+                    .unwrap_or(0);
+                    if n > 0 {
+                        if let Ok(thread_read) = serde_json::from_str::<serde_json::Value>(&line) {
+                            let _ = journal
+                                .reconcile_open_codex_from_thread_read(identity, &thread_read)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 

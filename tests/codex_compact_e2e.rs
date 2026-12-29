@@ -222,6 +222,7 @@ if args[0] == "app-server":
                     key = line.split(":", 1)[1].strip()
             accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
             conn.sendall(f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {{accept}}\\r\\n\\r\\n".encode())
+            attached = False
             while True:
                 msg = read_ws_text(conn)
                 if msg is None:
@@ -231,6 +232,21 @@ if args[0] == "app-server":
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"userAgent": "fake-codex"}}}})
                 elif method == "initialized":
                     write_ws_text(conn, {{"method": "thread/started", "params": {{"thread": {{"id": "thr-e2e-1"}}}}}})
+                elif method == "thread/resume":
+                    if msg.get("params", {{}}).get("threadId") == "thr-e2e-1":
+                        attached = True
+                    write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"thread": {{"id": "thr-e2e-1", "turns": []}}}}}})
+                    if attached:
+                        write_ws_text(conn, {{
+                            "method": "thread/tokenUsage/updated",
+                            "params": {{
+                                "threadId": "thr-e2e-1",
+                                "turnId": "turn-pre",
+                                "tokenUsage": {{"last": {{"totalTokens": 20000}}, "modelContextWindow": 200000}}
+                            }}
+                        }})
+                elif method == "thread/list":
+                    write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": [{{"id": "thr-e2e-1"}}], "nextCursor": None}}}})
                 elif method == "mcpServerStatus/list":
                     write_ws_text(conn, {{
                         "jsonrpc": "2.0",
@@ -244,12 +260,22 @@ if args[0] == "app-server":
                     cnt = int(COMPACT_FILE.read_text().strip()) + 1
                     COMPACT_FILE.write_text(str(cnt))
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}})
-                    time.sleep(0.05)
-                    now_ms = int(time.time() * 1000)
-                    write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "status": "inProgress"}}}}}})
-                    write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
-                    write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
-                    write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "turn": {{"id": "turn-c-1", "status": "completed"}}}}}})
+                    if attached:
+                        time.sleep(0.05)
+                        now_ms = int(time.time() * 1000)
+                        write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "status": "inProgress"}}}}}})
+                        write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+                        write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+                        write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "turn": {{"id": "turn-c-1", "status": "completed"}}}}}})
+                        time.sleep(0.2)
+                        write_ws_text(conn, {{
+                            "method": "thread/tokenUsage/updated",
+                            "params": {{
+                                "threadId": "thr-e2e-1",
+                                "turnId": "turn-post",
+                                "tokenUsage": {{"last": {{"totalTokens": 5000}}, "modelContextWindow": 200000}}
+                            }}
+                        }})
 else:
     # --remote TUI prints Codex composer banner for starter detection, then stays alive until stop
     print("› Ask Codex to do anything", flush=True)
@@ -524,6 +550,9 @@ try:
         f"raw={call_lifecycle({'version': 1, 'request_id': 'req-dbg', 'verb': 'status', 'target': {'kind': 'execution', 'session_id': session_id, 'generation': 1}, 'args': {'max_events': 10, 'max_text_bytes': 1024}})} | "
         f"logs={logs} | srv_log={srv_log_text}"
     )
+    assert "context unknown" not in pre_out and "10%" in pre_out, (
+        f"expected pre-compaction occupancy (10%): {pre_out}"
+    )
 
     # 1. Approved run: Terminal A + Terminal B -> Submitted/Completed, epoch 1 -> 2, 1 start
     state_a = {"sent_yes": False, "digest": None}
@@ -592,12 +621,15 @@ try:
     while time.time() < deadline:
         st2 = subprocess.run([XMSG_BIN, "session", "status", f"{session_id}@1", "--socket", str(lifecycle_sock)], capture_output=True, text=True)
         post_out = st2.stdout.strip()
-        if "context epoch 2" in post_out:
+        if "context epoch 2" in post_out and "context unknown" not in post_out:
             break
         time.sleep(0.1)
     tele = {str(p): p.read_text(errors="replace") for p in (ROOT / "runtime").rglob("*telemetry*") if p.is_file()}
     assert "context epoch 2" in post_out, (
         f"epoch did not advance to 2: {post_out} | out_a={out_a!r} | starts={compact_count_file.read_text()} | tele={tele}"
+    )
+    assert "context unknown" not in post_out and ("2%" in post_out or "3%" in post_out), (
+        f"expected post-compaction occupancy (~2-3%): {post_out}"
     )
     assert int(compact_count_file.read_text().strip()) == 1, f"expected 1 compact start, got {compact_count_file.read_text()}"
 

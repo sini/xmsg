@@ -417,21 +417,30 @@ reasons: `disabled_by_config`, `not_managed`, `method_not_advertised`,
 
 In the first-pass Codex adapter (`thread/compact/start` / `contextCompaction`,
 verified against `codex` `0.169.1` and `0.179.0` schemas), Commit requires idle
-state plus the exclusive turn fence, sends `thread/compact/start` once, and on
-the `{}` ack records `Submitted` (`thread_id`, `ack_at_ms`) without advancing
-`context_epoch`. Only a fenced `contextCompaction` turn started after the ack
-that reaches `turn/completed` (`status=completed`) advances to `Completed`
-(epoch + 1, one marker); any other outcome (interrupted, non-compaction turn,
-timeout, stream loss, or lost ack) stays `Unknown` and reconciles only via
-`Lookup` (including `thread/read` `includeTurns=true`). For tmux-managed Codex
-sessions, the kept app-server WS runtime exposes `codex-compact.sock` (`0600`)
-only while the WS connection is live (`no_commit_path` when down); it accepts
-only the attested supervising executor process (UID, PID, and process
-starttime) via `sup.sock` and executes one `thread/compact/start` command per
-gated admission. When `approval` is configured, `Prepare` returns the review's
-`expires_unix_ms` and digest, and `approval.sock` (`xmsg-executor approval` or
-`ApprovalChannelDecisionCall`) records the single-use `compact_decisions` grant
-bound to that review digest before `Commit` can submit.
+state plus the exclusive turn fence, verifies the kept WebSocket is attached to
+the worker's thread (`thread/resume` with `excludeTurns: true`), sends
+`thread/compact/start` once, and on the `{}` ack records `Submitted`
+(`thread_id`, `ack_at_ms`) without advancing `context_epoch`. `Submitted` means
+delivery succeeded while completion is still pending. The kept WebSocket attaches
+to the thread as soon as its ID is known (from `thread/started` or a single
+root `thread/list`) and re-attaches after every reconnect so live `turn/*`,
+`item/*`, and `thread/tokenUsage/updated` notifications arrive. Only a fenced
+`contextCompaction` turn started after the ack that reaches `turn/completed`
+(`status=completed`) advances to `Completed` (epoch + 1, one marker). If the
+connection drops or the executor restarts while an operation remains `Submitted`
+or `Unknown`, the supervising loop reconciles via `thread/read`
+(`includeTurns=true`) and completes only from a matching finished
+`contextCompaction` turn not already recorded as a marker — never resubmitting.
+For tmux-managed Codex sessions, the kept app-server WS runtime exposes
+`codex-compact.sock` (`0600`) and reports `supported` only while connected and
+attached (`no_commit_path` when down or unattached; attach failure refuses
+`not_written` before submission); it accepts only the attested supervising
+executor process (UID, PID, and process starttime) via `sup.sock` and executes
+one `thread/compact/start` command per gated admission. When `approval` is
+configured, `Prepare` returns the review's `expires_unix_ms` and digest, and
+`approval.sock` (`xmsg-executor approval` or `ApprovalChannelDecisionCall`)
+records the single-use `compact_decisions` grant bound to that review digest
+before `Commit` can submit.
 
 In the first-pass Claude adapter (pinned against `claude-agent-acp` `0.108.0` and
 Claude Code `2.1.327`, **default-off** via `compact_claude_enabled = false` and

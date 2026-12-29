@@ -362,6 +362,117 @@ pub(crate) fn observe_open_codex_compaction(
     observe_codex(j, native, &digest, turn_id.as_deref(), position, frames)
 }
 
+/// Reconciles an open (`submitted` or `unknown`) compaction from `thread/read` (`includeTurns: true`),
+/// reusing `observe_codex` on the matching finished compaction turn and ignoring already-recorded or
+/// unrelated turns.
+pub(crate) fn reconcile_open_codex_from_thread_read(
+    j: &mut Journal,
+    native: &NativeBinding,
+    position: i64,
+    thread_read: &serde_json::Value,
+) -> Result<Option<ContextCompacted>> {
+    let gen = sql_u64(native.identity.generation)?;
+    let digest: Option<String> = j
+        .db
+        .query_row(
+            "SELECT digest FROM compactions WHERE session_id=?1 AND generation=?2 AND state IN ('submitted','unknown') LIMIT 1",
+            params![&native.identity.session_id, gen],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    let Some(digest) = digest else {
+        return Ok(None);
+    };
+    let th = &thread_read["result"]["thread"];
+    if th["id"] != native.native_session_id {
+        return Ok(None);
+    }
+    let Some(turns) = th["turns"].as_array() else {
+        return Ok(None);
+    };
+    let mut existing_markers = std::collections::HashSet::<String>::new();
+    {
+        let mut stmt = j
+            .db
+            .prepare("SELECT evidence FROM context_markers WHERE session_id=?1 AND generation=?2")
+            .map_err(metadata_error)?;
+        let rows = stmt
+            .query_map(params![&native.identity.session_id, gen], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(metadata_error)?;
+        for row in rows {
+            existing_markers.insert(row.map_err(metadata_error)?);
+        }
+    }
+    let mut matched: Option<(&str, &str)> = None;
+    for turn in turns {
+        if turn["status"] != "completed" {
+            continue;
+        }
+        let Some(turn_id) = turn["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(items) = turn["items"].as_array() else {
+            continue;
+        };
+        if let Some(item_id) = items
+            .iter()
+            .find(|it| it["type"] == CODEX_COMPACT_ITEM_TYPE)
+            .and_then(|it| it["id"].as_str())
+            .filter(|s| !s.is_empty() && !existing_markers.contains(*s))
+        {
+            matched = Some((turn_id, item_id));
+            break;
+        }
+    }
+    let Some((turn_id, item_id)) = matched else {
+        return Ok(None);
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(1)
+        .max(1);
+    let frames = [
+        serde_json::json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": native.native_session_id,
+                "turn": {"id": turn_id, "status": "inProgress"}
+            }
+        }),
+        serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": native.native_session_id,
+                "turnId": turn_id,
+                "startedAtMs": now_ms,
+                "item": {"id": item_id, "type": CODEX_COMPACT_ITEM_TYPE}
+            }
+        }),
+        serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": native.native_session_id,
+                "turnId": turn_id,
+                "completedAtMs": now_ms,
+                "item": {"id": item_id, "type": CODEX_COMPACT_ITEM_TYPE}
+            }
+        }),
+        serde_json::json!({
+            "method": "turn/completed",
+            "params": {
+                "threadId": native.native_session_id,
+                "turnId": turn_id,
+                "turn": {"id": turn_id, "status": "completed"}
+            }
+        }),
+    ];
+    observe_codex(j, native, &digest, Some(turn_id), position, &frames)
+}
+
 fn key(native: &NativeBinding) -> Result<String> {
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(&(
