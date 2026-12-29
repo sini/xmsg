@@ -173,6 +173,15 @@ sub-address `<P>/<child>@<node>`. `<child>` is the subagent's bound name, or its
 `agent_id` or child session ID. Both `<P>/<name>` and `<P>/<agent_id>` resolve to the same bound
 subagent. `list` shows live bound subagents with `kind: "subagent"`.
 
+A subagent stays in the `live` listing while it has not stopped (`SubagentStop`) and has recorded
+activity within the idle TTL (900 seconds). Activity is refreshed by the child's own hooks and
+`xmsg` MCP calls (Claude and Antigravity `PreToolUse` hooks refresh at most once per minute while
+running; Codex refreshes on `SubagentStart`, `UserPromptSubmit`, `PreModelRequest`, and `xmsg` MCP
+calls, so a single Codex model turn running over 900 seconds without a hook or `xmsg` call leaves
+the live listing). When a child stops or exceeds the idle TTL under a live parent, it leaves the
+`live` listing and appears as `status: "parked"` in `status: "inactive"` (and full federated
+listings) until the reply TTL, or until a daemon restart clears finished Codex children.
+
 ### Turn mailbox (`inbox`) and parent fallback
 
 - **Active turn (`inbox`):** A subagent's turn is active while `turn_pid` is live with the
