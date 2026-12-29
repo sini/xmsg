@@ -18,15 +18,19 @@ def load(name):
     )
 
 
-def commands(job):
-    prefix = "nix develop ./ci --command ci identity "
+PLAIN = "nix develop ./ci --command ci identity "
+# On macOS only a GC root keeps the shell's tools through a collection.
+ROOTED = 'nix develop ./ci --profile "$RUNNER_TEMP/ci-devshell" --command ci identity '
+
+
+def commands(job, prefix=PLAIN):
     for step in job["steps"]:
         if "run" in step:
             assert step["run"].startswith(prefix), step
             yield step["run"][len(prefix) :]
 
 
-def schedule(workflow, docs, staging):
+def schedule(workflow, docs, staging, macos):
     jobs = workflow["jobs"]
     assert "pull_request" not in workflow["on"]
     assert "github.run_id" not in workflow["concurrency"]["group"]
@@ -78,11 +82,11 @@ def schedule(workflow, docs, staging):
         assert job["needs"] == build
         assert f"needs.{build}.outputs.sha == github.sha" in job["if"]
         assert "github.event_name == 'push'" in job["if"]
-    macos_jobs = load("macos")["jobs"]
+    macos_jobs = macos["jobs"]
     darwin_cmds = [
         tok
         for job_name in ("darwin", "darwin-native")
-        for cmd in commands(macos_jobs[job_name])
+        for cmd in commands(macos_jobs[job_name], ROOTED)
         for tok in cmd.split()
         if tok != "darwin-lock-probe"
     ]
@@ -138,7 +142,7 @@ def receipts():
 
 
 workflow = load("ci")
-schedule(workflow, load("docs-pages"), load("macos-staging"))
+schedule(workflow, load("docs-pages"), load("macos-staging"), load("macos"))
 for mutation in (
     "missing",
     "duplicate",
@@ -148,10 +152,12 @@ for mutation in (
     "ungated-mutants",
     "cancels-active-main",
     "cancels-active-staging",
+    "unrooted-darwin",
 ):
     changed = load("ci")
     docs = load("docs-pages")
     staging = load("macos-staging")
+    macos = load("macos")
     checks = changed["jobs"]["linux"]["strategy"]["matrix"]["include"]
     if mutation == "missing":
         checks.pop()
@@ -167,10 +173,14 @@ for mutation in (
         changed["concurrency"]["cancel-in-progress"] = "true"
     elif mutation == "cancels-active-staging":
         staging["concurrency"]["cancel-in-progress"] = "true"
+    elif mutation == "unrooted-darwin":
+        for step in macos["jobs"]["darwin-native"]["steps"]:
+            if "run" in step:
+                step["run"] = step["run"].replace(ROOTED, PLAIN)
     else:
         docs["jobs"]["pages"]["if"] = "github.event_name == 'push'"
     try:
-        schedule(changed, docs, staging)
+        schedule(changed, docs, staging, macos)
     except (AssertionError, KeyError):
         continue
     raise AssertionError(f"scheduler accepted {mutation}")
