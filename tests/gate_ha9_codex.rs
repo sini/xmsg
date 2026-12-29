@@ -11765,3 +11765,83 @@ async fn codex_mcp_and_hook_recover_on_same_thread_after_real_restart() {
         rpc(4, "tools/call", tool("tag", json!({"add":"restart.after"}))).contains("restart.after")
     );
 }
+
+#[tokio::test]
+async fn codex_child_send_between_restart_and_parent_reattestation() {
+    let env = CodexTestEnv::new();
+    let root_p = "019a0000-0000-7000-8000-000000007103";
+    let child_x = "019a0000-0000-7000-8000-000000007104";
+    let sender_p = "019a0000-0000-7000-8000-000000007105";
+    let pid = 7103u32;
+    let sender_pid = 7105u32;
+    env.write_fake_proc(pid, 1, "7103", &env.codex_exe);
+    env.write_fake_proc(sender_pid, 1, "7105", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root_p, 3);
+    env.create_writer_lock(&env.codex_home, sender_pid, sender_p, 4);
+    env.write_root_rollout(&env.codex_home, root_p, "/workspace");
+    env.write_root_rollout(&env.codex_home, sender_p, "/workspace");
+    env.write_child_rollout(&env.codex_home, child_x, root_p, Some(root_p));
+    let peer = env.peer(pid);
+    let sender_peer = env.peer(sender_pid);
+
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": root_p, "source": "startup", "cwd": "/workspace"}),
+    )
+    .await
+    .unwrap();
+    handle_codex_hook_frame(
+        &env.state,
+        &sender_peer,
+        "SessionStart",
+        None,
+        &json!({"session_id": sender_p, "source": "startup", "cwd": "/workspace"}),
+    )
+    .await
+    .unwrap();
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SubagentStart",
+        None,
+        &json!({"session_id": root_p, "agent_id": child_x, "turn_id": "turn-1"}),
+    )
+    .await
+    .unwrap();
+
+    restart_codex_fixture(&env);
+    handle_codex_hook_frame(
+        &env.state,
+        &sender_peer,
+        "UserPromptSubmit",
+        None,
+        &json!({"session_id": sender_p}),
+    )
+    .await
+    .unwrap();
+
+    let send_between = handle_agent_frame(
+        &env.state,
+        &sender_peer,
+        AgentFrame::Send {
+            awaits_reply: false,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: format!("{root_p}/{child_x}"),
+            text: "msg-during-restart".to_string(),
+            idempotency_key: None,
+            as_agent: None,
+            codex_session: Some(sender_p.to_string()),
+            codex_thread: Some(sender_p.to_string()),
+            codex_turn: None,
+        },
+    )
+    .await;
+    assert!(
+        send_between.is_ok(),
+        "send to working Codex child between daemon restart and re-attestation failed: {send_between:?}"
+    );
+}
