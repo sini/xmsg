@@ -584,6 +584,15 @@ try:
         assert prompt_log_file.exists() and "still-alive" in prompt_log_file.read_text(), "session refused on version mismatch"
         raise SystemExit(0)
 
+    # A new session is Idle for a moment before its seed turn starts. The turn is marked active
+    # before the prompt is sent, so an Idle seen after the prompt means the seed turn is over.
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if prompt_log_file.exists() and "rehearsal seed" in prompt_log_file.read_text():
+            break
+        time.sleep(0.02)
+    assert prompt_log_file.exists() and "rehearsal seed" in prompt_log_file.read_text(), "the seed prompt never arrived"
+
     # Wait until xmsg session status reports supported and Idle
     deadline = time.time() + 15
     pre_out = ""
@@ -620,7 +629,10 @@ try:
     while time.time() < deadline and state_a["digest"] is None:
         r, _, _ = select.select([master_a], [], [], 0.05)
         if r:
-            buf_a += os.read(master_a, 4096)
+            try:
+                buf_a += os.read(master_a, 4096)
+            except OSError:
+                break
             interact_a(master_a, buf_a)
     assert state_a["digest"], f"Terminal A never printed digest: {buf_a.decode(errors='replace')}"
     digest = state_a["digest"]
