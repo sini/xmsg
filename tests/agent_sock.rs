@@ -1869,3 +1869,394 @@ async fn test_frozen_9830f495d_agent_sock_send_single_and_ambiguous_holders() {
     assert!(!err_resp.detail.is_empty());
     assert_eq!(deliveries.lock().unwrap().len(), 1);
 }
+
+#[cfg(target_os = "linux")]
+fn fill_unix_backlog(sock_path: &std::path::Path) -> (socket2::Socket, Vec<socket2::Socket>) {
+    let listener =
+        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    listener
+        .bind(&socket2::SockAddr::unix(sock_path).unwrap())
+        .unwrap();
+    listener.listen(1).unwrap();
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let c = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        c.set_nonblocking(true).unwrap();
+        match c.connect(&socket2::SockAddr::unix(sock_path).unwrap()) {
+            Ok(()) => held.push(c),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
+                    ) =>
+            {
+                break;
+            }
+            Err(e) => panic!("unexpected connect error while filling backlog: {e}"),
+        }
+    }
+    (listener, held)
+}
+
+fn sample_activity_frame() -> xmsg::activity::ActivityFrame {
+    xmsg::activity::ActivityFrame {
+        action: "activity".into(),
+        schema_version: 1,
+        harness: xmsg::activity::ActivityHarness::Claude,
+        event: "Stop".into(),
+        session: "s1".into(),
+        owner: None,
+        native_seq: None,
+        event_id: None,
+        correlation: None,
+        prompt_id: None,
+        block: None,
+        background: xmsg::activity::BackgroundPresence::None,
+        wake: xmsg::activity::WakePresence::None,
+        failed: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_agent_sock_senders_full_backlog_never_drains() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = tempdir().unwrap();
+    let sock_dir = tmp.path().join("sock");
+    ensure_secure_socket_dir(&sock_dir, current_uid()).unwrap();
+    let sock_path = sock_dir.join("agent.sock");
+    let (_listener, _held) = fill_unix_backlog(&sock_path);
+
+    // 1. activity::hook::send_frame_with_deadline
+    let frame = sample_activity_frame();
+    let ok = xmsg::activity::hook::send_frame_with_deadline(
+        &sock_path,
+        &frame,
+        std::time::Instant::now() + Duration::from_millis(200),
+    );
+    assert!(
+        !ok,
+        "activity hook must fail cleanly when backlog never drains"
+    );
+
+    // 2. mcp::call_agent_sock_within
+    let mcp_err = xmsg::mcp::call_agent_sock_within(
+        &sock_path,
+        &serde_json::json!({"action": "list"}),
+        Duration::from_millis(200),
+    )
+    .unwrap_err();
+    assert!(!mcp_err.is_empty());
+
+    // 3. usage tap
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":1000,"used_percentage":0.5}}"#;
+    let mut tap = spawn::command(bin)
+        .args([
+            "usage",
+            "tap",
+            "--source",
+            "claude-statusline",
+            "--sock",
+            &sock_path.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tap.stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let tap_out = tap.wait_with_output().unwrap();
+    assert_eq!(tap_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(tap_out.stdout).unwrap(), payload);
+
+    // 4. agy registration
+    let reg_out = spawn::command(bin)
+        .args([
+            "register",
+            "agy",
+            "--sock",
+            &sock_path.display().to_string(),
+        ])
+        .env("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
+        .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9999")
+        .env("ANTIGRAVITY_CSRF_TOKEN", "tok")
+        .output()
+        .unwrap();
+    assert_eq!(reg_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&reg_out.stderr).contains("xmsg register agy notice:"));
+
+    // 5. session check (register agy --hook)
+    let mut chk = spawn::command(bin)
+        .args([
+            "register",
+            "agy",
+            "--hook",
+            "--sock",
+            &sock_path.display().to_string(),
+            "--url",
+            "http://127.0.0.1:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chk.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"conversationId":"conv-1"}"#)
+        .unwrap();
+    let chk_out = chk.wait_with_output().unwrap();
+    assert_eq!(chk_out.status.code(), Some(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_agent_sock_senders_full_backlog_drains_and_delivers_once() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::Stdio;
+
+    let run_with_drainer =
+        |reply_line: &'static str, send_fn: Box<dyn FnOnce(&std::path::Path)>| -> Vec<String> {
+            let tmp = tempdir().unwrap();
+            let sock_dir = tmp.path().join("sock");
+            ensure_secure_socket_dir(&sock_dir, current_uid()).unwrap();
+            let sock_path = sock_dir.join("agent.sock");
+            let (listener, held) = fill_unix_backlog(&sock_path);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let received = Arc::new(Mutex::new(Vec::<String>::new()));
+            let received_srv = received.clone();
+            let drainer = std::thread::spawn(move || {
+                let _ = ready_rx.recv();
+                // Let the sender enter connect() on the full backlog, then drain until the sender's
+                // frame arrives (dropped `held` sockets hit immediate EOF on read_line).
+                std::thread::sleep(Duration::from_millis(30));
+                drop(held);
+                while let Ok((s, _)) = listener.accept() {
+                    let mut std_s: std::os::unix::net::UnixStream = s.into();
+                    let mut line = String::new();
+                    let mut r = BufReader::new(std_s.try_clone().unwrap());
+                    if r.read_line(&mut line).is_ok() && !line.is_empty() {
+                        received_srv.lock().unwrap().push(line);
+                        let _ = std_s.write_all(reply_line.as_bytes());
+                        let _ = std_s.flush();
+                        break;
+                    }
+                }
+            });
+            ready_tx.send(()).unwrap();
+            send_fn(&sock_path);
+            drainer.join().unwrap();
+            let out = received.lock().unwrap().clone();
+            out
+        };
+
+    // 1. mcp::call_agent_sock_within
+    let mcp_msgs = run_with_drainer(
+        "{\"status\":\"ok\",\"sessions\":[]}\n",
+        Box::new(|sock| {
+            let resp = xmsg::mcp::call_agent_sock_within(
+                sock,
+                &serde_json::json!({"action": "list"}),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(resp["status"], "ok");
+        }),
+    );
+    assert_eq!(mcp_msgs.len(), 1);
+
+    // 2. activity::hook::send_frame_with_deadline
+    let act_msgs = run_with_drainer(
+        "{\"ok\":true}\n",
+        Box::new(|sock| {
+            let frame = sample_activity_frame();
+            assert!(xmsg::activity::hook::send_frame_with_deadline(
+                sock,
+                &frame,
+                std::time::Instant::now() + Duration::from_secs(5),
+            ));
+        }),
+    );
+    assert_eq!(act_msgs.len(), 1);
+
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+
+    // 3. usage tap
+    let tap_msgs = run_with_drainer(
+        "{\"status\":\"ok\"}\n",
+        Box::new(move |sock| {
+            let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":1000,"used_percentage":0.5}}"#;
+            let mut tap = spawn::command(bin)
+                .args([
+                    "usage",
+                    "tap",
+                    "--source",
+                    "claude-statusline",
+                    "--sock",
+                    &sock.display().to_string(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            tap.stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            let out = tap.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0));
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), payload);
+        }),
+    );
+    assert_eq!(tap_msgs.len(), 1);
+
+    // 4. agy registration
+    let reg_msgs = run_with_drainer(
+        "{\"status\":\"ok\"}\n",
+        Box::new(move |sock| {
+            let out = spawn::command(bin)
+                .args(["register", "agy", "--sock", &sock.display().to_string()])
+                .env("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
+                .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9999")
+                .env("ANTIGRAVITY_CSRF_TOKEN", "tok")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0));
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("xmsg register agy notice:"),
+                "unexpected registration fallback notice: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }),
+    );
+    assert_eq!(reg_msgs.len(), 1);
+
+    // 5. session check
+    let chk_msgs = run_with_drainer(
+        "{\"hasCredentials\":true}\n",
+        Box::new(move |sock| {
+            let mut chk = spawn::command(bin)
+                .args([
+                    "register",
+                    "agy",
+                    "--hook",
+                    "--sock",
+                    &sock.display().to_string(),
+                    "--url",
+                    "http://127.0.0.1:1",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            chk.stdin
+                .take()
+                .unwrap()
+                .write_all(br#"{"conversationId":"conv-1"}"#)
+                .unwrap();
+            let out = chk.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(0));
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("{}"),
+                "expected allowed hook output, got stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }),
+    );
+    assert_eq!(chk_msgs.len(), 1);
+}
+
+#[test]
+fn test_agent_sock_senders_absent_socket_fails_immediately() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let tmp = tempdir().unwrap();
+    let sock_dir = tmp.path().join("sock");
+    ensure_secure_socket_dir(&sock_dir, current_uid()).unwrap();
+    let absent = sock_dir.join("absent.sock");
+
+    let frame = sample_activity_frame();
+    assert!(!xmsg::activity::hook::send_frame_with_deadline(
+        &absent,
+        &frame,
+        std::time::Instant::now() + Duration::from_secs(5),
+    ));
+    assert!(xmsg::mcp::call_agent_sock_within(
+        &absent,
+        &serde_json::json!({"action": "list"}),
+        Duration::from_secs(5),
+    )
+    .is_err());
+
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let payload = r#"{"context_window":{"context_window_size":200000,"total_input_tokens":1000,"used_percentage":0.5}}"#;
+    let mut tap = spawn::command(bin)
+        .args([
+            "usage",
+            "tap",
+            "--source",
+            "claude-statusline",
+            "--sock",
+            &absent.display().to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tap.stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let tap_out = tap.wait_with_output().unwrap();
+    assert_eq!(tap_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(tap_out.stdout).unwrap(), payload);
+
+    let reg_out = spawn::command(bin)
+        .args(["register", "agy", "--sock", &absent.display().to_string()])
+        .env("ANTIGRAVITY_CONVERSATION_ID", "conv-1")
+        .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:9999")
+        .env("ANTIGRAVITY_CSRF_TOKEN", "tok")
+        .output()
+        .unwrap();
+    assert_eq!(reg_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&reg_out.stderr).contains("xmsg register agy notice:"));
+
+    let mut chk = spawn::command(bin)
+        .args([
+            "register",
+            "agy",
+            "--hook",
+            "--sock",
+            &absent.display().to_string(),
+            "--url",
+            "http://127.0.0.1:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    chk.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"conversationId":"conv-1"}"#)
+        .unwrap();
+    let chk_out = chk.wait_with_output().unwrap();
+    assert_eq!(chk_out.status.code(), Some(0));
+}

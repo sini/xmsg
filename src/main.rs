@@ -1659,11 +1659,15 @@ fn send_agy_registration(
     }
 
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
-    let mut stream = UnixStream::connect(sock_path)?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut stream = xmsg::agent::connect_unix_within(sock_path, deadline)?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    }
+    stream.set_write_timeout(Some(remaining))?;
+    stream.set_read_timeout(Some(remaining))?;
 
     let payload = serde_json::json!({
         "conversation_id": conv_id,
@@ -1676,6 +1680,12 @@ fn send_agy_registration(
 
     writeln!(stream, "{payload}")?;
     stream.flush()?;
+
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    }
+    stream.set_read_timeout(Some(remaining))?;
 
     let mut resp = String::new();
     let n = BufReader::new(stream).read_line(&mut resp)?;
@@ -1794,66 +1804,74 @@ fn check_session_has_credentials(
     label: &str,
 ) -> Result<SessionCheckResult, Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
     // First try Unix socket
-    if let Ok(mut stream) = UnixStream::connect(sock_path) {
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let is_managed = std::env::var_os("XMSG_EXECUTOR_LAUNCH").is_some_and(|v| !v.is_empty());
-        let payload = serde_json::json!({
-            "action": "check",
-            "conversation_id": conv_id,
-            "label": label,
-            "managed": is_managed,
-        });
-        if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
-            let mut reader = BufReader::new(stream);
-            let mut resp = String::new();
-            if reader.read_line(&mut resp).is_ok() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) {
-                    if v.get("status").and_then(|s| s.as_str()) == Some("error") {
-                        let detail = v
-                            .get("detail")
-                            .and_then(|d| d.as_str())
-                            .or_else(|| v.get("error").and_then(|e| e.as_str()))
-                            .unwrap_or("unknown error")
-                            .to_string();
-                        return Ok(SessionCheckResult {
-                            has_credentials: false,
-                            needs_locator_env: false,
-                            watching: false,
-                            stand_down: false,
-                            watcher_state: None,
-                            refusal_detail: Some(detail),
-                        });
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    if let Ok(mut stream) = xmsg::agent::connect_unix_within(sock_path, deadline) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !remaining.is_zero() {
+            let _ = stream.set_write_timeout(Some(remaining));
+            let is_managed =
+                std::env::var_os("XMSG_EXECUTOR_LAUNCH").is_some_and(|v| !v.is_empty());
+            let payload = serde_json::json!({
+                "action": "check",
+                "conversation_id": conv_id,
+                "label": label,
+                "managed": is_managed,
+            });
+            if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    let _ = stream.set_read_timeout(Some(remaining));
+                    let mut reader = BufReader::new(stream);
+                    let mut resp = String::new();
+                    if reader.read_line(&mut resp).is_ok() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) {
+                            if v.get("status").and_then(|s| s.as_str()) == Some("error") {
+                                let detail = v
+                                    .get("detail")
+                                    .and_then(|d| d.as_str())
+                                    .or_else(|| v.get("error").and_then(|e| e.as_str()))
+                                    .unwrap_or("unknown error")
+                                    .to_string();
+                                return Ok(SessionCheckResult {
+                                    has_credentials: false,
+                                    needs_locator_env: false,
+                                    watching: false,
+                                    stand_down: false,
+                                    watcher_state: None,
+                                    refusal_detail: Some(detail),
+                                });
+                            }
+                            let has_creds = v
+                                .get("hasCredentials")
+                                .or_else(|| v.get("has_credentials"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let watching =
+                                v.get("watching").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let stand_down = v
+                                .get("stand_down")
+                                .or_else(|| v.get("standDown"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let watcher_state = v
+                                .get("watcher_state")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            return Ok(SessionCheckResult {
+                                has_credentials: has_creds,
+                                needs_locator_env: v
+                                    .get("needs_locator_env")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                watching,
+                                stand_down,
+                                watcher_state,
+                                refusal_detail: None,
+                            });
+                        }
                     }
-                    let has_creds = v
-                        .get("hasCredentials")
-                        .or_else(|| v.get("has_credentials"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let watching = v.get("watching").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let stand_down = v
-                        .get("stand_down")
-                        .or_else(|| v.get("standDown"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let watcher_state = v
-                        .get("watcher_state")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string);
-                    return Ok(SessionCheckResult {
-                        has_credentials: has_creds,
-                        needs_locator_env: v
-                            .get("needs_locator_env")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        watching,
-                        stand_down,
-                        watcher_state,
-                        refusal_detail: None,
-                    });
                 }
             }
         }
@@ -5207,18 +5225,6 @@ impl ActivityWarnRateLimiter {
     }
 }
 
-/// Connects within `timeout`. A nonblocking connect to a full backlog is refused, not queued, so
-/// this blocks and lets the send timeout bound the wait.
-fn connect_unix_within(
-    path: &std::path::Path,
-    timeout: Duration,
-) -> std::io::Result<std::os::unix::net::UnixStream> {
-    let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
-    sock.set_write_timeout(Some(timeout))?;
-    sock.connect(&socket2::SockAddr::unix(path)?)?;
-    Ok(sock.into())
-}
-
 /// Sends a single `AgentFrame::Usage` line to `path` within one overall `timeout`.
 fn send_usage_tap_frame(
     path: &std::path::Path,
@@ -5227,7 +5233,7 @@ fn send_usage_tap_frame(
 ) {
     use std::io::Write as _;
     let deadline = std::time::Instant::now() + timeout;
-    let Ok(mut stream) = connect_unix_within(path, timeout) else {
+    let Ok(mut stream) = xmsg::agent::connect_unix_within(path, deadline) else {
         return;
     };
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());

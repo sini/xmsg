@@ -314,6 +314,8 @@
       {"tests": 3, "desc": "usage tap with a late, silent or full-backlog daemon"},
       {"tests": 1, "platforms": ["linux"], "desc": "usage tap waits for backlog space"},
       {"tests": 1, "desc": "identity reset never passes to a database at a reused address"},
+      {"tests": 1, "desc": "agent.sock short-lived senders absent socket fails immediately"},
+      {"tests": 3, "platforms": ["linux"], "desc": "agent.sock short-lived senders full backlog wait, drain, and connect tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -1,5 +1,4 @@
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -384,20 +383,14 @@ pub fn send_frame_with_deadline(
     }
     encoded.push(b'\n');
 
-    let now = Instant::now();
-    if now >= deadline {
+    if Instant::now() >= deadline {
         return false;
     }
-    let rem = deadline - now;
 
-    // Use non-blocking connect/write via UnixStream + socket timeouts bounded by `rem`.
-    let stream = match UnixStream::connect(sock_path) {
+    let mut stream = match crate::agent::connection::connect(sock_path, deadline, false) {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let _ = stream.set_write_timeout(Some(rem));
-    let _ = stream.set_read_timeout(Some(rem));
-    let mut stream = stream;
     let now2 = Instant::now();
     if now2 >= deadline {
         return false;

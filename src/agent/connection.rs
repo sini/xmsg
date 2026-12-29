@@ -45,7 +45,8 @@ fn connect_with(
         if remaining < Duration::from_micros(1) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        match socket.connect_timeout(&address, remaining.min(Duration::from_secs(5))) {
+        socket.set_write_timeout(Some(remaining.min(Duration::from_secs(5))))?;
+        match socket.connect(&address) {
             Ok(()) => return Ok(socket.into()),
             Err(error) if retry && interrupted(&error) => {
                 let delay = backoff.delay();
@@ -83,5 +84,58 @@ mod tests {
         assert!(!interrupted(&io::ErrorKind::PermissionDenied.into()));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(connect_with(&sock, deadline, true, |_| panic!("retried insecure path")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_retrying_connect_waits_for_full_backlog_drain_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.path().join("agent.sock");
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&sock_path).unwrap())
+            .unwrap();
+        listener.listen(1).unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let c =
+                socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+            c.set_nonblocking(true).unwrap();
+            match c.connect(&socket2::SockAddr::unix(&sock_path).unwrap()) {
+                Ok(()) => held.push(c),
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || matches!(
+                            e.raw_os_error(),
+                            Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
+                        ) =>
+                {
+                    break;
+                }
+                Err(e) => panic!("unexpected connect error while filling backlog: {e}"),
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let drainer = std::thread::spawn(move || {
+            // Wait until the connector thread is about to call connect(), then give it a moment
+            // to enter connect() before draining one slot from the backlog.
+            let _ = rx.recv();
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = listener.accept();
+            // Keep listener and accepted stream alive until test finishes.
+            listener
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        tx.send(()).unwrap();
+        let stream = connect(&sock_path, deadline, false)
+            .expect("connect with retry=false must wait for backlog drain within deadline");
+        drop(stream);
+        drop(held);
+        let _listener = drainer.join().unwrap();
     }
 }
