@@ -3089,8 +3089,9 @@ async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
     assert_eq!(stop_r["status"], "ok", "{stop_r}");
 
     // Simulate child_running working for >900s (bound_at aged >900s, last_active aged 120s so
-    // tool hook refreshes it before TTL expires).
-    {
+    // tool hook refreshes it before TTL expires), and age child_stopped's last_active by 120s
+    // so a late tool hook would update it if `stopped_at IS NULL` were missing.
+    let stopped_before_ts = {
         let db = h.state.db.lock().unwrap();
         let now = xmsg::storage::now_epoch_secs();
         db.execute(
@@ -3098,7 +3099,13 @@ async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
             rusqlite::params![now - 1000, now - 120, p_id, child_running],
         )
         .unwrap();
-    }
+        db.execute(
+            "UPDATE subagents SET last_active = ?1 WHERE parent = ?2 AND agent_id = ?3",
+            rusqlite::params![now - 120, p_id, child_stopped],
+        )
+        .unwrap();
+        now - 120
+    };
 
     // Touch via agent_frame (PreToolUse subagent touch): refreshes last_active and keeps live.
     let touch_1 = h
@@ -3134,7 +3141,7 @@ async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
         "repeated tool hooks within 60s must not write to SQLite"
     );
 
-    // Late tool hook for stopped child must NOT revive it.
+    // Late tool hook for stopped child must NOT revive or update last_active.
     let touch_stopped = h
         .agent_frame(json!({
             "action": "subagent",
@@ -3143,6 +3150,16 @@ async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
         }))
         .await;
     assert_eq!(touch_stopped["status"], "ok", "{touch_stopped}");
+    {
+        let db = h.state.db.lock().unwrap();
+        let stopped_row = xmsg::storage::get_subagent(&db, &p_id, child_stopped)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stopped_row.last_active, stopped_before_ts,
+            "late tool hook must not update last_active on stopped child: {stopped_row:?}"
+        );
+    }
 
     let live = h.http_list("status=live&kind=subagent").await;
     assert!(
