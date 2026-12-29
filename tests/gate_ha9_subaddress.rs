@@ -3174,7 +3174,17 @@ async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
         "stopped Claude child must NOT be revived by late tool hook: {live:?}"
     );
 
-    // Verify PreToolUse CLI hook handler emits touch when agent_id is present.
+    // Verify PreToolUse and PostToolUse CLI hook handlers emit touch when agent_id is present
+    // and update last_active in the database.
+    {
+        let db = h.state.db.lock().unwrap();
+        let now = xmsg::storage::now_epoch_secs();
+        db.execute(
+            "UPDATE subagents SET last_active = ?1 WHERE parent = ?2 AND agent_id = ?3",
+            rusqlite::params![now - 120, p_id, child_running],
+        )
+        .unwrap();
+    }
     let hook_in = json!({
         "hook_event_name": "PreToolUse",
         "session_id": p_id,
@@ -3182,6 +3192,136 @@ async fn claude_subagent_tool_hook_keeps_child_live_and_throttles_writes() {
         "tool_name": "Read",
     })
     .to_string();
-    let out = xmsg::agent::run_claude_hook(&hook_in, Some(&h.agent_sock)).unwrap();
+    let sock = h.agent_sock.clone();
+    let out =
+        tokio::task::spawn_blocking(move || xmsg::agent::run_claude_hook(&hook_in, Some(&sock)))
+            .await
+            .unwrap()
+            .unwrap();
     assert!(out.contains("PreToolUse"), "{out}");
+    {
+        let db = h.state.db.lock().unwrap();
+        let row = xmsg::storage::get_subagent(&db, &p_id, child_running)
+            .unwrap()
+            .unwrap();
+        assert!(
+            xmsg::storage::now_epoch_secs() - row.last_active < 10,
+            "PreToolUse hook must refresh last_active in DB: {row:?}"
+        );
+    }
+
+    // Long tool call (>900s idle inside one tool): listing drops it and drains queued mail to
+    // parent once without setting stopped_at; PostToolUse makes it live and in-turn again.
+    let (st_q, body_q) = h
+        .http_send(&format!("{p_id}/worker"), "queued-during-long-tool")
+        .await;
+    assert_eq!(st_q, 202, "{body_q}");
+    assert_eq!(body_q["outcome"], "queued", "{body_q}");
+    {
+        let db = h.state.db.lock().unwrap();
+        let old = xmsg::storage::now_epoch_secs() - xmsg::storage::SUBAGENT_IDLE_TTL_SECS - 10;
+        db.execute(
+            "UPDATE subagents SET bound_at = ?1, last_active = ?1 WHERE parent = ?2 AND agent_id = ?3",
+            rusqlite::params![old, p_id, child_running],
+        )
+        .unwrap();
+    }
+    let live_idle = h.http_list("status=live&kind=subagent").await;
+    assert!(
+        !live_idle
+            .iter()
+            .any(|r| r["address"] == format!("{p_id}/worker@{}", h.node_name)),
+        "idle child (>900s) must leave live listing: {live_idle:?}"
+    );
+    let p_lines = p_sock.wait_for_lines(1).await;
+    assert!(
+        p_lines[0].contains("queued-during-long-tool"),
+        "queued mail must drain to parent once after TTL: {:?}",
+        p_lines
+    );
+    {
+        let db = h.state.db.lock().unwrap();
+        let row = xmsg::storage::get_subagent(&db, &p_id, child_running)
+            .unwrap()
+            .unwrap();
+        assert!(
+            row.stopped_at.is_none() && row.turn_pid.is_some(),
+            "idle sweep must NOT set stopped_at when parent process is live: {row:?}"
+        );
+    }
+
+    // PostToolUse returns from the long tool call -> refreshes last_active, makes child live
+    // and in-turn again, and new mail goes to the child's own mailbox.
+    let post_hook_in = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": p_id,
+        "agent_id": child_running,
+        "tool_name": "Bash",
+        "tool_response": {},
+    })
+    .to_string();
+    let sock = h.agent_sock.clone();
+    let post_out = tokio::task::spawn_blocking(move || {
+        xmsg::agent::run_claude_hook(&post_hook_in, Some(&sock))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(post_out, "{}");
+    let live_resumed = h.http_list("status=live&kind=subagent").await;
+    assert!(
+        live_resumed
+            .iter()
+            .any(|r| r["address"] == format!("{p_id}/worker@{}", h.node_name)),
+        "PostToolUse after >900s tool call must make child live again: {live_resumed:?}"
+    );
+    let (st_mb, body_mb) = h
+        .http_send(&format!("{p_id}/worker"), "mail-to-resumed-mailbox")
+        .await;
+    assert_eq!(st_mb, 202, "{body_mb}");
+    assert_eq!(body_mb["outcome"], "queued", "{body_mb}");
+    let inbox_r = h
+        .agent_frame(json!({
+            "action": "inbox",
+            "wait": 0,
+            "as_agent": child_running,
+        }))
+        .await;
+    let msgs = inbox_r["messages"].as_array().unwrap();
+    assert!(
+        msgs.iter().any(|m| m["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mail-to-resumed-mailbox")),
+        "new mail after PostToolUse must go to child's own mailbox: {inbox_r}"
+    );
+
+    // A child whose process is gone is still stopped by the sweep.
+    let child_gone = "33333333333333334";
+    h.agent_frame(json!({
+        "action": "subagent",
+        "event": "start",
+        "agent_id": child_gone,
+        "name": "gone-worker",
+    }))
+    .await;
+    {
+        let db = h.state.db.lock().unwrap();
+        db.execute(
+            "UPDATE subagents SET turn_pid = 999999, turn_start = 'dead-start' WHERE parent = ?1 AND agent_id = ?2",
+            rusqlite::params![p_id, child_gone],
+        )
+        .unwrap();
+    }
+    let _ = h.http_list("status=live&kind=subagent").await;
+    {
+        let db = h.state.db.lock().unwrap();
+        let row = xmsg::storage::get_subagent(&db, &p_id, child_gone)
+            .unwrap()
+            .unwrap();
+        assert!(
+            row.stopped_at.is_some() && row.turn_pid.is_none(),
+            "child with gone process must still be stopped by sweep: {row:?}"
+        );
+    }
 }

@@ -1813,7 +1813,7 @@ pub fn sweep_agy_subagent_queues(
         if crate::claim::is_subagent_in_turn(proc_root, &sub) {
             continue;
         }
-        if sub.turn_pid.is_some() {
+        if sub.turn_pid.is_some() && !crate::claim::is_subagent_turn_proc_live(proc_root, &sub) {
             let _ = crate::storage::subagent_stop_turn(conn, &sub.parent, &sub.agent_id);
         }
         if !live_parents.contains(&sub.parent) {
