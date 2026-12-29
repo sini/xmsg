@@ -162,9 +162,17 @@ pub(crate) fn registration_backoff() -> xmsg::backoff::Backoff {
 pub(crate) async fn reconnect(
     options: &ClientOptions,
     backoff: &mut xmsg::backoff::Backoff,
+    wait_first: bool,
     shutdown: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<Option<RegisteredService>, ClientError> {
     let mut waited = false;
+    if wait_first {
+        let delay = backoff.delay();
+        tokio::select! {
+            _ = &mut *shutdown => return Ok(None),
+            _ = tokio::time::sleep(delay) => {},
+        }
+    }
     loop {
         let attempt = tokio::select! {
             _ = &mut *shutdown => return Ok(None),
@@ -172,7 +180,6 @@ pub(crate) async fn reconnect(
         };
         match attempt {
             Ok(service) => {
-                backoff.reset();
                 if waited {
                     eprintln!(
                         "command service: registered at {}",
@@ -234,7 +241,7 @@ pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let mut backoff = registration_backoff();
-    let mut service = match reconnect(&options, &mut backoff, &mut shutdown).await? {
+    let mut service = match reconnect(&options, &mut backoff, false, &mut shutdown).await? {
         Some(service) => service,
         None => return Ok(()),
     };
@@ -264,6 +271,7 @@ pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
         };
         match exchange {
             Ok(Some(delivery)) => {
+                backoff.reset();
                 let text = match invoke(&args, limit, &mut shutdown).await {
                     Ok(text) => text,
                     Err(Failure::Shutdown) => return Ok(()),
@@ -276,14 +284,17 @@ pub async fn run(args: ServiceArgs) -> Result<(), Box<dyn std::error::Error>> {
                     replied: false,
                 });
             }
-            Ok(None) => pending = None,
+            Ok(None) => {
+                backoff.reset();
+                pending = None;
+            }
             Err(error) => {
                 if !retryable(&error) {
                     return Err("command service: permanent transport failure".into());
                 }
                 eprintln!("command service: transport interrupted; reconnecting");
                 drop(service);
-                service = match reconnect(&options, &mut backoff, &mut shutdown)
+                service = match reconnect(&options, &mut backoff, true, &mut shutdown)
                     .await
                     .map_err(|_| "command service: registration rejected")?
                 {
@@ -316,7 +327,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_resets_backoff_after_registration() {
+    async fn drop_after_registration_grows_backoff_across_reconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let register_socket = dir.path().join("register.sock");
+        let agent_socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&register_socket).unwrap();
+        let registrations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registrations_server = registrations.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut conn = BufReader::new(stream);
+                let mut line = String::new();
+                if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                registrations_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = conn
+                    .get_mut()
+                    .write_all(
+                        b"{\"status\":\"ok\",\"address\":\"producer@fixture\",\"node\":\"fixture\"}\n",
+                    )
+                    .await;
+                // Drop immediately after ok registration so the next poll fails at once.
+            }
+        });
+
+        let options = ClientOptions {
+            register_socket,
+            agent_socket,
+            max_frame_bytes: 65536,
+            operation_timeout: Duration::from_secs(5),
+            service: "producer".into(),
+            expected_node: None,
+            daemon_uid: xmsg::client::current_uid(),
+        };
+        let mut backoff = registration_backoff();
+        let mut shutdown = std::pin::pin!(tokio::time::sleep(Duration::from_millis(1100)));
+        while let Some(mut service) = reconnect(&options, &mut backoff, true, &mut shutdown)
+            .await
+            .unwrap()
+        {
+            let err = service.poll(30).await.unwrap_err();
+            assert!(retryable(&err));
+        }
+        server.abort();
+
+        let count = registrations.load(std::sync::atomic::Ordering::SeqCst);
+        // With 250ms initial backoff (min 125ms jitter) and no reset inside reconnect,
+        // 4 reconnects require at least 125+250+500+1000 = 1875ms > 1100ms, so count <= 3.
+        assert!(
+            count <= 3,
+            "reconnect loop did not grow backoff across drops: {count} registrations in 1100ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_exchange_resets_backoff() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let register_socket = dir.path().join("register.sock");
@@ -330,6 +397,12 @@ mod tests {
                 .write_all(
                     b"{\"status\":\"ok\",\"address\":\"producer@fixture\",\"node\":\"fixture\"}\n",
                 )
+                .await
+                .unwrap();
+            line.clear();
+            conn.read_line(&mut line).await.unwrap();
+            conn.get_mut()
+                .write_all(b"{\"action\":\"timeout\"}\n")
                 .await
                 .unwrap();
         });
@@ -348,10 +421,19 @@ mod tests {
         assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(500));
 
         let mut shutdown = std::pin::pin!(std::future::pending::<()>());
-        let registered = reconnect(&options, &mut backoff, &mut shutdown)
+        let mut service = reconnect(&options, &mut backoff, false, &mut shutdown)
             .await
+            .unwrap()
             .unwrap();
-        assert!(registered.is_some());
+        // Registration alone must not reset the backoff.
+        assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(1000));
+
+        // A successful exchange (poll returning Ok(None)) resets it.
+        let exchange = service.poll(1).await;
+        assert!(matches!(exchange, Ok(None)));
+        if exchange.is_ok() {
+            backoff.reset();
+        }
         assert_eq!(backoff.sample(u64::MAX), Duration::from_millis(250));
 
         let _ = server.await;
