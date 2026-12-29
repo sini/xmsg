@@ -3614,12 +3614,16 @@ pub(crate) struct ParkedCodexSubagentFallback {
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-static AFTER_PARKED_ROLLOUT_VERIFY: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
+static AFTER_PARKED_ROLLOUT_VERIFY: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn set_after_parked_rollout_verify_hook(hook: impl FnOnce() + Send + 'static) {
-    *AFTER_PARKED_ROLLOUT_VERIFY.lock().unwrap() = Some(Box::new(hook));
+pub fn set_after_parked_rollout_verify_hook(root_id: &str, hook: impl FnOnce() + Send + 'static) {
+    AFTER_PARKED_ROLLOUT_VERIFY
+        .lock()
+        .unwrap()
+        .insert(root_id.to_string(), Box::new(hook));
 }
 
 /// Verify a direct Codex child `child_id` under a parked root `root_id` off the async threads
@@ -3723,7 +3727,7 @@ pub(crate) async fn resolve_parked_codex_subagent_fallback(
     })?;
 
     #[cfg(any(test, feature = "test-hooks"))]
-    if let Some(hook) = AFTER_PARKED_ROLLOUT_VERIFY.lock().unwrap().take() {
+    if let Some(hook) = AFTER_PARKED_ROLLOUT_VERIFY.lock().unwrap().remove(root_id) {
         hook();
     }
 

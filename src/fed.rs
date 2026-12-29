@@ -5982,8 +5982,8 @@ async fn deliver_federated_reply_presented(
 ) -> Result<&'static str, AppError> {
     if ret_harness == "codex" {
         let local = fed_state.local();
-        if let Some((target_root, effective_text)) =
-            crate::surface::resolve_codex_reply_target(&local, ret_session_id, text).await
+        if let Some((target_root, subagent_header)) =
+            crate::surface::resolve_codex_reply_target(&local, ret_session_id).await
         {
             let original = {
                 let db = fed_state
@@ -6008,9 +6008,10 @@ async fn deliver_federated_reply_presented(
                     &local,
                     &original,
                     &target_root,
+                    subagent_header.as_deref(),
                     reply_id,
                     replier_badge,
-                    &effective_text,
+                    text,
                     ("fed", replier_id),
                     &replier_origin,
                     presentation,

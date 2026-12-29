@@ -4485,17 +4485,16 @@ struct ReplyDelivery<'a> {
     completes: bool,
 }
 
-/// Resolve a Codex reply target for `stage_codex_reply`: returns `Some((root_id, text))`
-/// for a root `P` or for a verified parked-parent fallback `<P>/<child>` (prepending the
-/// `to=<P>/<child> agent_id=<child>` header). Returns `None` when `<P>/<child>` is handled
+/// Resolve a Codex reply target for `stage_codex_reply`: returns `Some((root_id, subagent_header))`
+/// for a root `P` (`None` header) or for a verified parked-parent fallback `<P>/<child>`
+/// (`Some("to=<P>/<child> agent_id=<child>")`). Returns `None` when `<P>/<child>` is handled
 /// by `deliver_reply_to_sender` (live parent / in-turn / gone).
 pub(crate) async fn resolve_codex_reply_target(
     local: &Local<'_>,
     ret_session_id: &str,
-    text: &str,
-) -> Option<(String, String)> {
+) -> Option<(String, Option<String>)> {
     let Some((parent_ref, child_ref)) = crate::claim::split_subaddress(ret_session_id) else {
-        return Some((ret_session_id.to_string(), text.to_string()));
+        return Some((ret_session_id.to_string(), None));
     };
     if crate::codex::admit_codex_subagent(local.db, parent_ref, child_ref, None).is_ok() {
         return None;
@@ -4526,10 +4525,7 @@ pub(crate) async fn resolve_codex_reply_target(
     )
     .await
     .ok()?;
-    Some((
-        parent_ref.to_string(),
-        format!("{}\n{text}", fb.subagent_header),
-    ))
+    Some((parent_ref.to_string(), Some(fb.subagent_header)))
 }
 
 /// Commit reply recovery and definite non-handoff custody together before any relay.
@@ -4539,6 +4535,7 @@ pub(crate) async fn stage_codex_reply(
     local: &Local<'_>,
     msg: &MessageRecord,
     recipient: &str,
+    subagent_header: Option<&str>,
     id: &str,
     label: &str,
     text: &str,
@@ -4579,6 +4576,10 @@ pub(crate) async fn stage_codex_reply(
             None => attachment_lines(local, &reply_id)?,
         };
         let reference = origin.machine_ref();
+        let envelope_body = match subagent_header {
+            Some(header) => std::borrow::Cow::Owned(format!("{header}\n{text}")),
+            None => std::borrow::Cow::Borrowed(text),
+        };
         let envelope = DeliveryEnvelope {
             from: &replier_label,
             reference: reference.as_deref(),
@@ -4593,7 +4594,7 @@ pub(crate) async fn stage_codex_reply(
                 .or_else(|| (return_host.is_none()).then_some(now)),
             attachment_lines: &attachment_summary,
         }
-        .render(text, false);
+        .render(&envelope_body, false);
         let queued = storage::PiPendingMessage {
             id: reply_id.clone(),
             session_id: ret_session_id.clone(),
@@ -4755,6 +4756,7 @@ pub(crate) async fn stage_codex_reply(
                     local,
                     msg,
                     recipient,
+                    subagent_header,
                     id,
                     label,
                     text,
@@ -4949,16 +4951,17 @@ async fn deliver_reply(
     // (XF2), so a recipient that replies the instant it is woken finds the row before
     // `deliver_reply` returns; if the push fails, the row is deleted below.
     if remote_host.is_none() && !is_forwarded && has_inbox && ret_harness == "codex" {
-        if let Some((target_root, effective_text)) =
-            resolve_codex_reply_target(&state.local(), &ret_session_id, text).await
+        if let Some((target_root, subagent_header)) =
+            resolve_codex_reply_target(&state.local(), &ret_session_id).await
         {
             if let Some(record) = stage_codex_reply(
                 &state.local(),
                 &msg,
                 &target_root,
+                subagent_header.as_deref(),
                 &reply_id,
                 &replier_label,
-                &effective_text,
+                text,
                 (&caller.harness, &caller.session_id),
                 &Sender::Session(caller.clone()).origin(&state.node_name),
                 ReplyPresentation {
