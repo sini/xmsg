@@ -35,6 +35,7 @@
             XMSG_EXECUTOR_BIN = "${inputs.xmsg.packages.${system}.xmsg-executor}/bin/xmsg-executor";
             XMSG_REQUIRE_EXECUTOR = "1";
             XMSG_EXECUTOR_REQUIRE_TMUX = "1";
+            XMSG_EXECUTOR_REQUIRE_HERDR = "1";
             nativeBuildInputs =
               if linux then
                 [
@@ -42,12 +43,14 @@
                   pkgs.protobuf
                   pkgs.git
                   pkgs.tmux
+                  pkgs.herdr
                 ]
               else
                 [
                   pkgs.python3
                   pkgs.git
                   pkgs.tmux
+                  pkgs.herdr
                 ];
           }
         )).overrideAttrs

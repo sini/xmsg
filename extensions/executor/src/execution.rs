@@ -1234,18 +1234,14 @@ impl Journal {
         Ok(label.map(xmsg::client::PendingLaunchLabel::new))
     }
 
-    pub(crate) fn authorize_native_launch(
-        &mut self,
+    fn authorize_tx(
+        tx: &Transaction<'_>,
+        policy: &crate::runtime_policy::RuntimePolicy,
         admission: i64,
         identity: &ExecutionIdentity,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         passed_env_names: &[String],
-    ) -> Result<(), ErrorCode> {
-        let policy = self.runtime_policy.clone().ok_or(ErrorCode::NotSupported)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(journal::metadata_error)?;
+    ) -> Result<DispatchRecord, ErrorCode> {
         let valid: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",
@@ -1256,8 +1252,8 @@ impl Journal {
         if !valid {
             return Err(ErrorCode::RequestConflict);
         }
-        let row = dispatch(&tx, admission)?;
-        let revision = authorize(&tx, &row, clock()?)?;
+        let row = dispatch(tx, admission)?;
+        let revision = authorize(tx, &row, clock()?)?;
         if revision != identity.policy_revision {
             return Err(ErrorCode::RequestConflict);
         }
@@ -1265,13 +1261,13 @@ impl Journal {
             &row.resolved,
             revision,
             clock,
-            journal::runtime_disabled(&tx)?,
+            journal::runtime_disabled(tx)?,
         )?;
-        policy.callers.require(&tx, admission, revision, clock()?)?;
+        policy.callers.require(tx, admission, revision, clock()?)?;
         if !passed_env_names.is_empty() {
             let names = serde_json::to_string(passed_env_names).map_err(storage)?;
             journal::audit(
-                &tx,
+                tx,
                 &row.principal,
                 &row.request.request_id,
                 &format!("launch_env_names:{names}"),
@@ -1279,8 +1275,30 @@ impl Journal {
             )?;
         }
         clock()?;
-        tx.commit().map_err(journal::metadata_error)?;
-        Ok(())
+        Ok(row)
+    }
+
+    pub(crate) fn spawn_native_in_tx<T>(
+        &mut self,
+        admission: i64,
+        identity: &ExecutionIdentity,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        passed_env_names: &[String],
+        launch_fn: impl FnOnce() -> Result<T, crate::supervisor::SupervisorError>,
+    ) -> Result<Result<T, crate::supervisor::SupervisorError>, ErrorCode> {
+        let policy = self.runtime_policy.clone().ok_or(ErrorCode::NotSupported)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let _row = Self::authorize_tx(&tx, &policy, admission, identity, clock, passed_env_names)?;
+        match launch_fn() {
+            Ok(result) => {
+                tx.commit().map_err(journal::metadata_error)?;
+                Ok(Ok(result))
+            }
+            Err(err) => Ok(Err(err)),
+        }
     }
 
     pub(crate) fn spawn_native_backend(
@@ -1296,39 +1314,7 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(journal::metadata_error)?;
-        let valid: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",
-                params![admission, serde_json::to_string(identity).map_err(storage)?],
-                |r| r.get(0),
-            )
-            .map_err(storage)?;
-        if !valid {
-            return Err(ErrorCode::RequestConflict);
-        }
-        let row = dispatch(&tx, admission)?;
-        let revision = authorize(&tx, &row, clock()?)?;
-        if revision != identity.policy_revision {
-            return Err(ErrorCode::RequestConflict);
-        }
-        policy.require_at(
-            &row.resolved,
-            revision,
-            clock,
-            journal::runtime_disabled(&tx)?,
-        )?;
-        policy.callers.require(&tx, admission, revision, clock()?)?;
-        if !passed_env_names.is_empty() {
-            let names = serde_json::to_string(passed_env_names).map_err(storage)?;
-            journal::audit(
-                &tx,
-                &row.principal,
-                &row.request.request_id,
-                &format!("launch_env_names:{names}"),
-                clock()?,
-            )?;
-        }
-        clock()?;
+        let row = Self::authorize_tx(&tx, &policy, admission, identity, clock, passed_env_names)?;
         let mut child =
             xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())
                 .map_err(storage)?;

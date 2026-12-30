@@ -1672,6 +1672,7 @@ mod tests {
                 managed_codex_supervisor_pid: None,
                 managed_codex_supervisor_start: None,
                 exit_status_path: None,
+                terminal_nonce: None,
             };
             let thread_directory = workspace.clone();
             (
@@ -1906,6 +1907,7 @@ else:
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
             exit_status_path: None,
+            terminal_nonce: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1944,6 +1946,7 @@ else:
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
             exit_status_path: None,
+            terminal_nonce: None,
         };
         let err = run(handoff, &runtime, 300).unwrap_err();
         assert!(matches!(err, SupervisorError::BackendUnavailable));
@@ -1983,6 +1986,7 @@ else:
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
             exit_status_path: None,
+            terminal_nonce: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -2023,6 +2027,7 @@ else:
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
             exit_status_path: None,
+            terminal_nonce: None,
         };
         let err = run(handoff, &runtime, 20_000).unwrap_err();
         match err {

@@ -228,20 +228,30 @@ struct TerminalExec {
     managed_codex_supervisor_start: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_status_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_nonce: Option<String>,
 }
 
 /// One multiplexer's operations on the sessions this executor launches.
 pub(crate) trait MultiplexerAdapter {
     fn prepare_server(&self, directory: &Path, deadline: Instant) -> Result<(), SupervisorError>;
-    /// Optional direct launch without spawning a client command (used by socket-API adapters).
-    fn launch_direct(
+    fn prepare_direct_launch(
         &self,
         _name: &str,
         _workspace: &Path,
+        _deadline: Instant,
+    ) -> Option<Result<String, SupervisorError>> {
+        None
+    }
+    fn launch_direct_prepared(
+        &self,
+        _name: &str,
+        _workspace: &Path,
+        _prepared: &str,
         _program: &[OsString],
         _deadline: Instant,
-    ) -> Option<Result<TerminalAttach, SupervisorError>> {
-        None
+    ) -> Result<TerminalAttach, SupervisorError> {
+        unreachable!("launch_direct_prepared only for direct adapters")
     }
     /// The command that creates session `name` running `program` in `workspace`, detached, and
     /// prints the new pane's id and process id.
@@ -632,9 +642,104 @@ struct Herdr {
     session: String,
     workspace: Option<String>,
     systemd_run: Option<PinnedExecutable>,
+    env: Vec<(OsString, OsString)>,
 }
 
 const HERDR_MIN_PROTOCOL: u64 = 22;
+const HERDR_RPC_MAX_LINE: usize = 4 * 1024 * 1024;
+const TERMINAL_WORKER_FILE: &str = "terminal-worker.json";
+
+#[derive(Serialize, Deserialize)]
+struct TerminalWorkerIdentity {
+    pid: u32,
+    start: u64,
+    boot: String,
+    nonce: String,
+}
+
+fn herdr_worker_pid(directory: &Path, nonce: &str) -> Option<u32> {
+    let raw = std::fs::read_to_string(directory.join(TERMINAL_WORKER_FILE)).ok()?;
+    let id: TerminalWorkerIdentity = serde_json::from_str(&raw).ok()?;
+    if id.nonce != nonce {
+        return None;
+    }
+    let boot = crate::supervisor::boot_id()?;
+    if id.boot != boot {
+        return None;
+    }
+    let start = crate::supervisor::process_start(id.pid)?;
+    (start == id.start).then_some(id.pid)
+}
+
+pub(crate) fn herdr_rpc(
+    socket: &Path,
+    method: &str,
+    params: serde_json::Value,
+    deadline: Instant,
+) -> Result<serde_json::Value, ErrorCode> {
+    use std::io::{BufRead, BufReader, ErrorKind};
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ErrorCode::DeadlineExpired);
+    }
+    let mut stream = UnixStream::connect(socket).map_err(|_| ErrorCode::SocketUnavailable)?;
+    let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
+    let req = serde_json::json!({
+        "id": "1",
+        "method": method,
+        "params": params,
+    });
+    writeln!(stream, "{req}").map_err(|_| ErrorCode::SocketUnavailable)?;
+
+    let mut reader = BufReader::new(&stream);
+    let mut buf = Vec::new();
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(rem.min(Duration::from_millis(200))));
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err(ErrorCode::SocketUnavailable);
+                }
+                break;
+            }
+            Ok(_) => {
+                if buf.len() > HERDR_RPC_MAX_LINE {
+                    return Err(ErrorCode::MalformedFrame);
+                }
+                if buf.ends_with(b"\n") {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(ErrorCode::DeadlineExpired);
+                }
+            }
+            Err(_) => return Err(ErrorCode::SocketUnavailable),
+        }
+    }
+    if buf.len() > HERDR_RPC_MAX_LINE {
+        return Err(ErrorCode::MalformedFrame);
+    }
+    let resp: serde_json::Value =
+        serde_json::from_slice(&buf).map_err(|_| ErrorCode::MalformedFrame)?;
+    if resp.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(ErrorCode::SocketUnavailable);
+    }
+    Ok(resp["result"].clone())
+}
 
 fn default_herdr_socket(session: &str) -> PathBuf {
     let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
@@ -669,7 +774,26 @@ impl Herdr {
             session,
             workspace: config.workspace.clone(),
             systemd_run: config.systemd_run.clone(),
+            env: Vec::new(),
         }
+    }
+
+    fn home_dir(&self) -> OsString {
+        if let Some((_, val)) = self.env.iter().find(|(k, _)| k == "HOME") {
+            return val.clone();
+        }
+        if let Some(val) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return val;
+        }
+        // Runtime processes run under env_clear(); recover HOME from `<home>/.config/herdr/sessions/<session>/herdr.sock`.
+        let mut cur = self.socket.as_path();
+        for _ in 0..5 {
+            let Some(parent) = cur.parent() else {
+                return OsString::from("/tmp");
+            };
+            cur = parent;
+        }
+        cur.as_os_str().to_os_string()
     }
 
     fn status_server(
@@ -677,6 +801,10 @@ impl Herdr {
         deadline: Instant,
     ) -> Result<Option<serde_json::Value>, SupervisorError> {
         let mut command = Command::new(&self.executable.path);
+        command.env("HOME", self.home_dir());
+        for (k, v) in &self.env {
+            command.env(k, v);
+        }
         command
             .args(["--session", &self.session, "status", "server", "--json"])
             .stdin(Stdio::null())
@@ -707,35 +835,11 @@ impl Herdr {
         params: serde_json::Value,
         deadline: Instant,
     ) -> Result<serde_json::Value, SupervisorError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ErrorCode::DeadlineExpired.into());
-        }
-        let mut stream =
-            UnixStream::connect(&self.socket).map_err(|_| SupervisorError::BackendUnavailable)?;
-        let _ = stream.set_read_timeout(Some(remaining));
-        let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
-        let req = serde_json::json!({
-            "id": "1",
-            "method": method,
-            "params": params,
-        });
-        writeln!(stream, "{req}").map_err(|_| SupervisorError::BackendUnavailable)?;
-        let mut line = String::new();
-        let n = {
-            use std::io::BufRead;
-            std::io::BufReader::new(&stream).read_line(&mut line)
-        }
-        .map_err(|_| SupervisorError::BackendUnavailable)?;
-        if n == 0 {
-            return Err(SupervisorError::BackendUnavailable);
-        }
-        let resp: serde_json::Value =
-            serde_json::from_str(&line).map_err(|_| SupervisorError::Protocol)?;
-        if resp.get("error").is_some() {
-            return Err(SupervisorError::BackendUnavailable);
-        }
-        Ok(resp["result"].clone())
+        herdr_rpc(&self.socket, method, params, deadline).map_err(|code| match code {
+            ErrorCode::DeadlineExpired => SupervisorError::from(code),
+            ErrorCode::MalformedFrame => SupervisorError::Protocol,
+            _ => SupervisorError::BackendUnavailable,
+        })
     }
 
     fn pane_text(&self, pane_id: &str, deadline: Instant) -> Result<String, SupervisorError> {
@@ -747,7 +851,30 @@ impl Herdr {
             }),
             deadline,
         )?;
-        Ok(res["read"]["text"].as_str().unwrap_or_default().to_owned())
+        res["read"]["text"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(SupervisorError::Protocol)
+    }
+
+    fn verify_pane_pid(
+        &self,
+        attach: &TerminalAttach,
+        deadline: Instant,
+    ) -> Result<(), SupervisorError> {
+        let info = self.rpc_before(
+            "pane.process_info",
+            serde_json::json!({ "pane_id": attach.pane }),
+            deadline,
+        )?;
+        let shell_pid = info["process_info"]["shell_pid"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok());
+        if shell_pid == Some(attach.pid) {
+            Ok(())
+        } else {
+            Err(SupervisorError::BackendUnavailable)
+        }
     }
 
     fn ensure_workspace(
@@ -756,16 +883,15 @@ impl Herdr {
         label: &str,
         deadline: Instant,
     ) -> Result<String, SupervisorError> {
+        let list = self.rpc_before("workspace.list", serde_json::json!({}), deadline)?;
         if let Some(ref ws) = self.workspace {
-            if let Ok(list) = self.rpc_before("workspace.list", serde_json::json!({}), deadline) {
-                if let Some(items) = list["workspaces"].as_array() {
-                    if let Some(found) = items.iter().find(|w| {
-                        w["workspace_id"].as_str() == Some(ws.as_str())
-                            || w["label"].as_str() == Some(ws.as_str())
-                    }) {
-                        if let Some(id) = found["workspace_id"].as_str() {
-                            return Ok(id.to_owned());
-                        }
+            if let Some(items) = list["workspaces"].as_array() {
+                if let Some(found) = items.iter().find(|w| {
+                    w["workspace_id"].as_str() == Some(ws.as_str())
+                        || w["label"].as_str() == Some(ws.as_str())
+                }) {
+                    if let Some(id) = found["workspace_id"].as_str() {
+                        return Ok(id.to_owned());
                     }
                 }
             }
@@ -783,14 +909,12 @@ impl Herdr {
                 .map(str::to_owned)
                 .ok_or(SupervisorError::Protocol);
         }
-        if let Ok(list) = self.rpc_before("workspace.list", serde_json::json!({}), deadline) {
-            if let Some(first) = list["workspaces"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|w| w["workspace_id"].as_str())
-            {
-                return Ok(first.to_owned());
-            }
+        if let Some(first) = list["workspaces"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|w| w["workspace_id"].as_str())
+        {
+            return Ok(first.to_owned());
         }
         let created = self.rpc_before(
             "workspace.create",
@@ -825,12 +949,15 @@ impl MultiplexerAdapter for Herdr {
                 .env_clear()
                 .env("LC_ALL", "C")
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+                .env("HOME", self.home_dir())
                 .env("XDG_RUNTIME_DIR", crate::supervisor::systemd_runtime_dir());
             for var in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
                 if let Some(val) = std::env::var_os(var) {
                     command.env(var, val);
                 }
+            }
+            for (k, v) in &self.env {
+                command.env(k, v);
             }
             command
                 .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
@@ -845,6 +972,20 @@ impl MultiplexerAdapter for Herdr {
                 xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
         } else {
             let mut command = Command::new(&self.executable.path);
+            command
+                .env_clear()
+                .env("LC_ALL", "C")
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", self.home_dir())
+                .env("XDG_RUNTIME_DIR", crate::supervisor::systemd_runtime_dir());
+            for var in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
+                if let Some(val) = std::env::var_os(var) {
+                    command.env(var, val);
+                }
+            }
+            for (k, v) in &self.env {
+                command.env(k, v);
+            }
             command
                 .args(["--session", &self.session, "server"])
                 .stdin(Stdio::null())
@@ -869,76 +1010,83 @@ impl MultiplexerAdapter for Herdr {
         Err(SupervisorError::BackendUnavailable)
     }
 
-    fn launch_direct(
+    fn prepare_direct_launch(
         &self,
         name: &str,
         workspace: &Path,
+        deadline: Instant,
+    ) -> Option<Result<String, SupervisorError>> {
+        Some(self.ensure_workspace(workspace, name, deadline))
+    }
+
+    fn launch_direct_prepared(
+        &self,
+        name: &str,
+        workspace: &Path,
+        ws_id: &str,
         program: &[OsString],
         deadline: Instant,
-    ) -> Option<Result<TerminalAttach, SupervisorError>> {
-        Some((|| {
-            let ws_id = self.ensure_workspace(workspace, name, deadline)?;
-            let argv: Vec<String> = program
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
-            let layout = serde_json::json!({
-                "workspace_id": ws_id,
-                "focus": false,
-                "tab_label": name,
-                "root": {
-                    "type": "pane",
-                    "label": name,
-                    "cwd": workspace.to_string_lossy(),
-                    "command": argv,
-                }
-            });
-            let applied = self.rpc_before("layout.apply", layout, deadline)?;
-            let pane_id = applied["layout"]["root"]["pane_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or(SupervisorError::Protocol)?
-                .to_owned();
-            let mut pid = 0u32;
-            while Instant::now() < deadline {
-                if let Ok(info) = self.rpc_before(
-                    "pane.process_info",
-                    serde_json::json!({ "pane_id": pane_id }),
-                    deadline,
-                ) {
-                    if let Some(p) = info["process_info"]["shell_pid"]
-                        .as_u64()
-                        .and_then(|v| u32::try_from(v).ok())
-                        .filter(|&v| v > 0)
-                    {
-                        pid = p;
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(20));
+    ) -> Result<TerminalAttach, SupervisorError> {
+        let argv: Vec<String> = program
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let layout = serde_json::json!({
+            "workspace_id": ws_id,
+            "focus": false,
+            "tab_label": name,
+            "root": {
+                "type": "pane",
+                "label": name,
+                "cwd": workspace.to_string_lossy(),
+                "command": argv,
             }
-            if pid == 0 {
-                let _ = self.rpc_before(
-                    "pane.close",
-                    serde_json::json!({ "pane_id": pane_id }),
-                    Instant::now() + COMMAND_BOUND,
-                );
-                return Err(SupervisorError::BackendUnavailable);
+        });
+        let applied = self.rpc_before("layout.apply", layout, deadline)?;
+        let pane_id = applied["layout"]["root"]["pane_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(SupervisorError::Protocol)?
+            .to_owned();
+        let mut pid = 0u32;
+        while Instant::now() < deadline {
+            if let Ok(info) = self.rpc_before(
+                "pane.process_info",
+                serde_json::json!({ "pane_id": pane_id }),
+                deadline,
+            ) {
+                if let Some(p) = info["process_info"]["shell_pid"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                {
+                    pid = p;
+                    break;
+                }
             }
-            Ok(TerminalAttach {
-                kind: MultiplexerKind::Herdr,
-                session: self.session.clone(),
-                pane: pane_id,
-                pid,
-                socket: Some(self.socket.clone()),
-                command: format!(
-                    "{} --session {} session attach {}",
-                    shell_word(&self.executable.path),
-                    self.session,
-                    self.session
-                ),
-            })
-        })())
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if pid == 0 {
+            let _ = self.rpc_before(
+                "pane.close",
+                serde_json::json!({ "pane_id": pane_id }),
+                Instant::now() + COMMAND_BOUND,
+            );
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        Ok(TerminalAttach {
+            kind: MultiplexerKind::Herdr,
+            session: self.session.clone(),
+            pane: pane_id,
+            pid,
+            socket: Some(self.socket.clone()),
+            command: format!(
+                "{} --session {} session attach {}",
+                shell_word(&self.executable.path),
+                self.session,
+                self.session
+            ),
+        })
     }
 
     fn launch_command(&self, _name: &str, _workspace: &Path, _program: &[OsString]) -> Command {
@@ -960,13 +1108,15 @@ impl MultiplexerAdapter for Herdr {
     }
 
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError> {
+        let deadline = Instant::now() + COMMAND_BOUND;
+        self.verify_pane_pid(attach, deadline)?;
         self.rpc_before(
             "pane.send_input",
             serde_json::json!({
                 "pane_id": attach.pane,
                 "keys": keys,
             }),
-            Instant::now() + COMMAND_BOUND,
+            deadline,
         )?;
         Ok(())
     }
@@ -1025,6 +1175,8 @@ impl MultiplexerAdapter for Herdr {
         brief: &str,
         deadline: Instant,
     ) -> Result<(), SupervisorError> {
+        let bound = deadline.min(Instant::now() + TERMINAL_INPUT_BOUND);
+        self.verify_pane_pid(attach, bound)?;
         let line: String = brief
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -1036,30 +1188,24 @@ impl MultiplexerAdapter for Herdr {
                 "text": line,
                 "keys": ["Enter"],
             }),
-            deadline.min(Instant::now() + TERMINAL_INPUT_BOUND),
+            bound,
         )?;
         Ok(())
     }
 
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
-        // Signal the group only while the pane still runs the recorded process.
-        if let Ok(info) = self.rpc_before(
-            "pane.process_info",
-            serde_json::json!({ "pane_id": attach.pane }),
-            Instant::now() + COMMAND_BOUND,
-        ) {
-            let shell_pid = info["process_info"]["shell_pid"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok());
-            if shell_pid == Some(attach.pid) {
-                end_group(attach.pid)?;
-            }
+        // Signal and close the pane only while it still runs the recorded process.
+        if self
+            .verify_pane_pid(attach, Instant::now() + COMMAND_BOUND)
+            .is_ok()
+        {
+            end_group(attach.pid)?;
+            let _ = self.rpc_before(
+                "pane.close",
+                serde_json::json!({ "pane_id": attach.pane }),
+                Instant::now() + COMMAND_BOUND,
+            );
         }
-        let _ = self.rpc_before(
-            "pane.close",
-            serde_json::json!({ "pane_id": attach.pane }),
-            Instant::now() + COMMAND_BOUND,
-        );
         if !gone(attach.pid, STOP_BOUND) {
             return Err(SupervisorError::Unknown);
         }
@@ -1070,7 +1216,34 @@ impl MultiplexerAdapter for Herdr {
         self.stop(attach)
     }
 
-    fn abandon(&self, _name: &str) {}
+    fn abandon(&self, name: &str) {
+        let Ok(list) = self.rpc_before(
+            "tab.list",
+            serde_json::json!({}),
+            Instant::now() + COMMAND_BOUND,
+        ) else {
+            return;
+        };
+        let Some(tabs) = list["tabs"].as_array() else {
+            return;
+        };
+        for tab in tabs {
+            if tab["label"].as_str() == Some(name) {
+                if let Some(tab_id) = tab["tab_id"].as_str() {
+                    let _ = self.rpc_before(
+                        "tab.close",
+                        serde_json::json!({ "tab_id": tab_id }),
+                        Instant::now() + COMMAND_BOUND,
+                    );
+                }
+            }
+        }
+        let _ = self.rpc_before(
+            "tab.list",
+            serde_json::json!({}),
+            Instant::now() + COMMAND_BOUND,
+        );
+    }
 }
 
 /// A path as one shell word: bare when it needs no quoting, single-quoted otherwise.
@@ -1302,6 +1475,11 @@ impl TerminalBus {
         }
         let worker_pid = if self.managed_codex.is_some() {
             let Some(pid) = managed_codex::backend_pid(directory, &self.nonce) else {
+                return Ok(());
+            };
+            pid
+        } else if attach.kind == MultiplexerKind::Herdr {
+            let Some(pid) = herdr_worker_pid(directory, &self.nonce) else {
                 return Ok(());
             };
             pid
@@ -1799,6 +1977,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                 .ok_or(ErrorCode::InvalidConfiguration)?,
             exit_status_path: (config.adapter == MultiplexerKind::Herdr)
                 .then(|| directory.join("terminal-exit-status")),
+            terminal_nonce: (config.adapter == MultiplexerKind::Herdr)
+                .then(|| terminal_bus.as_ref().map(|bus| bus.nonce.clone()))
+                .flatten(),
         },
     )?;
     let launched = (|| {
@@ -1831,22 +2012,23 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             }
             unix_now()
         };
-        if let Some(direct) = {
-            let check = retry_metadata(&mut journal, launch_by, |j| {
+        if let Some(ws_res) = adapter.prepare_direct_launch(&name, &manifest.workspace, launch_by) {
+            let ws_id = ws_res?;
+            let attach = retry_metadata(&mut journal, launch_by, |j| {
                 clock()?;
-                j.authorize_native_launch(admission, identity, &clock, &passed)
-            });
-            match check {
-                Ok(()) => {
-                    adapter.launch_direct(&name, &manifest.workspace, &program_argv, launch_by)
-                }
-                Err(err) => Some(Err(err)),
-            }
-        } {
-            direct.map(|attach| {
-                let binding = crate::pane_view::record(config, &attach, "");
-                (attach, binding)
-            })
+                j.spawn_native_in_tx(admission, identity, &clock, &passed, || {
+                    adapter.launch_direct_prepared(
+                        &name,
+                        &manifest.workspace,
+                        &ws_id,
+                        &program_argv,
+                        launch_by,
+                    )
+                })
+            })?
+            .inspect_err(|_| adapter.abandon(&name))?;
+            let binding = crate::pane_view::record(config, &attach, "");
+            Ok((attach, binding))
         } else {
             let mut command = adapter.launch_command(&name, &manifest.workspace, &program_argv);
             let child = retry_metadata(&mut journal, launch_by, |j| {
@@ -2598,6 +2780,52 @@ fn persist<T>(
 /// `terminal-exec --manifest <file>`: the pane's first process. It reads and removes the
 /// private hand-off, checks the program against its pin, and replaces itself with it, so the
 /// pane's process is the harness and the environment never appears on a command line.
+fn write_exit_status(exit_path: &Path, code: i32) {
+    let tmp = exit_path.with_extension("tmp");
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+    {
+        let _ = writeln!(f, "{code}");
+        let _ = f.sync_all();
+        let _ = std::fs::rename(&tmp, exit_path);
+    }
+}
+
+fn write_terminal_worker(directory: &Path, pid: u32, nonce: &str) {
+    let (Some(start), Some(boot)) = (
+        crate::supervisor::process_start(pid),
+        crate::supervisor::boot_id(),
+    ) else {
+        return;
+    };
+    let identity = TerminalWorkerIdentity {
+        pid,
+        start,
+        boot,
+        nonce: nonce.to_owned(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&identity) else {
+        return;
+    };
+    let path = directory.join(TERMINAL_WORKER_FILE);
+    let tmp = path.with_extension("tmp");
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+    {
+        let _ = f.write_all(&bytes);
+        let _ = f.sync_all();
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 pub(crate) fn exec(manifest: &Path) -> ErrorCode {
     let handoff = crate::runtime_config::private_bytes(manifest, 1024 * 1024);
     // Removed whatever the read found: an unreadable hand-off still holds the environment.
@@ -2616,10 +2844,19 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
         let Some(directory) = manifest.parent() else {
             return ErrorCode::InvalidConfiguration;
         };
+        let exit_status_path = handoff.exit_status_path.clone();
         return match managed_codex::run(handoff, directory, timeout_ms) {
-            Ok(code) => std::process::exit(code),
+            Ok(code) => {
+                if let Some(ref exit_path) = exit_status_path {
+                    write_exit_status(exit_path, code);
+                }
+                std::process::exit(code)
+            }
             Err(error) => {
                 eprintln!("executor: managed Codex backend: {error}");
+                if let Some(ref exit_path) = exit_status_path {
+                    write_exit_status(exit_path, 1);
+                }
                 ErrorCode::NotSupported
             }
         };
@@ -2636,36 +2873,57 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
         .args(handoff.arguments)
         .current_dir(handoff.workspace);
     if let Some(exit_path) = handoff.exit_status_path {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
         static CHILD_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
         extern "C" fn forward_signal(sig: libc::c_int) {
-            let pid = CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+            let pid = CHILD_PID.load(std::sync::atomic::Ordering::Acquire);
             if pid > 0 {
                 unsafe {
                     libc::kill(pid, sig);
                 }
             }
         }
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT] {
+                libc::sigaddset(&mut mask, sig);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask);
+            command.pre_exec(move || {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                Ok(())
+            });
+        }
         let Ok(mut child) = command.spawn() else {
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+            }
             return ErrorCode::NotSupported;
         };
+        if let (Some(dir), Some(nonce)) = (exit_path.parent(), handoff.terminal_nonce.as_deref()) {
+            write_terminal_worker(dir, child.id(), nonce);
+        }
         CHILD_PID.store(
-            child.id() as libc::c_int,
-            std::sync::atomic::Ordering::SeqCst,
+            child.id() as libc::pid_t,
+            std::sync::atomic::Ordering::Release,
         );
         unsafe {
-            libc::signal(
-                libc::SIGTERM,
-                forward_signal as *const () as libc::sighandler_t,
-            );
-            libc::signal(
-                libc::SIGHUP,
-                forward_signal as *const () as libc::sighandler_t,
-            );
-            libc::signal(
-                libc::SIGINT,
-                forward_signal as *const () as libc::sighandler_t,
-            );
+            let mut sa_fwd: libc::sigaction = std::mem::zeroed();
+            sa_fwd.sa_sigaction = forward_signal as *const () as usize;
+            sa_fwd.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa_fwd.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa_fwd, std::ptr::null_mut());
+            libc::sigaction(libc::SIGHUP, &sa_fwd, std::ptr::null_mut());
+
+            let mut sa_ign: libc::sigaction = std::mem::zeroed();
+            sa_ign.sa_sigaction = libc::SIG_IGN;
+            libc::sigemptyset(&mut sa_ign.sa_mask);
+            libc::sigaction(libc::SIGINT, &sa_ign, std::ptr::null_mut());
+            libc::sigaction(libc::SIGQUIT, &sa_ign, std::ptr::null_mut());
+
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
         }
         let code = match child.wait() {
             Ok(status) => status
@@ -2673,19 +2931,8 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
             Err(_) => 1,
         };
-        CHILD_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-        let tmp = exit_path.with_extension("tmp");
-        if let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
-            let _ = writeln!(f, "{code}");
-            let _ = f.sync_all();
-            let _ = std::fs::rename(&tmp, &exit_path);
-        }
+        CHILD_PID.store(0, std::sync::atomic::Ordering::Release);
+        write_exit_status(&exit_path, code);
         std::process::exit(code);
     }
     let _ = command.exec();
@@ -3632,12 +3879,20 @@ print(json.dumps({
         let mut child = sleep_cmd.spawn().unwrap();
         let child_pid = child.id();
         let other_pane_pid = child_pid + 999_999;
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_srv = stopped.clone();
+        let sock_srv = sock.clone();
         let srv = std::thread::spawn(move || {
-            for conn in listener.incoming().take(2) {
+            for conn in listener.incoming() {
+                if stopped_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 let stream = conn.unwrap();
                 let mut reader = std::io::BufReader::new(&stream);
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    continue;
+                }
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let id = req["id"].as_str().unwrap_or("1");
                 let resp = match req["method"].as_str().unwrap_or("") {
@@ -3648,7 +3903,6 @@ print(json.dumps({
                             "process_info": { "pane_id": "w1:p2", "shell_pid": other_pane_pid }
                         }
                     }),
-                    "pane.close" => serde_json::json!({ "id": id, "result": { "type": "ok" } }),
                     other => unreachable!("unexpected method {other}"),
                 };
                 let mut w = &stream;
@@ -3664,6 +3918,7 @@ print(json.dumps({
             session: "stop-test".into(),
             workspace: None,
             systemd_run: None,
+            env: Vec::new(),
         };
         let attach = TerminalAttach {
             kind: MultiplexerKind::Herdr,
@@ -3673,12 +3928,177 @@ print(json.dumps({
             socket: Some(sock),
             command: "herdr".into(),
         };
-        let _ = herdr.stop(&attach);
+        assert!(matches!(herdr.stop(&attach), Err(SupervisorError::Unknown)));
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+        let _ = UnixStream::connect(&sock_srv);
         srv.join().unwrap();
         // Mismatched shell_pid (reused pane id) must NOT have been signaled/killed.
         assert!(child.try_wait().unwrap().is_none());
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn herdr_send_keys_and_submit_line_refuse_on_pid_mismatch() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_srv = stopped.clone();
+        let sock_srv = sock.clone();
+        let srv = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stopped_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let stream = conn.unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    continue;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_str().unwrap_or("1");
+                let resp = match req["method"].as_str().unwrap_or("") {
+                    "pane.process_info" => serde_json::json!({
+                        "id": id,
+                        "result": {
+                            "type": "pane_process_info",
+                            "process_info": { "pane_id": "w1:p2", "shell_pid": 999_999 }
+                        }
+                    }),
+                    other => unreachable!("unexpected method {other}"),
+                };
+                let mut w = &stream;
+                writeln!(w, "{resp}").unwrap();
+            }
+        });
+        let herdr = Herdr {
+            executable: PinnedExecutable {
+                path: "/bin/true".into(),
+                sha256: "a".repeat(64),
+            },
+            socket: sock.clone(),
+            session: "input-test".into(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Herdr,
+            session: "input-test".into(),
+            pane: "w1:p2".into(),
+            pid: 1234,
+            socket: Some(sock),
+            command: "herdr".into(),
+        };
+        assert!(matches!(
+            herdr.send_keys(&attach, &["Enter".into()]),
+            Err(SupervisorError::BackendUnavailable)
+        ));
+        assert!(matches!(
+            herdr.submit_line(
+                &attach,
+                dir.path(),
+                "nonce",
+                "hello",
+                Instant::now() + Duration::from_secs(2)
+            ),
+            Err(SupervisorError::BackendUnavailable)
+        ));
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+        let _ = UnixStream::connect(&sock_srv);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn herdr_abandon_closes_tab_by_label_on_dropped_reply() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let closed_srv = closed.clone();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_srv = stopped.clone();
+        let sock_srv = sock.clone();
+        let srv = std::thread::spawn(move || {
+            let mut open = true;
+            for conn in listener.incoming() {
+                if stopped_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let stream = conn.unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    continue;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_str().unwrap_or("1");
+                let resp = match req["method"].as_str().unwrap_or("") {
+                    "layout.apply" => {
+                        // Drop the connection without replying after creating the pane/tab.
+                        drop(stream);
+                        continue;
+                    }
+                    "tab.list" => {
+                        let tabs = if open {
+                            serde_json::json!([{ "tab_id": "t-orphan", "label": "agent-drop" }])
+                        } else {
+                            serde_json::json!([])
+                        };
+                        serde_json::json!({ "id": id, "result": { "tabs": tabs } })
+                    }
+                    "tab.close" => {
+                        let tab_id = req["params"]["tab_id"].as_str().unwrap_or("").to_owned();
+                        closed_srv.lock().unwrap().push(tab_id);
+                        open = false;
+                        serde_json::json!({ "id": id, "result": { "type": "ok" } })
+                    }
+                    other => unreachable!("unexpected method {other}"),
+                };
+                let mut w = &stream;
+                writeln!(w, "{resp}").unwrap();
+            }
+        });
+        let herdr = Herdr {
+            executable: PinnedExecutable {
+                path: "/bin/true".into(),
+                sha256: "a".repeat(64),
+            },
+            socket: sock,
+            session: "abandon-test".into(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        assert!(herdr
+            .launch_direct_prepared(
+                "agent-drop",
+                dir.path(),
+                "ws-1",
+                &[OsString::from("true")],
+                Instant::now() + Duration::from_secs(2),
+            )
+            .is_err());
+        herdr.abandon("agent-drop");
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+        let _ = UnixStream::connect(&sock_srv);
+        srv.join().unwrap();
+        assert_eq!(*closed.lock().unwrap(), vec!["t-orphan".to_owned()]);
+    }
+
+    #[test]
+    fn herdr_worker_pid_reads_valid_identity_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        write_terminal_worker(dir.path(), pid, "nonce-a");
+        assert_eq!(herdr_worker_pid(dir.path(), "nonce-a"), Some(pid));
+        assert_eq!(herdr_worker_pid(dir.path(), "nonce-b"), None);
     }
 
     #[test]
@@ -3693,6 +4113,7 @@ print(json.dumps({
             session: "exit-test".into(),
             workspace: None,
             systemd_run: None,
+            env: Vec::new(),
         };
         let attach = TerminalAttach {
             kind: MultiplexerKind::Herdr,
@@ -3727,6 +4148,7 @@ print(json.dumps({
             session: "compat-test".into(),
             workspace: None,
             systemd_run: None,
+            env: Vec::new(),
         };
         assert!(matches!(
             herdr.status_server(Instant::now() + Duration::from_secs(2)),
@@ -3743,6 +4165,53 @@ print(json.dumps({
                 .map(|d| d.join(name))
                 .find(|p| p.is_file())
                 .and_then(|p| p.canonicalize().ok())
+        };
+
+        struct BackendGuard(
+            MultiplexerKind,
+            PathBuf,
+            PathBuf,
+            String,
+            Vec<(OsString, OsString)>,
+        );
+        impl Drop for BackendGuard {
+            fn drop(&mut self) {
+                let mut cmd = std::process::Command::new(&self.1);
+                match self.0 {
+                    MultiplexerKind::Tmux => {
+                        cmd.args(["-S"]).arg(&self.2).arg("kill-server");
+                    }
+                    MultiplexerKind::Herdr => {
+                        for (k, v) in &self.4 {
+                            cmd.env(k, v);
+                        }
+                        cmd.args(["--session", &self.3, "server", "stop"]);
+                    }
+                    MultiplexerKind::Zellij => unreachable!(),
+                }
+                let _ = cmd.output();
+            }
+        }
+
+        let launch_any = |ad: &dyn MultiplexerAdapter,
+                          name: &str,
+                          root: &Path,
+                          argv: &[OsString],
+                          deadline: Instant|
+         -> Result<TerminalAttach, SupervisorError> {
+            if let Some(ws_res) = ad.prepare_direct_launch(name, root, deadline) {
+                let ws_id = ws_res?;
+                ad.launch_direct_prepared(name, root, &ws_id, argv, deadline)
+            } else {
+                let mut cmd = ad.launch_command(name, root, argv);
+                let out = cmd
+                    .output()
+                    .map_err(|_| SupervisorError::BackendUnavailable)?;
+                if !out.status.success() {
+                    return Err(SupervisorError::BackendUnavailable);
+                }
+                ad.launched(name, &String::from_utf8_lossy(&out.stdout))
+            }
         };
 
         for kind in [MultiplexerKind::Tmux, MultiplexerKind::Herdr] {
@@ -3778,87 +4247,128 @@ print(json.dumps({
             let sha = crate::runtime_config::ExecutableArtifact::observe(&exe)
                 .unwrap()
                 .sha256;
+            let rt_dir = root.join("rt");
+            std::fs::create_dir_all(&rt_dir).unwrap();
 
-            if kind == MultiplexerKind::Tmux {
-                let sock = root.join("tmux.sock");
-                struct TmuxGuard(PathBuf, PathBuf);
-                impl Drop for TmuxGuard {
-                    fn drop(&mut self) {
-                        let _ = std::process::Command::new(&self.0)
-                            .args(["-S"])
-                            .arg(&self.1)
-                            .arg("kill-server")
-                            .output();
-                    }
+            let (ad, _guard, sock_path, sess_name, env_vars) = match kind {
+                MultiplexerKind::Tmux => {
+                    let sock = root.join("tmux.sock");
+                    let cfg = MultiplexerConfig {
+                        adapter: MultiplexerKind::Tmux,
+                        observe_pane: false,
+                        executable: PinnedExecutable {
+                            path: exe.clone(),
+                            sha256: sha,
+                        },
+                        socket: Some(sock.clone()),
+                        session: None,
+                        workspace: None,
+                        session_prefix: "dual".into(),
+                        systemd_run: None,
+                    };
+                    let ad = adapter(&cfg).unwrap();
+                    let guard =
+                        BackendGuard(kind, exe.clone(), sock.clone(), String::new(), Vec::new());
+                    (ad, guard, sock, String::new(), Vec::new())
                 }
-                let _guard = TmuxGuard(exe.clone(), sock.clone());
-                let cfg = MultiplexerConfig {
-                    adapter: MultiplexerKind::Tmux,
-                    observe_pane: false,
-                    executable: PinnedExecutable {
-                        path: exe.clone(),
-                        sha256: sha,
-                    },
-                    socket: Some(sock),
-                    session: None,
-                    workspace: None,
-                    session_prefix: "dual".into(),
-                    systemd_run: None,
-                };
-                let ad = adapter(&cfg).unwrap();
-                let rt_dir = root.join("rt");
-                std::fs::create_dir_all(&rt_dir).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                ad.prepare_server(&rt_dir, deadline).unwrap();
+                MultiplexerKind::Herdr => {
+                    let home = root.join("home");
+                    let xdg_rt = root.join("xdg-rt");
+                    let xdg_cfg = root.join("xdg-cfg");
+                    let xdg_state = root.join("xdg-state");
+                    let xdg_data = root.join("xdg-data");
+                    for p in [&home, &xdg_rt, &xdg_cfg, &xdg_state, &xdg_data] {
+                        std::fs::create_dir_all(p).unwrap();
+                    }
+                    let sess = format!("dual-herdr-{}", std::process::id());
+                    let sock = xdg_cfg
+                        .join("herdr")
+                        .join("sessions")
+                        .join(&sess)
+                        .join("herdr.sock");
+                    let env = vec![
+                        (OsString::from("HOME"), home.into_os_string()),
+                        (OsString::from("XDG_RUNTIME_DIR"), xdg_rt.into_os_string()),
+                        (OsString::from("XDG_CONFIG_HOME"), xdg_cfg.into_os_string()),
+                        (OsString::from("XDG_STATE_HOME"), xdg_state.into_os_string()),
+                        (OsString::from("XDG_DATA_HOME"), xdg_data.into_os_string()),
+                    ];
+                    let ad: Box<dyn MultiplexerAdapter> = Box::new(Herdr {
+                        executable: PinnedExecutable {
+                            path: exe.clone(),
+                            sha256: sha,
+                        },
+                        socket: sock.clone(),
+                        session: sess.clone(),
+                        workspace: Some("dual-ws".into()),
+                        systemd_run: None,
+                        env: env.clone(),
+                    });
+                    let guard =
+                        BackendGuard(kind, exe.clone(), sock.clone(), sess.clone(), env.clone());
+                    (ad, guard, sock, sess, env)
+                }
+                MultiplexerKind::Zellij => unreachable!(),
+            };
 
-                let log = root.join("brief.log");
-                let prog = root.join("prog.sh");
-                std::fs::write(
-                    &prog,
-                    format!(
-                        "#!/bin/sh\nprintf '› Ask Codex to do anything\\n? for shortcuts\\n'\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> {}\nsleep 30\n",
-                        log.display()
-                    ),
-                )
+            let deadline = Instant::now() + Duration::from_secs(10);
+            ad.prepare_server(&rt_dir, deadline).unwrap();
+
+            // 1. launch + composer + brief once + stop
+            let log = root.join("brief.log");
+            let prog = root.join("prog.sh");
+            std::fs::write(
+                &prog,
+                format!(
+                    "#!/bin/sh\nprintf '› Ask Codex to do anything\\n? for shortcuts\\n'\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> {}\nsleep 30\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let attach = launch_any(
+                ad.as_ref(),
+                "dual-1",
+                &root,
+                &[prog.into_os_string()],
+                deadline,
+            )
+            .unwrap();
+            assert_eq!(attach.kind, kind);
+            let comp_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < comp_deadline {
+                if ad.composer(&attach, &Harness::Codex, comp_deadline) == Composer::Ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                ad.composer(&attach, &Harness::Codex, comp_deadline),
+                Composer::Ready
+            );
+            ad.submit_line(&attach, &rt_dir, "n1", "hello-dual", comp_deadline)
                 .unwrap();
-                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
-                let mut cmd = ad.launch_command("dual-t-1", &root, &[prog.into_os_string()]);
-                let out = cmd.output().unwrap();
-                assert!(out.status.success());
-                let attach = ad
-                    .launched("dual-t-1", &String::from_utf8_lossy(&out.stdout))
-                    .unwrap();
-                assert_eq!(attach.kind, MultiplexerKind::Tmux);
-                let comp_deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < comp_deadline {
-                    if ad.composer(&attach, &Harness::Codex, comp_deadline) == Composer::Ready {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                assert_eq!(
-                    ad.composer(&attach, &Harness::Codex, comp_deadline),
-                    Composer::Ready
-                );
-                ad.submit_line(&attach, &rt_dir, "n1", "hello-dual", comp_deadline)
-                    .unwrap();
-                let wait_brief = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < wait_brief && !log.exists() {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-                assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "hello-dual");
-                ad.stop(&attach).unwrap();
+            let wait_brief = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait_brief && !log.exists() {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "hello-dual");
+            ad.stop(&attach).unwrap();
 
+            // 2. exit status (tmux keeps pane exit; herdr reads terminal-exit-status)
+            if kind == MultiplexerKind::Tmux {
                 let exit_prog = root.join("exit7.sh");
                 std::fs::write(&exit_prog, "#!/bin/sh\nexit 7\n").unwrap();
                 std::fs::set_permissions(&exit_prog, std::fs::Permissions::from_mode(0o700))
                     .unwrap();
-                let mut cmd2 =
-                    ad.launch_command("dual-t-exit", &root, &[exit_prog.into_os_string()]);
-                let out2 = cmd2.output().unwrap();
-                let attach2 = ad
-                    .launched("dual-t-exit", &String::from_utf8_lossy(&out2.stdout))
-                    .unwrap();
+                let attach2 = launch_any(
+                    ad.as_ref(),
+                    "dual-exit",
+                    &root,
+                    &[exit_prog.into_os_string()],
+                    deadline,
+                )
+                .unwrap();
                 let wait_exit = Instant::now() + Duration::from_secs(5);
                 let mut code = None;
                 while Instant::now() < wait_exit {
@@ -3871,140 +4381,63 @@ print(json.dumps({
                 assert_eq!(code, Some(7));
                 ad.stop(&attach2).unwrap();
             } else {
-                let home = root.join("home");
-                let xdg_rt = root.join("xdg-rt");
-                let xdg_cfg = root.join("xdg-cfg");
-                let xdg_state = root.join("xdg-state");
-                let xdg_data = root.join("xdg-data");
-                for p in [&home, &xdg_rt, &xdg_cfg, &xdg_state, &xdg_data] {
-                    std::fs::create_dir_all(p).unwrap();
-                }
-                let sess = format!("dual-herdr-{}", std::process::id());
-                let sock = xdg_cfg
-                    .join("herdr")
-                    .join("sessions")
-                    .join(&sess)
-                    .join("herdr.sock");
-                struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
-                impl Drop for EnvGuard {
-                    fn drop(&mut self) {
-                        for (k, v) in self.0.drain(..) {
-                            match v {
-                                Some(val) => unsafe { std::env::set_var(k, val) },
-                                None => unsafe { std::env::remove_var(k) },
-                            }
-                        }
-                    }
-                }
-                struct HerdrGuard(PathBuf, String);
-                impl Drop for HerdrGuard {
-                    fn drop(&mut self) {
-                        let _ = std::process::Command::new(&self.0)
-                            .args(["--session", &self.1, "server", "stop"])
-                            .output();
-                    }
-                }
-                let saved = [
-                    "HOME",
-                    "XDG_RUNTIME_DIR",
-                    "XDG_CONFIG_HOME",
-                    "XDG_STATE_HOME",
-                    "XDG_DATA_HOME",
-                ]
-                .into_iter()
-                .map(|k| (k, std::env::var_os(k)))
-                .collect();
-                let _env = EnvGuard(saved);
-                unsafe {
-                    std::env::set_var("HOME", &home);
-                    std::env::set_var("XDG_RUNTIME_DIR", &xdg_rt);
-                    std::env::set_var("XDG_CONFIG_HOME", &xdg_cfg);
-                    std::env::set_var("XDG_STATE_HOME", &xdg_state);
-                    std::env::set_var("XDG_DATA_HOME", &xdg_data);
-                }
-                let _guard = HerdrGuard(exe.clone(), sess.clone());
-                let cfg = MultiplexerConfig {
-                    adapter: MultiplexerKind::Herdr,
-                    observe_pane: false,
-                    executable: PinnedExecutable {
-                        path: exe.clone(),
-                        sha256: sha,
-                    },
-                    socket: Some(sock.clone()),
-                    session: Some(sess.clone()),
-                    workspace: Some("dual-ws".into()),
-                    session_prefix: "dual".into(),
-                    systemd_run: None,
-                };
-                let ad = adapter(&cfg).unwrap();
-                let rt_dir = root.join("rt");
-                std::fs::create_dir_all(&rt_dir).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                ad.prepare_server(&rt_dir, deadline).unwrap();
-
-                let log = root.join("brief.log");
-                let prog = root.join("prog.sh");
-                std::fs::write(
-                    &prog,
-                    format!(
-                        "#!/bin/sh\nprintf '› Ask Codex to do anything\\n? for shortcuts\\n'\nIFS= read -r line\nprintf '%s\\n' \"$line\" >> {}\nsleep 30\n",
-                        log.display()
-                    ),
-                )
-                .unwrap();
-                std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
-                let attach = ad
-                    .launch_direct("dual-h-1", &root, &[prog.into_os_string()], deadline)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(attach.kind, MultiplexerKind::Herdr);
-                let comp_deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < comp_deadline {
-                    if ad.composer(&attach, &Harness::Codex, comp_deadline) == Composer::Ready {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                assert_eq!(
-                    ad.composer(&attach, &Harness::Codex, comp_deadline),
-                    Composer::Ready
-                );
-                ad.submit_line(&attach, &rt_dir, "n1", "hello-dual", comp_deadline)
-                    .unwrap();
-                let wait_brief = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < wait_brief && !log.exists() {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-                assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "hello-dual");
-                ad.stop(&attach).unwrap();
-
-                let expired = Instant::now() - Duration::from_millis(1);
-                assert!(ad
-                    .launch_direct("dual-h-fail", &root, &[OsString::from("true")], expired)
-                    .unwrap()
-                    .is_err());
-
-                let sleep_attach = ad
-                    .launch_direct(
-                        "dual-h-gone",
-                        &root,
-                        &[OsString::from("sleep"), "30".into()],
-                        Instant::now() + Duration::from_secs(5),
-                    )
-                    .unwrap()
-                    .unwrap();
-                let _ = std::process::Command::new(&exe)
-                    .args(["--session", &sess, "server", "stop"])
-                    .output();
-                let wait_gone = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < wait_gone
-                    && PathBuf::from(format!("/proc/{}", sleep_attach.pid)).exists()
-                {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
-                assert!(!PathBuf::from(format!("/proc/{}", sleep_attach.pid)).exists());
-                ad.stop(&sleep_attach).unwrap();
+                std::fs::write(rt_dir.join("terminal-exit-status"), "7\n").unwrap();
+                assert_eq!(ad.exit_status_in(&rt_dir, &attach), Some(7));
             }
+
+            // 3. failed start & 4. gone session
+            let sleep_attach = launch_any(
+                ad.as_ref(),
+                "dual-gone",
+                &root,
+                &[OsString::from("sleep"), "30".into()],
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            let expired = Instant::now() - Duration::from_millis(1);
+            if kind == MultiplexerKind::Herdr {
+                assert!(launch_any(
+                    ad.as_ref(),
+                    "dual-fail",
+                    &root,
+                    &[OsString::from("true")],
+                    expired
+                )
+                .is_err());
+            } else {
+                // Duplicate live tmux session name fails new-session cleanly.
+                assert!(launch_any(
+                    ad.as_ref(),
+                    "dual-gone",
+                    &root,
+                    &[OsString::from("true")],
+                    deadline
+                )
+                .is_err());
+            }
+
+            let mut stop_cmd = std::process::Command::new(&exe);
+            match kind {
+                MultiplexerKind::Tmux => {
+                    stop_cmd.args(["-S"]).arg(&sock_path).arg("kill-server");
+                }
+                MultiplexerKind::Herdr => {
+                    for (k, v) in &env_vars {
+                        stop_cmd.env(k, v);
+                    }
+                    stop_cmd.args(["--session", &sess_name, "server", "stop"]);
+                }
+                MultiplexerKind::Zellij => unreachable!(),
+            }
+            let _ = stop_cmd.output();
+            let wait_gone = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait_gone
+                && PathBuf::from(format!("/proc/{}", sleep_attach.pid)).exists()
+            {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            assert!(!PathBuf::from(format!("/proc/{}", sleep_attach.pid)).exists());
+            ad.stop(&sleep_attach).unwrap();
         }
     }
 }

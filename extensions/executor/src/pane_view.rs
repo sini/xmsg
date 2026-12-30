@@ -324,54 +324,13 @@ fn capture(
     encode(project(&raw, rows))
 }
 
-fn herdr_rpc(
-    socket: &Path,
-    method: &str,
-    params: serde_json::Value,
-    deadline: Instant,
-) -> Result<serde_json::Value, ErrorCode> {
-    use std::io::{BufRead, Write};
-    use std::os::unix::net::UnixStream;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(ErrorCode::DeadlineExpired);
-    }
-    let mut stream = UnixStream::connect(socket).map_err(|_| ErrorCode::NotSupported)?;
-    let _ = stream.set_read_timeout(Some(remaining));
-    let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
-    let req = serde_json::json!({ "id": "1", "method": method, "params": params });
-    writeln!(stream, "{req}").map_err(|_| ErrorCode::NotSupported)?;
-    let mut line = String::new();
-    let n = std::io::BufReader::new(&stream)
-        .read_line(&mut line)
-        .map_err(|e| {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) {
-                ErrorCode::DeadlineExpired
-            } else {
-                ErrorCode::NotSupported
-            }
-        })?;
-    if n == 0 {
-        return Err(ErrorCode::NotSupported);
-    }
-    let resp: serde_json::Value =
-        serde_json::from_str(&line).map_err(|_| ErrorCode::MalformedFrame)?;
-    if resp.get("error").is_some() {
-        return Err(ErrorCode::StaleGeneration);
-    }
-    Ok(resp["result"].clone())
-}
-
 fn inspect_herdr(
     config: &MultiplexerConfig,
     attach: &TerminalAttach,
     socket: &Path,
     deadline: Instant,
 ) -> Result<Binding, ErrorCode> {
-    let info = herdr_rpc(
+    let info = crate::multiplexer::herdr_rpc(
         socket,
         "pane.process_info",
         serde_json::json!({ "pane_id": attach.pane }),
@@ -421,13 +380,15 @@ fn capture_herdr(
     if before != live.binding {
         return Err(bad);
     }
-    let res = herdr_rpc(
+    let res = crate::multiplexer::herdr_rpc(
         socket,
         "pane.read",
         serde_json::json!({ "pane_id": live.attach.pane, "source": "visible" }),
         deadline,
     )?;
-    let text = res["read"]["text"].as_str().unwrap_or_default();
+    let text = res["read"]["text"]
+        .as_str()
+        .ok_or(ErrorCode::MalformedFrame)?;
     let rows = res["read"]["scroll"]["viewport_rows"]
         .as_u64()
         .and_then(|r| usize::try_from(r).ok())

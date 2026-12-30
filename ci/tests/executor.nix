@@ -72,8 +72,9 @@
             nativeBuildInputs = [
               pkgs.python3
               pkgs.git
-              # The multiplexer cases launch a fake TUI into tmux; here they must run, not skip.
+              # The multiplexer cases launch a fake TUI into tmux/herdr; here they must run, not skip.
               pkgs.tmux
+              pkgs.herdr
               pkgs.clippy
               pkgs.rustfmt
             ];
@@ -89,6 +90,7 @@
               export XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256="$(sha256sum "$XMSG_EXECUTOR_FIXTURE_DAEMON" | cut -d' ' -f1)"
               export XMSG_EXECUTOR_FIXTURE_PYTHON="${pkgs.python3}/bin/python3"
               export XMSG_EXECUTOR_REQUIRE_TMUX=1
+              export XMSG_EXECUTOR_REQUIRE_HERDR=1
               "$XMSG_EXECUTOR_FIXTURE_DAEMON" --version
               "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
               source extensions/executor/scripts/capture.sh
