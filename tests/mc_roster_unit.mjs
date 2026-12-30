@@ -2265,3 +2265,33 @@ test("executor last_decision decodes r19 base shape, operator decision, and role
     },
   );
 });
+
+test("existing pane refusal and unavailable messages use plain words for each failure cause", async () => {
+  const { existingPaneUnavailableReason, paneErrorReason } = await import("../web/mc-roster/src/session-panel.ts");
+  assert.equal(
+    existingPaneUnavailableReason({ executorLive: false, hasPaneNode: true, policyEnabled: true, hasToggle: true }),
+    "This host has no executor configured.",
+  );
+  assert.equal(
+    existingPaneUnavailableReason({ executorLive: true, hasPaneNode: false, policyEnabled: true, hasToggle: true }),
+    "This host has no executor configured.",
+  );
+  assert.equal(
+    existingPaneUnavailableReason({ executorLive: true, hasPaneNode: true, policyEnabled: false, hasToggle: true }),
+    "Pane view is switched off for this session.",
+  );
+  assert.equal(
+    existingPaneUnavailableReason({ executorLive: true, hasPaneNode: true, policyEnabled: true, hasToggle: false }),
+    "Pane access is not advertised for this node.",
+  );
+  assert.equal(
+    existingPaneUnavailableReason({ executorLive: true, hasPaneNode: true, policyEnabled: true, hasToggle: true }),
+    undefined,
+  );
+  assert.equal(paneErrorReason("unavailable", false), "Pane search timed out (unavailable).");
+  assert.equal(
+    paneErrorReason("not_found_or_denied", true),
+    "Not available for this session (switched off or shared codex app-server).",
+  );
+  assert.equal(paneErrorReason("rate_limited", false), "Pane unavailable.");
+});
