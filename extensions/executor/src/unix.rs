@@ -228,14 +228,14 @@ struct TeamsCapabilitiesFrame {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExistingPaneViewFrame {
-    existing_pane_view: ExistingPaneRequest,
+pub(crate) struct ExistingPaneViewFrame {
+    pub(crate) existing_pane_view: ExistingPaneRequest,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExistingPaneRequest {
-    session_id: String,
+pub(crate) struct ExistingPaneRequest {
+    pub(crate) session_id: String,
 }
 
 #[derive(Deserialize)]
@@ -273,7 +273,7 @@ struct ExistingPaneSnapshot {
 }
 
 impl ControlService {
-    fn handle_existing_pane_view_frame(
+    pub(crate) fn handle_existing_pane_view_frame(
         &self,
         frame: ExistingPaneViewFrame,
         peer: PeerWitness,
@@ -613,28 +613,5 @@ mod tests {
         BufReader::new(stream).read_line(&mut line).unwrap();
         assert_eq!(line, "hello\n");
         client.join().unwrap();
-    }
-
-    #[test]
-    fn existing_pane_view_refuses_wrong_peer_uid() {
-        let dir = tempfile::tempdir().unwrap();
-        let jpath = dir.path().join("journal.sqlite");
-        let journal = crate::journal::Journal::open_or_create(&jpath).unwrap();
-        let service = ControlService::for_test(journal).with_owner_trust(true);
-        let frame = ExistingPaneViewFrame {
-            existing_pane_view: ExistingPaneRequest {
-                session_id: "s1".into(),
-            },
-        };
-        let wrong_peer = PeerWitness {
-            uid: service.uid + 1,
-            pid: Some(1234),
-        };
-        assert_eq!(
-            service
-                .handle_existing_pane_view_frame(frame, wrong_peer, 100)
-                .unwrap_err(),
-            ErrorCode::PeerUid
-        );
     }
 }
