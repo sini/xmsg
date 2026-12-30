@@ -4916,6 +4916,7 @@ struct HerdrServerGuard {
 impl Drop for HerdrServerGuard {
     fn drop(&mut self) {
         let mut cmd = Command::new(&self.exe);
+        cmd.env_remove("XDG_CONFIG_HOME");
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
@@ -5268,7 +5269,7 @@ fn herdr_e2e_launch_register_brief_exit_and_stop() {
     const LEAD_ID: &str = "0199cecf-7000-7000-8000-000000007002";
     const SESSION: &str = "0199cecf-7000-7000-8000-000000007000";
 
-    let Some((f, _h_guard)) = start_herdr_with(&herdr_exe, |root, _, _, _, config| {
+    let Some((f, h_guard)) = start_herdr_with(&herdr_exe, |root, _, _, _, config| {
         brief_log = root.join("brief.log");
         exit_flag = root.join("exit-now");
         let (d, p_inbox, sessions, agent_socket, _, _) =
@@ -5338,13 +5339,23 @@ exit 7
     // Must become ready via bus registration (requires worker_pid == child pid, not terminal-exec pid).
     let ready = f.status_until("herdr ready", |s| s["ready"] == true);
     assert_eq!(ready["attach"]["kind"], "herdr", "{ready}");
+    assert_eq!(
+        ready["attach"]["command"],
+        format!("{} session attach {}", herdr_exe.display(), h_guard.session),
+        "{ready}"
+    );
 
-    // Brief delivered once.
+    // Brief delivered once, containing the assigned team-brief message.
     let wait_brief = Instant::now() + Duration::from_secs(10);
     while Instant::now() < wait_brief && !brief_log.exists() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(brief_log.exists(), "starter brief was never delivered");
+    let delivered = std::fs::read_to_string(&brief_log).unwrap();
+    assert!(
+        delivered.contains("xmsg message team-brief-") && delivered.contains(" from "),
+        "unexpected brief content: {delivered:?}"
+    );
 
     // Exit with code 7 -> settles cleanly and records exit_status_path.
     std::fs::write(&exit_flag, "1").unwrap();
@@ -5353,7 +5364,81 @@ exit 7
         settled["attention"]["stall"]["reason"], "process_exit",
         "{settled}"
     );
+    let exit_codes: Vec<String> = walk(&f.configuration.paths.runtime_root)
+        .into_iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("terminal-exit-status"))
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    assert!(
+        exit_codes.iter().any(|c| c.trim() == "7"),
+        "expected exit status 7, got {exit_codes:?}"
+    );
     drop(daemon);
+}
+
+#[test]
+fn herdr_stop_one_teammate_keeps_second_alive() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(herdr_exe) = herdr() else { return };
+    let Some((f, _g)) = start_herdr_with(&herdr_exe, |_, _, _, _, config| {
+        config.control.defaults[0].resolved.budget.worker_slots = 2;
+    }) else {
+        return;
+    };
+    let first = f.dispatch();
+    let r2 = f.call(
+        "dispatch-2",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"second"}),
+    );
+    assert_eq!(r2["receipt"]["authorization"]["state"], "allowed", "{r2}");
+    let sid2 = {
+        let text = r2.to_string();
+        let at = text.find("\"session_id\":\"").expect(&text) + 14;
+        text[at..].split('"').next().unwrap().to_owned()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut n = 0usize;
+    let second = loop {
+        n += 1;
+        let s = f.call(
+            &format!("status-two-{n}"),
+            "status",
+            json!({"kind":"session","session_id":sid2}),
+            json!({"max_events":1,"max_text_bytes":1024}),
+        )["status"]
+            .clone();
+        if s["attach"].is_object() {
+            break s;
+        }
+        if Instant::now() >= until {
+            let logs: Vec<_> = walk(&f.configuration.paths.runtime_root)
+                .into_iter()
+                .filter(|p| p.ends_with("stderr.log"))
+                .map(|p| (p.clone(), std::fs::read_to_string(&p).ok()))
+                .collect();
+            panic!("second never attached: {s}; logs={logs:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let p1 = first["attach"]["pid"].as_u64().unwrap();
+    let p2 = second["attach"]["pid"].as_u64().unwrap();
+    assert!(alive(p1) && alive(p2));
+    f.stop(json!({}));
+    f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(wait_gone(p1), "first teammate survived stop");
+    assert!(alive(p2), "stopping first teammate killed second teammate");
+    let s2_after = f.call(
+        "status-two-after",
+        "status",
+        json!({"kind":"session","session_id":sid2}),
+        json!({"max_events":1,"max_text_bytes":1024}),
+    )["status"]
+        .clone();
+    assert_eq!(s2_after["state"], "working", "{s2_after}");
 }
 
 #[test]
@@ -5620,4 +5705,163 @@ except Exception:
     let stopped = f.status_until("herdr codex stopped", |s| s["state"] == "stopped");
     assert_eq!(stopped["state"], "stopped", "{stopped}");
     drop(daemon);
+}
+
+// A stand-in for herdr: no real herdr runs. It owns the processes it starts and ends them, through
+// their Popen handles, when its stdin closes.
+const RV_FAKE: &str = r#"#!PYTHON
+import json, os, socket, sqlite3, subprocess, sys, threading, time
+root = os.path.dirname(os.path.abspath(__file__))
+if sys.argv[1] != "rvserve":
+    if "status" in sys.argv:
+        print(json.dumps({"running": True, "compatible": True, "endpoint_compatible": True, "protocol": 22}))
+    sys.exit(0)
+sock, journal, mode, HOLD = sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
+s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(64)
+log = open(root + "/rpc.log", "a", buffering=1)
+kids = {}
+def hold():
+    db = sqlite3.connect(journal, isolation_level=None)
+    db.execute("BEGIN"); db.execute("SELECT count(*) FROM executions").fetchall()
+    time.sleep(HOLD); db.execute("ROLLBACK")
+def serve(c):
+    f = c.makefile("rwb"); q = json.loads(f.readline()); m = q["method"]; p = q["params"]; r = {}
+    log.write(m + "\n")
+    if m == "workspace.list": r = {"workspaces": [{"workspace_id": "w1", "label": "e2e-ws"}]}
+    elif m == "layout.apply":
+        if mode == "hang": time.sleep(600)
+        k = subprocess.Popen(p["root"]["command"], cwd=p["root"]["cwd"], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        i = "w1:p%d" % (len(kids) + 1); kids[i] = k
+        if mode == "busy" and len(kids) == 1:
+            threading.Thread(target=hold, daemon=True).start(); time.sleep(0.2)
+        r = {"layout": {"root": {"pane_id": i}}}
+    elif m == "pane.process_info": r = {"process_info": {"shell_pid": kids[p["pane_id"]].pid}}
+    elif m == "pane.close":
+        k = kids.get(p["pane_id"])
+        if k and k.poll() is None: k.terminate()
+    elif m == "tab.list": r = {"tabs": []}
+    f.write((json.dumps({"id": "1", "result": r}) + "\n").encode()); f.flush(); c.close()
+def loop():
+    while True:
+        c, _ = s.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+threading.Thread(target=loop, daemon=True).start()
+def watch():
+    while True:
+        for k in list(kids.values()): k.poll()
+        open(root + "/live", "w").write(str(sum(k.returncode is None for k in kids.values())))
+        time.sleep(0.1)
+threading.Thread(target=watch, daemon=True).start()
+sys.stdin.read()
+for k in kids.values():
+    if k.poll() is None: k.terminate()
+time.sleep(0.5)
+for k in kids.values():
+    if k.poll() is None: k.kill()
+"#;
+
+struct RvServer(Child, tempfile::TempDir);
+impl Drop for RvServer {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+impl RvServer {
+    fn count(&self, method: &str) -> usize {
+        std::fs::read_to_string(self.1.path().join("rpc.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == method)
+            .count()
+    }
+    fn live(&self) -> String {
+        std::fs::read_to_string(self.1.path().join("live")).unwrap_or_default()
+    }
+}
+
+fn rv_start(mode: &str, hold: &str, timeout: u64) -> (Fixture, HerdrServerGuard, RvServer) {
+    let scratch = tempfile::Builder::new()
+        .prefix("rv-f-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let fake = scratch.path().join("fake-herdr");
+    let py = find("python3").unwrap().canonicalize().unwrap();
+    std::fs::write(&fake, RV_FAKE.replace("PYTHON", py.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut server = None;
+    let (f, g) = start_herdr_with(&fake, |_, sock, _, _, c| {
+        c.startup_timeout_ms = Some(timeout);
+        server = Some(
+            Command::new(&fake)
+                .arg("rvserve")
+                .arg(sock)
+                .arg(&c.paths.journal)
+                .args([mode, hold])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .unwrap();
+    let r = f.call(
+        "dispatch",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"x"}),
+    );
+    assert_eq!(r["receipt"]["authorization"]["state"], "allowed", "{r}");
+    (f, g, RvServer(server.unwrap(), scratch))
+}
+
+#[test]
+fn rv_commit_busy_once_launches_once() {
+    let (_f, _g, s) = rv_start("busy", "1.5", 20_000);
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(
+        s.count("layout.apply"),
+        1,
+        "one admitted launch applied the layout more than once"
+    );
+}
+
+#[test]
+fn rv_commit_failure_leaves_no_teammate() {
+    let (_f, _g, s) = rv_start("busy", "12", 6_000);
+    std::thread::sleep(Duration::from_secs(16));
+    assert_eq!(s.live(), "0", "teammate left alive after commit failure");
+}
+
+#[test]
+fn rv_hung_layout_apply_does_not_block_other_calls() {
+    let (f, _g, s) = rv_start("hang", "0", 20_000);
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.count("layout.apply") == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let t = Instant::now();
+    for n in 0.. {
+        let out = f.call_once(&json!({"request":{"version":1,"request_id":format!("rv-w-{n}"),"verb":"dispatch","target":{"kind":"team","team_id":"team"},"args":{"brief":"y"}}}));
+        let so = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() && so.contains("receipt") || t.elapsed() > Duration::from_secs(25) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "journal writers blocked {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn rv_control_quiet_journal_launches_once() {
+    let (f, _g, s) = rv_start("none", "0", 20_000);
+    let st = f.status_until("attach", |s| s["attach"].is_object());
+    assert_eq!(s.count("layout.apply"), 1, "{st}");
 }

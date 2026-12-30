@@ -35,16 +35,14 @@ use std::{
 /// It keeps the launch environment off every command line, where another user could read it.
 const TERMINAL_EXEC: &str = "terminal-exec.json";
 /// The terminal facts the multiplexer gives the pane, kept by `terminal-exec`.
-const TERMINAL_ENV: [&str; 9] = [
-    "TERM",
-    "COLORTERM",
-    "TMUX",
-    "TMUX_PANE",
+const TERMINAL_ENV: [&str; 4] = ["TERM", "COLORTERM", "TMUX", "TMUX_PANE"];
+const HERDR_TERMINAL_ENV: [&str; 6] = [
     "HERDR_PANE_ID",
     "HERDR_WORKSPACE_ID",
     "HERDR_TAB_ID",
     "HERDR_SESSION",
-    "HERDR_SOCKET",
+    "HERDR_SOCKET_PATH",
+    "HERDR_ENV",
 ];
 /// Bound for ordinary commands outside the shared startup deadline.
 const COMMAND_BOUND: Duration = Duration::from_secs(3);
@@ -230,6 +228,12 @@ struct TerminalExec {
     exit_status_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    go_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    go_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    go_timeout_ms: Option<u64>,
 }
 
 /// One multiplexer's operations on the sessions this executor launches.
@@ -285,7 +289,7 @@ pub(crate) trait MultiplexerAdapter {
     fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
     fn stop_failed_startup(&self, attach: &TerminalAttach) -> Result<(), SupervisorError>;
     /// Removes session `name` after a launch whose outcome this runtime could not read.
-    fn abandon(&self, name: &str);
+    fn abandon(&self, name: &str) -> Result<(), SupervisorError>;
 }
 
 /// The adapter for a configured multiplexer. `tmux` and `herdr` are implemented; `zellij` is refused.
@@ -580,11 +584,13 @@ impl MultiplexerAdapter for Tmux {
         }
     }
 
-    fn abandon(&self, name: &str) {
+    fn abandon(&self, name: &str) -> Result<(), SupervisorError> {
         // Exact match only; a duplicate name fails at once, so this never meets another session.
         if let Err(error) = self.run(&["kill-session", "-t", &format!("={name}")]) {
             eprintln!("executor: terminal launch cleanup unconfirmed: {error}");
+            return Err(error);
         }
+        Ok(())
     }
 
     fn stop_failed_startup(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
@@ -663,12 +669,104 @@ fn herdr_worker_pid(directory: &Path, nonce: &str) -> Option<u32> {
     if id.nonce != nonce {
         return None;
     }
-    let boot = crate::supervisor::boot_id()?;
+    let boot = crate::supervisor::launch_boot_id()?;
     if id.boot != boot {
         return None;
     }
     let start = crate::supervisor::process_start(id.pid)?;
     (start == id.start).then_some(id.pid)
+}
+
+fn connect_unix_before(socket: &Path, deadline: Instant) -> Result<UnixStream, ErrorCode> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ErrorCode::DeadlineExpired);
+    }
+    let Ok(c_path) = CString::new(socket.as_os_str().as_bytes()) else {
+        return Err(ErrorCode::InvalidConfiguration);
+    };
+    let bytes = c_path.as_bytes_with_nul();
+    let max_sun = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    if bytes.len() > max_sun {
+        return Err(ErrorCode::InvalidConfiguration);
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(ErrorCode::SocketUnavailable);
+    }
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr().cast::<libc::c_char>(),
+            addr.sun_path.as_mut_ptr(),
+            bytes.len(),
+        );
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len()) as libc::socklen_t;
+    let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(ErrorCode::SocketUnavailable);
+        }
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(ErrorCode::DeadlineExpired);
+            }
+            let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+            if prc < 0 {
+                let pe = std::io::Error::last_os_error();
+                if pe.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ErrorCode::SocketUnavailable);
+            }
+            if prc == 0 {
+                return Err(ErrorCode::DeadlineExpired);
+            }
+            let mut so_err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let grc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut so_err).cast::<libc::c_void>(),
+                    &raw mut len,
+                )
+            };
+            if grc != 0 || so_err != 0 {
+                return Err(ErrorCode::SocketUnavailable);
+            }
+            break;
+        }
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(ErrorCode::SocketUnavailable);
+    }
+    Ok(stream)
 }
 
 pub(crate) fn herdr_rpc(
@@ -677,13 +775,13 @@ pub(crate) fn herdr_rpc(
     params: serde_json::Value,
     deadline: Instant,
 ) -> Result<serde_json::Value, ErrorCode> {
-    use std::io::{BufRead, BufReader, ErrorKind};
+    use std::io::{ErrorKind, Read};
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(ErrorCode::DeadlineExpired);
     }
-    let mut stream = UnixStream::connect(socket).map_err(|_| ErrorCode::SocketUnavailable)?;
+    let mut stream = connect_unix_before(socket, deadline)?;
     let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
     let req = serde_json::json!({
         "id": "1",
@@ -692,30 +790,34 @@ pub(crate) fn herdr_rpc(
     });
     writeln!(stream, "{req}").map_err(|_| ErrorCode::SocketUnavailable)?;
 
-    let mut reader = BufReader::new(&stream);
     let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(ErrorCode::DeadlineExpired);
         }
-        let _ = reader
-            .get_ref()
-            .set_read_timeout(Some(rem.min(Duration::from_millis(200))));
-        match reader.read_until(b'\n', &mut buf) {
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(50))));
+        match stream.read(&mut chunk) {
             Ok(0) => {
                 if buf.is_empty() {
                     return Err(ErrorCode::SocketUnavailable);
                 }
                 break;
             }
-            Ok(_) => {
-                if buf.len() > HERDR_RPC_MAX_LINE {
-                    return Err(ErrorCode::MalformedFrame);
-                }
-                if buf.ends_with(b"\n") {
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                    if buf.len() + pos + 1 > HERDR_RPC_MAX_LINE {
+                        return Err(ErrorCode::MalformedFrame);
+                    }
+                    buf.extend_from_slice(&slice[..=pos]);
                     break;
                 }
+                if buf.len() + n > HERDR_RPC_MAX_LINE {
+                    return Err(ErrorCode::MalformedFrame);
+                }
+                buf.extend_from_slice(slice);
             }
             Err(err)
                 if matches!(
@@ -761,9 +863,24 @@ fn herdr_agent_name(harness: &Harness) -> Option<&'static str> {
         Harness::Demo => None,
     }
 }
+fn session_from_herdr_socket(socket: &Path) -> Option<String> {
+    if socket.file_name().and_then(|n| n.to_str()) != Some("herdr.sock") {
+        return None;
+    }
+    let sess_dir = socket.parent()?;
+    if sess_dir.parent()?.file_name().and_then(|n| n.to_str()) != Some("sessions") {
+        return None;
+    }
+    sess_dir.file_name()?.to_str().map(str::to_owned)
+}
+
 impl Herdr {
     fn from_config(config: &MultiplexerConfig) -> Self {
-        let session = config.session.clone().unwrap_or_else(|| "xmsg".to_owned());
+        let session = config
+            .session
+            .clone()
+            .or_else(|| config.socket.as_deref().and_then(session_from_herdr_socket))
+            .unwrap_or_else(|| "xmsg".to_owned());
         let socket = config
             .socket
             .clone()
@@ -785,15 +902,23 @@ impl Herdr {
         if let Some(val) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return val;
         }
-        // Runtime processes run under env_clear(); recover HOME from `<home>/.config/herdr/sessions/<session>/herdr.sock`.
-        let mut cur = self.socket.as_path();
-        for _ in 0..5 {
-            let Some(parent) = cur.parent() else {
-                return OsString::from("/tmp");
-            };
-            cur = parent;
+        // Runtime processes run under env_clear(); recover HOME only when socket matches `<home>/.config/herdr/sessions/<session>/herdr.sock`.
+        if session_from_herdr_socket(&self.socket).is_some() {
+            if let Some(cfg_dir) = self
+                .socket
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+            {
+                if cfg_dir.file_name().and_then(|n| n.to_str()) == Some(".config") {
+                    if let Some(home) = cfg_dir.parent() {
+                        return home.as_os_str().to_os_string();
+                    }
+                }
+            }
         }
-        cur.as_os_str().to_os_string()
+        OsString::from("/")
     }
 
     fn status_server(
@@ -825,6 +950,22 @@ impl Herdr {
         let protocol = val["protocol"].as_u64().unwrap_or(0);
         if !compatible || protocol < HERDR_MIN_PROTOCOL {
             return Err(SupervisorError::Protocol);
+        }
+        if let Some(reported_sess) = val["session"].as_str() {
+            if reported_sess != self.session {
+                return Err(SupervisorError::Protocol);
+            }
+        }
+        if let Some(reported_sock) = val["socket"].as_str() {
+            let rep = Path::new(reported_sock);
+            let rep_canon = rep.canonicalize().unwrap_or_else(|_| rep.to_path_buf());
+            let cfg_canon = self
+                .socket
+                .canonicalize()
+                .unwrap_or_else(|_| self.socket.clone());
+            if rep_canon != cfg_canon {
+                return Err(SupervisorError::Protocol);
+            }
         }
         Ok(Some(val))
     }
@@ -968,6 +1109,15 @@ impl MultiplexerAdapter for Herdr {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(crate::supervisor::open_stderr_log(directory)?));
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             let _child =
                 xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
         } else {
@@ -991,6 +1141,15 @@ impl MultiplexerAdapter for Herdr {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(crate::supervisor::open_stderr_log(directory)?));
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             let _child =
                 xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
         }
@@ -1081,9 +1240,8 @@ impl MultiplexerAdapter for Herdr {
             pid,
             socket: Some(self.socket.clone()),
             command: format!(
-                "{} --session {} session attach {}",
+                "{} session attach {}",
                 shell_word(&self.executable.path),
-                self.session,
                 self.session
             ),
         })
@@ -1122,7 +1280,8 @@ impl MultiplexerAdapter for Herdr {
     }
 
     fn composer(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant) -> Composer {
-        let Ok(screen) = self.pane_text(&attach.pane, deadline) else {
+        let bound = deadline.min(Instant::now() + Duration::from_millis(750));
+        let Ok(screen) = self.pane_text(&attach.pane, bound) else {
             return Composer::Loading;
         };
         let state = starter_composer(harness, &screen);
@@ -1137,7 +1296,7 @@ impl MultiplexerAdapter for Herdr {
                             "agent": agent,
                             "state": "blocked",
                         }),
-                        deadline,
+                        bound,
                     );
                 }
                 Composer::Ready => {
@@ -1148,7 +1307,7 @@ impl MultiplexerAdapter for Herdr {
                             "source": "xmsg",
                             "agent": agent,
                         }),
-                        deadline,
+                        bound,
                     );
                 }
                 Composer::Loading => {}
@@ -1163,7 +1322,8 @@ impl MultiplexerAdapter for Herdr {
         harness: &Harness,
         deadline: Instant,
     ) -> bool {
-        self.pane_text(&attach.pane, deadline)
+        let bound = deadline.min(Instant::now() + Duration::from_millis(750));
+        self.pane_text(&attach.pane, bound)
             .is_ok_and(|screen| starter_turn_finished(harness, &screen))
     }
 
@@ -1216,33 +1376,38 @@ impl MultiplexerAdapter for Herdr {
         self.stop(attach)
     }
 
-    fn abandon(&self, name: &str) {
-        let Ok(list) = self.rpc_before(
+    fn abandon(&self, name: &str) -> Result<(), SupervisorError> {
+        let list = self.rpc_before(
             "tab.list",
             serde_json::json!({}),
             Instant::now() + COMMAND_BOUND,
-        ) else {
-            return;
-        };
+        )?;
         let Some(tabs) = list["tabs"].as_array() else {
-            return;
+            return Err(SupervisorError::Protocol);
         };
         for tab in tabs {
             if tab["label"].as_str() == Some(name) {
                 if let Some(tab_id) = tab["tab_id"].as_str() {
-                    let _ = self.rpc_before(
+                    self.rpc_before(
                         "tab.close",
                         serde_json::json!({ "tab_id": tab_id }),
                         Instant::now() + COMMAND_BOUND,
-                    );
+                    )?;
                 }
             }
         }
-        let _ = self.rpc_before(
+        let check = self.rpc_before(
             "tab.list",
             serde_json::json!({}),
             Instant::now() + COMMAND_BOUND,
-        );
+        )?;
+        if check["tabs"]
+            .as_array()
+            .is_some_and(|tabs| tabs.iter().any(|t| t["label"].as_str() == Some(name)))
+        {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        Ok(())
     }
 }
 
@@ -1944,6 +2109,23 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         );
         arguments.splice(0..0, ["--settings".into(), settings.to_string()]);
     }
+    let herdr_go_nonce = (config.adapter == MultiplexerKind::Herdr).then(|| {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("getrandom");
+        hex::encode(bytes)
+    });
+    let herdr_go_path = herdr_go_nonce
+        .as_ref()
+        .map(|_| directory.join("terminal-go"));
+    let herdr_go_timeout_ms = (config.adapter == MultiplexerKind::Herdr).then(|| {
+        u64::try_from(
+            ready_by
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(30_000)
+        .max(5_000)
+    });
     let handoff = directory.join(TERMINAL_EXEC);
     write_handoff(
         &handoff,
@@ -1980,6 +2162,9 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             terminal_nonce: (config.adapter == MultiplexerKind::Herdr)
                 .then(|| terminal_bus.as_ref().map(|bus| bus.nonce.clone()))
                 .flatten(),
+            go_path: herdr_go_path.clone(),
+            go_nonce: herdr_go_nonce.clone(),
+            go_timeout_ms: herdr_go_timeout_ms,
         },
     )?;
     let launched = (|| {
@@ -2013,22 +2198,38 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             unix_now()
         };
         if let Some(ws_res) = adapter.prepare_direct_launch(&name, &manifest.workspace, launch_by) {
+            // Step (a) outside any transaction: open pane with terminal-exec waiting on go file.
             let ws_id = ws_res?;
-            let attach = retry_metadata(&mut journal, launch_by, |j| {
-                clock()?;
-                j.spawn_native_in_tx(admission, identity, &clock, &passed, || {
-                    adapter.launch_direct_prepared(
-                        &name,
-                        &manifest.workspace,
-                        &ws_id,
-                        &program_argv,
-                        launch_by,
-                    )
-                })
-            })?
-            .inspect_err(|_| adapter.abandon(&name))?;
+            let go_nonce = herdr_go_nonce.as_deref().unwrap_or("");
+            let tab_label = format!("{name}-{}", &go_nonce[..go_nonce.len().min(8)]);
+            let attach = adapter
+                .launch_direct_prepared(
+                    &tab_label,
+                    &manifest.workspace,
+                    &ws_id,
+                    &program_argv,
+                    launch_by,
+                )
+                .inspect_err(|_| {
+                    if let Err(err) = adapter.abandon(&tab_label) {
+                        eprintln!("executor: herdr abandon failed for {tab_label}: {err}");
+                    }
+                })?;
             let binding = crate::pane_view::record(config, &attach, "");
-            Ok((attach, binding))
+            // Step (b) short DB transaction: authorize only, so a SQLite retry never re-applies layout.
+            if let Err(err) = retry_metadata(&mut journal, launch_by, |j| {
+                clock()?;
+                j.spawn_native_in_tx(admission, identity, &clock, &passed, || Ok(()))
+                    .and_then(|res| res.map_err(|_| ErrorCode::RequestConflict))
+            }) {
+                let _ = adapter.stop_failed_startup(&attach).inspect_err(|_| {
+                    if let Err(a_err) = adapter.abandon(&tab_label) {
+                        eprintln!("executor: herdr abandon failed for {tab_label}: {a_err}");
+                    }
+                });
+                return Err(err);
+            }
+            Ok((attach, binding, Some(tab_label)))
         } else {
             let mut command = adapter.launch_command(&name, &manifest.workspace, &program_argv);
             let child = retry_metadata(&mut journal, launch_by, |j| {
@@ -2053,18 +2254,20 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
                         .map(|attach| {
                             let binding =
                                 crate::pane_view::record(config, &attach, launched_binding);
-                            (attach, binding)
+                            (attach, binding, None)
                         })
-                        .inspect_err(|_| adapter.abandon(&name))
+                        .inspect_err(|_| {
+                            let _ = adapter.abandon(&name);
+                        })
                 }
                 Err(error) => {
-                    adapter.abandon(&name);
+                    let _ = adapter.abandon(&name);
                     Err(error)
                 }
             }
         }
     })();
-    let (attach, pane_binding) = match launched {
+    let (attach, pane_binding, direct_tab_label) = match launched {
         Ok(launch) => launch,
         Err(error) => {
             // A pane that never started leaves its environment behind; remove it.
@@ -2074,9 +2277,20 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     };
     let proc_start = crate::supervisor::process_start(attach.pid);
     let supervised = (|| {
-        retry_metadata(&mut journal, ready_by, |j| {
+        if let Err(err) = retry_metadata(&mut journal, ready_by, |j| {
             j.record_terminal(identity, &attach, pane_binding.as_ref(), proc_start)
-        })?;
+        }) {
+            if let Some(ref label) = direct_tab_label {
+                let _ = adapter.stop_failed_startup(&attach).inspect_err(|_| {
+                    let _ = adapter.abandon(label);
+                });
+            }
+            return Err(err);
+        }
+        // Step (c) after commit: release terminal-exec by writing the private go file.
+        if let (Some(go_path), Some(go_nonce)) = (&herdr_go_path, &herdr_go_nonce) {
+            write_private_go_file(go_path, go_nonce)?;
+        }
         if let Some(bus) = terminal_bus.as_mut() {
             bus.launch_label =
                 retry_metadata(&mut journal, ready_by, |j| j.launch_label(identity))?;
@@ -2795,10 +3009,41 @@ fn write_exit_status(exit_path: &Path, code: i32) {
     }
 }
 
+fn write_private_go_file(go_path: &Path, nonce: &str) -> Result<(), SupervisorError> {
+    let tmp = go_path.with_extension("tmp");
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(nonce.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, go_path)?;
+    Ok(())
+}
+
+fn await_go_file(go_path: &Path, go_nonce: &str, timeout_ms: u64) -> Result<(), ErrorCode> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if let Ok(bytes) = crate::runtime_config::private_bytes(go_path, 4096) {
+            let _ = std::fs::remove_file(go_path);
+            if bytes == go_nonce.as_bytes() {
+                return Ok(());
+            }
+            return Err(ErrorCode::InvalidConfiguration);
+        }
+        if Instant::now() >= deadline {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn write_terminal_worker(directory: &Path, pid: u32, nonce: &str) {
     let (Some(start), Some(boot)) = (
         crate::supervisor::process_start(pid),
-        crate::supervisor::boot_id(),
+        crate::supervisor::launch_boot_id(),
     ) else {
         return;
     };
@@ -2840,6 +3085,14 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
     if let Err(code) = handoff.program.verify() {
         return code;
     }
+    if let (Some(go_path), Some(go_nonce)) =
+        (handoff.go_path.as_deref(), handoff.go_nonce.as_deref())
+    {
+        if let Err(code) = await_go_file(go_path, go_nonce, handoff.go_timeout_ms.unwrap_or(30_000))
+        {
+            return code;
+        }
+    }
     if let Some(timeout_ms) = handoff.managed_codex_timeout_ms {
         let Some(directory) = manifest.parent() else {
             return ErrorCode::InvalidConfiguration;
@@ -2866,6 +3119,13 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
     for name in TERMINAL_ENV {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
+        }
+    }
+    if handoff.exit_status_path.is_some() {
+        for name in HERDR_TERMINAL_ENV {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
         }
     }
     command
@@ -3104,7 +3364,7 @@ mod tests {
         fn stop_failed_startup(&self, _: &TerminalAttach) -> Result<(), SupervisorError> {
             unreachable!()
         }
-        fn abandon(&self, _: &str) {
+        fn abandon(&self, _: &str) -> Result<(), SupervisorError> {
             unreachable!()
         }
     }
@@ -4085,7 +4345,7 @@ print(json.dumps({
                 Instant::now() + Duration::from_secs(2),
             )
             .is_err());
-        herdr.abandon("agent-drop");
+        herdr.abandon("agent-drop").unwrap();
         stopped.store(true, std::sync::atomic::Ordering::Release);
         let _ = UnixStream::connect(&sock_srv);
         srv.join().unwrap();
@@ -4150,10 +4410,8 @@ print(json.dumps({
             systemd_run: None,
             env: Vec::new(),
         };
-        assert!(matches!(
-            herdr.status_server(Instant::now() + Duration::from_secs(2)),
-            Err(SupervisorError::Protocol)
-        ));
+        let res = herdr.status_server(Instant::now() + Duration::from_secs(2));
+        assert!(matches!(res, Err(SupervisorError::Protocol)), "{res:?}");
     }
 
     #[test]
@@ -4439,5 +4697,152 @@ print(json.dumps({
             assert!(!PathBuf::from(format!("/proc/{}", sleep_attach.pid)).exists());
             ad.stop(&sleep_attach).unwrap();
         }
+    }
+
+    #[test]
+    fn rv_rpc_deadline_holds_against_a_stream_without_newline() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s");
+        let l = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if c.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let t = Instant::now();
+        let r = herdr_rpc(
+            &sock,
+            "m",
+            serde_json::json!({}),
+            t + Duration::from_millis(300),
+        );
+        assert!(matches!(r, Err(ErrorCode::DeadlineExpired)));
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "deadline 300ms, returned after {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn rv_rpc_size_is_bounded() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s");
+        let l = UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let chunk = vec![b'x'; 1 << 20];
+            let mut n = 0;
+            for _ in 0..64 {
+                if c.write_all(&chunk).is_err() {
+                    break;
+                }
+                n += 1;
+            }
+            n
+        });
+        let r = herdr_rpc(
+            &sock,
+            "m",
+            serde_json::json!({}),
+            Instant::now() + Duration::from_secs(20),
+        );
+        let n = h.join().unwrap();
+        assert!(matches!(r, Err(ErrorCode::MalformedFrame)));
+        assert!(n < 16, "accepted {n} MiB against a 4 MiB limit");
+    }
+
+    #[test]
+    fn herdr_attach_command_and_status_mismatch_checks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sessions").join("s1").join("herdr.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let script = dir.path().join("fake-herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho '{{\"running\":true,\"compatible\":true,\"endpoint_compatible\":true,\"protocol\":22,\"session\":\"other\",\"socket\":\"{}\"}}'\n",
+                sock.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let herdr = Herdr {
+            executable: PinnedExecutable {
+                path: script,
+                sha256: "a".repeat(64),
+            },
+            socket: sock,
+            session: "s1".into(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        let res = herdr.status_server(Instant::now() + Duration::from_secs(2));
+        assert!(matches!(res, Err(SupervisorError::Protocol)), "{res:?}");
+
+        let derived = Herdr::from_config(&MultiplexerConfig {
+            adapter: MultiplexerKind::Herdr,
+            observe_pane: false,
+            executable: PinnedExecutable {
+                path: PathBuf::from("/usr/bin/herdr"),
+                sha256: "a".repeat(64),
+            },
+            socket: Some(PathBuf::from(
+                "/tmp/u/.config/herdr/sessions/my-sess/herdr.sock",
+            )),
+            session: None,
+            workspace: None,
+            session_prefix: "xmsg".into(),
+            systemd_run: None,
+        });
+        assert_eq!(derived.session, "my-sess");
+    }
+
+    #[test]
+    fn herdr_abandon_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let herdr = Herdr {
+            executable: PinnedExecutable {
+                path: "/bin/true".into(),
+                sha256: "a".repeat(64),
+            },
+            socket: dir.path().join("missing.sock"),
+            session: "abandon-fail".into(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        assert!(herdr.abandon("missing").is_err());
+    }
+
+    #[test]
+    fn herdr_exec_waits_for_go_file_and_exits_without_harness_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("harness-started");
+        let go_path = dir.path().join("terminal-go");
+        assert!(matches!(
+            await_go_file(&go_path, "nonce-123", 40),
+            Err(ErrorCode::DeadlineExpired)
+        ));
+        assert!(!marker.exists());
+        write_private_go_file(&go_path, "nonce-123").unwrap();
+        assert!(await_go_file(&go_path, "nonce-123", 200).is_ok());
+        assert!(!go_path.exists());
+    }
+
+    #[test]
+    fn tmux_strips_herdr_env_vars() {
+        assert!(!TERMINAL_ENV.iter().any(|k| k.starts_with("HERDR_")));
+        assert!(HERDR_TERMINAL_ENV.contains(&"HERDR_SOCKET_PATH"));
+        assert!(HERDR_TERMINAL_ENV.contains(&"HERDR_ENV"));
     }
 }

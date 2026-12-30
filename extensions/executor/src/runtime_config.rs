@@ -480,6 +480,11 @@ impl RuntimeConfig {
                 ));
             }
             if m.adapter == MultiplexerKind::Herdr {
+                if m.socket.is_none() && self.launch_environment.account_home.is_none() {
+                    return Some(format!(
+                        "multiplexer {name} without socket requires launch_environment.account_home"
+                    ));
+                }
                 if let (Some(sock), Some(sess)) = (m.socket.as_deref(), m.session.as_deref()) {
                     let expected_suffix = format!("/sessions/{sess}/herdr.sock");
                     if !sock.to_string_lossy().ends_with(&expected_suffix) {

@@ -333,6 +333,12 @@ To run teammates in a dedicated `herdr` session (leaving the owner's everyday UI
 
 Stopping or restarting that `herdr` server ends all running teammates in that session.
 
+Without `systemd_run`, `herdr server` runs inside the executor service's own systemd cgroup (in its
+own session via `setsid`). Stopping or restarting `xmsg-executor.service` with default `KillMode=control-group`
+will therefore kill the `herdr` server and all running teammates in that session; set `systemd_run`
+on Linux so the `herdr` server runs in its own transient scope unit and survives executor service
+restarts.
+
 ## Building & verification
 
 ```bash

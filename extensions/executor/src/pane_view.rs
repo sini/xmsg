@@ -389,8 +389,15 @@ fn capture_herdr(
     let text = res["read"]["text"]
         .as_str()
         .ok_or(ErrorCode::MalformedFrame)?;
-    let rows = res["read"]["scroll"]["viewport_rows"]
-        .as_u64()
+    let list = crate::multiplexer::herdr_rpc(socket, "pane.list", serde_json::json!({}), deadline)?;
+    let rows = list["panes"]
+        .as_array()
+        .and_then(|panes| {
+            panes
+                .iter()
+                .find(|p| p["pane_id"].as_str() == Some(live.attach.pane.as_str()))
+        })
+        .and_then(|p| p["scroll"]["viewport_rows"].as_u64())
         .and_then(|r| usize::try_from(r).ok())
         .filter(|&r| (1..=MAX_ROWS).contains(&r))
         .unwrap_or(40);
@@ -803,7 +810,7 @@ mod tests {
         let my_start = crate::supervisor::process_start(my_pid).unwrap();
         let srv = std::thread::spawn(move || {
             let mut info_calls = 0usize;
-            for conn in listener.incoming().take(3) {
+            for conn in listener.incoming().take(4) {
                 let stream = conn.unwrap();
                 let mut reader = std::io::BufReader::new(&stream);
                 let mut line = String::new();
@@ -829,9 +836,18 @@ mod tests {
                             "type": "pane_read",
                             "read": {
                                 "pane_id": "w1:p2",
-                                "text": "hello",
-                                "scroll": { "viewport_rows": 40 }
+                                "text": "hello"
                             }
+                        }
+                    }),
+                    "pane.list" => serde_json::json!({
+                        "id": id,
+                        "result": {
+                            "type": "pane_list",
+                            "panes": [{
+                                "pane_id": "w1:p2",
+                                "scroll": { "viewport_rows": 40 }
+                            }]
                         }
                     }),
                     _ => unreachable!("unexpected method {method}"),
