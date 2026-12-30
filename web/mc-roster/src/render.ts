@@ -178,7 +178,19 @@ export interface RenderCallbacks {
   pane: {
     snapshot?: { text: string; truncated: boolean };
     unavailable?: boolean;
+    unavailableReason?: string;
+    unlockedBy?: string;
   } | null;
+  existingPanePolicy?: {
+    enabled: boolean;
+    all_enabled: boolean;
+    session_override: string | null;
+    unlocked_by: string | null;
+  } | null;
+  onExistingPaneSet?: {
+    setAll: (enabled: boolean) => void;
+    setSession: (mode: "on" | "off" | "unset") => void;
+  };
   onTogglePane?: () => void;
   harness?: HarnessControls;
   renderPublicOverride?: () => HTMLElement | undefined;
@@ -2169,11 +2181,48 @@ export class RosterRenderer {
       }
     }
 
-    const paneUnavailable = executorUnavailable ??
-      (executor?.backend !== "tmux" ? "This execution has no tmux pane."
-        : !cb.onTogglePane ? "Pane access is not advertised for this node." : undefined);
-    const pane = section("pane", paneUnavailable ? "Pane snapshot" : "Pane",
-      paneUnavailable ?? "Read-only view of the selected tmux pane.");
+    const isExisting = !executor && descriptor?.kind === "instance";
+    const paneUnavailable = isExisting
+      ? (!data.executorLive || !cb.paneNodes.has(node.node)
+          ? "This host has no executor configured."
+          : cb.existingPanePolicy && !cb.existingPanePolicy.enabled
+          ? "Pane view is switched off for this session."
+          : !cb.onTogglePane ? "Pane access is not advertised for this node." : undefined)
+      : (executorUnavailable ??
+          (executor?.backend !== "tmux" ? "This execution has no tmux pane."
+            : !cb.onTogglePane ? "Pane access is not advertised for this node." : undefined));
+    const paneHeading = isExisting ? "Herdr pane (unmanaged)" : paneUnavailable ? "Pane snapshot" : "Pane";
+    const paneSummary = paneUnavailable ??
+      (isExisting
+        ? "Not managed: no restart, exit status, compaction, or approvals."
+        : "Read-only view of the selected tmux pane.");
+    const pane = section("pane", paneHeading, paneSummary);
+    if (isExisting && cb.existingPanePolicy && cb.onExistingPaneSet) {
+      const policy = cb.existingPanePolicy;
+      const unlockedText = policy.unlocked_by === "this_session"
+        ? "Enabled by: this session."
+        : policy.unlocked_by === "all_sessions"
+        ? "Enabled by: all sessions on this host."
+        : "Disabled by default.";
+      pane.appendChild(el("p", "mc-muted", unlockedText));
+      const controls = el("div", "mc-actions");
+      const allBtn = el("button", "mc-btn mc-btn-small", policy.all_enabled ? "All sessions: On" : "All sessions: Off");
+      allBtn.type = "button";
+      allBtn.addEventListener("click", () => cb.onExistingPaneSet?.setAll(!policy.all_enabled));
+      controls.appendChild(allBtn);
+      const nextMode: "on" | "off" | "unset" =
+        policy.session_override === "on" ? "off" : policy.session_override === "off" ? "unset" : "on";
+      const sessLabel = policy.session_override === "on"
+        ? "This session: On"
+        : policy.session_override === "off"
+        ? "This session: Off"
+        : "This session: Default";
+      const sessBtn = el("button", "mc-btn mc-btn-small", sessLabel);
+      sessBtn.type = "button";
+      sessBtn.addEventListener("click", () => cb.onExistingPaneSet?.setSession(nextMode));
+      controls.appendChild(sessBtn);
+      pane.appendChild(controls);
+    }
     if (cb.onTogglePane && !paneUnavailable) {
       const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");
       button.dataset.keep = "pane-btn";
@@ -2190,7 +2239,9 @@ export class RosterRenderer {
       if (cb.pane?.snapshot) {
         pane.appendChild(renderPaneSnapshot(cb.pane.snapshot));
       } else if (cb.pane) {
-        const status = el("p", "mc-muted", cb.pane.unavailable ? "Pane unavailable." : "Loading pane…");
+        const status = el("p", "mc-muted", cb.pane.unavailable
+          ? (cb.pane.unavailableReason ?? "Pane unavailable.")
+          : "Loading pane…");
         status.dataset.keep = "pane-status";
         status.setAttribute("role", "status");
         pane.appendChild(status);

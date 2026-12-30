@@ -95,6 +95,26 @@ pub(super) enum Request {
         session_id: String,
         generation: u64,
     },
+    ExistingPaneView {
+        v: u8,
+        id: u32,
+        node: String,
+        session_id: String,
+    },
+    ExistingPanePolicyGet {
+        v: u8,
+        id: u32,
+        node: String,
+        session_id: Option<String>,
+    },
+    ExistingPanePolicySet {
+        v: u8,
+        id: u32,
+        node: String,
+        all: Option<bool>,
+        session_id: Option<String>,
+        mode: Option<String>,
+    },
     History {
         v: u8,
         id: u32,
@@ -313,6 +333,44 @@ pub(super) fn decode_for_role_with_public(
             session_id: session_id.clone(),
             generation: *generation,
         }) =>
+        {
+            return Err(bad(reply))
+        }
+        Request::ExistingPaneView {
+            node, session_id, ..
+        } if !super::authority::valid_node(node)
+            || session_id.is_empty()
+            || session_id.len() > 256
+            || session_id.chars().any(char::is_control) =>
+        {
+            return Err(bad(reply))
+        }
+        Request::ExistingPanePolicyGet {
+            node, session_id, ..
+        } if !super::authority::valid_node(node)
+            || session_id.as_deref().is_some_and(|s| {
+                s.is_empty() || s.len() > 256 || s.chars().any(char::is_control)
+            }) =>
+        {
+            return Err(bad(reply))
+        }
+        Request::ExistingPanePolicySet {
+            node,
+            all,
+            session_id,
+            mode,
+            ..
+        } if !super::authority::valid_node(node)
+            || match (all, session_id.as_deref(), mode.as_deref()) {
+                (Some(_), None, None) => false,
+                (None, Some(s), Some(m)) => {
+                    s.is_empty()
+                        || s.len() > 256
+                        || s.chars().any(char::is_control)
+                        || !matches!(m, "on" | "off" | "unset")
+                }
+                _ => true,
+            } =>
         {
             return Err(bad(reply))
         }

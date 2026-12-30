@@ -57,6 +57,8 @@ pub mod workspace;
 #[allow(dead_code)]
 mod execution;
 #[allow(dead_code)]
+mod existing_pane;
+#[allow(dead_code)]
 mod membership;
 mod multiplexer;
 mod pane_view;

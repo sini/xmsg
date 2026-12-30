@@ -110,7 +110,19 @@ class MissionControlClient {
     requestId?: number;
     snapshot?: { text: string; truncated: boolean };
     unavailable?: boolean;
+    unavailableReason?: string;
+    unlockedBy?: string;
   } | null = null;
+  private existingPanePolicy: {
+    key: string;
+    node: string;
+    session_id: string;
+    enabled: boolean;
+    all_enabled: boolean;
+    session_override: string | null;
+    unlocked_by: string | null;
+  } | null = null;
+  private existingPolicyRequestKey: string | null = null;
   // A retired panel still occupies the request slot until its response arrives.
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
@@ -344,6 +356,29 @@ class MissionControlClient {
         next: (cursor) => this.loadHarnessPage(cursor),
       } : undefined,
       pane: this.pane,
+      existingPanePolicy: this.existingPanePolicy,
+      onExistingPaneSet: paneTarget?.kind === "existing" ? {
+        setAll: (enabled: boolean) => {
+          this.sendJson({
+            v: 1, type: "existing_pane_policy_set", id: this.nextId++,
+            node: paneTarget.node, all: enabled,
+          });
+          if (!enabled && this.pane?.key === paneTarget.key && this.existingPanePolicy?.session_override !== "on") {
+            this.pane = null;
+          }
+          this.renderNow();
+        },
+        setSession: (mode: "on" | "off" | "unset") => {
+          this.sendJson({
+            v: 1, type: "existing_pane_policy_set", id: this.nextId++,
+            node: paneTarget.node, session_id: paneTarget.session_id, mode,
+          });
+          if (mode === "off" && this.pane?.key === paneTarget.key) {
+            this.pane = null;
+          }
+          this.renderNow();
+        },
+      } : undefined,
       renderPublicOverride: () => this.publicOverride?.render(),
       onTogglePane: paneTarget ? () => {
         this.pane = this.pane ? null : { key: paneTarget.key, nextAt: 0 };
@@ -592,19 +627,37 @@ class MissionControlClient {
     const selection = this.treeSelection;
     if (this.viewer || this.ws?.readyState !== WebSocket.OPEN || this.store.stoppedAuth ||
         document.visibilityState !== "visible" || !this.store.capabilities.includes("pane_view") ||
-        !node || !this.paneNodes.has(node) || selection?.kind !== "executor" ||
+        !node || !this.paneNodes.has(node) || !selection || selection.kind === "node" ||
         !this.store.subs.get("fleet")?.synced || !sub?.active || !sub.synced ||
         this.store.nodes.get(node)?.status !== "healthy") return null;
 
     const panel = sessionPanel(this.store, node, selection, this.viewer);
-    const row = panel?.executor;
-    if (!panel?.executorLive || row?.backend !== "tmux" ||
-        row.state === "stopped" || row.state === "closed" || row.state === "failed" ||
-        row.state === "unknown") return null;
-    return { node, key: selection.key, session_id: row.session_id, generation: row.generation };
+    if (!panel?.executorLive) return null;
+    if (selection.kind === "executor") {
+      const row = panel.executor;
+      if (row?.backend !== "tmux" ||
+          row.state === "stopped" || row.state === "closed" || row.state === "failed" ||
+          row.state === "unknown") return null;
+      return { kind: "managed" as const, node, key: selection.key, session_id: row.session_id, generation: row.generation };
+    }
+    const ep = panel.endpoint;
+    if (!ep || ep.descriptor.kind !== "instance" || ep.descriptor.state !== "registered") return null;
+    return { kind: "existing" as const, node, key: selection.key, session_id: ep.descriptor.id, generation: 0 };
   }
 
   private refreshPane(target: ReturnType<MissionControlClient["paneTarget"]>): void {
+    if (target?.kind === "existing") {
+      if (this.existingPanePolicy?.key !== target.key && this.existingPolicyRequestKey !== target.key) {
+        this.existingPolicyRequestKey = target.key;
+        this.sendJson({
+          v: 1, type: "existing_pane_policy_get", id: this.nextId++,
+          node: target.node, session_id: target.session_id,
+        });
+      }
+    } else {
+      this.existingPanePolicy = null;
+      this.existingPolicyRequestKey = null;
+    }
     const pane = this.pane;
     if (!pane || !target || target.key !== pane.key) {
       this.pane = null;
@@ -615,23 +668,53 @@ class MissionControlClient {
     pane.nextAt = now + PANE_REFRESH_MS;
     pane.requestId = this.nextId++;
     this.paneInFlight = pane.requestId;
-    this.sendJson({
-      v: 1, type: "pane_view", id: pane.requestId, node: target.node,
-      session_id: target.session_id, generation: target.generation,
-    });
+    if (target.kind === "existing") {
+      this.sendJson({
+        v: 1, type: "existing_pane_view", id: pane.requestId, node: target.node,
+        session_id: target.session_id,
+      });
+    } else {
+      this.sendJson({
+        v: 1, type: "pane_view", id: pane.requestId, node: target.node,
+        session_id: target.session_id, generation: target.generation,
+      });
+    }
   }
 
   private receivePane(msg: ServerMessage): boolean {
-    if (msg.type !== "pane_view" && msg.type !== "error") return false;
+    if (msg.type === "existing_pane_policy") {
+      const target = this.paneTarget();
+      if (target?.kind === "existing" && target.node === msg.node &&
+          (msg.session_id === null || msg.session_id === target.session_id)) {
+        this.existingPanePolicy = {
+          key: target.key,
+          node: msg.node,
+          session_id: target.session_id,
+          enabled: msg.enabled,
+          all_enabled: msg.all_enabled,
+          session_override: msg.session_override,
+          unlocked_by: msg.unlocked_by,
+        };
+        if (!msg.enabled && this.pane?.key === target.key) {
+          this.pane = null;
+        }
+        this.renderNow();
+      }
+      return true;
+    }
+    if (msg.type !== "pane_view" && msg.type !== "existing_pane_view" && msg.type !== "error") return false;
     const denied = msg.type === "error" && ["not_found_or_denied", "forbidden", "capability_unavailable"].includes(msg.code);
     const authorityLost = msg.type === "error" &&
       (msg.fatal || ["revoked", "policy_changed", "lease_expired", "unauthenticated"].includes(msg.code));
     if (authorityLost) {
       this.pane = null;
+      this.existingPanePolicy = null;
       this.paneNodes.clear();
       this.renderNow();
     }
-    if (this.paneInFlight === null || msg.re !== this.paneInFlight) return msg.type === "pane_view";
+    if (this.paneInFlight === null || msg.re !== this.paneInFlight) {
+      return msg.type === "pane_view" || msg.type === "existing_pane_view";
+    }
     this.paneInFlight = null;
     const pane = this.pane;
     const target = this.paneTarget();
@@ -639,10 +722,23 @@ class MissionControlClient {
       if (msg.type === "error") {
         pane.snapshot = undefined;
         pane.unavailable = true;
+        pane.unavailableReason = msg.code === "unavailable"
+          ? "Pane search timed out (unavailable)."
+          : denied
+          ? "Not available for this session (switched off or shared codex app-server)."
+          : "Pane unavailable.";
         if (denied) pane.nextAt = Infinity;
-      } else if (msg.node === target.node && msg.session_id === target.session_id && msg.generation === target.generation) {
+      } else if (msg.type === "existing_pane_view" && target.kind === "existing" &&
+          msg.node === target.node && msg.session_id === target.session_id) {
         pane.snapshot = { text: msg.text, truncated: msg.truncated };
         pane.unavailable = false;
+        pane.unavailableReason = undefined;
+        pane.unlockedBy = msg.unlocked_by;
+      } else if (msg.type === "pane_view" && target.kind === "managed" &&
+          msg.node === target.node && msg.session_id === target.session_id && msg.generation === target.generation) {
+        pane.snapshot = { text: msg.text, truncated: msg.truncated };
+        pane.unavailable = false;
+        pane.unavailableReason = undefined;
       }
     }
     this.renderNow();

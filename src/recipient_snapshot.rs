@@ -40,6 +40,12 @@ struct SnapshotRecipient {
 struct ProcessLiveness {
     state: &'static str,
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_pid_count: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -58,7 +64,12 @@ struct Candidate {
     identity: Identity,
 }
 
-fn observe_process(proc_root: &std::path::Path, identity: &Identity) -> ProcessLiveness {
+fn observe_process(
+    proc_root: &std::path::Path,
+    identity: &Identity,
+    expose_process: bool,
+    pid_counts: &std::collections::HashMap<u32, usize>,
+) -> ProcessLiveness {
     use crate::process::StartTimeProbe;
     let (state, reason) = match identity {
         Identity::Missing => ("unknown", "missing_identity"),
@@ -86,7 +97,25 @@ fn observe_process(proc_root: &std::path::Path, identity: &Identity) -> ProcessL
             }
         }
     };
-    ProcessLiveness { state, reason }
+    let (pid, start_time, shared_pid_count) = match identity {
+        Identity::Process { pid, start, .. }
+            if expose_process && *pid > 0 && !start.is_empty() && start != "0" =>
+        {
+            (
+                Some(*pid),
+                Some(start.clone()),
+                Some(pid_counts.get(pid).copied().unwrap_or(1)),
+            )
+        }
+        _ => (None, None, None),
+    };
+    ProcessLiveness {
+        state,
+        reason,
+        pid,
+        start_time,
+        shared_pid_count,
+    }
 }
 
 struct Catalog<'a> {
@@ -94,6 +123,7 @@ struct Catalog<'a> {
     user: String,
     query: &'a ListQuery,
     rows: BTreeMap<(String, String), Candidate>,
+    all_live_pids: BTreeMap<(String, String), u32>,
     truncated: bool,
 }
 
@@ -101,6 +131,14 @@ impl Catalog<'_> {
     fn add(&mut self, mut row: Recipient, identity: Identity) {
         if row.address.is_empty() || row.address.len() > 512 {
             return;
+        }
+        if row.status == "registered" {
+            if let Identity::Process { pid, start, .. } = &identity {
+                if *pid > 0 && !start.is_empty() && start != "0" {
+                    self.all_live_pids
+                        .insert((row.address.clone(), row.kind.clone()), *pid);
+                }
+            }
         }
         row.label = row.label.as_deref().and_then(crate::inbox::clean_label);
         row.label = row.label.map(|label| label.chars().take(256).collect());
@@ -227,6 +265,7 @@ pub(crate) fn collect(
         ),
         query,
         rows: BTreeMap::new(),
+        all_live_pids: BTreeMap::new(),
         truncated: false,
     };
     {
@@ -385,6 +424,10 @@ pub(crate) fn collect(
             }
         }
     }
+    let mut pid_counts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    for pid in catalog.all_live_pids.values() {
+        *pid_counts.entry(*pid).or_insert(0) += 1;
+    }
     Ok(Snapshot {
         read_only: true,
         partial: true,
@@ -393,12 +436,101 @@ pub(crate) fn collect(
             .rows
             .into_values()
             .map(|candidate| SnapshotRecipient {
-                process_liveness: liveness
-                    .then(|| observe_process(&state.agy_config.proc_root, &candidate.identity)),
+                process_liveness: liveness.then(|| {
+                    observe_process(
+                        &state.agy_config.proc_root,
+                        &candidate.identity,
+                        include_context,
+                        &pid_counts,
+                    )
+                }),
                 recipient: candidate.recipient,
             })
             .collect(),
         nodes: vec![NodeStatus::ok(&state.node_name)],
         harness_exe_drift,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_pid_count_counts_before_filter_and_respects_same_uid_limit() {
+        let query = ListQuery {
+            name: Some("target".into()),
+            node: None,
+            kind: None,
+            status: None,
+            within: None,
+            host: None,
+            tag: None,
+            limit: None,
+            label_details: false,
+        };
+        let mut catalog = Catalog {
+            node: "local",
+            user: "owner".into(),
+            query: &query,
+            rows: BTreeMap::new(),
+            all_live_pids: BTreeMap::new(),
+            truncated: false,
+        };
+        catalog.add(
+            row(
+                "s1".into(),
+                "instance",
+                "codex".into(),
+                Some("target".into()),
+                Some(10),
+                None,
+            ),
+            Identity::Process {
+                pid: 4242,
+                start: "100".into(),
+                claude: false,
+            },
+        );
+        catalog.add(
+            row(
+                "s2".into(),
+                "instance",
+                "codex".into(),
+                Some("other".into()),
+                Some(10),
+                None,
+            ),
+            Identity::Process {
+                pid: 4242,
+                start: "100".into(),
+                claude: false,
+            },
+        );
+        assert_eq!(catalog.rows.len(), 1);
+        let mut pid_counts = std::collections::HashMap::new();
+        for pid in catalog.all_live_pids.values() {
+            *pid_counts.entry(*pid).or_insert(0) += 1;
+        }
+        let candidate = catalog.rows.values().next().unwrap();
+        let same_uid = observe_process(
+            std::path::Path::new("/proc"),
+            &candidate.identity,
+            true,
+            &pid_counts,
+        );
+        assert_eq!(same_uid.pid, Some(4242));
+        assert_eq!(same_uid.start_time.as_deref(), Some("100"));
+        assert_eq!(same_uid.shared_pid_count, Some(2));
+
+        let non_same_uid = observe_process(
+            std::path::Path::new("/proc"),
+            &candidate.identity,
+            false,
+            &pid_counts,
+        );
+        assert_eq!(non_same_uid.pid, None);
+        assert_eq!(non_same_uid.start_time, None);
+        assert_eq!(non_same_uid.shared_pid_count, None);
+    }
 }

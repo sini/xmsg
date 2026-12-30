@@ -326,6 +326,7 @@
       {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
       {"tests": 6, "desc": "federated response body-read classification and Codex recovery non-gone withdrawal tests"},
       {"tests": 8, "desc": "Claude continued-in session routing, reply, awaited-reply, listing, handoff, and federation authority tests"},
+      {"tests": 1, "desc": "recipient snapshot shared_pid_count and same-UID limit test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

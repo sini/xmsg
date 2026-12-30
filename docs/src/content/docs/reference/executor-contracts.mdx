@@ -729,6 +729,25 @@ history. The executor checks the binding before and after capture, strips
 terminal controls, and audits metadata without retaining the output. Secrets
 printed on the screen remain visible in the snapshot.
 
+For owner-started sessions running in `herdr` panes (`existing_pane_view`), the
+executor reads the session's `(pid, start_time, shared_pid_count)` from the
+local daemon's same-UID `GET /v1/recipients?read_only=true&liveness=true`
+snapshot. If `shared_pid_count` is absent (older daemon) or greater than `1`
+(such as multiple threads sharing one `codex app-server` process), pane view
+is refused as unavailable. Otherwise the executor validates the user's `herdr`
+sockets (accepting `0755` or `0700` parent directories owned by the user and
+non-writable by group/others, and `0600` sockets), scans up to 16 sockets and
+100 panes per socket within a `2s` total / `250ms` per-RPC budget, verifies the
+matched `(pid, start_time)` before and after `pane.read`, and keeps the matched
+pane in memory only (dropping it on any mismatch or when switched off).
+
+Owner settings live in the executor journal (`existing_pane_settings` for the
+per-host `all_enabled` switch, and `existing_pane_overrides` for per-session
+`on`/`off`, both off by default). `existing_pane_overrides` is bounded at 4,096
+entries; at the bound, new overrides are refused (`resource_limit`) rather than
+silently dropping an existing `off` entry. Every settings change and read
+attempt is audited in `audit` without pane text.
+
 ### Runtime startup
 
 After the spawn, `serve` waits for the runtime to report ready. In that time the

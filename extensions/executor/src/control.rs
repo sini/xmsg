@@ -444,10 +444,16 @@ pub struct AdmittedDispatch {
     pub delegated_verbs: Vec<crate::protocol::Verb>,
 }
 
+pub(crate) struct ExistingPaneContext {
+    pub(crate) journal: std::path::PathBuf,
+    pub(crate) list_socket: Option<std::path::PathBuf>,
+}
+
 pub struct ControlService {
     pub(crate) journal: Mutex<Journal>,
     pub(crate) uid: u32,
     pub(crate) pane_source: Option<crate::pane_view::Source>,
+    pub(crate) existing_pane_ctx: Option<ExistingPaneContext>,
     credentials: ProvisionedCredentials,
     pub(crate) attestor: Box<dyn HostAttestor>,
     next_call: AtomicU64,
@@ -527,6 +533,14 @@ impl ControlService {
                 journal: configuration.paths.journal.clone(),
                 budget: Mutex::default(),
             });
+        self.existing_pane_ctx = Some(ExistingPaneContext {
+            journal: configuration.paths.journal.clone(),
+            list_socket: configuration.bus.as_ref().map(|bus| {
+                bus.list_socket
+                    .clone()
+                    .unwrap_or_else(|| bus.agent_socket.clone())
+            }),
+        });
         let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration)?;
         self.journal
             .lock()
@@ -571,6 +585,7 @@ impl ControlService {
             journal: Mutex::new(Journal::open(&database_path, &configuration)?),
             uid,
             pane_source: None,
+            existing_pane_ctx: None,
             credentials,
             attestor: Box::new(auth::Unavailable),
             next_call: AtomicU64::new(1),
@@ -600,6 +615,7 @@ impl ControlService {
             journal: Mutex::new(Journal::open(&database_path, &configuration)?),
             uid,
             pane_source: None,
+            existing_pane_ctx: None,
             credentials,
             attestor: Box::new(auth::Unavailable),
             next_call: AtomicU64::new(1),
