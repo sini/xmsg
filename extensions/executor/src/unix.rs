@@ -265,8 +265,8 @@ struct ExistingPaneSetRequest {
     actor: Option<String>,
 }
 
-#[derive(Serialize)]
-struct ExistingPaneSnapshot {
+#[derive(Debug, Serialize)]
+pub(crate) struct ExistingPaneSnapshot {
     text: String,
     truncated: bool,
     unlocked_by: String,
