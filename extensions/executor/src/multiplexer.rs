@@ -4635,12 +4635,12 @@ print(json.dumps({
                 ad.as_ref(),
                 "dual-1",
                 &root,
-                &[prog.into_os_string()],
+                &[OsString::from("/bin/sh"), prog.into_os_string()],
                 deadline,
             )
             .unwrap();
             assert_eq!(attach.kind, kind);
-            let comp_deadline = Instant::now() + Duration::from_secs(20);
+            let comp_deadline = Instant::now() + Duration::from_secs(5);
             let mut ready = false;
             let mut last_state = Composer::Loading;
             while Instant::now() < comp_deadline {
@@ -4697,7 +4697,7 @@ print(json.dumps({
                     ad.as_ref(),
                     "dual-exit",
                     &root,
-                    &[exit_prog.into_os_string()],
+                    &[OsString::from("/bin/sh"), exit_prog.into_os_string()],
                     deadline,
                 )
                 .unwrap();
