@@ -1460,17 +1460,37 @@ pub(crate) async fn try_push_codex_queued_message_for_recovery(
             let is_rev = rt.store.is_revoked(&root_snap.root_id);
             let has_root = rt.store.has_root(&root_snap.root_id);
             drop(rt);
-            if let Ok(db) = local.db.lock() {
-                if is_rev {
-                    let _ = storage::invalidate_codex_root(&db, &root_snap.root_id);
-                } else if !has_root {
-                    let _ = storage::park_codex_root_preserving_startup(&db, &root_snap.root_id);
-                }
+            let handoff_outcome = |state: Option<&str>| match state {
+                Some("accepted") => "delivered",
+                Some("unknown") => "delivery_unknown",
+                _ => "queued",
+            };
+            let db = local.db.lock().map_err(db_err)?;
+            if is_rev {
+                storage::invalidate_codex_root(&db, &root_snap.root_id).map_err(db_err)?;
+                return match storage::withdraw_pending_codex_message(
+                    &db,
+                    &root_snap.root_id,
+                    message_id,
+                )
+                .map_err(db_err)?
+                {
+                    None => Err(AppError::Gone {
+                        session_id: root_snap.root_id.clone(),
+                        pid: root_snap.owner_pid,
+                    }),
+                    Some(state) => Ok((handoff_outcome(Some(state.as_str())), false)),
+                };
             }
-            return Err(AppError::Gone {
-                session_id: root_snap.root_id.clone(),
-                pid: root_snap.owner_pid,
-            });
+            if !has_root {
+                storage::park_codex_root_preserving_startup(&db, &root_snap.root_id)
+                    .map_err(db_err)?;
+            }
+            let state = storage::get_codex_handoff_state(&db, message_id).map_err(db_err)?;
+            return Ok((
+                handoff_outcome(state.as_ref().map(|(s, _, _)| s.as_str())),
+                false,
+            ));
         }
         cfg
     };

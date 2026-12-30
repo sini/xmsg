@@ -324,6 +324,7 @@
       {"tests": 6, "desc": "service exec first-registration retry, backoff sequence, drop-loop growth and exchange reset, permanent refusal, and SIGTERM wait tests"},
       {"tests": 3, "desc": "managed Codex compaction recovery after a lost socket, an oversized history read and a missed event"},
       {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
+      {"tests": 6, "desc": "federated response body-read classification and Codex recovery non-gone withdrawal tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -352,6 +353,7 @@
     "tests/encoding_properties.rs",
     "tests/enroll_hub.rs",
     "tests/exe_name_match.rs",
+    "tests/fed_body_read.rs",
     "tests/fed_own_identity.rs",
     "tests/fed_p1.rs",
     "tests/federation_deny.rs",
@@ -471,12 +473,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 141
+      "summaries": 142
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 141
+      "summaries": 142
     }
   }
 }

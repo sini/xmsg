@@ -3984,6 +3984,38 @@ pub fn invalidate_codex_root(conn: &Connection, root_id: &str) -> Result<()> {
     tx.commit()
 }
 
+/// If `message_id` is still `pending` for `root_id`, atomically delete it from both
+/// `codex_handoff` and `pi_pending_messages` and return `Ok(None)`. Otherwise return
+/// its existing handoff state so the caller never answers `gone` for a taken message.
+pub fn withdraw_pending_codex_message(
+    conn: &Connection,
+    root_id: &str,
+    message_id: &str,
+) -> Result<Option<String>> {
+    let tx = conn.unchecked_transaction()?;
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM codex_handoff WHERE message_id = ?1 AND root_id = ?2",
+            params![message_id, root_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if state.as_deref() == Some("pending") {
+        tx.execute(
+            "DELETE FROM codex_handoff WHERE message_id = ?1 AND root_id = ?2 AND state = 'pending'",
+            params![message_id, root_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pi_pending_messages WHERE id = ?1 AND session_id = ?2 AND delivered_at IS NULL",
+            params![message_id, root_id],
+        )?;
+        tx.commit()?;
+        return Ok(None);
+    }
+    tx.commit()?;
+    Ok(state)
+}
+
 /// Explicitly clear `RevokedByOperator` (`revoked = 0, active = 0`) for `root_id`
 /// so a subsequent `SessionStart(resume)` or hook with a valid witness can rebind it (§6.2.1).
 pub fn unrevoke_codex_root_by_operator(conn: &Connection, root_id: &str) -> Result<()> {

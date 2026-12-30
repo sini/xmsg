@@ -202,6 +202,11 @@ path = "tests/exe_name_match.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "fed_body_read"
+path = "tests/fed_body_read.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "fed_p1"
 path = "tests/fed_p1.rs"
 required-features = ["daemon"]
