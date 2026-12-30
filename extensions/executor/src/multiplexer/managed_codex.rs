@@ -167,6 +167,10 @@ pub(crate) struct TelemetryRecorder {
     compact_ended: Option<bool>,
 }
 
+fn is_ephemeral_thread(thread: &serde_json::Value) -> bool {
+    thread["ephemeral"].as_bool() == Some(true)
+}
+
 impl TelemetryRecorder {
     fn on_worker_thread(&self, params: &serde_json::Value) -> bool {
         match (&self.thread_recorded, params["threadId"].as_str()) {
@@ -224,6 +228,10 @@ impl TelemetryRecorder {
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|s| !s.is_empty())
                 {
+                    return;
+                }
+                // Codex runs helpers such as title generation in ephemeral root threads.
+                if is_ephemeral_thread(&params["thread"]) {
                     return;
                 }
                 let Some(thread_id) = params
@@ -1225,6 +1233,7 @@ fn discover_single_root_thread(
                 .and_then(serde_json::Value::as_str)
                 .is_none_or(str::is_empty)
         })
+        .filter(|t| !is_ephemeral_thread(t))
         .filter_map(|t| t.get("id").and_then(serde_json::Value::as_str))
         .filter(|s| !s.is_empty())
         .collect();
@@ -3374,6 +3383,37 @@ else:
         assert!(rec.thread_left);
         assert_eq!(rec.commit_path_live, Some(false));
         srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn title_thread_neither_binds_nor_ends_the_worker_thread() {
+        // Notification fields as Codex 0.169.1 sends them.
+        let title = serde_json::json!({"method": "thread/started", "params": {"thread": {
+            "id": "thr-title", "ephemeral": true, "parentThreadId": null,
+            "source": "vscode", "threadSource": "thread_title",
+        }}});
+        let user = |id: &str| {
+            serde_json::json!({"method": "thread/started", "params": {"thread": {
+                "id": id, "ephemeral": false, "parentThreadId": null,
+                "source": "vscode", "threadSource": "user",
+            }}})
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = TelemetryRecorder::default();
+
+        rec.observe_frame(dir.path(), &title, 100);
+        assert_eq!(rec.thread_recorded, None);
+        rec.observe_frame(dir.path(), &user("thr-user"), 101);
+        assert_eq!(rec.thread_recorded.as_deref(), Some("thr-user"));
+        rec.set_commit_path_live(dir.path(), true, 102);
+
+        rec.observe_frame(dir.path(), &title, 103);
+        assert!(!rec.thread_left);
+        assert_eq!(rec.commit_path_live, Some(true));
+
+        rec.observe_frame(dir.path(), &user("thr-new"), 104);
+        assert!(rec.thread_left);
+        assert_eq!(rec.commit_path_live, Some(false));
     }
 
     #[test]
