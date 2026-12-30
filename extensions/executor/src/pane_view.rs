@@ -803,9 +803,10 @@ mod tests {
             .prefix("herdr-pv-")
             .tempdir_in("/tmp")
             .unwrap();
-        let sock = dir.path().join("herdr.sock");
+        let root = dir.path().canonicalize().unwrap();
+        let sock = root.join("herdr.sock");
         let listener = UnixListener::bind(&sock).unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let my_pid = std::process::id();
         let my_start = crate::supervisor::process_start(my_pid).unwrap();
         let srv = std::thread::spawn(move || {

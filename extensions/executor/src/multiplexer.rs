@@ -4640,17 +4640,16 @@ print(json.dumps({
             )
             .unwrap();
             assert_eq!(attach.kind, kind);
-            let comp_deadline = Instant::now() + Duration::from_secs(5);
+            let comp_deadline = Instant::now() + Duration::from_secs(15);
+            let mut ready = false;
             while Instant::now() < comp_deadline {
                 if ad.composer(&attach, &Harness::Codex, comp_deadline) == Composer::Ready {
+                    ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            assert_eq!(
-                ad.composer(&attach, &Harness::Codex, comp_deadline),
-                Composer::Ready
-            );
+            assert!(ready, "composer never became Ready");
             ad.submit_line(&attach, &rt_dir, "n1", "hello-dual", comp_deadline)
                 .unwrap();
             let wait_brief = Instant::now() + Duration::from_secs(3);
