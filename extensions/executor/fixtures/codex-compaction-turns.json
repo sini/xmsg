@@ -1,0 +1,304 @@
+{
+  "0.169.1": [
+    {
+      "method": "turn/started",
+      "params": {
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turn": {
+          "id": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+          "rootTurnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+          "items": [],
+          "itemsView": "notLoaded",
+          "status": "inProgress",
+          "error": null,
+          "startedAt": 1798605519,
+          "completedAt": null,
+          "durationMs": null
+        }
+      },
+      "emittedAtMs": 1798605519618
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "item": {
+          "type": "contextCompaction",
+          "id": "01a2c53e-3b03-7181-b670-47d052281f84",
+          "startedAtMs": 1798605519619,
+          "completedAtMs": null
+        },
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+        "startedAtMs": 1798605519619
+      },
+      "emittedAtMs": 1798605519619
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 1010,
+            "inputTokens": 1000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 1010,
+            "inputTokens": 1000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 190000
+        }
+      },
+      "emittedAtMs": 1798605520634
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 2020,
+            "inputTokens": 2000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 20,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 1010,
+            "inputTokens": 1000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 190000
+        }
+      },
+      "emittedAtMs": 1798605520638
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 2020,
+            "inputTokens": 2000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 20,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 6089,
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 0,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 190000
+        }
+      },
+      "emittedAtMs": 1798605520641
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "item": {
+          "type": "contextCompaction",
+          "id": "01a2c53e-3b03-7181-b670-47d052281f84",
+          "startedAtMs": 1798605519619,
+          "completedAtMs": 1798605520641
+        },
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+        "contentTokenCount": null,
+        "completedAtMs": 1798605520641
+      },
+      "emittedAtMs": 1798605520641
+    },
+    {
+      "method": "turn/completed",
+      "params": {
+        "threadId": "01a2c53e-3660-7f01-a7dd-8148b5a983a6",
+        "turn": {
+          "id": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+          "rootTurnId": "01a2c53e-3afe-7c13-8d35-f3409bdd69cf",
+          "items": [],
+          "itemsView": "notLoaded",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1798605519,
+          "completedAt": 1798605520,
+          "durationMs": 1027
+        }
+      },
+      "emittedAtMs": 1798605520642
+    }
+  ],
+  "0.179.0": [
+    {
+      "method": "turn/started",
+      "params": {
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turn": {
+          "id": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+          "clientTurnId": null,
+          "rootTurnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+          "items": [],
+          "itemsView": "notLoaded",
+          "status": "inProgress",
+          "error": null,
+          "startedAt": 1798605506,
+          "completedAt": null,
+          "durationMs": null
+        }
+      },
+      "emittedAtMs": 1798605506858
+    },
+    {
+      "method": "item/started",
+      "params": {
+        "item": {
+          "type": "contextCompaction",
+          "id": "01a2c53e-092b-7e13-822a-7efe192b97ad",
+          "startedAtMs": 1798605506859,
+          "completedAtMs": null
+        },
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+        "startedAtMs": 1798605506859
+      },
+      "emittedAtMs": 1798605506860
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 1010,
+            "inputTokens": 1000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 1010,
+            "inputTokens": 1000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 190000
+        }
+      },
+      "emittedAtMs": 1798605507880
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 2020,
+            "inputTokens": 2000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 20,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 1010,
+            "inputTokens": 1000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 10,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 190000
+        }
+      },
+      "emittedAtMs": 1798605507886
+    },
+    {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+        "tokenUsage": {
+          "total": {
+            "totalTokens": 2020,
+            "inputTokens": 2000,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 20,
+            "reasoningOutputTokens": 0
+          },
+          "last": {
+            "totalTokens": 5703,
+            "inputTokens": 0,
+            "cachedInputTokens": 0,
+            "cacheWriteInputTokens": 0,
+            "outputTokens": 0,
+            "reasoningOutputTokens": 0
+          },
+          "modelContextWindow": 190000
+        }
+      },
+      "emittedAtMs": 1798605507893
+    },
+    {
+      "method": "item/completed",
+      "params": {
+        "item": {
+          "type": "contextCompaction",
+          "id": "01a2c53e-092b-7e13-822a-7efe192b97ad",
+          "startedAtMs": 1798605506859,
+          "completedAtMs": 1798605507893
+        },
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+        "contentTokenCount": null,
+        "completedAtMs": 1798605507893
+      },
+      "emittedAtMs": 1798605507895
+    },
+    {
+      "method": "turn/completed",
+      "params": {
+        "threadId": "01a2c53e-047d-7d41-885e-28cc1ccf8cdf",
+        "turn": {
+          "id": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+          "clientTurnId": null,
+          "rootTurnId": "01a2c53e-0926-7b91-afbc-c47a3862695d",
+          "items": [],
+          "itemsView": "notLoaded",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1798605506,
+          "completedAt": 1798605507,
+          "durationMs": 1040
+        }
+      },
+      "emittedAtMs": 1798605507897
+    }
+  ]
+}

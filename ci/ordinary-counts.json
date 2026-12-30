@@ -322,7 +322,7 @@
       {"tests": 2, "desc": "Codex subagent admission non-resurrection and Claude tool-hook throttled activity tests"},
       {"tests": 5, "desc": "Codex child delivery, reply, refusal, race, parked-root, and federated fallback between restart and parent return"},
       {"tests": 6, "desc": "service exec first-registration retry, backoff sequence, drop-loop growth and exchange reset, permanent refusal, and SIGTERM wait tests"},
-      {"tests": 2, "desc": "managed Codex compaction recovery after a lost socket and after an oversized history read"},
+      {"tests": 3, "desc": "managed Codex compaction recovery after a lost socket, an oversized history read and a missed event"},
       {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]

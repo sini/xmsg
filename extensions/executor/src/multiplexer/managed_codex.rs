@@ -163,7 +163,7 @@ pub(crate) struct TelemetryRecorder {
     /// The worker thread's current turn, held until it ends: a drain between two frames of one
     /// compaction would otherwise see neither half as complete.
     compact_turn: Vec<serde_json::Value>,
-    /// Set when a turn holding a compaction ended: whether all of its frames were seen.
+    /// Set when a turn holding a compaction ended: whether the journal was given a complete one.
     compact_ended: Option<bool>,
 }
 
@@ -326,15 +326,22 @@ impl TelemetryRecorder {
                     return;
                 }
                 frames.push(with_emitted_at(frame, observed_at_ms));
-                self.compact_ended = Some(frames.len() == 4);
-                append_telemetry_line(
+                let complete = crate::journal::compaction::history::completed_codex_compaction(
+                    &frames,
+                    params["threadId"].as_str().unwrap_or_default(),
+                    params["turn"]["id"].as_str().unwrap_or_default(),
+                )
+                .is_some();
+                let written = try_append_telemetry_line(
                     directory,
                     &serde_json::json!({
                         "kind": "compact_turn",
                         "observed_at_ms": observed_at_ms,
                         "frames": frames,
                     }),
-                );
+                )
+                .is_ok();
+                self.compact_ended = Some(complete && written);
             }
             _ => {}
         }
@@ -413,6 +420,7 @@ fn try_append_telemetry_line(
             .create(true)
             .append(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|_| SupervisorError::BackendUnavailable)?;
         lock_telemetry(&file, true)?;
@@ -667,6 +675,8 @@ pub(super) fn run(
                                     .is_ok()
                             };
                             if ok {
+                                // Read during the request, so it belongs to an earlier turn.
+                                recorder.compact_ended = None;
                                 compact_pending = true;
                                 compact_started_at = Some(Instant::now());
                                 recovery_due = false;
@@ -731,60 +741,47 @@ pub(super) fn run(
                     .clone()
                     .or_else(|| recorder.thread_recorded.clone())
                 {
-                    match recover_compaction_over_socket(
+                    let outcome = recover_compaction_over_socket(
                         &socket,
                         &mut next_rpc_id,
                         &tid,
                         directory,
                         Instant::now() + Duration::from_secs(5),
-                    ) {
+                    );
+                    let still_open = matches!(outcome, Ok(RecoveryOutcome::StillOpen) | Err(_));
+                    if still_open {
+                        recovery_attempts += 1;
+                    }
+                    let matched = matches!(outcome, Ok(RecoveryOutcome::Matched { .. }));
+                    let line = match outcome {
                         Ok(RecoveryOutcome::Matched { turn_id, item_id }) => {
-                            append_telemetry_line(
-                                directory,
-                                &serde_json::json!({
-                                    "kind": "compact_recovery_match",
-                                    "thread_id": tid,
-                                    "turn_id": turn_id,
-                                    "item_id": item_id,
-                                    "observed_at_ms": now_unix_ms(),
-                                }),
-                            );
-                            compact_pending = false;
-                            compact_started_at = None;
-                            recovery_due = false;
+                            Some(serde_json::json!({
+                                "kind": "compact_recovery_match",
+                                "thread_id": tid,
+                                "turn_id": turn_id,
+                                "item_id": item_id,
+                                "observed_at_ms": now_unix_ms(),
+                            }))
                         }
-                        Ok(RecoveryOutcome::Unknown) => {
-                            append_telemetry_line(
-                                directory,
-                                &serde_json::json!({
-                                    "kind": "compact_recovery_exhausted",
-                                    "thread_id": tid,
-                                    "observed_at_ms": now_unix_ms(),
-                                }),
-                            );
-                            recovery_exhausted = true;
-                            recovery_due = false;
+                        _ if still_open && recovery_attempts < MAX_RECOVERY_TRIES => None,
+                        _ => Some(serde_json::json!({
+                            "kind": "compact_recovery_exhausted",
+                            "thread_id": tid,
+                            "observed_at_ms": now_unix_ms(),
+                        })),
+                    };
+                    // An answer that could not be written is not an answer yet: read again.
+                    if line.is_some_and(|line| try_append_telemetry_line(directory, &line).is_ok())
+                    {
+                        recovery_due = false;
+                        recovery_exhausted = !matched;
+                        if !still_open {
                             compact_pending = false;
                             compact_started_at = None;
                         }
-                        Ok(RecoveryOutcome::StillOpen) | Err(_) => {
-                            recovery_attempts += 1;
-                            if recovery_attempts >= MAX_RECOVERY_TRIES {
-                                append_telemetry_line(
-                                    directory,
-                                    &serde_json::json!({
-                                        "kind": "compact_recovery_exhausted",
-                                        "thread_id": tid,
-                                        "observed_at_ms": now_unix_ms(),
-                                    }),
-                                );
-                                recovery_exhausted = true;
-                                recovery_due = false;
-                            } else {
-                                recovery_due = true;
-                                next_recovery_at = Instant::now() + recovery_backoff.delay();
-                            }
-                        }
+                    } else {
+                        recovery_due = true;
+                        next_recovery_at = Instant::now() + recovery_backoff.delay();
                     }
                 }
             }
@@ -794,8 +791,11 @@ pub(super) fn run(
                     compact_started_at = None;
                     recovery_due = false;
                 }
-                // Part of the compaction was missed, so read the finished turn back.
+                // The journal has no complete compaction, so read the finished turn back.
                 Some(false) if compact_pending => {
+                    recovery_attempts = 0;
+                    recovery_exhausted = false;
+                    recovery_backoff.reset();
                     recovery_due = true;
                     next_recovery_at = Instant::now();
                 }
@@ -4050,13 +4050,132 @@ else:
         srv.join().unwrap();
     }
 
+    /// Shaped as Codex sends them: each copy of the item has its own times, and the turn has no items.
     fn codex_compact_turn_frames(thread: &str, turn: &str, item: &str) -> [serde_json::Value; 4] {
         [
-            serde_json::json!({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "status": "inProgress"}}}),
-            serde_json::json!({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "startedAtMs": 1001, "item": {"id": item, "type": "contextCompaction"}}}),
-            serde_json::json!({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "completedAtMs": 1002, "item": {"id": item, "type": "contextCompaction"}}}),
-            serde_json::json!({"method": "turn/completed", "params": {"threadId": thread, "turnId": turn, "turn": {"id": turn, "status": "completed"}}}),
+            serde_json::json!({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "items": [], "status": "inProgress"}}}),
+            serde_json::json!({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "startedAtMs": 1001, "item": {"id": item, "type": "contextCompaction", "startedAtMs": 1001, "completedAtMs": null}}}),
+            serde_json::json!({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "completedAtMs": 1002, "item": {"id": item, "type": "contextCompaction", "startedAtMs": 1001, "completedAtMs": 1002}}}),
+            serde_json::json!({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "items": [], "status": "completed"}}}),
         ]
+    }
+
+    fn compaction_state(j: &crate::journal::Journal, session: &str) -> String {
+        j.db.query_row(
+            "SELECT state FROM compactions WHERE session_id=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Events captured from the pinned Codex versions, token usage between them included.
+    #[test]
+    fn captured_codex_compactions_complete() {
+        let captured: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            serde_json::from_str(include_str!("../../fixtures/codex-compaction-turns.json"))
+                .unwrap();
+        let versions: Vec<&str> = captured.keys().map(String::as_str).collect();
+        let pinned: Vec<&str> = crate::journal::compaction::history::CODEX_PINNED_SCHEMAS
+            .iter()
+            .map(|(version, _, _)| *version)
+            .collect();
+        assert_eq!(versions, pinned);
+        for (version, frames) in captured {
+            let jdir = tempfile::tempdir().unwrap();
+            let root = jdir.path().canonicalize().unwrap();
+            let thread = frames[0]["params"]["threadId"].as_str().unwrap();
+            let (cfg, mut j, id, _binding) =
+                setup_codex_journal_session(&root, "sess-captured", thread);
+            let runtime = root.join("rt");
+            submit_codex_compaction(&root, &cfg, &mut j, &id);
+            let mut rec = TelemetryRecorder {
+                thread_recorded: Some(thread.into()),
+                ..Default::default()
+            };
+            for frame in &frames {
+                rec.observe_frame(&runtime, frame, 1000);
+                crate::multiplexer::drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+            }
+            assert_eq!(
+                compaction_state(&j, &id.session_id),
+                "completed",
+                "{version}"
+            );
+            assert_eq!(rec.compact_ended.take(), Some(true), "{version}");
+        }
+    }
+
+    /// Recovery may stop only for a compaction the journal was given and accepts.
+    #[test]
+    fn recovery_continues_after_an_unusable_compaction_turn() {
+        let ended = |frames: &[&serde_json::Value], file_bytes: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(TELEMETRY_FILE),
+                vec![b'x'; usize::try_from(file_bytes).unwrap()],
+            )
+            .unwrap();
+            let mut rec = TelemetryRecorder {
+                thread_recorded: Some("thr".into()),
+                ..Default::default()
+            };
+            for frame in frames {
+                rec.observe_frame(dir.path(), frame, 1000);
+            }
+            rec.compact_ended
+        };
+        let old = codex_compact_turn_frames("thr", "turn-old", "cc-old");
+        let new = codex_compact_turn_frames("thr", "turn-new", "cc-new");
+        let whole = [&new[0], &new[1], &new[2], &new[3]];
+        assert_eq!(ended(&whole, 0), Some(true));
+        // The connection dropped after one turn began and came back inside the next.
+        assert_eq!(ended(&[&old[0], &new[1], &new[2], &new[3]], 0), Some(false));
+        // The file is full, so the line was dropped.
+        assert_eq!(ended(&whole, MAX_TELEMETRY_BYTES), Some(false));
+        // An ordinary turn that compacted on its own.
+        let mut ordinary = new[3].clone();
+        ordinary["params"]["turn"]["items"] =
+            serde_json::json!([{"id": "m1", "type": "agentMessage"}]);
+        assert_eq!(
+            ended(&[&new[0], &new[1], &new[2], &ordinary], 0),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_recovered_compaction_already_recorded_is_ignored() {
+        let jdir = tempfile::tempdir().unwrap();
+        let root = jdir.path().canonicalize().unwrap();
+        let (cfg, mut j, id, binding) =
+            setup_codex_journal_session(&root, "sess-again", "thr-again");
+        submit_codex_compaction(&root, &cfg, &mut j, &id);
+        crate::journal::compaction::history::record_codex_compact_baseline(
+            &mut j,
+            &id.session_id,
+            1,
+            "thr-again",
+            None,
+        )
+        .unwrap();
+        let mut recover = |j: &mut crate::journal::Journal| {
+            let position: i64 =
+                j.db.query_row(
+                    "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=1",
+                    [&id.session_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            crate::journal::compaction::history::reconcile_open_codex_from_match(
+                j, &binding, position, "turn-c", "cc-again",
+            )
+        };
+        assert!(recover(&mut j).unwrap().is_some());
+        // Stands in for the next operation, open while the first one's recovery line is read.
+        j.db.execute("UPDATE compactions SET state='submitted'", [])
+            .unwrap();
+        assert!(recover(&mut j).unwrap().is_none());
+        assert_eq!(compaction_state(&j, &id.session_id), "submitted");
     }
 
     /// A real compaction takes seconds, and the supervisor drains many times within it.
@@ -4076,14 +4195,7 @@ else:
             rec.observe_frame(&runtime, &frame, 1000);
             crate::multiplexer::drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
         }
-        let state: String =
-            j.db.query_row(
-                "SELECT state FROM compactions WHERE session_id=?1",
-                [&id.session_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(state, "completed");
+        assert_eq!(compaction_state(&j, &id.session_id), "completed");
     }
 
     #[test]

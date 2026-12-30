@@ -504,7 +504,7 @@ pub(crate) fn reconcile_open_codex_from_match(
     let already_recorded: bool = j
         .db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM context_markers WHERE session_id=?1 AND generation=?2 AND evidence=?3)",
+            "SELECT EXISTS(SELECT 1 FROM context_markers WHERE session_id=?1 AND generation=?2 AND boundary=?3)",
             params![&native.identity.session_id, gen, item_id],
             |r| r.get(0),
         )
@@ -673,6 +673,58 @@ fn event_ts_ms(frame: &serde_json::Value, key: &str) -> Option<i64> {
         .or_else(|| frame["emittedAtMs"].as_i64())
 }
 
+/// The compaction's item ID and end time, only when `frames` are the four events of one completed
+/// compaction turn. The listener asks this too, so it never stops recovery for a turn the journal
+/// would refuse.
+pub(crate) fn completed_codex_compaction<'a>(
+    frames: &'a [serde_json::Value],
+    thread: &str,
+    turn: &str,
+) -> Option<(&'a str, i64)> {
+    let core: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|f| {
+            matches!(
+                f["method"].as_str(),
+                Some("turn/started" | "item/started" | "item/completed" | "turn/completed")
+            )
+        })
+        .collect();
+    let [start, opened, closed, terminal] = core.as_slice() else {
+        return None;
+    };
+    let item = &opened["params"]["item"];
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let begin = event_ts_ms(opened, "startedAtMs")?;
+    let at = event_ts_ms(closed, "completedAtMs")?;
+    // Codex stamps each copy of the item with its own times, so only its identity is stable.
+    let same_item = |other: &serde_json::Value| {
+        other["id"] == item["id"] && other["type"] == CODEX_COMPACT_ITEM_TYPE
+    };
+    let end = &terminal["params"]["turn"];
+    // Codex sends no items for a compaction turn; any other item means an ordinary turn.
+    let only_compaction = end["items"]
+        .as_array()
+        .is_none_or(|items| items.is_empty() || (items.len() == 1 && same_item(&items[0])));
+    (begin > 0
+        && at >= begin
+        && core.iter().all(|f| f["params"]["threadId"] == thread)
+        && start["method"] == "turn/started"
+        && start["params"]["turn"]["id"] == turn
+        && start["params"]["turn"]["status"] == "inProgress"
+        && opened["method"] == "item/started"
+        && opened["params"]["turnId"] == turn
+        && same_item(item)
+        && closed["method"] == "item/completed"
+        && closed["params"]["turnId"] == turn
+        && same_item(&closed["params"]["item"])
+        && terminal["method"] == "turn/completed"
+        && end["id"] == turn
+        && end["status"] == "completed"
+        && only_compaction)
+        .then_some((id, at))
+}
+
 /// The manager must prove the turn fence independently. `thread/compact/start` returns `{}` with no turn ID.
 pub(crate) fn observe_codex(
     j: &mut Journal,
@@ -685,51 +737,9 @@ pub(crate) fn observe_codex(
     let Some(turn) = fenced_turn.filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
-    let core: Vec<&serde_json::Value> = frames
-        .iter()
-        .filter(|f| {
-            matches!(
-                f["method"].as_str(),
-                Some("turn/started" | "item/started" | "item/completed" | "turn/completed")
-            )
-        })
-        .collect();
-    let [start, opened, closed, terminal] = core.as_slice() else {
+    let Some((id, at)) = completed_codex_compaction(frames, &native.native_session_id, turn) else {
         return Ok(None);
     };
-    let item = &opened["params"]["item"];
-    let end = &terminal["params"]["turn"];
-    let (Some(id), Some(begin), Some(at)) = (
-        item["id"].as_str(),
-        event_ts_ms(opened, "startedAtMs"),
-        event_ts_ms(closed, "completedAtMs"),
-    ) else {
-        return Ok(None);
-    };
-    if id.is_empty()
-        || begin <= 0
-        || at < begin
-        || core
-            .iter()
-            .any(|f| f["params"]["threadId"] != native.native_session_id)
-        || start["method"] != "turn/started"
-        || start["params"]["turn"]["id"] != turn
-        || start["params"]["turn"]["status"] != "inProgress"
-        || opened["method"] != "item/started"
-        || opened["params"]["turnId"] != turn
-        || item["type"] != CODEX_COMPACT_ITEM_TYPE
-        || closed["method"] != "item/completed"
-        || closed["params"]["turnId"] != turn
-        || closed["params"]["item"] != *item
-        || terminal["method"] != "turn/completed"
-        || end["id"] != turn
-        || end["status"] != "completed"
-        || end["items"]
-            .as_array()
-            .is_some_and(|items| items.as_slice() != std::slice::from_ref(item))
-    {
-        return Ok(None);
-    }
     observe(j, native, Evidence::TerminalSuccess(digest))?;
     observe(
         j,

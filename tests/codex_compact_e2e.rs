@@ -58,6 +58,11 @@ fn codex_compact_oversized_recovery_keeps_live_ws_e2e() {
     run_e2e_scenario("oversized_recovery");
 }
 
+#[test]
+fn codex_compact_missed_event_reads_the_turn_back_e2e() {
+    run_e2e_scenario("missed_event");
+}
+
 fn run_e2e_scenario(scenario: &str) {
     let Some(tmux) = find_on_path("tmux").and_then(|p| p.canonicalize().ok()) else {
         if std::env::var_os("XMSG_EXECUTOR_REQUIRE_TMUX").as_deref() == Some(OsStr::new("1")) {
@@ -171,7 +176,7 @@ COMPACT_FILE = Path({str(compact_count_file)!r})
 TURNS_LIST_LOG = Path({str(turns_list_log)!r})
 SCENARIO = {SCENARIO!r}
 STATE_LOCK = threading.Lock()
-STATE = {{"compact_started": False, "oversized_sent": False, "completion_sent": False}}
+STATE = {{"compact_started": False, "oversized_sent": False, "completion_sent": False, "turn_completed": False}}
 
 def read_ws_text(conn):
     hdr = b""
@@ -231,15 +236,19 @@ if args[0] == "app-server":
     srv.listen()
     def emit_completion(conn):
         now_ms = int(time.time() * 1000)
-        write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "status": "inProgress"}}}}}})
+        write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "items": [], "itemsView": "notLoaded", "status": "inProgress"}}}}}})
         # A real compaction takes seconds; the executor reads events many times within it.
         time.sleep(0.25)
-        write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+        if SCENARIO != "missed_event":
+            write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction", "startedAtMs": now_ms, "completedAtMs": None}}}}}})
         time.sleep(0.25)
-        write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+        write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction", "startedAtMs": now_ms, "completedAtMs": now_ms + 1}}}}}})
         time.sleep(0.25)
-        write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "turn": {{"id": "turn-c-1", "status": "completed"}}}}}})
-        time.sleep(0.2)
+        with STATE_LOCK:
+            STATE["turn_completed"] = True
+        write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "items": [], "itemsView": "notLoaded", "status": "completed"}}}}}})
+        # The missed event is read back first, so the usage after it belongs to the new context.
+        time.sleep(1.0 if SCENARIO == "missed_event" else 0.2)
         write_ws_text(conn, {{
             "method": "thread/tokenUsage/updated",
             "params": {{
@@ -335,7 +344,13 @@ if args[0] == "app-server":
                         hdr.extend(over_len.to_bytes(8, "big"))
                         conn.sendall(bytes(hdr))
                         break
-                    write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": [], "nextCursor": None}}}})
+                    with STATE_LOCK:
+                        turns = [{{
+                            "id": "turn-c-1",
+                            "status": "completed",
+                            "items": [{{"id": "cc-1", "type": "contextCompaction"}}],
+                        }}] if STATE["turn_completed"] else []
+                    write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": turns, "nextCursor": None}}}})
                 elif method == "mcpServerStatus/list":
                     write_ws_text(conn, {{
                         "jsonrpc": "2.0",
