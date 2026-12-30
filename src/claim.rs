@@ -1600,6 +1600,32 @@ pub async fn resolve_claude_session_and_deliver(
     .map_err(|error| error.unwrap_or_else(|| claude_absence_from_files(sessions_dirs, ref_str)))
 }
 
+/// Resolve the last registered `continued-in` successor of `old_id` for this node/UID.
+///
+/// Transcript files are read before acquiring the database mutex; if the owner uses
+/// `old_id` again in that window, that accepted TOCTOU race resolves on the next call.
+pub(crate) async fn continued_registered_successor(
+    db: &Arc<Mutex<Connection>>,
+    proc_root: &Path,
+    sessions_dirs: &[PathBuf],
+    node_name: &str,
+    old_id: &str,
+    ttl_secs: i64,
+) -> Result<Option<String>, AppError> {
+    if !is_uuid_shaped(old_id) {
+        return Ok(None);
+    }
+    let now = now_epoch_secs();
+    let chain = continued::collect_continued_chain(sessions_dirs, old_id, None);
+    if chain.is_empty() {
+        return Ok(None);
+    }
+    with_claim_snapshot(db, proc_root, sessions_dirs, node_name, |conn, pairs, _| {
+        continued::select_registered_successor(conn, pairs, node_name, &chain, now, ttl_secs)
+    })
+    .await
+}
+
 pub(crate) async fn resolve_claude_session_and_deliver_continued(
     db: &Arc<Mutex<Connection>>,
     proc_root: &Path,

@@ -238,35 +238,6 @@ pub(crate) fn resolve_continued_claude_id(
     select_registered_successor(conn, pairs, node_name, &chain, now, ttl_secs)
 }
 
-/// Return true if `old_id` reaches `target_id` via valid `continued-in` links.
-pub(crate) fn is_continued_successor(
-    sessions_dirs: &[PathBuf],
-    old_id: &str,
-    target_id: &str,
-) -> bool {
-    if !is_uuid_shaped(old_id)
-        || !is_uuid_shaped(target_id)
-        || old_id.eq_ignore_ascii_case(target_id)
-    {
-        return false;
-    }
-    let mut cur = old_id.to_string();
-    let mut visited = HashSet::from([old_id.to_ascii_lowercase()]);
-    for _ in 0..MAX_CONTINUED_HOPS {
-        let Some(next) = read_continued_in_link(sessions_dirs, &cur, None) else {
-            break;
-        };
-        if next.eq_ignore_ascii_case(target_id) {
-            return true;
-        }
-        if !visited.insert(next.to_ascii_lowercase()) {
-            break;
-        }
-        cur = next;
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

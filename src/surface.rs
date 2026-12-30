@@ -4327,7 +4327,8 @@ pub(crate) async fn reply_with_completion(
             .is_some();
         (msg, fwd)
     };
-    // Reply rights are keyed on the receiving instance ID (A5).
+    // Reply rights are keyed on the receiving instance ID (A5), or its last registered
+    // continued-in successor for same-node Claude sessions.
     // Reply rights are symmetric (XU1 Gate 3, Ruled Option b):
     // caller is either the recipient answering the sender, or the sender answering the recipient.
     let caller_is_recipient =
@@ -4335,10 +4336,45 @@ pub(crate) async fn reply_with_completion(
     let caller_is_sender = is_message_sender(state, &msg, caller);
 
     if !caller_is_recipient && !caller_is_sender {
-        return Err(AppError::NotRecipient(format!(
-            "'{}' is not the recipient of message '{message_id}'",
-            caller.session_id
-        )));
+        let is_continued_recipient =
+            if msg.recipient_harness == "claude" && caller.harness == "claude" {
+                crate::claim::continued_registered_successor(
+                    &state.db,
+                    &state.local().agy_config.proc_root,
+                    state.local().sessions_dirs,
+                    &state.node_name,
+                    &msg.session_id,
+                    state.reply_ttl.as_secs() as i64,
+                )
+                .await?
+                .as_deref()
+                    == Some(caller.session_id.as_str())
+            } else {
+                false
+            };
+        if !is_continued_recipient {
+            return Err(AppError::NotRecipient(format!(
+                "'{}' is not the recipient of message '{message_id}'",
+                caller.session_id
+            )));
+        }
+        let remote_origin = msg
+            .return_host
+            .as_deref()
+            .filter(|h| !h.is_empty() && *h != state.node_name);
+        if is_forwarded || remote_origin.is_some() {
+            let origin_label = remote_origin.unwrap_or("another node");
+            let target_hint = match (
+                msg.return_session_id.as_deref().filter(|s| !s.is_empty()),
+                remote_origin,
+            ) {
+                (Some(sid), Some(host)) => format!("{sid}@{host}"),
+                _ => format!("the sender on {origin_label}"),
+            };
+            return Err(AppError::Unsupported(format!(
+                "cannot reply as continued successor to a message from {origin_label}: the remote node cannot verify local session continuation; send a new message to {target_hint}"
+            )));
+        }
     }
 
     let principal = Sender::Session(caller.clone()).idempotency_principal();
@@ -5281,7 +5317,7 @@ async fn deliver_reply(
         }
     };
 
-    let record = {
+    let (mut record, continued_candidates) = {
         let db = state.db.lock().map_err(db_err)?;
         let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
         let record = if let Some(mut record) = early_reply {
@@ -5332,35 +5368,40 @@ async fn deliver_reply(
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_messages(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_mail_acceptance(&db, state.reply_ttl.as_secs());
-        let mut record = reply_attachments(&db, record)?;
-        drop(db);
-        if !continued_candidates.is_empty() {
-            let matched_roots: Vec<String> = continued_candidates
-                .into_iter()
-                .filter(|(_, old_session)| {
-                    crate::claim::continued::is_continued_successor(
-                        state.local().sessions_dirs,
-                        old_session,
-                        &caller.session_id,
-                    )
-                })
-                .map(|(root, _)| root)
-                .collect();
-            if !matched_roots.is_empty() {
-                let db = state.db.lock().map_err(db_err)?;
-                let tx2 = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
-                crate::awaited_reply::close_continued_claude_candidates(
-                    &tx2,
-                    &matched_roots,
-                    &reply_id,
-                )
-                .map_err(db_err)?;
-                tx2.commit().map_err(db_err)?;
+        let record = reply_attachments(&db, record)?;
+        (record, continued_candidates)
+    };
+    if !continued_candidates.is_empty() {
+        let mut matched_roots = Vec::new();
+        for (root, old_session) in continued_candidates {
+            if crate::claim::continued_registered_successor(
+                &state.db,
+                &state.local().agy_config.proc_root,
+                state.local().sessions_dirs,
+                &state.node_name,
+                &old_session,
+                state.reply_ttl.as_secs() as i64,
+            )
+            .await?
+            .as_deref()
+                == Some(caller.session_id.as_str())
+            {
+                matched_roots.push(root);
             }
         }
-        record.push_error = push_error;
-        record
-    };
+        if !matched_roots.is_empty() {
+            let db = state.db.lock().map_err(db_err)?;
+            let tx2 = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
+            crate::awaited_reply::close_continued_claude_candidates(
+                &tx2,
+                &matched_roots,
+                &reply_id,
+            )
+            .map_err(db_err)?;
+            tx2.commit().map_err(db_err)?;
+        }
+    }
+    record.push_error = push_error;
     let _ = state.notify_tx.send(message_id.to_string());
     Ok(record)
 }

@@ -189,9 +189,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("xmsg.db");
     let proc_root = tmp.path().join("proc");
-    let claude_exe = tmp.path().join("claude-bin");
-    fs::write(&claude_exe, b"fake").unwrap();
-    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude_exe = std::env::current_exe().unwrap();
     let sender_pid = std::process::id();
     let sender_start =
         xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), sender_pid).unwrap();
@@ -246,7 +244,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     ));
 
     let session_old = make_claude_session(OLD_ID, 7001, &cwd, Some("work"));
-    let session_new = make_claude_session(NEW_ID, 7002, &cwd, Some("work"));
+    let _session_new = make_claude_session(NEW_ID, 7002, &cwd, Some("work"));
     let session_sender = make_claude_session(SENDER_ID, sender_pid, &cwd, Some("sender"));
 
     // Seed an earlier message sent by OLD_ID before the move, and an awaited send to OLD_ID before the move.
@@ -403,27 +401,54 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     wait_for_len(&new_rx, new_before_reply + 1).await;
     assert_nothing_received(&old_rx);
 
-    // 4. Awaited replies: NEW_ID answering both pre-move and post-move awaited messages closes both.
-    let ans_post = surface::reply(
+    // 4. Awaited replies: NEW_ID answering both pre-move and post-move awaited messages with completes=true closes both.
+    let peer_new = xmsg::process::PeerCred::unpinned(unsafe { libc::geteuid() }, 7002);
+    let ans_post = xmsg::agent::handle_agent_frame(
         &state,
-        &session_new,
-        &post_await_id,
-        "answer-post",
-        Some("mclh-ans-post"),
+        &peer_new,
+        xmsg::agent::AgentFrame::Reply {
+            completes: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            message_id: post_await_id.clone(),
+            text: "answer-post".into(),
+            idempotency_key: Some("mclh-ans-post".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
     )
     .await
     .unwrap();
-    assert_eq!(ans_post.push_outcome.as_deref(), Some("pushed"));
-    let ans_pre = surface::reply(
+    assert_eq!(
+        ans_post["reply"]["pushOutcome"].as_str(),
+        Some("pushed"),
+        "{ans_post}"
+    );
+    let ans_pre = xmsg::agent::handle_agent_frame(
         &state,
-        &session_new,
-        &pre_await_id,
-        "answer-pre",
-        Some("mclh-ans-pre"),
+        &peer_new,
+        xmsg::agent::AgentFrame::Reply {
+            completes: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            message_id: pre_await_id.clone(),
+            text: "answer-pre".into(),
+            idempotency_key: Some("mclh-ans-pre".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
     )
     .await
     .unwrap();
-    assert_eq!(ans_pre.push_outcome.as_deref(), Some("pushed"));
+    assert_eq!(
+        ans_pre["reply"]["pushOutcome"].as_str(),
+        Some("pushed"),
+        "{ans_pre}"
+    );
     wait_for_len(&sender_rx, 2).await;
     {
         let db = state.db.lock().unwrap();
@@ -488,9 +513,7 @@ async fn continued_unregistered_parked_and_subaddress() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("xmsg.db");
     let proc_root = tmp.path().join("proc");
-    let claude_exe = tmp.path().join("claude-bin");
-    fs::write(&claude_exe, b"fake").unwrap();
-    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude_exe = std::env::current_exe().unwrap();
     write_fake_proc(&proc_root, 7101, "7101", &claude_exe);
 
     let cwd = tmp.path().join("work");
@@ -577,9 +600,7 @@ async fn continued_federation_authority_enforces_successor_targets() {
     let tmp = TempDir::new().unwrap();
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let proc_root = tmp.path().join("proc");
-    let claude_exe = tmp.path().join("claude-bin");
-    fs::write(&claude_exe, b"fake").unwrap();
-    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude_exe = std::env::current_exe().unwrap();
     write_fake_proc(&proc_root, 7201, "7201", &claude_exe);
     write_fake_proc(&proc_root, 7202, "7202", &claude_exe);
 
@@ -697,7 +718,15 @@ async fn continued_federation_authority_enforces_successor_targets() {
             rate_limiter: Arc::new(RateLimiter::new(60, 20)),
             db: Arc::new(Mutex::new(db)),
             sessions_dirs: vec![],
-            agy_config: AgyConfig::default(),
+            agy_config: AgyConfig {
+                presence_dir: tmp.path().join("hub-presence"),
+                proc_locks_path: tmp.path().join("hub-locks"),
+                proc_root: tmp.path().join("hub-proc"),
+                agy_bin: "agy".into(),
+                trusted_agy_exes: vec![],
+                brain_dir: tmp.path().join("hub-brain"),
+                ..Default::default()
+            },
             agy_store: new_agy_store(),
             pi_store: new_pi_store(),
             pi_notify_tx: ntx.clone(),
@@ -779,9 +808,7 @@ async fn continued_bare_id_federated_send_and_handoff_counts_continued() {
     let tmp = TempDir::new().unwrap();
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let proc_root = tmp.path().join("proc");
-    let claude_exe = tmp.path().join("claude-bin");
-    fs::write(&claude_exe, b"fake").unwrap();
-    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let claude_exe = std::env::current_exe().unwrap();
     write_fake_proc(&proc_root, 7301, "7301", &claude_exe);
     write_fake_proc(&proc_root, 7302, "7302", &claude_exe);
 
@@ -1019,4 +1046,388 @@ async fn continued_bare_id_federated_send_and_handoff_counts_continued() {
 
     srv_handle.abort();
     bob_handle.abort();
+}
+
+#[tokio::test]
+async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
+    const MID_ID: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    const OTHER_ID: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const OTHER_UID_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("xmsg.db");
+    let proc_root = tmp.path().join("proc");
+    let claude_exe = std::env::current_exe().unwrap();
+    for (pid, label) in [
+        (7201, "7201"),
+        (7202, "7202"),
+        (7203, "7203"),
+        (7204, "7204"),
+        (7205, "7205"),
+    ] {
+        write_fake_proc(&proc_root, pid, label, &claude_exe);
+    }
+
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let sessions_dir = tmp.path().join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    let old_sock = tmp.path().join("old.sock");
+    let mid_sock = tmp.path().join("mid.sock");
+    let new_sock = tmp.path().join("new.sock");
+    let other_sock = tmp.path().join("other.sock");
+    let sender_sock = tmp.path().join("sender.sock");
+    let _old_rx = spawn_inbox_collector(&old_sock);
+    let _mid_rx = spawn_inbox_collector(&mid_sock);
+    let _new_rx = spawn_inbox_collector(&new_sock);
+    let _other_rx = spawn_inbox_collector(&other_sock);
+    let sender_rx = spawn_inbox_collector(&sender_sock);
+
+    write_session_file(&sessions_dir, 7201, OLD_ID, &cwd, &old_sock, Some("work"));
+    write_session_file(&sessions_dir, 7202, MID_ID, &cwd, &mid_sock, Some("work"));
+    write_session_file(&sessions_dir, 7203, NEW_ID, &cwd, &new_sock, Some("work"));
+    write_session_file(
+        &sessions_dir,
+        7204,
+        OTHER_ID,
+        &cwd,
+        &other_sock,
+        Some("other"),
+    );
+    write_session_file(
+        &sessions_dir,
+        7205,
+        SENDER_ID,
+        &cwd,
+        &sender_sock,
+        Some("sender"),
+    );
+
+    let state = open_app_state(tmp.path(), &db_path, "local.node");
+    let session_old = make_claude_session(OLD_ID, 7201, &cwd, Some("work"));
+    let session_mid = make_claude_session(MID_ID, 7202, &cwd, Some("work"));
+    let session_new = make_claude_session(NEW_ID, 7203, &cwd, Some("work"));
+    let session_other = make_claude_session(OTHER_ID, 7204, &cwd, Some("other"));
+    let _session_sender = make_claude_session(SENDER_ID, 7205, &cwd, Some("sender"));
+    let my_uid = unsafe { libc::geteuid() };
+    let peer_mid = xmsg::process::PeerCred::unpinned(my_uid, 7202);
+    let peer_new = xmsg::process::PeerCred::unpinned(my_uid, 7203);
+
+    let peer_sender = xmsg::process::PeerCred::unpinned(my_uid, 7205);
+
+    // Seed an awaited message m1 to OLD_ID before the move.
+    let m1 = xmsg::agent::handle_agent_frame(
+        &state,
+        &peer_sender,
+        xmsg::agent::AgentFrame::Send {
+            awaits_reply: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: OLD_ID.into(),
+            text: "pre-move-root".into(),
+            idempotency_key: Some("mclh-rr-m1".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    let m1_id = m1["message_id"].as_str().unwrap().to_string();
+    // Seed a second awaited message m_resumed to OLD_ID for the resumption check later.
+    let m_resumed = xmsg::agent::handle_agent_frame(
+        &state,
+        &peer_sender,
+        xmsg::agent::AgentFrame::Send {
+            awaits_reply: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            to: OLD_ID.into(),
+            text: "pre-move-resumed".into(),
+            idempotency_key: Some("mclh-rr-resumed".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    let m_resumed_id = m_resumed["message_id"].as_str().unwrap().to_string();
+    // Seed a later message m2 in m1's thread addressed directly to MID_ID.
+    {
+        let db = state.db.lock().unwrap();
+        let now = storage::now_epoch_secs();
+        storage::insert_message(
+            &db,
+            &storage::MessageRecord {
+                id: "mclh-rr-m2".into(),
+                created_at: now,
+                session_id: MID_ID.into(),
+                from_name: "sender".into(),
+                bytes: 4,
+                outcome: "delivered".into(),
+                recipient_harness: "claude".into(),
+                return_harness: Some("claude".into()),
+                return_session_id: Some(SENDER_ID.into()),
+                thread_id: m1_id.clone(),
+                return_host: None,
+            },
+        )
+        .unwrap();
+    }
+
+    // Chain: OLD_ID -> MID_ID -> NEW_ID.
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{MID_ID}"}}"#
+        )],
+    );
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        MID_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{MID_ID}","continuedInSessionId":"{NEW_ID}"}}"#
+        )],
+    );
+
+    // 1. A non-successor registered session is refused.
+    let err_other = surface::reply(&state, &session_other, &m1_id, "no", Some("k-other"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_other, AppError::NotRecipient(_)),
+        "{err_other:?}"
+    );
+
+    // 2. The middle link of the chain is refused when answering m1 directly.
+    let err_mid = surface::reply(&state, &session_mid, &m1_id, "no", Some("k-mid"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err_mid, AppError::NotRecipient(_)), "{err_mid:?}");
+
+    // 3. The middle link answering m2 (addressed to MID_ID) with completes=true must NOT close OLD_ID's awaited m1.
+    let mid_m2 = xmsg::agent::handle_agent_frame(
+        &state,
+        &peer_mid,
+        xmsg::agent::AgentFrame::Reply {
+            completes: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            message_id: "mclh-rr-m2".into(),
+            text: "mid-answer".into(),
+            idempotency_key: Some("k-mid-m2".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(mid_m2["status"], "ok", "{mid_m2}");
+    wait_for_len(&sender_rx, 1).await;
+    {
+        let db = state.db.lock().unwrap();
+        let closed: i64 = db
+            .query_row(
+                "SELECT closed FROM awaited_replies WHERE message_id=?1",
+                [&m1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            closed, 0,
+            "middle link must not close OLD_ID's awaited reply"
+        );
+    }
+
+    // 4. Last registered successor (NEW_ID) answers m1 with completes=true -> closes once; same idempotency key gives one reply.
+    let new_ans1 = xmsg::agent::handle_agent_frame(
+        &state,
+        &peer_new,
+        xmsg::agent::AgentFrame::Reply {
+            completes: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            message_id: m1_id.clone(),
+            text: "final-answer".into(),
+            idempotency_key: Some("k-new-idem".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        new_ans1["reply"]["pushOutcome"].as_str(),
+        Some("pushed"),
+        "{new_ans1}"
+    );
+    wait_for_len(&sender_rx, 2).await;
+
+    let new_ans2 = xmsg::agent::handle_agent_frame(
+        &state,
+        &peer_new,
+        xmsg::agent::AgentFrame::Reply {
+            completes: true,
+            attachments: Vec::new(),
+            schema_version: None,
+            message_id: m1_id.clone(),
+            text: "final-answer".into(),
+            idempotency_key: Some("k-new-idem".into()),
+            as_agent: None,
+            codex_session: None,
+            codex_thread: None,
+            codex_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(new_ans2["reply"]["seq"], new_ans1["reply"]["seq"]);
+    assert_eq!(
+        new_ans2["reply"]["pushedMessageId"],
+        new_ans1["reply"]["pushedMessageId"]
+    );
+    assert_eq!(sender_rx.lock().unwrap().len(), 2);
+    {
+        let db = state.db.lock().unwrap();
+        let closed: i64 = db
+            .query_row(
+                "SELECT closed FROM awaited_replies WHERE message_id=?1",
+                [&m1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            closed, 1,
+            "last registered successor closes awaited reply once"
+        );
+    }
+
+    // 5. Federated message from another node addressed to OLD_ID: refused locally before anything is stored/reserved/pushed.
+    {
+        let db = state.db.lock().unwrap();
+        let now = storage::now_epoch_secs();
+        storage::insert_message(
+            &db,
+            &storage::MessageRecord {
+                id: "mclh-fed-msg".into(),
+                created_at: now,
+                session_id: OLD_ID.into(),
+                from_name: "remote@peer.node".into(),
+                bytes: 5,
+                outcome: "delivered".into(),
+                recipient_harness: "claude".into(),
+                return_harness: Some("fed".into()),
+                return_session_id: Some("remote-sender".into()),
+                thread_id: "mclh-fed-msg".into(),
+                return_host: Some("peer.node".into()),
+            },
+        )
+        .unwrap();
+    }
+    let err_fed = surface::reply(
+        &state,
+        &session_new,
+        "mclh-fed-msg",
+        "cannot-answer-fed",
+        Some("k-fed-unused"),
+    )
+    .await
+    .unwrap_err();
+    match &err_fed {
+        AppError::Unsupported(msg) => {
+            assert!(msg.contains("peer.node"), "{msg}");
+            assert!(msg.contains("remote-sender@peer.node"), "{msg}");
+        }
+        other => panic!("expected Unsupported naming sender address, got {other:?}"),
+    }
+    {
+        let db = state.db.lock().unwrap();
+        let reply_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM replies WHERE message_id='mclh-fed-msg'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reply_count, 0, "no reply stored on federated refusal");
+        let idem_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM idempotency_keys WHERE key='k-fed-unused'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idem_count, 0, "idempotency key must stay unused");
+    }
+
+    // 6. Owner uses OLD_ID again -> NEW_ID loses reply rights, OLD_ID keeps its rights.
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[
+            format!(
+                r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{MID_ID}"}}"#
+            ),
+            format!(r#"{{"type":"user","sessionId":"{OLD_ID}","message":"owner-back"}}"#),
+        ],
+    );
+    let err_after_resume = surface::reply(
+        &state,
+        &session_new,
+        &m_resumed_id,
+        "too-late",
+        Some("k-after-resume"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_after_resume, AppError::NotRecipient(_)),
+        "{err_after_resume:?}"
+    );
+    let old_ans = surface::reply(
+        &state,
+        &session_old,
+        &m_resumed_id,
+        "old-keeps-rights",
+        Some("k-old-ok"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(old_ans.push_outcome.as_deref(), Some("pushed"));
+
+    // 7. Transcript record naming a session of another UID (not registered on this UID/daemon) gives nothing.
+    let session_other_uid = make_claude_session(OTHER_UID_ID, 7299, &cwd, Some("other-uid"));
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{OTHER_UID_ID}"}}"#
+        )],
+    );
+    let err_other_uid = surface::reply(
+        &state,
+        &session_other_uid,
+        &m_resumed_id,
+        "cross-uid",
+        Some("k-cross-uid"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_other_uid, AppError::NotRecipient(_)),
+        "{err_other_uid:?}"
+    );
 }

@@ -116,11 +116,14 @@ node:
      `409 ambiguous` and lists each fork as `X~n@<node>`. xmsg never treats it as parked.
    - When a bare Claude Code session ID `X` has a `continued-in` record in its transcript for the
      same UID (with no later `user` or `assistant` turn) and a registered successor, `xmsg`
-     resolves `X` to the last registered successor and answers with the successor's address.
-     `<X>/<child>` sub-addresses stay on `X`, and `/clear` and `--fork-session` (a separate
-     session on purpose) leave no `continued-in` record. An older node that does not recognize
-     `continued` refuses a send by that label (`503 unavailable`), as it refuses two sessions with
-     one label.
+     resolves `X` to the last registered successor and answers with the successor's address. Mail
+     already queued for `X` still goes to the old process at the next observation. The last
+     registered successor may answer same-node messages sent to `X`, whereas replies to federated
+     messages from another node are refused locally (send a new message to the sender's address
+     instead). `<X>/<child>` sub-addresses stay on `X`, and `/clear` and `--fork-session` (a
+     separate session on purpose) leave no `continued-in` record. An older node that does not
+     recognize `continued` refuses a send by that label (`503 unavailable`), as it refuses two
+     sessions with one label.
 2. **A name, among services first.**
    If a registered service has the name, the send goes to that service. Instance labels do not
    change this. A session with the label `genie-guard` cannot hide or block the service

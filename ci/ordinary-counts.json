@@ -328,6 +328,7 @@
       {"tests": 3, "desc": "owner-authorized delegated approver role forwarding and MC decision_decider_v1 tests"},
       {"tests": 3, "desc": "owner-authorized delegated approver role Linux e2e, lost-reply refusal and executable fixture writer tests", "platforms": ["linux"]},
       {"tests": 8, "desc": "Claude continued-in session routing, reply, awaited-reply, listing, handoff, and federation authority tests"},
+      {"tests": 1, "desc": "Claude continued-in session reply-rights chain, resumption, idempotency, and federation refusal test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -478,12 +479,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 143
+      "summaries": 144
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 143
+      "summaries": 144
     }
   }
 }
