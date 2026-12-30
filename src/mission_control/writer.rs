@@ -40,6 +40,7 @@ pub(super) struct SessionWriter {
     pub limits: super::limits::ReadLimits,
     pub commands: Option<CommandReader>,
     pub destination_receipts: bool,
+    pub decision_decider: bool,
     pub attention_capabilities: Vec<&'static str>,
     #[cfg(feature = "mc-contracts")]
     pub reads: Option<super::grpc_read::edge::Edge>,
@@ -73,6 +74,7 @@ impl SessionWriter {
             limits: issuer.config.session_limits.clone(),
             commands: None,
             destination_receipts: false,
+            decision_decider: false,
             attention_capabilities: Vec::new(),
             #[cfg(feature = "mc-contracts")]
             reads: None,

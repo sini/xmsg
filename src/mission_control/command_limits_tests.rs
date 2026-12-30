@@ -48,7 +48,7 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(setup: impl FnOnce(&mut Config)) -> Self {
+    async fn new_inner(setup: impl FnOnce(&mut Config), real_commands: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -79,17 +79,29 @@ impl Harness {
         .unwrap();
         let authority = Arc::new(ExactCommandAuthorityFixture::default());
         let double = Arc::new(CommandDouble::default());
-        let issuer = Issuer::start_with_command_double_for_test(
-            Prepared {
-                config,
-                provider,
-                key: None,
-                community: Vec::new(),
-            },
-            state,
-            authority.clone(),
-            double.clone(),
-        );
+        let issuer = if real_commands {
+            Issuer::start(
+                Prepared {
+                    config,
+                    provider,
+                    key: None,
+                    community: Vec::new(),
+                },
+                state,
+            )
+        } else {
+            Issuer::start_with_command_double_for_test(
+                Prepared {
+                    config,
+                    provider,
+                    key: None,
+                    community: Vec::new(),
+                },
+                state,
+                authority.clone(),
+                double.clone(),
+            )
+        };
         issuer.recover_commands().unwrap();
         let (owner, native, _) = transport_owner_records(&issuer, &oidc.issuer());
         authority.bind(target());
@@ -104,6 +116,14 @@ impl Harness {
             now,
             _directory: directory,
         }
+    }
+
+    async fn new(setup: impl FnOnce(&mut Config)) -> Self {
+        Self::new_inner(setup, false).await
+    }
+
+    async fn new_with_real_commands(setup: impl FnOnce(&mut Config)) -> Self {
+        Self::new_inner(setup, true).await
     }
 
     fn delegated(&self, holder: &str, held: bool) -> Issued {
@@ -518,7 +538,7 @@ async fn lc3_executor_switch_off_and_observe_on_ws() {
 
     // 2. observe: true -> hello advertises executor; snapshot + executor_changed delivered.
     {
-        let h = Harness::new(|cfg| {
+        let h = Harness::new_with_real_commands(|cfg| {
             cfg.executor = Some(super::executor_wire::ExecutorConfig {
                 lifecycle_socket: "/run/user/1000/xmsg-executor/lifecycle.sock".into(),
                 node: NODE.into(),
@@ -642,4 +662,259 @@ async fn lc3_executor_switch_off_and_observe_on_ws() {
         assert_eq!(denied_val["type"], "error");
         assert_eq!(denied_val["code"], "not_found_or_denied");
     }
+}
+
+#[tokio::test]
+async fn mc_old_and_new_hello_decision_decider_projection() {
+    let h = Harness::new_with_real_commands(|cfg| {
+        cfg.executor = Some(super::executor_wire::ExecutorConfig {
+            lifecycle_socket: "/run/user/1000/xmsg-executor/lifecycle.sock".into(),
+            node: NODE.into(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5000,
+            approval_socket: Some("/run/user/1000/xmsg-executor/approval.sock".into()),
+            approval_credential_file: Some("/run/user/1000/xmsg-executor/approval.cred".into()),
+        });
+    })
+    .await;
+    let collector = Collector::command_fixture(h.issuer.clone()).await;
+    let hub = collector.command_read_hub();
+    let now = crate::storage::now_epoch_secs();
+    let mut view = super::executor_wire::ExecutorView::initial(NODE.into(), now * 1000);
+    let make_row = |sid: &str, decider: Value| -> super::executor_wire::ExecutorSessionRow {
+        serde_json::from_value(json!({
+            "session_id": sid,
+            "generation": 1,
+            "team_id": "t1",
+            "harness": "claude",
+            "repo_identity": "r1",
+            "base_revision": "b1",
+            "state": "working",
+            "ready": true,
+            "address": null,
+            "observed_at": now * 1000,
+            "attention": {
+                "state": "working",
+                "stop_reason": null,
+                "not_supported": [],
+                "refused_permissions": 0,
+                "last_decision": {
+                    "approval_id": format!("appr-{sid}"),
+                    "delivery": "submitted",
+                    "decider": decider
+                }
+            }
+        }))
+        .unwrap()
+    };
+    view.sessions
+        .push(make_row("op-sess", json!({"kind": "approval_channel"})));
+    view.sessions.push(make_row(
+        "role-sess",
+        json!({"kind": "role", "role": "orchestrator", "session": "orch-1@node"}),
+    ));
+    hub.accept_executor(view.clone(), now).unwrap();
+
+    let mut url = reqwest::Url::parse(&collector.url).unwrap();
+    url.set_scheme("ws").unwrap();
+    url.set_path("/v1/mission-control/session");
+
+    async fn connect_and_sub(
+        url: &reqwest::Url,
+        handle: &str,
+        caps: Value,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Value,
+        String,
+    ) {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {handle}").parse().unwrap(),
+        );
+        let (mut socket, _) = timeout(WAIT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":caps,"require":["observe"]});
+        timeout(WAIT, socket.send(Message::Text(hello.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sub = json!({"v":1,"type":"subscribe","id":2,"sub":"ex","scope":{"kind":"executor","node":NODE}});
+        timeout(WAIT, socket.send(Message::Text(sub.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(snap) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected snapshot");
+        };
+        let snap_val: Value = serde_json::from_str(snap.as_str()).unwrap();
+        let cursor = snap_val["cursor"].as_str().unwrap().to_owned();
+        (socket, snap_val, cursor)
+    }
+
+    let (mut old_ws, old_snap, old_cursor) = connect_and_sub(
+        &url,
+        &h.native.handle,
+        json!(["observe", "executor", "commands"]),
+    )
+    .await;
+    let (mut new_ws, new_snap, new_cursor) = connect_and_sub(
+        &url,
+        &h.native.handle,
+        json!(["observe", "executor", "commands", "decision_decider_v1"]),
+    )
+    .await;
+
+    for s in old_snap["executor"]["sessions"].as_array().unwrap() {
+        assert!(
+            s["attention"]["last_decision"].get("decider").is_none(),
+            "old snap leaked decider: {s}"
+        );
+    }
+    let new_sessions = new_snap["executor"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        new_sessions[0]["attention"]["last_decision"]["decider"]["kind"], "approval_channel",
+        "new_sessions[0]={}",
+        new_sessions[0]
+    );
+    assert_eq!(
+        new_sessions[1]["attention"]["last_decision"]["decider"]["kind"],
+        "role"
+    );
+    assert_eq!(
+        new_sessions[1]["attention"]["last_decision"]["decider"]["role"],
+        "orchestrator"
+    );
+
+    view.observed_at = (now + 1) * 1000;
+    hub.accept_executor(view, now + 1).unwrap();
+    let Message::Text(old_ev) = timeout(WAIT, old_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("ev");
+    };
+    let Message::Text(new_ev) = timeout(WAIT, new_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("ev");
+    };
+    let old_ev: Value = serde_json::from_str(old_ev.as_str()).unwrap();
+    let new_ev: Value = serde_json::from_str(new_ev.as_str()).unwrap();
+    for s in old_ev["delta"]["sessions"].as_array().unwrap() {
+        assert!(
+            s["attention"]["last_decision"].get("decider").is_none(),
+            "old delta leaked decider: {s}"
+        );
+    }
+    assert_eq!(
+        new_ev["delta"]["sessions"][1]["attention"]["last_decision"]["decider"]["kind"],
+        "role"
+    );
+
+    let _ = old_ws.close(None).await;
+    let _ = new_ws.close(None).await;
+    async fn reconnect_replay(
+        url: &reqwest::Url,
+        handle: &str,
+        caps: Value,
+        cursor: &str,
+    ) -> Value {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {handle}").parse().unwrap(),
+        );
+        let (mut socket, _) = timeout(WAIT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        let hello = json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":caps,"require":["observe"]});
+        timeout(WAIT, socket.send(Message::Text(hello.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sub = json!({"v":1,"type":"subscribe","id":2,"sub":"ex","scope":{"kind":"executor","node":NODE},"cursor":cursor});
+        timeout(WAIT, socket.send(Message::Text(sub.to_string().into())))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(ev) = timeout(WAIT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected replayed event");
+        };
+        serde_json::from_str(ev.as_str()).unwrap()
+    }
+    let old_rep = reconnect_replay(
+        &url,
+        &h.native.handle,
+        json!(["observe", "executor", "commands"]),
+        &old_cursor,
+    )
+    .await;
+    let new_rep = reconnect_replay(
+        &url,
+        &h.native.handle,
+        json!(["observe", "executor", "commands", "decision_decider_v1"]),
+        &new_cursor,
+    )
+    .await;
+    for s in old_rep["delta"]["sessions"].as_array().unwrap() {
+        assert!(
+            s["attention"]["last_decision"].get("decider").is_none(),
+            "old replay leaked decider: {s}"
+        );
+    }
+    assert_eq!(
+        new_rep["delta"]["sessions"][1]["attention"]["last_decision"]["decider"]["kind"],
+        "role"
+    );
 }

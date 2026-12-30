@@ -93,6 +93,13 @@ With owner trust on, the executor:
   the [approval channel](/reference/executor-contracts/#the-approval-channel).
   Nothing approves it automatically. A request nobody decides before it expires
   is answered with Cancel, so the teammate is not left waiting on it.
+- optionally delegates approval (unreleased) to a named `role` approver held by one
+  daemon-verified main harness session (`<id>@<node>`) on the executor's own node. The
+  owner assigns the first holder with `xmsg-executor set-role-holder`, and the
+  holder can pass the role with `xmsg approval handover`, `withdraw` and
+  `accept` over `http.sock`. Within one UID this is a cooperative rule, not a security boundary;
+  if a subagent shares its parent's PID on `http.sock`, the daemon cannot tell
+  them apart by OS peer credentials alone.
 - runs Antigravity only under an owner-selected UNSAFE profile, because agy has
   no approval-channel-only mode. Its configured model is declared, not observed: agy does
   not support a model-selection request, so none is sent.

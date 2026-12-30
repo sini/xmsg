@@ -2,7 +2,7 @@ import { renderPaneSnapshot } from "./pane-snapshot.ts";
 import { legacyTranscriptNotice } from "./harness-pages.ts";
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import {
-  approvalDecisionKey, choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, decisionDelivery, executorCommandEnabled, interruptReason,
+  approvalDecisionKey, choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, decisionDeciderLabel, decisionDelivery, executorCommandEnabled, interruptReason,
   restartReason, reviewText, workReadiness, nativeSubmission, NOT_WRITTEN,
 } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
@@ -1528,7 +1528,9 @@ export class RosterRenderer {
                 label = decState.code === "pending" ? "Decision pending" : "Checking previous decision…";
               } else if (decState.state === "admitted") {
                 const d = decisionDelivery(approvalRef, sess.attention.last_decision);
-                label = d === "Delivery unknown" ? "Delivery unknown" : d ? `Decision recorded · ${d}` : "Decision recorded";
+                const who = decisionDeciderLabel(sess.attention.last_decision);
+                const base = d === "Delivery unknown" ? "Delivery unknown" : d ? `Decision recorded · ${d}` : "Decision recorded";
+                label = who ? `${base} · ${who}` : base;
                 if (d === "Delivery unknown" && cb.onCheckDecision) {
                   const check = el("button", "mc-btn mc-btn-small", "Check status");
                   check.type = "button";

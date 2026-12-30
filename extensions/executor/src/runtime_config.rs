@@ -947,7 +947,8 @@ impl RuntimeConfig {
             bus.validate()
                 .map_err(|_| "bus: invalid node or socket paths")?;
         }
-        self.control.validate_config(!self.owner_trust)?;
+        self.control
+            .validate_config_with_owner_trust(!self.owner_trust, self.owner_trust)?;
         if let Some(reason) = self.program_mode_refusal() {
             return Err(reason);
         }

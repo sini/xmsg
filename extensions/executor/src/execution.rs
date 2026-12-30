@@ -783,7 +783,7 @@ fn attention(
         ),
         None => (0, None),
     };
-    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded'),(SELECT state FROM native_pending WHERE approval_id=d.approval_id) FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?))).optional().map_err(crate::journal::metadata_error)?.map(|(approval_id,decision,decider,decided_at,pending_state)| -> Result<_, ErrorCode> {
+    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded'),(SELECT state FROM native_pending WHERE approval_id=d.approval_id),rd.role,rd.session_address,rd.epoch FROM decisions d LEFT JOIN role_decisions rd ON rd.approval_id=d.approval_id WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<i64>>(7)?))).optional().map_err(crate::journal::metadata_error)?.map(|(approval_id,decision,decider,decided_at,pending_state,role,role_session,role_epoch)| -> Result<_, ErrorCode> {
         let delivery = match pending_state.as_deref() {
             Some("response_submitted") => Some(crate::approval::ApprovalDelivery::Submitted),
             Some("unknown") => Some(crate::approval::ApprovalDelivery::Unknown),
@@ -793,10 +793,21 @@ fn attention(
             ) => Some(crate::approval::ApprovalDelivery::NotSubmitted),
             _ => None,
         };
+        let decider = match (role, role_session, role_epoch) {
+            (Some(role), Some(session), Some(epoch)) if epoch >= 0 => {
+                crate::approval::DecisionAuthority::Role {
+                    door: crate::approval::DecisionDoor::ApprovalChannel,
+                    role,
+                    session,
+                    epoch: epoch as u64,
+                }
+            }
+            _ => serde_json::from_str(&decider).map_err(storage)?,
+        };
         Ok(crate::approval::LastDecision {
             approval_id,
             decision: serde_json::from_str(&decision).map_err(storage)?,
-            decider: serde_json::from_str(&decider).map_err(storage)?,
+            decider,
             decided_at,
             delivery,
         })

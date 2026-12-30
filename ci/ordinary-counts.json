@@ -325,6 +325,8 @@
       {"tests": 3, "desc": "managed Codex compaction recovery after a lost socket, an oversized history read and a missed event"},
       {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
       {"tests": 6, "desc": "federated response body-read classification and Codex recovery non-gone withdrawal tests"},
+      {"tests": 3, "desc": "owner-authorized delegated approver role forwarding and MC decision_decider_v1 tests"},
+      {"tests": 3, "desc": "owner-authorized delegated approver role Linux e2e, lost-reply refusal and executable fixture writer tests", "platforms": ["linux"]},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -334,6 +336,7 @@
     "tests/agy_proc_locks.rs",
     "tests/agy_spawn_fds.rs",
     "tests/ancestor_walk.rs",
+    "tests/approver_role.rs",
     "tests/claude_adapter.rs",
     "tests/claude_compact_e2e.rs",
     "tests/claude_lstart_macos.rs",
@@ -473,12 +476,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 142
+      "summaries": 143
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 142
+      "summaries": 143
     }
   }
 }

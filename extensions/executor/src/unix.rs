@@ -359,6 +359,11 @@ impl ControlService {
                     }),
             );
         }
+        if let Ok(role_call) =
+            serde_json::from_slice::<crate::approval::ApprovalChannelRoleCall>(&body)
+        {
+            return reply(&mut stream, self.role_action(peer, &proof, role_call));
+        }
         if let Ok(frame) =
             serde_json::from_slice::<xmsg::client::session_controls::SessionControlFrame>(&body)
         {

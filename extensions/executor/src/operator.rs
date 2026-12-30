@@ -32,6 +32,12 @@ enum Invocation {
         config: PathBuf,
         revision: u64,
     },
+    SetRoleHolder {
+        config: PathBuf,
+        revision: u64,
+        role: String,
+        session_address: String,
+    },
     Version,
 }
 fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, ErrorCode> {
@@ -61,6 +67,40 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
             return Err(ErrorCode::MalformedFrame);
         }
         return Ok(Invocation::OwnerDisable { config, revision });
+    }
+    if args.len() == 9
+        && args[0] == "set-role-holder"
+        && args[1] == "--config"
+        && args[3] == "--expected-revision"
+        && args[5] == "--role"
+        && args[7] == "--session"
+    {
+        let config = PathBuf::from(&args[2]);
+        let revision = args[4]
+            .to_str()
+            .and_then(|r| r.parse::<u64>().ok())
+            .filter(|r| *r > 0)
+            .ok_or(ErrorCode::MalformedFrame)?;
+        let role = args[6]
+            .to_str()
+            .ok_or(ErrorCode::MalformedFrame)?
+            .to_owned();
+        let session_address = args[8]
+            .to_str()
+            .ok_or(ErrorCode::MalformedFrame)?
+            .to_owned();
+        if !config.is_absolute()
+            || role.trim().is_empty()
+            || !crate::approval::is_valid_main_session_address(&session_address)
+        {
+            return Err(ErrorCode::MalformedFrame);
+        }
+        return Ok(Invocation::SetRoleHolder {
+            config,
+            revision,
+            role,
+            session_address,
+        });
     }
     if args.first().is_some_and(|command| command == "human") {
         eprintln!("xmsg-executor: use the approval command in place of human");
@@ -189,6 +229,30 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
             println!(
                 "runtime disabled at policy revision {changed}; native stopping is not confirmed"
             );
+            Ok(())
+        }
+        Invocation::SetRoleHolder {
+            config,
+            revision,
+            role,
+            session_address,
+        } => {
+            let configuration = RuntimeConfig::read(&config)?;
+            let proof = configuration.owner_proof()?;
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
+            let command = crate::control::AdminCommand::SetRoleHolder {
+                request_id: format!("role-{}", hex::encode(nonce)),
+                expected_revision: revision,
+                role,
+                session_address,
+            };
+            let changed: u64 = crate::approval_operator::request(
+                &configuration.paths.owner_socket,
+                &proof,
+                &command,
+            )?;
+            println!("role holder set at policy revision {changed}");
             Ok(())
         }
         Invocation::Serve(file) => serve(RuntimeConfig::read(&file)?),

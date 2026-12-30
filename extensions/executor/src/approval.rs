@@ -58,6 +58,8 @@ pub enum ApproverSelector {
     Operator {},
     /// A verified, named xmsg principal on the lifecycle door. Not admissible yet.
     Agent { principal: String },
+    /// An owner-authorized role held by a daemon-verified main session.
+    Role { name: String },
     /// Another user's decision. Reserved: no verified remote decision path exists.
     User {
         user: String,
@@ -70,7 +72,16 @@ pub(crate) const MAX_NOTIFY: usize = 8;
 impl ApprovalPolicy {
     /// Why `check` refuses this policy, or `None`. Each named refusal is checked before the
     /// blanket refusal of agent selectors, so a test can tell them apart.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn refusal_with_bridge(&self, bridge_configured: bool) -> Option<&'static str> {
+        self.refusal_with_bridge_and_owner_trust(bridge_configured, false)
+    }
+
+    pub(crate) fn refusal_with_bridge_and_owner_trust(
+        &self,
+        bridge_configured: bool,
+        owner_trust: bool,
+    ) -> Option<&'static str> {
         if self.approvers.is_empty() {
             return Some("empty_approvers");
         }
@@ -91,6 +102,22 @@ impl ApprovalPolicy {
                 ApproverSelector::Agent { .. } => {
                     if !bridge_configured {
                         return Some("agent_approver_unavailable");
+                    }
+                }
+                ApproverSelector::Role { name } if name == "*" => return Some("wildcard_approver"),
+                ApproverSelector::Role { name } if name == crate::auth::OWNER_PRINCIPAL => {
+                    return Some("owner_is_never_a_role_approver")
+                }
+                ApproverSelector::Role { name }
+                    if name.trim().is_empty()
+                        || name.len() > 128
+                        || name.chars().any(char::is_control) =>
+                {
+                    return Some("invalid_role_approver")
+                }
+                ApproverSelector::Role { .. } => {
+                    if !owner_trust {
+                        return Some("role_approver_requires_owner_trust");
                     }
                 }
                 ApproverSelector::User { .. } => return Some("remote_user_unavailable"),
@@ -149,6 +176,12 @@ pub enum DecisionAuthority {
         door: DecisionDoor,
         principal: String,
         attestor_epoch: String,
+    },
+    Role {
+        door: DecisionDoor,
+        role: String,
+        session: String,
+        epoch: u64,
     },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,28 +289,74 @@ pub enum ApprovalChannelCarrier {
         subject: String,
         actor: String,
     },
+    Session {
+        address: String,
+        pid: u32,
+        start_time: String,
+    },
+}
+
+pub(crate) fn is_valid_main_session_address(address: &str) -> bool {
+    if address.trim().is_empty()
+        || address.len() > 512
+        || address.contains('/')
+        || address.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || unicode_general_category::get_general_category(ch)
+                    == unicode_general_category::GeneralCategory::Format
+        })
+    {
+        return false;
+    }
+    let Some((id, node)) = address.split_once('@') else {
+        return false;
+    };
+    !id.is_empty() && !node.is_empty() && !node.contains('@')
 }
 
 impl ApprovalChannelCarrier {
     pub(crate) fn validate(&self) -> Result<&str, ErrorCode> {
-        let Self::MissionControl {
-            issuer,
-            subject,
-            actor,
-        } = self;
-        for (value, max) in [(issuer, 2048), (subject, 512), (actor, 512)] {
-            if value.trim().is_empty()
-                || value.len() > max
-                || value.chars().any(|ch| {
-                    ch.is_control()
-                        || unicode_general_category::get_general_category(ch)
-                            == unicode_general_category::GeneralCategory::Format
-                })
-            {
-                return Err(ErrorCode::MalformedFrame);
+        match self {
+            Self::MissionControl {
+                issuer,
+                subject,
+                actor,
+            } => {
+                for (value, max) in [(issuer, 2048), (subject, 512), (actor, 512)] {
+                    if value.trim().is_empty()
+                        || value.len() > max
+                        || value.chars().any(|ch| {
+                            ch.is_control()
+                                || unicode_general_category::get_general_category(ch)
+                                    == unicode_general_category::GeneralCategory::Format
+                        })
+                    {
+                        return Err(ErrorCode::MalformedFrame);
+                    }
+                }
+                Ok(actor)
+            }
+            Self::Session {
+                address,
+                pid,
+                start_time,
+            } => {
+                if *pid == 0
+                    || !is_valid_main_session_address(address)
+                    || start_time.trim().is_empty()
+                    || start_time.len() > 128
+                    || start_time.chars().any(|ch| {
+                        ch.is_control()
+                            || unicode_general_category::get_general_category(ch)
+                                == unicode_general_category::GeneralCategory::Format
+                    })
+                {
+                    return Err(ErrorCode::MalformedFrame);
+                }
+                Ok(address)
             }
         }
-        Ok(actor)
     }
 }
 
@@ -342,19 +421,81 @@ impl StoredDecisionCall {
         .then_some(actor.as_str())
     }
 
-    fn response_authority(
+    pub(crate) fn response_authority(
         &self,
         tx: &Transaction<'_>,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         policy: Option<&crate::runtime_policy::RuntimePolicy>,
     ) -> Result<bool, ErrorCode> {
         if let Self::ApprovalChannel(call) = self {
-            if let Some(ApprovalChannelCarrier::MissionControl { actor, .. }) = &call.carrier {
-                if crate::control::forwarded_namespace(actor)
-                    == Some(crate::control::ForwardedNamespace::Agent)
-                {
-                    return Err(ErrorCode::GrantDenied);
+            match &call.carrier {
+                Some(ApprovalChannelCarrier::MissionControl { actor, .. }) => {
+                    if crate::control::forwarded_namespace(actor)
+                        == Some(crate::control::ForwardedNamespace::Agent)
+                    {
+                        return Err(ErrorCode::GrantDenied);
+                    }
                 }
+                Some(ApprovalChannelCarrier::Session { address, .. }) => {
+                    if !policy.is_some_and(|p| p.configuration.owner_trust) {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                    let crate::protocol::Action::Approve(args) = &call.request.action else {
+                        return Err(ErrorCode::ApprovalChannelRequired);
+                    };
+                    let side: Option<(String, String, i64)> = tx
+                        .query_row(
+                            "SELECT role,session_address,epoch FROM role_decisions WHERE approval_id=?1",
+                            [&args.approval_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(crate::journal::metadata_error)?;
+                    let (role, session, epoch) = if let Some((role, session, epoch)) = side {
+                        let epoch = u64::try_from(epoch).map_err(|_| ErrorCode::Storage)?;
+                        (role, session, epoch)
+                    } else {
+                        let decider_raw: Option<String> = tx
+                            .query_row(
+                                "SELECT decider FROM decisions WHERE approval_id=?1",
+                                [&args.approval_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(crate::journal::metadata_error)?;
+                        let Some(decider_raw) = decider_raw else {
+                            return Err(ErrorCode::PendingMismatch);
+                        };
+                        let DecisionAuthority::Role {
+                            role,
+                            session,
+                            epoch,
+                            ..
+                        } = serde_json::from_str::<DecisionAuthority>(&decider_raw)
+                            .map_err(|_| ErrorCode::Storage)?
+                        else {
+                            return Err(ErrorCode::GrantDenied);
+                        };
+                        (role, session, epoch)
+                    };
+                    if session != *address {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                    let cfg = crate::journal::config(tx)?;
+                    let listed = cfg.approval.as_ref().is_some_and(|p| {
+                        p.approvers
+                            .iter()
+                            .any(|s| matches!(s, ApproverSelector::Role { name } if name == &role))
+                    });
+                    if !listed {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                    let current = crate::journal::role_holder_in_tx(tx, &role)?;
+                    if current != Some((session, epoch)) {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                }
+                None => {}
             }
         }
         let (request, authority) = match self {
@@ -384,7 +525,7 @@ impl StoredDecisionCall {
         )
     }
 
-    fn from_json(payload: &str) -> Result<Self, ErrorCode> {
+    pub(crate) fn from_json(payload: &str) -> Result<Self, ErrorCode> {
         let probe: serde_json::Value =
             serde_json::from_str(payload).map_err(|_| ErrorCode::Storage)?;
         if probe.get("confirmation").is_some() {
@@ -420,6 +561,24 @@ pub(crate) struct ApprovalChannelPendingQuery {
     pub(crate) generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) review_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RoleOperation {
+    Handover,
+    Withdraw,
+    Accept,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApprovalChannelRoleCall {
+    pub(crate) operation: RoleOperation,
+    pub(crate) role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) successor: Option<String>,
+    pub(crate) carrier: ApprovalChannelCarrier,
 }
 
 #[derive(Debug, Deserialize)]
@@ -820,14 +979,17 @@ impl crate::journal::Journal {
         query: &ApprovalChannelReviewQuery,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
     ) -> Result<Option<NativePending>, ErrorCode> {
-        let ApprovalChannelCarrier::MissionControl {
-            issuer,
-            subject,
-            actor,
-        } = &query.carrier;
         query.carrier.validate()?;
         let generation = i64::try_from(query.generation).map_err(|_| ErrorCode::MalformedFrame)?;
-        if actor != &format!("remote:{issuer}/{subject}")
+        let valid_actor = match &query.carrier {
+            ApprovalChannelCarrier::MissionControl {
+                issuer,
+                subject,
+                actor,
+            } => actor == &format!("remote:{issuer}/{subject}"),
+            ApprovalChannelCarrier::Session { .. } => true,
+        };
+        if !valid_actor
             || query.session_id.is_empty()
             || query.session_id.len() > 256
             || query.session_id.chars().any(char::is_control)
@@ -858,7 +1020,7 @@ impl crate::journal::Journal {
             )
             .optional()
             .map_err(crate::journal::metadata_error)?;
-        let pending = match raw {
+        let (pending, is_native) = match raw {
             Some(raw) => {
                 let pending: NativePending =
                     serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
@@ -868,7 +1030,7 @@ impl crate::journal::Journal {
                 {
                     return Err(ErrorCode::PendingMismatch);
                 }
-                pending
+                (pending, true)
             }
             None => {
                 let now_ms = clock()?.saturating_mul(1000);
@@ -882,31 +1044,60 @@ impl crate::journal::Journal {
                 else {
                     return Ok(None);
                 };
-                pending
+                (pending, false)
             }
         };
         let configuration = crate::journal::config(&tx)?;
-        if configuration.approval.as_ref().is_some_and(|policy| {
-            !policy
-                .approvers
-                .iter()
-                .any(|selector| matches!(selector, ApproverSelector::Operator {}))
-        }) {
-            return Err(ErrorCode::ApprovalChannelRequired);
+        if let ApprovalChannelCarrier::Session {
+            address,
+            pid,
+            start_time,
+        } = &query.carrier
+        {
+            if !policy
+                .as_deref()
+                .is_some_and(|p| p.configuration.owner_trust)
+            {
+                return Err(ErrorCode::GrantDenied);
+            }
+            crate::journal::resolve_role_holder_in_tx(
+                &tx,
+                &configuration,
+                address,
+                *pid,
+                start_time,
+                Some((&query.session_id, query.generation)),
+            )?;
+        } else {
+            if configuration.approval.as_ref().is_some_and(|policy| {
+                !policy
+                    .approvers
+                    .iter()
+                    .any(|selector| matches!(selector, ApproverSelector::Operator {}))
+            }) {
+                return Err(ErrorCode::ApprovalChannelRequired);
+            }
+            let target = Target::Turn {
+                session_id: query.session_id.clone(),
+                generation: query.generation,
+                turn_id: pending.turn_id.clone(),
+            };
+            let actor = match &query.carrier {
+                ApprovalChannelCarrier::MissionControl { actor, .. } => actor.as_str(),
+                ApprovalChannelCarrier::Session { address, .. } => address.as_str(),
+            };
+            if !crate::journal::has_current_grant(
+                &tx,
+                &configuration,
+                actor,
+                crate::protocol::Verb::Approve,
+                &target,
+            )? {
+                return Err(ErrorCode::GrantDenied);
+            }
         }
-        let target = Target::Turn {
-            session_id: query.session_id.clone(),
-            generation: query.generation,
-            turn_id: pending.turn_id.clone(),
-        };
-        if !crate::journal::has_current_grant(
-            &tx,
-            &configuration,
-            actor,
-            crate::protocol::Verb::Approve,
-            &target,
-        )? {
-            return Err(ErrorCode::GrantDenied);
+        if !is_native {
+            return Ok(Some(pending));
         }
         match require_current_pending(&tx, &pending, policy.as_deref(), clock) {
             Ok(()) => Ok(Some(pending)),
@@ -1033,10 +1224,33 @@ impl crate::journal::Journal {
             if let Err(err) = stored_call.response_authority(&tx, clock, policy.as_deref()) {
                 let actor = match &stored_call {
                     StoredDecisionCall::Agent(call) => Some(call.authorization.principal.as_str()),
-                    StoredDecisionCall::ApprovalChannel(_) => stored_call.remote_actor(),
+                    StoredDecisionCall::ApprovalChannel(call) => match call.carrier.as_ref() {
+                        Some(ApprovalChannelCarrier::Session { address, .. }) => {
+                            Some(address.as_str())
+                        }
+                        _ => stored_call.remote_actor(),
+                    },
                 };
                 if let Some(actor) = actor {
                     let now = clock().unwrap_or(0);
+                    let role_row: Option<String> = tx
+                        .query_row(
+                            "SELECT role FROM role_decisions WHERE approval_id=?1",
+                            [approval_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(crate::journal::metadata_error)?;
+                    let audit_principal = role_row
+                        .as_deref()
+                        .map(|r| format!("role:{r}"))
+                        .unwrap_or_else(|| actor.to_owned());
+                    let request_id = match &stored_call {
+                        StoredDecisionCall::Agent(call) => call.request.request_id.as_str(),
+                        StoredDecisionCall::ApprovalChannel(call) => {
+                            call.request.request_id.as_str()
+                        }
+                    };
                     let changed = tx
                         .execute(
                             "UPDATE native_pending SET state='pending' WHERE approval_id=?1 AND state='decision_recorded'",
@@ -1052,16 +1266,18 @@ impl crate::journal::Journal {
                         )
                         .map_err(crate::journal::metadata_error)?;
                         tx.execute(
-                            "INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,?3,?4)",
+                            "DELETE FROM role_decisions WHERE approval_id=?1",
+                            [approval_id],
+                        )
+                        .map_err(crate::journal::metadata_error)?;
+                        tx.execute(
+                            "INSERT INTO audit(principal,request_id,event,at,carrier_asserted_actor) VALUES(?1,?2,?3,?4,?5)",
                             params![
-                                actor,
-                                match &stored_call {
-                                    StoredDecisionCall::Agent(call) => &call.request.request_id,
-                                    StoredDecisionCall::ApprovalChannel(call) =>
-                                        &call.request.request_id,
-                                },
+                                &audit_principal,
+                                request_id,
                                 format!("native_decision_refused: {err}"),
-                                now
+                                now,
+                                if role_row.is_some() { Some(actor) } else { None }
                             ],
                         )
                         .map_err(|_| ErrorCode::Storage)?;
