@@ -548,6 +548,27 @@ fn owner_trust_still_refuses_a_different_uid() {
     assert_eq!(refused.err(), Some(ErrorCode::PeerUid));
 }
 
+#[test]
+fn existing_pane_view_refuses_wrong_peer_uid() {
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let frame = crate::unix::ExistingPaneViewFrame {
+        existing_pane_view: crate::unix::ExistingPaneRequest {
+            session_id: "s1".into(),
+        },
+    };
+    let wrong_peer = crate::unix::PeerWitness {
+        uid: xmsg::client::current_uid() + 1,
+        pid: Some(1234),
+    };
+    assert_eq!(
+        service
+            .handle_existing_pane_view_frame(frame, wrong_peer, NOW)
+            .unwrap_err(),
+        ErrorCode::PeerUid
+    );
+}
+
 // G2: adapter eligibility.
 #[test]
 fn owner_trust_qualifies_configured_adapters_from_their_pins() {
