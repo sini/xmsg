@@ -470,10 +470,16 @@ pub struct AdmittedDispatch {
     pub delegated_verbs: Vec<crate::protocol::Verb>,
 }
 
+pub(crate) struct ExistingPaneContext {
+    pub(crate) journal: std::path::PathBuf,
+    pub(crate) list_socket: Option<std::path::PathBuf>,
+}
+
 pub struct ControlService {
     pub(crate) journal: Mutex<Journal>,
     pub(crate) uid: u32,
     pub(crate) pane_source: Option<crate::pane_view::Source>,
+    pub(crate) existing_pane_ctx: Option<ExistingPaneContext>,
     credentials: ProvisionedCredentials,
     pub(crate) attestor: Box<dyn HostAttestor>,
     next_call: AtomicU64,
@@ -553,6 +559,14 @@ impl ControlService {
                 journal: configuration.paths.journal.clone(),
                 budget: Mutex::default(),
             });
+        self.existing_pane_ctx = Some(ExistingPaneContext {
+            journal: configuration.paths.journal.clone(),
+            list_socket: configuration.bus.as_ref().map(|bus| {
+                bus.list_socket
+                    .clone()
+                    .unwrap_or_else(|| bus.agent_socket.clone())
+            }),
+        });
         let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration)?;
         self.journal
             .lock()
@@ -651,6 +665,7 @@ impl ControlService {
             journal: Mutex::new(Journal::open(&database_path, &configuration)?),
             uid,
             pane_source: None,
+            existing_pane_ctx: None,
             credentials,
             attestor: Box::new(auth::Unavailable),
             next_call: AtomicU64::new(1),
@@ -664,12 +679,15 @@ impl ControlService {
             on_journal_contended: Mutex::new(None),
         })
     }
+
     pub(crate) fn owner_trust_enabled(&self) -> bool {
         self.owner_trust
     }
+
     pub(crate) fn bridge_configured(&self) -> bool {
         self.bridge.is_some()
     }
+
     fn lock_journal_with_backoff(
         &self,
         deadline: std::time::Instant,
@@ -712,6 +730,7 @@ impl ControlService {
             }
         }
     }
+
     fn call_nonce(&self) -> Result<u64, ErrorCode> {
         let mut value = self.next_call.load(Ordering::Relaxed);
         loop {
@@ -727,6 +746,7 @@ impl ControlService {
             }
         }
     }
+
     pub(crate) fn forwarded_pane(
         &self,
         frame: crate::pane_view::ForwardedFrame,
@@ -765,6 +785,7 @@ impl ControlService {
                 Some((&caller, &frame.request_id)),
             )
     }
+
     #[cfg(test)]
     pub(crate) fn lifecycle_from_stream(
         &self,
@@ -773,6 +794,7 @@ impl ControlService {
     ) -> Result<ControlReply, ErrorCode> {
         self.lifecycle_from_frame(stream, call, None, None)
     }
+
     /// A call with `remote` is accepted only on a connection that qualifies as `owner` under
     /// owner trust, and then runs as the remote principal, never as `owner`.
     pub(crate) fn lifecycle_from_frame(
@@ -987,6 +1009,7 @@ impl ControlService {
             Err(panic) => std::panic::resume_unwind(panic),
         }
     }
+
     pub(crate) fn session_control_from_frame(
         &self,
         stream: &std::os::unix::net::UnixStream,
@@ -1062,6 +1085,7 @@ impl ControlService {
             }
         }
     }
+
     fn attest_lifecycle_principal(
         &self,
         binding: &CallBinding,
@@ -1072,6 +1096,7 @@ impl ControlService {
         }
         auth::principal(self.attestor.as_ref(), binding, self.uid)
     }
+
     pub(crate) fn lifecycle(
         &self,
         peer: PeerWitness,
@@ -1103,6 +1128,7 @@ impl ControlService {
         }
         journal.admit_attested(&principal, &input, &request, now)
     }
+
     pub(crate) fn admin(
         &self,
         peer: PeerWitness,
@@ -1126,6 +1152,7 @@ impl ControlService {
             .map_err(|_| ErrorCode::Storage)?
             .admin(command, now)
     }
+
     pub(crate) fn approval(
         &self,
         peer: PeerWitness,

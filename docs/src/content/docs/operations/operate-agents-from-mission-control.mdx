@@ -305,3 +305,22 @@ Mission Control is a trusted operator surface for your own agents. Its write act
 you enable them. The executor and the node each check every action again on top of your
 browser grant.
 </Aside>
+
+## Herdr pane view for owner-started sessions
+
+Owner-started `claude`, `agy`, and standalone `codex` sessions running in your local `herdr` panes
+can be viewed read-only from the session panel (`Herdr pane (unmanaged)`). Both settings default to
+**off**, and an explicit **off** for one session stays off even while **All sessions** on that host
+is on.
+
+- **Switch on for one session:** In Mission Control, select the session and click **This session:
+  Default** -> **On** (or **Off** to keep it off). From the host CLI:
+  `xmsg-executor existing-pane --config <runtime.json> set-session <session_id> on|off|unset`.
+- **Switch on for all sessions on this host:** Click **All sessions: Off** -> **On**, or run:
+  `xmsg-executor existing-pane --config <runtime.json> set-all on|off`.
+
+Unmanaged panes show **Not managed: no restart, exit status, compaction, or approvals**, name which
+setting unlocked them, and never store or log pane text. Shared-server Codex sessions (where
+multiple threads share one `codex app-server` PID) and hosts without an executor report why pane
+view is not available.
+

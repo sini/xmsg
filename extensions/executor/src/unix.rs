@@ -226,7 +226,130 @@ struct TeamsCapabilitiesFrame {
     teams_capabilities: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingPaneViewFrame {
+    existing_pane_view: ExistingPaneRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingPaneRequest {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingPanePolicyFrame {
+    existing_pane_policy: ExistingPanePolicyQuery,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingPanePolicyQuery {
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingPaneSetFrame {
+    existing_pane_set: ExistingPaneSetRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingPaneSetRequest {
+    all: Option<bool>,
+    session_id: Option<String>,
+    mode: Option<crate::existing_pane::OverrideMode>,
+    actor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExistingPaneSnapshot {
+    text: String,
+    truncated: bool,
+    unlocked_by: String,
+}
+
 impl ControlService {
+    fn read_existing_pane(
+        &self,
+        ask: ExistingPaneRequest,
+        peer: PeerWitness,
+        now: i64,
+    ) -> Result<ExistingPaneSnapshot, ErrorCode> {
+        let ctx = self
+            .existing_pane_ctx
+            .as_ref()
+            .ok_or(ErrorCode::NotSupported)?;
+        let list_socket = ctx.list_socket.as_deref().ok_or(ErrorCode::NotSupported)?;
+        let info = crate::existing_pane::query_daemon_session(list_socket, &ask.session_id)?;
+        let actor = format!(
+            "local-owner:uid={}:pid={}",
+            peer.uid,
+            peer.pid.unwrap_or_default()
+        );
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
+        let request_id = format!("existing-pane:{}:{}", ask.session_id, hex::encode(nonce));
+        let sockets = crate::existing_pane::discover_herdr_sockets();
+        let (bytes, unlocked_by) = crate::existing_pane::read_pane_from_sockets(
+            &ctx.journal,
+            &ask.session_id,
+            &info,
+            &actor,
+            &request_id,
+            now,
+            &sockets,
+        )?;
+        let WireReply::Ok { result } =
+            serde_json::from_slice::<WireReply<crate::pane_view::Snapshot>>(&bytes)
+                .map_err(|_| ErrorCode::MalformedFrame)?
+        else {
+            return Err(ErrorCode::MalformedFrame);
+        };
+        Ok(ExistingPaneSnapshot {
+            text: result.text,
+            truncated: result.truncated,
+            unlocked_by,
+        })
+    }
+
+    fn set_existing_pane_policy(
+        &self,
+        ask: ExistingPaneSetRequest,
+        peer: PeerWitness,
+        now: i64,
+    ) -> Result<crate::existing_pane::EffectivePolicy, ErrorCode> {
+        let actor = match ask.actor {
+            Some(a) if !a.is_empty() && a.len() <= 256 && !a.chars().any(char::is_control) => a,
+            Some(_) => return Err(ErrorCode::MalformedFrame),
+            None => format!(
+                "local-cli:uid={}:pid={}",
+                peer.uid,
+                peer.pid.unwrap_or_default()
+            ),
+        };
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
+        let request_id = format!("existing-pane-set:{}", hex::encode(nonce));
+        let mut journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        match (ask.all, ask.session_id, ask.mode) {
+            (Some(enabled), None, None) => {
+                crate::existing_pane::set_all(&mut journal, enabled, &actor, &request_id, now)
+            }
+            (None, Some(session_id), Some(mode)) => crate::existing_pane::set_session(
+                &mut journal,
+                &session_id,
+                mode,
+                &actor,
+                &request_id,
+                now,
+            ),
+            _ => Err(ErrorCode::MalformedFrame),
+        }
+    }
     pub fn handle_lifecycle_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
         let peer = peer(&stream)?;
         let body = match read_one(&mut stream, MAX_FRAME_BYTES) {
@@ -265,6 +388,34 @@ impl ControlService {
                 Ok(bytes) => write_frame(&mut stream, &bytes),
                 Err(code) => reply::<ControlReply>(&mut stream, Err(code)),
             };
+        }
+        if let Ok(frame) = serde_json::from_slice::<ExistingPaneViewFrame>(&body) {
+            let result = if peer.uid != self.uid || !self.owner_trust_enabled() {
+                Err(ErrorCode::PeerUid)
+            } else {
+                self.read_existing_pane(frame.existing_pane_view, peer, now())
+            };
+            return reply(&mut stream, result);
+        }
+        if let Ok(frame) = serde_json::from_slice::<ExistingPanePolicyFrame>(&body) {
+            let result = if peer.uid != self.uid {
+                Err(ErrorCode::PeerUid)
+            } else {
+                let journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
+                crate::existing_pane::get_policy(
+                    &journal.db,
+                    frame.existing_pane_policy.session_id.as_deref(),
+                )
+            };
+            return reply(&mut stream, result);
+        }
+        if let Ok(frame) = serde_json::from_slice::<ExistingPaneSetFrame>(&body) {
+            let result = if peer.uid != self.uid || !self.owner_trust_enabled() {
+                Err(ErrorCode::PeerUid)
+            } else {
+                self.set_existing_pane_policy(frame.existing_pane_set, peer, now())
+            };
+            return reply(&mut stream, result);
         }
         if let Ok(frame) =
             serde_json::from_slice::<xmsg::client::session_controls::SessionControlFrame>(&body)
