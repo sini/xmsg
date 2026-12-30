@@ -56,6 +56,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "commands",
     "label_manage_v2",
     "approval_review_detail_v1",
+    "decision_decider_v1",
     "send",
     "send_attribution",
     "destination_receipts",
@@ -325,6 +326,9 @@ async fn session(
         })
         .filter(|name| *name != "send" || sends)
         .filter(|name| {
+            *name != "decision_decider_v1" || offered.iter().any(|n| n == "decision_decider_v1")
+        })
+        .filter(|name| {
             *name != "destination_receipts"
                 || (sends && issuer.commands.contracts() && offered.iter().any(|n| n == "send"))
         })
@@ -389,6 +393,8 @@ async fn session(
         .filter(|name| name.starts_with("attention_"))
         .collect();
     writer.destination_receipts = capabilities.contains(&"destination_receipts");
+    writer.decision_decider = offered.iter().any(|n| n == "decision_decider_v1")
+        && capabilities.contains(&"decision_decider_v1");
     #[cfg(feature = "mc-contracts")]
     if capabilities.contains(&"history_watch") {
         let Some(edge) =
@@ -2744,7 +2750,16 @@ async fn drain(
             } else {
                 event.seq
             };
-            let delta = project_executor_delta(issuer, record, &event.delta);
+            let mut delta = project_executor_delta(issuer, record, &event.delta);
+            if !writer.decision_decider {
+                if let super::protocol::Delta::ExecutorChanged { view } = delta.to_mut() {
+                    for session in &mut view.sessions {
+                        if let Some(ld) = session.attention.last_decision.as_mut() {
+                            ld.decider = None;
+                        }
+                    }
+                }
+            }
             let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":delta});
             if state.send_attribution {
                 if let super::protocol::Delta::Exchange { node, event } = delta.as_ref() {
@@ -2818,6 +2833,13 @@ async fn parts(
 ) -> Result<(), ()> {
     if let Some(view) = &mut snapshot.executor {
         project_executor_view(issuer, record, view);
+        if !writer.decision_decider {
+            for session in &mut view.sessions {
+                if let Some(ld) = session.attention.last_decision.as_mut() {
+                    ld.decider = None;
+                }
+            }
+        }
     }
     let cursor = hub.cursor(snapshot.watermark, partition)?;
     let server_at = stamp();

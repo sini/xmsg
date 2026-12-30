@@ -203,6 +203,26 @@ pub fn build_unix_router_with_enrollment(
                 .route("/v1/pairing/block", post(pairing_block_handler))
                 .route("/v1/pairing/unblock", post(pairing_unblock_handler))
                 .route("/v1/pairing/reset", post(pairing_reset_handler))
+                .route(
+                    "/v1/executor/approval/review",
+                    post(executor_approval_review_handler),
+                )
+                .route(
+                    "/v1/executor/approval/decide",
+                    post(executor_approval_decide_handler),
+                )
+                .route(
+                    "/v1/executor/role/handover",
+                    post(executor_role_handover_handler),
+                )
+                .route(
+                    "/v1/executor/role/withdraw",
+                    post(executor_role_withdraw_handler),
+                )
+                .route(
+                    "/v1/executor/role/accept",
+                    post(executor_role_accept_handler),
+                )
                 .layer(DefaultBodyLimit::max(4096))
                 .with_state(state),
         )
@@ -241,6 +261,220 @@ fn require_local_non_plugin_owner(
         }
     }
     Ok(())
+}
+
+async fn resolve_main_session_carrier(
+    state: &AppState,
+    peer: &PeerInfo,
+) -> Result<crate::mission_control::executor_wire::ApprovalChannelDecisionCarrier, AppError> {
+    let Some(cred) = http_peer(peer) else {
+        return Err(AppError::Denied(
+            "executor role calls require a local Unix socket caller".to_owned(),
+        ));
+    };
+    if cred.uid != crate::agent::current_uid() {
+        return Err(AppError::Denied(
+            "executor role calls require the node UID".to_owned(),
+        ));
+    }
+    let pid = cred.pid.ok_or_else(|| {
+        AppError::Denied("executor role calls require a kernel peer PID".to_owned())
+    })?;
+    let start_time = crate::process::starttime(&state.agy_config.proc_root, pid)
+        .map_err(|_| AppError::Denied("caller process start time unavailable".to_owned()))?;
+    let session = surface::trace_caller_peer(state, cred).await?;
+    let is_main_harness = matches!(session.harness.as_str(), "claude" | "codex" | "agy" | "pi")
+        && session.kind != "subagent"
+        && session.kind != "daemon"
+        && !session.session_id.contains('/')
+        && !session.session_id.is_empty();
+    if !is_main_harness {
+        return Err(AppError::Denied(
+            "executor role calls require a main harness session".to_owned(),
+        ));
+    }
+    Ok(
+        crate::mission_control::executor_wire::ApprovalChannelDecisionCarrier::Session {
+            address: format!("{}@{}", session.session_id, state.node_name),
+            pid,
+            start_time,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionApprovalReviewBody {
+    session_id: String,
+    generation: u64,
+    approval_id: String,
+    #[serde(default)]
+    review_detail: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionApprovalDecideBody {
+    session_id: String,
+    generation: u64,
+    turn_id: String,
+    approval_id: String,
+    operation_digest: String,
+    option_id: String,
+    #[serde(default = "default_allow_once")]
+    decision: String,
+}
+
+fn default_allow_once() -> String {
+    "allow_once".to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRoleHandoverBody {
+    role: String,
+    successor: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRoleBody {
+    role: String,
+}
+
+async fn executor_approval_review_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req: SessionApprovalReviewBody = parse_json(&state, &body)?;
+    let carrier = resolve_main_session_carrier(&state, &peer).await?;
+    let db = state.db.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::executor_forward::session_approval_review(
+            &db,
+            carrier,
+            &req.session_id,
+            req.generation,
+            &req.approval_id,
+            req.review_detail,
+            deadline,
+        )
+    })
+    .await
+    .map_err(|_| AppError::Internal("executor review task failed".to_owned()))?
+    .map_err(|(status, msg)| (status, Json(serde_json::json!({ "error": msg }))).into_response());
+    match reply {
+        Ok(val) => Ok(Json(val).into_response()),
+        Err(resp) => Ok(resp),
+    }
+}
+
+async fn executor_approval_decide_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req: SessionApprovalDecideBody = parse_json(&state, &body)?;
+    let carrier = resolve_main_session_carrier(&state, &peer).await?;
+    let db = state.db.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::executor_forward::session_approval_decide(
+            &db,
+            carrier,
+            &req.session_id,
+            req.generation,
+            &req.turn_id,
+            &req.approval_id,
+            &req.operation_digest,
+            &req.option_id,
+            &req.decision,
+            deadline,
+        )
+    })
+    .await
+    .map_err(|_| AppError::Internal("executor decide task failed".to_owned()))?
+    .map_err(|(status, msg)| (status, Json(serde_json::json!({ "error": msg }))).into_response());
+    match reply {
+        Ok(val) => Ok(Json(val).into_response()),
+        Err(resp) => Ok(resp),
+    }
+}
+
+async fn executor_role_handover_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req: SessionRoleHandoverBody = parse_json(&state, &body)?;
+    let carrier = resolve_main_session_carrier(&state, &peer).await?;
+    let db = state.db.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::executor_forward::session_role_action(
+            &db,
+            carrier,
+            "handover",
+            &req.role,
+            Some(&req.successor),
+            deadline,
+        )
+    })
+    .await
+    .map_err(|_| AppError::Internal("executor role handover task failed".to_owned()))?
+    .map_err(|(status, msg)| (status, Json(serde_json::json!({ "error": msg }))).into_response());
+    match reply {
+        Ok(val) => Ok(Json(val).into_response()),
+        Err(resp) => Ok(resp),
+    }
+}
+
+async fn executor_role_withdraw_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req: SessionRoleBody = parse_json(&state, &body)?;
+    let carrier = resolve_main_session_carrier(&state, &peer).await?;
+    let db = state.db.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::executor_forward::session_role_action(
+            &db, carrier, "withdraw", &req.role, None, deadline,
+        )
+    })
+    .await
+    .map_err(|_| AppError::Internal("executor role withdraw task failed".to_owned()))?
+    .map_err(|(status, msg)| (status, Json(serde_json::json!({ "error": msg }))).into_response());
+    match reply {
+        Ok(val) => Ok(Json(val).into_response()),
+        Err(resp) => Ok(resp),
+    }
+}
+
+async fn executor_role_accept_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req: SessionRoleBody = parse_json(&state, &body)?;
+    let carrier = resolve_main_session_carrier(&state, &peer).await?;
+    let db = state.db.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::executor_forward::session_role_action(
+            &db, carrier, "accept", &req.role, None, deadline,
+        )
+    })
+    .await
+    .map_err(|_| AppError::Internal("executor role accept task failed".to_owned()))?
+    .map_err(|(status, msg)| (status, Json(serde_json::json!({ "error": msg }))).into_response());
+    match reply {
+        Ok(val) => Ok(Json(val).into_response()),
+        Err(resp) => Ok(resp),
+    }
 }
 
 fn require_local_positive_non_plugin_owner(

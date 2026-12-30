@@ -3,6 +3,8 @@
 pub mod acp;
 pub mod approval;
 mod approval_operator;
+#[cfg(test)]
+mod approver_role_tests;
 #[allow(dead_code)]
 mod caller_admission;
 #[allow(dead_code)]

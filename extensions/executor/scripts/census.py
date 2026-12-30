@@ -13,6 +13,16 @@ HELPER_ENTRYPOINTS = {"supervisor::tests::fixture_process_entrypoint", "control:
 LINUX_ONLY_TESTS = {
     "multiplexer::tests::np_eagain_bounded_and_idle",
     "multiplexer::tests::np_eagain_recovers",
+    # Approver role tests that read /proc/<pid>/stat and /proc lineage (macOS runs role_refuses_when_lineage_unavailable_on_non_linux).
+    "approver_role_tests::compaction_commit_prepare_refuses_stale_holder_and_epoch",
+    "approver_role_tests::handover_returns_undelivered_role_decision_to_pending_for_successor",
+    "approver_role_tests::native_decision_refuses_parked_lineage_and_stale_pid_start_and_unlisted_policy",
+    "approver_role_tests::role_compaction_and_epoch_staleness_and_lineage_refusal",
+    "approver_role_tests::role_holder_and_parked_approval_after_restart_with_raised_policy_revision",
+    "approver_role_tests::role_holder_handover_epoch_staleness_and_policy_removal",
+    "approver_role_tests::rv_compaction_role_retry_replays",
+    "approver_role_tests::rv_native_role_decision_leaves_no_operator_record",
+    "approver_role_tests::rv_unknown_execution_pid_is_refused",
     "teams_mcp_drives_the_owner_lifecycle_socket",
     "teams_mcp_synthetic_codex_parent",
     "teams_mcp_synthetic_agy_parent",
@@ -40,18 +50,36 @@ LINUX_ONLY_TESTS = {
     "handoff::tests::a7_listing_failures_and_query_parameters",
     "handoff::tests::a8_a9_a10_immutable_replay_conflicts_and_phase_order",
     "handoff::tests::f1_real_scratch_daemon_listing_verifies_pass_mismatch_and_two_holders",
+    "lifecycle::tests::role_decision_refused_by_submit_native_decision_returns_to_pending_for_operator",
 }
 
-def census(inventory, listing, results, platform, linux_only=LINUX_ONLY_TESTS):
+# Tests gated with #[cfg(not(target_os = "linux"))] because they verify fail-closed
+# behavior when Linux /proc lineage is unavailable.
+MACOS_ONLY_TESTS = {
+    "approver_role_tests::role_refuses_when_lineage_unavailable_on_non_linux",
+}
+
+def census(inventory, listing, results, platform, linux_only=LINUX_ONLY_TESTS, macos_only=MACOS_ONLY_TESTS):
     listed = sorted(re.findall(r"^([A-Za-z_][A-Za-z0-9_:]*): test$", listing, re.M))
     executed = sorted(re.findall(r"^test ([A-Za-z_][A-Za-z0-9_:]*) \.\.\. ok$", results, re.M))
     ignored_helpers = sorted(re.findall(r"^test ([A-Za-z_][A-Za-z0-9_:]*) \.\.\. ignored(?:,.*)?$", results, re.M))
     expected_helpers = sorted(set(listed) & HELPER_ENTRYPOINTS)
     functional = sorted(set(listed) - HELPER_ENTRYPOINTS)
     inventory_set = set(inventory)
-    if not inventory or len(inventory) != len(inventory_set) or not linux_only.issubset(inventory_set):
+    if (
+        not inventory
+        or len(inventory) != len(inventory_set)
+        or not linux_only.issubset(inventory_set)
+        or not macos_only.issubset(inventory_set)
+        or (linux_only & macos_only)
+    ):
         raise ValueError("executor inventory mismatch")
-    expected_inventory = sorted(inventory_set - linux_only) if platform == "darwin" else sorted(inventory)
+    if platform == "darwin":
+        expected_inventory = sorted(inventory_set - linux_only)
+    elif platform == "linux":
+        expected_inventory = sorted(inventory_set - macos_only)
+    else:
+        expected_inventory = sorted(inventory)
     if expected_inventory != listed or functional != executed or ignored_helpers != expected_helpers:
         raise ValueError("executor inventory mismatch")
     rows = re.findall(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", results, re.M)
@@ -68,39 +96,43 @@ def census(inventory, listing, results, platform, linux_only=LINUX_ONLY_TESTS):
 def controls():
     listing = "planted: test\n"
     result = "test planted ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
-    assert census(["planted"], listing, result, "control", linux_only=set())["passed"] == 1
+    assert census(["planted"], listing, result, "control", linux_only=set(), macos_only=set())["passed"] == 1
     helper = next(iter(HELPER_ENTRYPOINTS))
     helper_listing = listing + helper + ": test\n"
     helper_result = result.replace("0 ignored", "1 ignored") + "test " + helper + " ... ignored, test-only subprocess fixture entrypoint\n"
-    measured = census(["planted", helper], helper_listing, helper_result, "control", linux_only=set())
+    measured = census(["planted", helper], helper_listing, helper_result, "control", linux_only=set(), macos_only=set())
     assert measured["passed"] == 1 and measured["ignored_helper_entrypoints"] == [helper]
     for bad in ["", result.replace("1 passed", "2 passed"), result.replace("planted ... ok", "other ... ok"), result.replace("planted ... ok", "planted ... ignored")]:
         try:
-            census(["planted"], listing, bad, "control", linux_only=set())
+            census(["planted"], listing, bad, "control", linux_only=set(), macos_only=set())
         except ValueError:
             continue
         raise AssertionError("census negative control survived")
-    # Platform-gating controls: linux requires LINUX_ONLY_TESTS; darwin subtracts them.
+    # Platform-gating controls: linux omits MACOS_ONLY_TESTS; darwin omits LINUX_ONLY_TESTS.
     linux_only = {"linux_only_case"}
-    both_inventory = ["linux_only_case", "planted"]
-    both_listing = "linux_only_case: test\nplanted: test\n"
-    both_result = "test linux_only_case ... ok\ntest planted ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n"
-    on_linux = census(both_inventory, both_listing, both_result, "linux", linux_only=linux_only)
+    macos_only = {"macos_only_case"}
+    both_inventory = ["linux_only_case", "macos_only_case", "planted"]
+    linux_listing = "linux_only_case: test\nplanted: test\n"
+    linux_result = "test linux_only_case ... ok\ntest planted ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n"
+    darwin_listing = "macos_only_case: test\nplanted: test\n"
+    darwin_result = "test macos_only_case ... ok\ntest planted ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n"
+    on_linux = census(both_inventory, linux_listing, linux_result, "linux", linux_only=linux_only, macos_only=macos_only)
     assert on_linux["passed"] == 2 and on_linux["linux_only_omitted"] == []
-    on_darwin = census(both_inventory, listing, result, "darwin", linux_only=linux_only)
-    assert on_darwin["passed"] == 1 and on_darwin["linux_only_omitted"] == ["linux_only_case"]
-    for inv, lst, res, plat, lo in [
-        (both_inventory, listing, result, "linux", linux_only),
-        (both_inventory, both_listing, both_result, "darwin", linux_only),
-        (["linux_only_case", "other", "planted"], listing, result, "darwin", linux_only),
-        (["planted"], listing, result, "darwin", linux_only),
+    on_darwin = census(both_inventory, darwin_listing, darwin_result, "darwin", linux_only=linux_only, macos_only=macos_only)
+    assert on_darwin["passed"] == 2 and on_darwin["linux_only_omitted"] == ["linux_only_case"]
+    for inv, lst, res, plat, lo, mo in [
+        (both_inventory, listing, result, "linux", linux_only, macos_only),
+        (both_inventory, darwin_listing, darwin_result, "linux", linux_only, macos_only),
+        (both_inventory, linux_listing, linux_result, "darwin", linux_only, macos_only),
+        (["linux_only_case", "other", "planted"], darwin_listing, darwin_result, "darwin", linux_only, macos_only),
+        (["planted"], listing, result, "darwin", linux_only, macos_only),
     ]:
         try:
-            census(inv, lst, res, plat, linux_only=lo)
+            census(inv, lst, res, plat, linux_only=lo, macos_only=mo)
         except ValueError:
             continue
         raise AssertionError(f"platform census negative control survived: {plat}")
-    print("executor census controls: 4 positives and 8 negatives passed")
+    print("executor census controls: 4 positives and 9 negatives passed")
 
 
 def main():
