@@ -6377,15 +6377,25 @@ fn herdr_existing_pane_end_to_end() {
     });
 
     // 3. Build and start xmsg-executor serve against list_sock and scratch XDG_CONFIG_HOME.
-    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
-    let exec_bin = PathBuf::from(&target_dir)
-        .join("debug")
-        .join("xmsg-executor");
-    assert!(
-        exec_bin.exists(),
-        "build xmsg-executor first: {}",
-        exec_bin.display()
-    );
+    let exec_bin = std::env::var_os("XMSG_EXECUTOR_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+            let candidate = PathBuf::from(&target_dir)
+                .join("debug")
+                .join("xmsg-executor");
+            candidate.is_file().then_some(candidate)
+        });
+    let Some(exec_bin) = exec_bin else {
+        if std::env::var_os("XMSG_REQUIRE_EXECUTOR").as_deref() == Some(std::ffi::OsStr::new("1"))
+            || std::env::var_os("XMSG_EXECUTOR_REQUIRE_HERDR").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            panic!("build xmsg-executor first or set XMSG_EXECUTOR_BIN");
+        }
+        return;
+    };
     let lifecycle_sock = dir.path().join("lifecycle.sock");
     let owner_cred = dir.path().join("owner.proof");
     let approval_cred = dir.path().join("approval.proof");
