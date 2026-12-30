@@ -60,6 +60,8 @@ pub enum ErrorCode {
     InvalidConfiguration,
     #[error("unknown_target")]
     UnknownTarget,
+    #[error("search_incomplete")]
+    SearchIncomplete,
     #[error("not_found")]
     NotFound,
     #[error("credential_denied")]

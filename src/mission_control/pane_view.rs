@@ -456,6 +456,10 @@ pub(super) async fn existing_capture(
                 code: Code::NotFoundOrDenied,
                 reason: "switched_off",
             }),
+            WireReply::Error { code } if code == "unknown_target" => Err(ExistingCaptureError {
+                code: Code::NotFoundOrDenied,
+                reason: "no_live_process",
+            }),
             WireReply::Error { code } if code == "not_supported" => Err(ExistingCaptureError {
                 code: Code::NotFoundOrDenied,
                 reason: "shared_process",
@@ -466,6 +470,10 @@ pub(super) async fn existing_capture(
                     reason: "not_found",
                 })
             }
+            WireReply::Error { code } if code == "search_incomplete" => Err(ExistingCaptureError {
+                code: Code::Unavailable,
+                reason: "search_incomplete",
+            }),
             WireReply::Error { code } if code == "deadline_expired" => Err(ExistingCaptureError {
                 code: Code::Unavailable,
                 reason: "timed_out",
