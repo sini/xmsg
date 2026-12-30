@@ -614,7 +614,11 @@ relaunches one:
   until it is decided or expires. When `serve` restarts with updated bus socket
   paths (or observes a registration transport failure), it pushes the current
   `bus` socket paths to the running runtime over its control channel so it
-  re-registers under the same generation without a manifest change.
+  re-registers under the same generation without a manifest change. Re-adoption
+  without re-checking the original launch grant requires a currently `running`
+  execution or an `unknown` execution with an `execution_running` audit record;
+  a pre-existing `unknown` execution without that audit row (or a `spawn_intent`
+  that never reached `running`) stays `unknown` if its grant no longer applies.
 - A supervisor that does not answer is asked again, twice, with one and then two
   seconds between, so one that is only stalled is re-adopted. A supervisor that
   answers from a pid other than the recorded one is not re-adopted, and nothing

@@ -1532,9 +1532,16 @@ impl Journal {
         // recorded `diagnostic_pid`) re-attaches to a process started under the old policy
         // revision; new spawns and incomplete launches (`spawn_intent`) still require a matching
         // current authorization.
-        if !(readopt
-            && matches!(state.as_str(), "running" | "unknown")
-            && diagnostic_pid == Some(i64::from(pid)))
+        let had_reached_running = state == "running"
+            || (state == "unknown"
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM audit a JOIN admissions m ON m.principal=a.principal AND m.request_id=a.request_id WHERE m.id=?1 AND a.event='execution_running')",
+                        params![admission],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(storage)?);
+        if !(readopt && had_reached_running && diagnostic_pid == Some(i64::from(pid)))
             && authorize(&tx, &record, now)? != id.policy_revision
         {
             return Err(ErrorCode::RequestConflict);
@@ -1542,6 +1549,13 @@ impl Journal {
         let changed=tx.execute("UPDATE executions SET state='running',diagnostic_pid=?1,cursor=?2 WHERE session_id=?3 AND generation=?4 AND identity=?5 AND state IN('spawn_intent','running','unknown') AND cursor<=?2",params![i64::from(pid),integer(cursor)?,id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?]).map_err(storage)?;
         if changed != 1 {
             return Err(ErrorCode::StaleGeneration);
+        }
+        if !readopt || state == "spawn_intent" {
+            tx.execute(
+                "INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,'execution_running',?2 FROM admissions WHERE id=?1",
+                params![admission, now],
+            )
+            .map_err(storage)?;
         }
         tx.execute(
             if readopt {

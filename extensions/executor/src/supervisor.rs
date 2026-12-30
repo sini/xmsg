@@ -1966,25 +1966,28 @@ fn reconcile_why_with_bus(
             }
             Ok(hello) if !hello.running => Unanswered::NotRunning,
             Ok(hello) => {
-                service
+                match service
                     .journal
                     .lock()
                     .map_err(|_| ErrorCode::Storage)?
-                    .readopt_running(
-                        &old.identity,
-                        hello.diagnostic_pid,
-                        hello.event_cursor,
-                        now,
-                    )?;
-                return Ok((
-                    ExecutionObservation {
-                        identity: old.identity,
-                        state: ExecutionState::Running,
-                        cursor: hello.event_cursor,
-                        diagnostic_pid: Some(hello.diagnostic_pid),
-                    },
-                    None,
-                ));
+                    .readopt_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)
+                {
+                    Ok(()) => {
+                        return Ok((
+                            ExecutionObservation {
+                                identity: old.identity,
+                                state: ExecutionState::Running,
+                                cursor: hello.event_cursor,
+                                diagnostic_pid: Some(hello.diagnostic_pid),
+                            },
+                            None,
+                        ));
+                    }
+                    Err(ErrorCode::RequestConflict | ErrorCode::GrantDenied) => {
+                        Unanswered::NotRunning
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             Err(_) => Unanswered::Silent,
         }
