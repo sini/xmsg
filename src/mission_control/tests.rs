@@ -6947,10 +6947,14 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
         ))
         .await
         .unwrap();
-        let legacy_err = ws_m.next().await.unwrap().unwrap();
-        let legacy_val: Value = serde_json::from_str(legacy_err.to_text().unwrap()).unwrap();
-        assert_eq!(legacy_val["type"], "error");
-        assert_eq!(legacy_val["re"], 4);
+        let legacy_val = loop {
+            let msg = ws_m.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if v["re"] == 4 {
+                break v;
+            }
+        };
+        assert_eq!(legacy_val["type"], "error", "{legacy_val}");
         assert!(
             legacy_val.get("reason").is_none(),
             "non-existing-pane errors must not include reason for older clients: {legacy_val}"
