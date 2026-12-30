@@ -126,6 +126,15 @@ activation (`src/systemd.rs`):
   across one short restart. Connected clients (Codex hooks and MCP calls) retry transient socket
   errors across that brief restart window.
 
+## Changing executor policy while sessions run
+
+Raising `control.revision` in the executor configuration file and restarting `xmsg-executor` adopts the new policy while live executions continue running:
+
+- **Re-adoption and startup:** `xmsg-executor` adopts the raised revision on startup and re-adopts supervisors that were already `running` under the earlier revision. An incomplete launch (`reserved` or `spawn_intent`, including a multiplexer pane still waiting for its start signal) is not re-adopted under a policy that no longer authorizes it and is settled as `unknown`. If one execution cannot be re-adopted, the executor logs the execution ID and error code, marks that execution `unknown`, and continues starting (only a storage/journal error aborts startup).
+- **Live session visibility and permissions:** Live executions keep their original `policy_revision` in the journal, remain listed (`list`), readable (`status`), and stoppable (`stop`). Every request checks the **new** active policy: permissions removed by the new revision are refused, and new dispatches use the new revision's grants and limits.
+- **Pending approvals and choices:** Any pending approval or choice recorded under the earlier `policy_revision` is stale (`pending_mismatch`) after the revision changes and never takes effect silently.
+- **Compaction and launch limits:** Live compaction of a running session answers `stale_generation` after a policy revision change until that session ends. Limits baked into the running supervisor at spawn (`max_wall_ms`, `max_content_bytes`) stay fixed for that already-running generation; new dispatches and replacements pick up the new limits.
+
 ## Planned: installation path contract & ownership locks
 
 <Status id="xmsg.install-contract" />
