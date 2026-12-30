@@ -1558,6 +1558,7 @@ fn supervise(
         .map_err(crate::journal::metadata_error)?;
     let mut busy = BusyJournal::default();
     let mut close: Option<Close> = None;
+    let mut startup_recovery_checked = false;
     // The pane's exit status, once its process is gone and until the journal records it.
     let mut exited: Option<Option<i32>> = None;
     loop {
@@ -1574,6 +1575,16 @@ fn supervise(
             .is_some_and(|b| b.managed_codex.is_some())
         {
             let _ = busy.later(drain_managed_codex_telemetry(journal, identity, directory))?;
+            if !startup_recovery_checked {
+                if let Ok(true) = busy
+                    .later(request_startup_codex_recovery_if_open(
+                        journal, identity, directory,
+                    ))
+                    .map(|opt| opt.unwrap_or(false))
+                {
+                    startup_recovery_checked = true;
+                }
+            }
         }
         if let Some(status) = exited {
             let round = Instant::now();
@@ -1697,14 +1708,29 @@ pub(crate) enum ManagedCodexTelemetryEvent {
     CompactFrame(serde_json::Value),
     CompactBaseline {
         thread_id: String,
-        item_ids: Vec<String>,
-        turn_ids: Vec<String>,
+        baseline_turn_id: Option<String>,
     },
-    ThreadReadRecovery {
+    CompactRecoveryMatch {
         thread_id: String,
-        turns: Vec<serde_json::Value>,
+        turn_id: String,
+        item_id: String,
     },
     CompactRecoveryExhausted,
+}
+
+fn request_startup_codex_recovery_if_open(
+    journal: &Journal,
+    identity: &ExecutionIdentity,
+    directory: &Path,
+) -> Result<bool, SupervisorError> {
+    if !journal.execution_running(identity)? {
+        return Ok(false);
+    }
+    let req_path = directory.join(managed_codex::COMPACT_RECOVERY_REQ);
+    if journal.open_codex_compaction_thread_id(identity)?.is_some() && !req_path.exists() {
+        let _ = std::fs::write(&req_path, b"1");
+    }
+    Ok(true)
 }
 
 pub(crate) fn drain_managed_codex_telemetry(
@@ -1749,36 +1775,25 @@ pub(crate) fn drain_managed_codex_telemetry(
                 }
             } else if item["kind"] == "compact_baseline" {
                 if let Some(tid) = item["thread_id"].as_str().filter(|s| !s.is_empty()) {
-                    let item_ids: Vec<String> = item["item_ids"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let turn_ids: Vec<String> = item["turn_ids"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let baseline_turn_id = item["baseline_turn_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .map(str::to_owned);
                     events.push(ManagedCodexTelemetryEvent::CompactBaseline {
                         thread_id: tid.to_owned(),
-                        item_ids,
-                        turn_ids,
+                        baseline_turn_id,
                     });
                 }
-            } else if item["kind"] == "thread_read_recovery" {
-                if let (Some(tid), Some(turns)) = (
+            } else if item["kind"] == "compact_recovery_match" {
+                if let (Some(tid), Some(turn_id), Some(item_id)) = (
                     item["thread_id"].as_str().filter(|s| !s.is_empty()),
-                    item["turns"].as_array(),
+                    item["turn_id"].as_str().filter(|s| !s.is_empty()),
+                    item["item_id"].as_str().filter(|s| !s.is_empty()),
                 ) {
-                    events.push(ManagedCodexTelemetryEvent::ThreadReadRecovery {
+                    events.push(ManagedCodexTelemetryEvent::CompactRecoveryMatch {
                         thread_id: tid.to_owned(),
-                        turns: turns.clone(),
+                        turn_id: turn_id.to_owned(),
+                        item_id: item_id.to_owned(),
                     });
                 }
             } else if item["kind"] == "compact_recovery_exhausted" {
@@ -1799,13 +1814,8 @@ pub(crate) fn drain_managed_codex_telemetry(
         let _ = std::fs::remove_file(&ingest_path);
     }
 
-    // Non-blocking recovery signal for the managed process (never blocks supervision on a socket).
     let req_path = directory.join(managed_codex::COMPACT_RECOVERY_REQ);
-    if journal.open_codex_compaction_thread_id(identity)?.is_some() {
-        if journal.execution_running(identity)? && !req_path.exists() {
-            let _ = std::fs::write(&req_path, b"1");
-        }
-    } else if req_path.exists() {
+    if journal.open_codex_compaction_thread_id(identity)?.is_none() && req_path.exists() {
         let _ = std::fs::remove_file(&req_path);
     }
     Ok(())
@@ -1869,11 +1879,15 @@ fn control(
         SupervisorRequest::Compact {
             thread_id, digest, ..
         } => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SupervisorError::BackendUnavailable);
+            }
             let compact_sock = directory.join(managed_codex::COMPACT_SOCKET);
             let mut cs = UnixStream::connect(&compact_sock)
                 .map_err(|_| SupervisorError::BackendUnavailable)?;
-            let _ = cs.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = cs.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = cs.set_read_timeout(Some(remaining));
+            let _ = cs.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
             let req = serde_json::json!({"thread_id": thread_id, "digest": digest});
             writeln!(cs, "{req}").map_err(|_| SupervisorError::BackendUnavailable)?;
             let mut line = String::new();

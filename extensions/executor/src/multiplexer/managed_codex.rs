@@ -316,24 +316,31 @@ impl TelemetryRecorder {
 }
 
 fn append_telemetry_line(directory: &Path, line: &serde_json::Value) {
+    let _ = try_append_telemetry_line(directory, line);
+}
+
+fn try_append_telemetry_line(
+    directory: &Path,
+    line: &serde_json::Value,
+) -> Result<(), SupervisorError> {
     let path = directory.join(TELEMETRY_FILE);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || meta.len() >= MAX_TELEMETRY_BYTES {
-            return;
+            return Err(SupervisorError::BackendUnavailable);
         }
     }
-    let Ok(mut encoded) = serde_json::to_vec(line) else {
-        return;
-    };
+    let mut encoded = serde_json::to_vec(line).map_err(|_| SupervisorError::BackendUnavailable)?;
     encoded.push(b'\n');
-    if let Ok(mut file) = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(&path)
-    {
-        let _ = file.write_all(&encoded);
-    }
+        .map_err(|_| SupervisorError::BackendUnavailable)?;
+    file.write_all(&encoded)
+        .and_then(|()| file.flush())
+        .map_err(|_| SupervisorError::BackendUnavailable)?;
+    Ok(())
 }
 
 fn now_unix_ms() -> i64 {
@@ -438,11 +445,17 @@ pub(super) fn run(
     let mut attach_backoff =
         xmsg::backoff::Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
     let mut next_attach_at = Instant::now();
+    const MAX_RECOVERY_TRIES: u32 = 6;
+    const RECOVERY_IDLE_WAIT: Duration = Duration::from_secs(60);
+    const COMPACT_SUBMIT_DEADLINE: Duration = Duration::from_millis(4000);
     let mut recovery_backoff =
         xmsg::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
     let mut next_recovery_at = Instant::now();
     let mut recovery_exhausted = false;
+    let mut recovery_due = false;
+    let mut recovery_attempts = 0u32;
     let mut compact_pending = false;
+    let mut compact_started_at: Option<Instant> = None;
     let mut compact_listener: Option<std::os::unix::net::UnixListener> = None;
     let mut next_rpc_id = 10_000u64;
     let mut attached_thread: Option<String> = None;
@@ -495,19 +508,21 @@ pub(super) fn run(
                             );
                         }
                         Some(CompactSocketRequest::Compact { thread_id }) => {
+                            let compact_deadline = Instant::now() + COMPACT_SUBMIT_DEADLINE;
                             let attach_ok = if recorder.thread_left {
                                 false
                             } else if attached_thread.as_deref() == Some(thread_id.as_str()) {
                                 true
-                            } else if try_attach_thread(
-                                client,
-                                &mut next_rpc_id,
-                                &thread_id,
-                                directory,
-                                &mut recorder,
-                                Instant::now() + Duration::from_secs(5),
-                            )
-                            .is_ok()
+                            } else if Instant::now() < compact_deadline
+                                && try_attach_thread(
+                                    client,
+                                    &mut next_rpc_id,
+                                    &thread_id,
+                                    directory,
+                                    &mut recorder,
+                                    compact_deadline,
+                                )
+                                .is_ok()
                             {
                                 attached_thread = Some(thread_id.clone());
                                 attach_backoff.reset();
@@ -519,16 +534,16 @@ pub(super) fn run(
                                 false
                             };
                             let baseline_ok = attach_ok
-                                && fetch_and_record_compaction_baseline(
-                                    client,
+                                && Instant::now() < compact_deadline
+                                && fetch_and_record_compaction_baseline_over_socket(
+                                    &socket,
                                     &mut next_rpc_id,
                                     &thread_id,
                                     directory,
-                                    &mut recorder,
-                                    Instant::now() + Duration::from_secs(5),
+                                    compact_deadline,
                                 )
                                 .is_ok();
-                            let ok = baseline_ok && {
+                            let ok = baseline_ok && Instant::now() < compact_deadline && {
                                 let rpc_id = next_rpc_id;
                                 next_rpc_id += 1;
                                 client
@@ -537,16 +552,24 @@ pub(super) fn run(
                                         &thread_id,
                                         directory,
                                         &mut recorder,
-                                        Instant::now() + Duration::from_secs(5),
+                                        compact_deadline,
                                     )
                                     .is_ok()
                             };
                             if ok {
                                 compact_pending = true;
+                                compact_started_at = Some(Instant::now());
+                                recovery_due = false;
+                                recovery_attempts = 0;
                                 recovery_exhausted = false;
                                 recovery_backoff.reset();
                             }
-                            let _ = writeln!(stream, "{}", serde_json::json!({"ack": ok}));
+                            let reply = if !baseline_ok {
+                                serde_json::json!({"ack": false, "reason": "not_written"})
+                            } else {
+                                serde_json::json!({"ack": ok})
+                            };
+                            let _ = writeln!(stream, "{reply}");
                             if baseline_ok && !ok {
                                 ws = None;
                                 attached_thread = None;
@@ -585,37 +608,42 @@ pub(super) fn run(
                     compact_listener.is_some(),
                 );
             }
-            let recovery_requested = directory.join(COMPACT_RECOVERY_REQ).exists();
+            let startup_req = directory.join(COMPACT_RECOVERY_REQ).exists();
+            let elapsed_60s = compact_pending
+                && compact_started_at.is_some_and(|t| t.elapsed() >= RECOVERY_IDLE_WAIT);
             if !recovery_exhausted
-                && recovery_requested
                 && !recorder.thread_left
+                && (recovery_due || startup_req || elapsed_60s)
                 && Instant::now() >= next_recovery_at
             {
-                if let Some(tid) = attached_thread.clone() {
-                    match fetch_turns_for_recovery(
-                        client,
+                let _ = std::fs::remove_file(directory.join(COMPACT_RECOVERY_REQ));
+                if let Some(tid) = attached_thread
+                    .clone()
+                    .or_else(|| recorder.thread_recorded.clone())
+                {
+                    match recover_compaction_over_socket(
+                        &socket,
                         &mut next_rpc_id,
                         &tid,
                         directory,
-                        &mut recorder,
                         Instant::now() + Duration::from_secs(5),
                     ) {
-                        Ok(turns) => {
+                        Ok(RecoveryOutcome::Matched { turn_id, item_id }) => {
                             append_telemetry_line(
                                 directory,
                                 &serde_json::json!({
-                                    "kind": "thread_read_recovery",
+                                    "kind": "compact_recovery_match",
                                     "thread_id": tid,
-                                    "turns": turns,
+                                    "turn_id": turn_id,
+                                    "item_id": item_id,
                                     "observed_at_ms": now_unix_ms(),
                                 }),
                             );
-                            let _ = std::fs::remove_file(directory.join(COMPACT_RECOVERY_REQ));
-                            recovery_backoff.reset();
-                            next_recovery_at = Instant::now() + Duration::from_secs(2);
+                            compact_pending = false;
+                            compact_started_at = None;
+                            recovery_due = false;
                         }
-                        Err(SupervisorError::FrameTooLarge { .. }) => {
-                            recovery_exhausted = true;
+                        Ok(RecoveryOutcome::Unknown) => {
                             append_telemetry_line(
                                 directory,
                                 &serde_json::json!({
@@ -624,18 +652,28 @@ pub(super) fn run(
                                     "observed_at_ms": now_unix_ms(),
                                 }),
                             );
-                            let _ = std::fs::remove_file(directory.join(COMPACT_RECOVERY_REQ));
-                            ws = None;
-                            attached_thread = None;
-                            drop(compact_listener);
-                            compact_listener = None;
-                            let _ = std::fs::remove_file(directory.join(COMPACT_SOCKET));
-                            recorder.set_commit_path_live(directory, false, now_unix_ms());
-                            next_reconnect_at = Instant::now() + reconnect_backoff.delay();
-                            continue;
+                            recovery_exhausted = true;
+                            recovery_due = false;
+                            compact_pending = false;
+                            compact_started_at = None;
                         }
-                        Err(_) => {
-                            next_recovery_at = Instant::now() + recovery_backoff.delay();
+                        Ok(RecoveryOutcome::StillOpen) | Err(_) => {
+                            recovery_attempts += 1;
+                            if recovery_attempts >= MAX_RECOVERY_TRIES {
+                                append_telemetry_line(
+                                    directory,
+                                    &serde_json::json!({
+                                        "kind": "compact_recovery_exhausted",
+                                        "thread_id": tid,
+                                        "observed_at_ms": now_unix_ms(),
+                                    }),
+                                );
+                                recovery_exhausted = true;
+                                recovery_due = false;
+                            } else {
+                                recovery_due = true;
+                                next_recovery_at = Instant::now() + recovery_backoff.delay();
+                            }
                         }
                     }
                 }
@@ -651,6 +689,8 @@ pub(super) fn run(
                             == Some("completed")
                     {
                         compact_pending = false;
+                        compact_started_at = None;
+                        recovery_due = false;
                     }
                     recorder.observe_frame(directory, &frame, now_unix_ms());
                     if recorder.thread_left {
@@ -705,7 +745,7 @@ pub(super) fn run(
                             );
                         }
                         if compact_pending && !recovery_exhausted {
-                            let _ = std::fs::write(directory.join(COMPACT_RECOVERY_REQ), b"1");
+                            recovery_due = true;
                             next_recovery_at = Instant::now();
                         }
                         ws = Some(client);
@@ -767,17 +807,64 @@ fn step_attach(
     }
 }
 
-fn fetch_turns_for_recovery(
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryOutcome {
+    Matched { turn_id: String, item_id: String },
+    StillOpen,
+    Unknown,
+}
+
+fn is_unmaterialized_thread_error(err: &serde_json::Value) -> bool {
+    err.get("code").and_then(serde_json::Value::as_i64) == Some(-32600)
+        && err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m.contains("not materialized yet"))
+}
+
+fn load_baseline_file(directory: &Path, thread_id: &str) -> Option<Option<String>> {
+    let raw = std::fs::read_to_string(directory.join(COMPACT_BASELINE_FILE)).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if val.get("thread_id").and_then(serde_json::Value::as_str) != Some(thread_id) {
+        return None;
+    }
+    match val
+        .get("baseline_turn_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("none") => Some(None),
+        Some(tid) if !tid.is_empty() => Some(Some(tid.to_owned())),
+        _ => None,
+    }
+}
+
+fn recover_compaction_over_socket(
+    socket: &Path,
+    next_rpc_id: &mut u64,
+    thread_id: &str,
+    directory: &Path,
+    deadline: Instant,
+) -> Result<RecoveryOutcome, SupervisorError> {
+    let stream = UnixStream::connect(socket).map_err(|_| SupervisorError::BackendUnavailable)?;
+    let mut client = connect_ws_client(stream, deadline)?;
+    recover_compaction_with_client(&mut client, next_rpc_id, thread_id, directory, deadline)
+}
+
+fn recover_compaction_with_client(
     client: &mut WsUnixClient,
     next_rpc_id: &mut u64,
     thread_id: &str,
     directory: &Path,
-    recorder: &mut TelemetryRecorder,
     deadline: Instant,
-) -> Result<Vec<serde_json::Value>, SupervisorError> {
-    let mut turns = Vec::new();
+) -> Result<RecoveryOutcome, SupervisorError> {
+    let Some(baseline_turn_id) = load_baseline_file(directory, thread_id) else {
+        return Ok(RecoveryOutcome::Unknown);
+    };
+    const PAGE_LIMIT: usize = 5;
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut baseline_found = false;
     let mut cursor: Option<String> = None;
-    for _page in 0..5 {
+    for _page in 0..PAGE_LIMIT {
         let id = *next_rpc_id;
         *next_rpc_id += 1;
         let mut params = serde_json::json!({
@@ -789,31 +876,14 @@ fn fetch_turns_for_recovery(
         if let Some(ref c) = cursor {
             params["cursor"] = serde_json::json!(c);
         }
-        let res = client.request_with(id, "thread/turns/list", params, deadline, |note| {
-            recorder.observe_frame(directory, note, now_unix_ms())
-        })?;
+        let res = client.request_with(id, "thread/turns/list", params, deadline, |_| {})?;
         if let Some(err) = res.get("error") {
-            let code = err.get("code").and_then(serde_json::Value::as_i64);
-            if code == Some(-32601) && turns.is_empty() {
-                // Fallback for mocks that only implement thread/read.
-                let rid = *next_rpc_id;
-                *next_rpc_id += 1;
-                let read_res = client.request_with(
-                    rid,
-                    "thread/read",
-                    serde_json::json!({"threadId": thread_id, "includeTurns": true}),
-                    deadline,
-                    |note| recorder.observe_frame(directory, note, now_unix_ms()),
-                )?;
-                if read_res.get("error").is_some() {
-                    return Err(SupervisorError::BackendUnavailable);
-                }
-                let arr = read_res
-                    .pointer("/result/thread/turns")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                return Ok(arr);
+            if is_unmaterialized_thread_error(err) {
+                return Ok(if baseline_turn_id.is_none() {
+                    RecoveryOutcome::StillOpen
+                } else {
+                    RecoveryOutcome::Unknown
+                });
             }
             return Err(SupervisorError::BackendUnavailable);
         }
@@ -821,17 +891,67 @@ fn fetch_turns_for_recovery(
             .pointer("/result/data")
             .and_then(serde_json::Value::as_array)
             .ok_or(SupervisorError::BackendUnavailable)?;
-        turns.extend(data.iter().cloned());
+        for turn in data {
+            let Some(turn_id) = turn.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if baseline_turn_id.as_deref() == Some(turn_id) {
+                baseline_found = true;
+                break;
+            }
+            if turn.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
+                continue;
+            }
+            if let Some(items) = turn.get("items").and_then(serde_json::Value::as_array) {
+                for it in items {
+                    if it.get("type").and_then(serde_json::Value::as_str)
+                        == Some(crate::journal::compaction::history::CODEX_COMPACT_ITEM_TYPE)
+                    {
+                        if let Some(item_id) = it
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            candidates.push((turn_id.to_owned(), item_id.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        if baseline_found {
+            break;
+        }
         cursor = res
             .pointer("/result/nextCursor")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if cursor.is_none() {
+            if baseline_turn_id.is_none() {
+                baseline_found = true;
+            }
             break;
         }
     }
-    Ok(turns)
+    if !baseline_found || candidates.len() > 1 {
+        return Ok(RecoveryOutcome::Unknown);
+    }
+    Ok(match candidates.into_iter().next() {
+        Some((turn_id, item_id)) => RecoveryOutcome::Matched { turn_id, item_id },
+        None => RecoveryOutcome::StillOpen,
+    })
+}
+
+fn fetch_and_record_compaction_baseline_over_socket(
+    socket: &Path,
+    next_rpc_id: &mut u64,
+    thread_id: &str,
+    directory: &Path,
+    deadline: Instant,
+) -> Result<(), SupervisorError> {
+    let stream = UnixStream::connect(socket).map_err(|_| SupervisorError::BackendUnavailable)?;
+    let mut client = connect_ws_client(stream, deadline)?;
+    fetch_and_record_compaction_baseline(&mut client, next_rpc_id, thread_id, directory, deadline)
 }
 
 fn fetch_and_record_compaction_baseline(
@@ -839,55 +959,69 @@ fn fetch_and_record_compaction_baseline(
     next_rpc_id: &mut u64,
     thread_id: &str,
     directory: &Path,
-    recorder: &mut TelemetryRecorder,
     deadline: Instant,
 ) -> Result<(), SupervisorError> {
-    let turns = fetch_turns_for_recovery(
-        client,
-        next_rpc_id,
-        thread_id,
-        directory,
-        recorder,
-        deadline,
-    )?;
-    let mut item_ids = Vec::new();
-    let mut turn_ids = Vec::new();
-    for t in &turns {
-        if let Some(tid) = t.get("id").and_then(serde_json::Value::as_str) {
-            turn_ids.push(tid.to_owned());
+    let id = *next_rpc_id;
+    *next_rpc_id += 1;
+    let params = serde_json::json!({
+        "threadId": thread_id,
+        "limit": 1,
+        "sortDirection": "desc",
+        "itemsView": "notLoaded",
+    });
+    let res = client.request_with(id, "thread/turns/list", params, deadline, |_| {})?;
+    let baseline_turn_id: Option<String> = if let Some(err) = res.get("error") {
+        if is_unmaterialized_thread_error(err) {
+            None
+        } else {
+            return Err(SupervisorError::BackendUnavailable);
         }
-        if let Some(items) = t.get("items").and_then(serde_json::Value::as_array) {
-            for it in items {
-                if it.get("type").and_then(serde_json::Value::as_str)
-                    == Some(crate::journal::compaction::history::CODEX_COMPACT_ITEM_TYPE)
-                {
-                    if let Some(iid) = it.get("id").and_then(serde_json::Value::as_str) {
-                        item_ids.push(iid.to_owned());
-                    }
-                }
+    } else {
+        let data = res
+            .pointer("/result/data")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(SupervisorError::BackendUnavailable)?;
+        match data.first() {
+            None => None,
+            Some(turn) => {
+                let tid = turn
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(SupervisorError::BackendUnavailable)?;
+                Some(tid.to_owned())
             }
         }
-    }
+    };
+    let baseline_label = baseline_turn_id.as_deref().unwrap_or("none");
     let baseline = serde_json::json!({
         "thread_id": thread_id,
-        "item_ids": item_ids,
-        "turn_ids": turn_ids,
+        "baseline_turn_id": baseline_label,
     });
     let tmp = directory.join(format!("{COMPACT_BASELINE_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(&baseline).unwrap_or_default())
+    let encoded = serde_json::to_vec(&baseline).map_err(|_| SupervisorError::BackendUnavailable)?;
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| SupervisorError::BackendUnavailable)?;
+    tmp_file
+        .write_all(&encoded)
+        .and_then(|()| tmp_file.sync_all())
         .map_err(|_| SupervisorError::BackendUnavailable)?;
     std::fs::rename(&tmp, directory.join(COMPACT_BASELINE_FILE))
         .map_err(|_| SupervisorError::BackendUnavailable)?;
-    append_telemetry_line(
+    try_append_telemetry_line(
         directory,
         &serde_json::json!({
             "kind": "compact_baseline",
             "thread_id": thread_id,
-            "item_ids": baseline["item_ids"],
-            "turn_ids": baseline["turn_ids"],
+            "baseline_turn_id": baseline_label,
             "observed_at_ms": now_unix_ms(),
         }),
-    );
+    )?;
     Ok(())
 }
 
@@ -1196,17 +1330,26 @@ impl WsUnixClient {
     ) -> Result<Vec<u8>, SupervisorError> {
         let mut tmp = [0u8; 4096];
         while self.buf.len() < need {
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(SupervisorError::BackendUnavailable);
             }
-            let n = self
+            let _ = self
                 .stream
-                .read(&mut tmp)
-                .map_err(|_| SupervisorError::BackendUnavailable)?;
-            if n == 0 {
-                return Err(SupervisorError::BackendUnavailable);
+                .set_read_timeout(Some(remaining.min(Duration::from_millis(50))));
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(SupervisorError::BackendUnavailable),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return Err(SupervisorError::BackendUnavailable),
             }
-            self.buf.extend_from_slice(&tmp[..n]);
         }
         Ok(self.buf.drain(..need).collect())
     }
@@ -2800,8 +2943,7 @@ else:
             "sess-rec",
             1,
             "thr-rec-1",
-            &["cc-auto-old".into()],
-            &["turn-normal".into(), "turn-auto-old".into()],
+            Some("turn-auto-old"),
         )
         .unwrap();
         let unrelated = serde_json::json!({
@@ -3265,6 +3407,15 @@ else:
             buf: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(COMPACT_BASELINE_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "thread_id": "thr-long",
+                "baseline_turn_id": "turn-0",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let srv_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let _ = srv.read(&mut buf).unwrap();
@@ -3275,18 +3426,450 @@ else:
             srv.write_all(&hdr).unwrap();
             srv.flush().unwrap();
         });
-        let mut rec = TelemetryRecorder::default();
         let mut rpc_id = 1u64;
-        let err = fetch_turns_for_recovery(
+        let err = recover_compaction_with_client(
             &mut ws,
             &mut rpc_id,
             "thr-long",
             dir.path(),
-            &mut rec,
             Instant::now() + Duration::from_secs(2),
         )
         .unwrap_err();
         assert!(matches!(err, SupervisorError::FrameTooLarge { .. }));
+        srv_thread.join().unwrap();
+    }
+
+    fn read_masked_ws_json(stream: &mut UnixStream) -> serde_json::Value {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        let len = match hdr[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                stream.read_exact(&mut b).unwrap();
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                stream.read_exact(&mut b).unwrap();
+                u64::from_be_bytes(b) as usize
+            }
+            n => n as usize,
+        };
+        let mut mask = [0u8; 4];
+        stream.read_exact(&mut mask).unwrap();
+        let mut data = vec![0u8; len];
+        stream.read_exact(&mut data).unwrap();
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        serde_json::from_slice(&data).unwrap()
+    }
+
+    #[test]
+    fn recovery_older_than_page_limit_marks_unknown() {
+        let (mut srv, cli) = UnixStream::pair().unwrap();
+        let mut ws = WsUnixClient {
+            stream: cli,
+            buf: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(COMPACT_BASELINE_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "thread_id": "thr-old",
+                "baseline_turn_id": "turn-0",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            for page in 0..5 {
+                let req = read_masked_ws_json(&mut srv);
+                assert_eq!(req["method"], "thread/turns/list");
+                let id = req["id"].as_u64().unwrap();
+                let turns = if page == 0 {
+                    vec![serde_json::json!({
+                        "id": "turn-new-cc",
+                        "status": "completed",
+                        "items": [{"id": "cc-1", "type": "contextCompaction"}]
+                    })]
+                } else {
+                    vec![serde_json::json!({
+                        "id": format!("turn-mid-{page}"),
+                        "status": "completed",
+                        "items": []
+                    })]
+                };
+                let resp = serde_json::json!({
+                    "id": id,
+                    "result": {
+                        "data": turns,
+                        "nextCursor": format!("cursor-{}", page + 1)
+                    }
+                });
+                send_unmasked_ws_frame(&mut srv, true, 0x1, resp.to_string().as_bytes());
+            }
+        });
+        let mut rpc_id = 1u64;
+        let outcome = recover_compaction_with_client(
+            &mut ws,
+            &mut rpc_id,
+            "thr-old",
+            dir.path(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(outcome, RecoveryOutcome::Unknown);
+        srv_thread.join().unwrap();
+    }
+
+    fn setup_codex_journal_session(
+        root: &Path,
+        sess_id: &str,
+        thread_id: &str,
+    ) -> (
+        crate::control::OwnerConfig,
+        crate::journal::Journal,
+        crate::multiplexer::ExecutionIdentity,
+        crate::lifecycle::NativeBinding,
+    ) {
+        use crate::{
+            capability::{
+                ProfileContract, ProtectionReport, ProtectionState, QualificationKey,
+                ResolvedDispatch, ReviewMode, TrustProfile,
+            },
+            control::tests::grant,
+            journal::Journal,
+            multiplexer::{drain_managed_codex_telemetry, ExecutionIdentity, TerminalAttach},
+            protocol::{
+                EnvironmentBackend, EnvironmentDescriptor, Harness, Model, MultiplexerKind,
+                ResourceBudget, Verb, WorkspaceSpec,
+            },
+        };
+        let runtime = root.join("rt");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let mut cfg = crate::control::tests::config(
+            [
+                grant(Verb::Status, sess_id, 1),
+                grant(Verb::Compact, sess_id, 1),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        cfg.compact_codex_enabled = true;
+        cfg.approval = None;
+        let mut j = Journal::open(&root.join("x.db"), &cfg).unwrap();
+        let id = ExecutionIdentity {
+            session_id: sess_id.into(),
+            generation: 1,
+            launch_nonce: format!("nonce-{sess_id}"),
+            protocol_version: 1,
+            build_version: "1".into(),
+            policy_revision: 1,
+        };
+        let model = Model {
+            name: "gpt-5.4".into(),
+            provider: "openai".into(),
+        };
+        let resolved = ResolvedDispatch {
+            program_mode: None,
+            harness: Harness::Codex,
+            model: model.clone(),
+            environment: EnvironmentDescriptor {
+                id: "env".into(),
+                executor: "local".into(),
+                host: "cortex".into(),
+                backend: EnvironmentBackend::Multiplexer {
+                    adapter: MultiplexerKind::Tmux,
+                },
+                project: "proj".into(),
+                profile: "safe".into(),
+            },
+            profile: ProfileContract {
+                mode: TrustProfile::Safe,
+                owner_selection_required: false,
+                protections: ProtectionReport {
+                    hard_denials: ProtectionState::Unknown {
+                        reason: "test".into(),
+                    },
+                    approval_checkpoints: ProtectionState::Unknown {
+                        reason: "test".into(),
+                    },
+                },
+            },
+            qualification: QualificationKey {
+                pin_id: "codex-0.169.1".into(),
+                adapter_version: "0.169.1".into(),
+                runtime_version: "0.169.1".into(),
+                protocol_version: 1,
+                profile: TrustProfile::Safe,
+                native_mode: "default".into(),
+                review_mode: ReviewMode::ApprovalChannelOnly,
+                protocol_schema: "fixture-schema".into(),
+                model,
+                effective_config_digest: "a".repeat(64),
+            },
+            workspace: WorkspaceSpec {
+                repo_identity: "repo".into(),
+                base_revision: "b".repeat(40),
+                destination_selector: "owned".into(),
+                context_refs: vec![],
+                patch_ref: None,
+            },
+            required_capabilities: vec![],
+            budget: ResourceBudget {
+                worker_slots: 1,
+                reviewer_slots: 0,
+                max_wall_ms: 1000,
+                max_content_bytes: 1024,
+                max_prompt_turns: Some(1),
+            },
+        };
+        j.db.execute(
+            "INSERT INTO admissions(id,principal,request_id,verb,target,policy_revision,payload,resolved,session_id) VALUES(1,'owner','req-1','\"dispatch\"','{}',1,'{}',?1,?2)",
+            rusqlite::params![serde_json::to_string(&resolved).unwrap(), sess_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO sessions(id,team_id,generation,active_turn,state,profile_id) VALUES(?1,'team',1,NULL,'running','safe')",
+            rusqlite::params![sess_id],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,cursor,diagnostic_pid) VALUES(?1,1,1,?2,'svc','spawn_intent',0,1234)",
+            rusqlite::params![sess_id, serde_json::to_string(&id).unwrap()],
+        )
+        .unwrap();
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Tmux,
+            session: format!("xmsg-{sess_id}"),
+            pane: "%0".into(),
+            pid: std::process::id(),
+            socket: Some(root.join("tmux.sock")),
+            command: "tmux attach".into(),
+        };
+        j.record_terminal(&id, &attach, None, None).unwrap();
+        j.db.execute(
+            "UPDATE executions SET state='running' WHERE session_id=?1 AND generation=1",
+            rusqlite::params![sess_id],
+        )
+        .unwrap();
+        let mut rec = TelemetryRecorder::default();
+        rec.observe_frame(
+            &runtime,
+            &serde_json::json!({"method": "thread/started", "params": {"thread": {"id": thread_id}}}),
+            1000,
+        );
+        rec.set_commit_path_live(&runtime, true, 1001);
+        drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        let binding = crate::lifecycle::binding(&j.db, &id.session_id, id.generation).unwrap();
+        (cfg, j, id, binding)
+    }
+
+    #[test]
+    fn recovery_without_stored_baseline_marks_unknown() {
+        let (_srv, cli) = UnixStream::pair().unwrap();
+        let mut ws = WsUnixClient {
+            stream: cli,
+            buf: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut rpc_id = 1u64;
+        let outcome = recover_compaction_with_client(
+            &mut ws,
+            &mut rpc_id,
+            "thr-nobase",
+            dir.path(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(outcome, RecoveryOutcome::Unknown);
+
+        // Also verify journal-side reconciliation without a stored baseline marks unknown.
+        let jdir = tempfile::tempdir().unwrap();
+        let (_cfg, mut j, id, binding) =
+            setup_codex_journal_session(jdir.path(), "sess-nobase", "thr-nobase");
+        let digest = format!("{:064x}", 1u8);
+        j.db.execute(
+            "INSERT INTO compactions(actor, op, session_id, generation, epoch, digest, review, state)
+             VALUES('worker', 'op-nb', ?1, 1, 1, ?2, '{}', 'submitted')",
+            rusqlite::params![&id.session_id, &digest],
+        )
+        .unwrap();
+        assert!(
+            crate::journal::compaction::history::reconcile_open_codex_from_match(
+                &mut j, &binding, 10, "turn-2", "cc-2",
+            )
+            .unwrap()
+            .is_none()
+        );
+        let state: String =
+            j.db.query_row(
+                "SELECT state FROM compactions WHERE session_id='sess-nobase' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "unknown");
+    }
+
+    #[test]
+    fn live_completion_completes_operation_in_unknown_state() {
+        use xmsg::client::session_controls::{
+            Command, CommandAction, CommandResult, CompactCommandArgs, Effect, ExecutionRef,
+        };
+        let jdir = tempfile::tempdir().unwrap();
+        let root = jdir.path().canonicalize().unwrap();
+        let (cfg, mut j, id, binding) =
+            setup_codex_journal_session(&root, "sess-unk-live", "thr-ul");
+        let sup_sock = crate::supervisor::supervisor_socket(&root.join("rt"), "sess-unk-live", 1);
+        std::fs::create_dir_all(sup_sock.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sup_sock).unwrap();
+        let id_srv = id.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _req: crate::supervisor::SupervisorRequest =
+                crate::supervisor::read_frame_until(&stream, deadline).unwrap();
+            let hello = crate::supervisor::SupervisorHello {
+                identity: id_srv,
+                event_cursor: 0,
+                diagnostic_pid: std::process::id(),
+                stopped: false,
+                running: true,
+                events: vec![],
+            };
+            crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
+        });
+        let _rt_guard =
+            crate::journal::session_controls::TestRuntimeRootGuard::set(root.join("rt"));
+        struct FixedClock(i64);
+        impl crate::control::WallClock for FixedClock {
+            fn now(&self) -> i64 {
+                self.0
+            }
+        }
+        let clock = FixedClock(1005);
+        let principal =
+            crate::auth::TrustedPrincipal::fixture_attested("worker", "fixture", "first");
+        let cmd = Command {
+            operation_id: "op-ul".into(),
+            action: CommandAction::Compact(Box::new(CompactCommandArgs {
+                execution: ExecutionRef {
+                    node: cfg.local_host.clone(),
+                    session_id: "sess-unk-live".into(),
+                    generation: 1,
+                    turn_id: None,
+                },
+                expected_context_epoch: 1,
+                capability_revision: crate::journal::compaction::capability_revision(&cfg),
+                reason: "manual".into(),
+            })),
+        };
+        let CommandResult::Prepared(approval) =
+            j.prepare_session_control(&principal, cmd, &clock).unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        let CommandResult::Compaction(sub) = j
+            .commit_session_control(&principal, approval, &clock)
+            .unwrap()
+        else {
+            panic!("expected Compaction");
+        };
+        assert_eq!(sub.effect, Effect::Submitted);
+        srv.join().unwrap();
+
+        crate::journal::compaction::history::mark_open_codex_unknown(&mut j, &binding).unwrap();
+        let state_before: String =
+            j.db.query_row(
+                "SELECT state FROM compactions WHERE session_id='sess-unk-live' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_before, "unknown");
+        crate::journal::compaction::history::record_codex_compact_baseline(
+            &mut j,
+            &id.session_id,
+            1,
+            "thr-ul",
+            Some("turn-base"),
+        )
+        .unwrap();
+        let frames = [
+            serde_json::json!({
+                "method": "turn/started",
+                "params": {"threadId": "thr-ul", "turn": {"id": "turn-after", "status": "inProgress"}}
+            }),
+            serde_json::json!({
+                "method": "item/started",
+                "params": {"threadId": "thr-ul", "turnId": "turn-after", "startedAtMs": 1001, "item": {"id": "cc-after", "type": "contextCompaction"}}
+            }),
+            serde_json::json!({
+                "method": "item/completed",
+                "params": {"threadId": "thr-ul", "turnId": "turn-after", "completedAtMs": 1002, "item": {"id": "cc-after", "type": "contextCompaction"}}
+            }),
+            serde_json::json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thr-ul", "turnId": "turn-after", "turn": {"id": "turn-after", "status": "completed"}}
+            }),
+        ];
+        let pos: i64 =
+            j.db.query_row(
+                "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=1",
+                rusqlite::params![&id.session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let done = crate::journal::compaction::history::observe_open_codex_compaction(
+            &mut j, &binding, pos, &frames,
+        )
+        .unwrap();
+        assert!(done.is_some());
+        let state: String =
+            j.db.query_row(
+                "SELECT state FROM compactions WHERE session_id='sess-unk-live' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "completed");
+    }
+
+    #[test]
+    fn caller_deadline_before_start_records_unknown_and_sends_no_compact_start() {
+        let (mut srv, cli) = UnixStream::pair().unwrap();
+        let mut ws = WsUnixClient {
+            stream: cli,
+            buf: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let srv_thread = std::thread::spawn(move || {
+            let req = read_masked_ws_json(&mut srv);
+            assert_eq!(req["method"], "thread/turns/list");
+            let id = req["id"].as_u64().unwrap();
+            // Sleep longer than the shared deadline so baseline times out before compact/start.
+            std::thread::sleep(Duration::from_millis(300));
+            let resp = serde_json::json!({
+                "id": id,
+                "result": {"data": [{"id": "turn-1"}], "nextCursor": null}
+            });
+            send_unmasked_ws_frame(&mut srv, true, 0x1, resp.to_string().as_bytes());
+        });
+        let mut rpc_id = 1u64;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let res = fetch_and_record_compaction_baseline(
+            &mut ws,
+            &mut rpc_id,
+            "thr-dl",
+            dir.path(),
+            deadline,
+        );
+        assert!(res.is_err());
+        assert!(Instant::now() >= deadline);
+        // No COMPACT_BASELINE_FILE or compact/start was written.
+        assert!(!dir.path().join(COMPACT_BASELINE_FILE).exists());
         srv_thread.join().unwrap();
     }
 }

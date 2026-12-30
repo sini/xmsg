@@ -45,6 +45,20 @@ fn find_executor_bin() -> Option<PathBuf> {
 
 #[test]
 fn codex_compact_two_terminal_pty_e2e() {
+    run_e2e_scenario("normal");
+}
+
+#[test]
+fn codex_compact_reconnect_loses_socket_e2e() {
+    run_e2e_scenario("reconnect_live_complete");
+}
+
+#[test]
+fn codex_compact_oversized_recovery_keeps_live_ws_e2e() {
+    run_e2e_scenario("oversized_recovery");
+}
+
+fn run_e2e_scenario(scenario: &str) {
     let Some(tmux) = find_on_path("tmux").and_then(|p| p.canonicalize().ok()) else {
         if std::env::var_os("XMSG_EXECUTOR_REQUIRE_TMUX").as_deref() == Some(OsStr::new("1")) {
             panic!("tmux is required here (XMSG_EXECUTOR_REQUIRE_TMUX=1) but is not on PATH");
@@ -83,6 +97,7 @@ fn codex_compact_two_terminal_pty_e2e() {
         .env("TMUX_BIN", &tmux)
         .env("PYTHON_BIN", &python)
         .env("E2E_ROOT", &root)
+        .env("E2E_SCENARIO", scenario)
         .output()
         .expect("run python e2e driver");
 
@@ -90,7 +105,7 @@ fn codex_compact_two_terminal_pty_e2e() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "codex_compact_two_terminal_pty_e2e failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
+        "codex_compact e2e ({scenario}) failed (rc={:?})\nstdout:\n{}\nstderr:\n{}",
         out.status.code(),
         stdout,
         stderr
@@ -144,12 +159,19 @@ for cred, val in [
 fake_codex = ROOT / "bin" / "codex-fixture"
 compact_count_file = ROOT / "compact_starts.txt"
 compact_count_file.write_text("0")
+turns_list_log = ROOT / "turns_list.log"
+turns_list_log.write_text("")
+SCENARIO = os.environ.get("E2E_SCENARIO", "normal")
 
 fake_codex.write_text(f"""#!{PYTHON_BIN}
-import base64, hashlib, json, os, socket, struct, sys, time
+import base64, hashlib, json, os, socket, struct, sys, threading, time
 from pathlib import Path
 
 COMPACT_FILE = Path({str(compact_count_file)!r})
+TURNS_LIST_LOG = Path({str(turns_list_log)!r})
+SCENARIO = {SCENARIO!r}
+STATE_LOCK = threading.Lock()
+STATE = {{"compact_started": False, "oversized_sent": False, "completion_sent": False}}
 
 def read_ws_text(conn):
     hdr = b""
@@ -207,8 +229,23 @@ if args[0] == "app-server":
     srv.bind(endpoint)
     os.chmod(endpoint, 0o600)
     srv.listen()
-    while True:
-        conn, _ = srv.accept()
+    def emit_completion(conn):
+        now_ms = int(time.time() * 1000)
+        write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "status": "inProgress"}}}}}})
+        write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+        write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+        write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "turn": {{"id": "turn-c-1", "status": "completed"}}}}}})
+        time.sleep(0.2)
+        write_ws_text(conn, {{
+            "method": "thread/tokenUsage/updated",
+            "params": {{
+                "threadId": "thr-e2e-1",
+                "turnId": "turn-post",
+                "tokenUsage": {{"last": {{"totalTokens": 5000}}, "modelContextWindow": 200000}}
+            }}
+        }})
+
+    def handle_conn(conn):
         with conn:
             req = b""
             while b"\\r\\n\\r\\n" not in req:
@@ -245,9 +282,55 @@ if args[0] == "app-server":
                                 "tokenUsage": {{"last": {{"totalTokens": 20000}}, "modelContextWindow": 200000}}
                             }}
                         }})
+                        with STATE_LOCK:
+                            should_complete_reconnect = (
+                                SCENARIO == "reconnect_live_complete"
+                                and STATE["compact_started"]
+                                and not STATE["completion_sent"]
+                            )
+                            if should_complete_reconnect:
+                                STATE["completion_sent"] = True
+                        if should_complete_reconnect:
+                            time.sleep(0.1)
+                            emit_completion(conn)
+                        elif SCENARIO == "oversized_recovery":
+                            def wait_oversized_then_complete():
+                                deadline_w = time.time() + 5.0
+                                while time.time() < deadline_w:
+                                    with STATE_LOCK:
+                                        if STATE["oversized_sent"] and not STATE["completion_sent"]:
+                                            STATE["completion_sent"] = True
+                                            break
+                                    time.sleep(0.05)
+                                else:
+                                    return
+                                time.sleep(0.1)
+                                emit_completion(conn)
+                            with STATE_LOCK:
+                                st_started = STATE["compact_started"]
+                            if st_started:
+                                threading.Thread(target=wait_oversized_then_complete, daemon=True).start()
                 elif method == "thread/list":
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": [{{"id": "thr-e2e-1"}}], "nextCursor": None}}}})
                 elif method == "thread/turns/list":
+                    params = msg.get("params", {{}})
+                    with STATE_LOCK:
+                        with open(TURNS_LIST_LOG, "a") as lf:
+                            lf.write(json.dumps({{"limit": params.get("limit"), "cursor": params.get("cursor")}}) + "\\n")
+                        send_oversized = (
+                            SCENARIO == "oversized_recovery"
+                            and STATE["compact_started"]
+                            and params.get("limit") != 1
+                            and not STATE["oversized_sent"]
+                        )
+                        if send_oversized:
+                            STATE["oversized_sent"] = True
+                    if send_oversized:
+                        over_len = (16 * 1024 * 1024) + 1
+                        hdr = bytearray([0x81, 127])
+                        hdr.extend(over_len.to_bytes(8, "big"))
+                        conn.sendall(bytes(hdr))
+                        break
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{"data": [], "nextCursor": None}}}})
                 elif method == "mcpServerStatus/list":
                     write_ws_text(conn, {{
@@ -261,23 +344,19 @@ if args[0] == "app-server":
                 elif method == "thread/compact/start":
                     cnt = int(COMPACT_FILE.read_text().strip()) + 1
                     COMPACT_FILE.write_text(str(cnt))
+                    with STATE_LOCK:
+                        STATE["compact_started"] = True
                     write_ws_text(conn, {{"jsonrpc": "2.0", "id": msg["id"], "result": {{}}}})
+                    if SCENARIO in ("reconnect_live_complete", "oversized_recovery"):
+                        # Drop the live WS connection right after compact/start ack.
+                        break
                     if attached:
                         time.sleep(0.05)
-                        now_ms = int(time.time() * 1000)
-                        write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "status": "inProgress"}}}}}})
-                        write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
-                        write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
-                        write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "turn": {{"id": "turn-c-1", "status": "completed"}}}}}})
-                        time.sleep(0.2)
-                        write_ws_text(conn, {{
-                            "method": "thread/tokenUsage/updated",
-                            "params": {{
-                                "threadId": "thr-e2e-1",
-                                "turnId": "turn-post",
-                                "tokenUsage": {{"last": {{"totalTokens": 5000}}, "modelContextWindow": 200000}}
-                            }}
-                        }})
+                        emit_completion(conn)
+
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
 else:
     # --remote TUI prints Codex composer banner for starter detection, then stays alive until stop
     print("› Ask Codex to do anything", flush=True)
@@ -634,6 +713,14 @@ try:
         f"expected post-compaction occupancy (~2-3%): {post_out}"
     )
     assert int(compact_count_file.read_text().strip()) == 1, f"expected 1 compact start, got {compact_count_file.read_text()}"
+    turns_calls = [json.loads(line) for line in turns_list_log.read_text().splitlines() if line.strip()]
+    if SCENARIO == "normal":
+        assert turns_calls == [{"limit": 1, "cursor": None}], (
+            f"normal compaction must make zero recovery reads (only baseline limit=1), got {turns_calls}"
+        )
+    else:
+        print(f"E2E_{SCENARIO.upper()}_OK")
+        sys.exit(0)
 
     # 2. Denied run: Terminal B rejects -> Terminal A says commit refused, still 1 start
     master_a2, slave_a2 = pty.openpty()

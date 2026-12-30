@@ -1687,28 +1687,27 @@ impl Journal {
                 }
                 crate::multiplexer::ManagedCodexTelemetryEvent::CompactBaseline {
                     thread_id,
-                    item_ids,
-                    turn_ids,
+                    baseline_turn_id,
                 } => {
                     journal::compaction::history::record_codex_compact_baseline(
                         self,
                         &id.session_id,
                         id.generation,
                         thread_id,
-                        item_ids,
-                        turn_ids,
+                        baseline_turn_id.as_deref(),
                     )?;
                 }
-                crate::multiplexer::ManagedCodexTelemetryEvent::ThreadReadRecovery {
+                crate::multiplexer::ManagedCodexTelemetryEvent::CompactRecoveryMatch {
                     thread_id,
-                    turns,
+                    turn_id,
+                    item_id,
                 } => {
                     flush_compact(self, &active_binding, &mut pending_compact_frames)?;
                     if let Some(ref binding) = active_binding {
                         if binding.native_session_id == *thread_id {
                             let pos = next_pos(self);
-                            let _ = journal::compaction::history::reconcile_open_codex_from_turns(
-                                self, binding, pos, turns,
+                            let _ = journal::compaction::history::reconcile_open_codex_from_match(
+                                self, binding, pos, turn_id, item_id,
                             )?;
                         }
                     }
