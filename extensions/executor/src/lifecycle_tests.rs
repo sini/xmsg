@@ -9813,6 +9813,11 @@ fn role_decision_refused_by_submit_native_decision_returns_to_pending_for_operat
     f.service
         .native_approval(peer(), APPROVAL_PROOF, op.clone())
         .unwrap();
+    // Former holder's retry STILL reports GrantDenied even after operator decides.
+    assert!(matches!(
+        f.service.native_approval(peer(), APPROVAL_PROOF, role_call),
+        Err(ErrorCode::GrantDenied)
+    ));
     let (res2, wire2) = call_submit(&mut f, 106);
     assert_eq!(res2, Ok(()));
     assert!(!wire2.is_empty());

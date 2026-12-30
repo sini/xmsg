@@ -324,7 +324,7 @@
       {"tests": 6, "desc": "service exec first-registration retry, backoff sequence, drop-loop growth and exchange reset, permanent refusal, and SIGTERM wait tests"},
       {"tests": 3, "desc": "managed Codex compaction recovery after a lost socket, an oversized history read and a missed event"},
       {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
-      {"tests": 2, "desc": "owner-authorized delegated approver role forwarding and MC decision_decider_v1 tests"},
+      {"tests": 3, "desc": "owner-authorized delegated approver role forwarding and MC decision_decider_v1 tests"},
       {"tests": 2, "desc": "owner-authorized delegated approver role Linux e2e and lost-reply refusal tests", "platforms": ["linux"]},
       {"tests": 0, "desc": "append above this sentinel"}
     ]

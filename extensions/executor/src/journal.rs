@@ -1179,11 +1179,11 @@ impl Journal {
                 carrier,
                 Some(crate::approval::ApprovalChannelCarrier::Session { .. })
             ) {
-                if let Action::Approve(args) = &request.action {
+                if let Action::Approve(_) = &request.action {
                     let refused: bool = tx
                         .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM decisions WHERE approval_id=?1 AND request_id=?2 AND decision='\"refused\"')",
-                            params![args.approval_id, request.request_id],
+                            "SELECT EXISTS(SELECT 1 FROM audit WHERE principal=?1 AND request_id=?2 AND event LIKE 'native_decision_refused:%')",
+                            params![&replay_principal, &request.request_id],
                             |r| r.get(0),
                         )
                         .map_err(metadata_error)?;

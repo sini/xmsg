@@ -1081,7 +1081,7 @@ Omitting the policy gives these settings:
 - The executor policy selects the approval channel or an expressly named agent.
   Mission Control separately checks the browser's scoped `approve` permission.
   Remote approval also requires an executor `approve` grant for the exact remote
-  principal and target. Templates cannot grant approval through `lifecycle_verbs`.
+  principal and target (which also covers reviewing pending compaction approvals). Templates cannot grant approval through `lifecycle_verbs`.
   Editing the executor policy changes its revision and makes parked requests stale.
 - Nothing approves automatically. A decision is recorded only for an admitted
   `approve` request; a request nobody answers expires and is cancelled.
