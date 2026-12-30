@@ -1671,6 +1671,7 @@ mod tests {
                 managed_codex_timeout_ms: Some(20_000),
                 managed_codex_supervisor_pid: None,
                 managed_codex_supervisor_start: None,
+                exit_status_path: None,
             };
             let thread_directory = workspace.clone();
             (
@@ -1904,6 +1905,7 @@ else:
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1941,6 +1943,7 @@ else:
             managed_codex_timeout_ms: Some(300),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
         };
         let err = run(handoff, &runtime, 300).unwrap_err();
         assert!(matches!(err, SupervisorError::BackendUnavailable));
@@ -1979,6 +1982,7 @@ else:
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -2018,6 +2022,7 @@ else:
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
         };
         let err = run(handoff, &runtime, 20_000).unwrap_err();
         match err {
@@ -4425,6 +4430,8 @@ else:
                 sha256: "0".repeat(64),
             },
             socket: None,
+            session: None,
+            workspace: None,
             systemd_run: None,
             observe_pane: false,
         })

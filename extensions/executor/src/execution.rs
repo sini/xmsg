@@ -610,10 +610,13 @@ pub(crate) fn journal_reports(
             .is_ok_and(|b| !b.native_session_id.is_empty());
     let is_tmux_managed_codex = is_codex
         && dispatch.as_ref().is_some_and(|resolved| {
-            resolved.environment.backend
-                == crate::protocol::EnvironmentBackend::Multiplexer {
-                    adapter: crate::protocol::MultiplexerKind::Tmux,
+            matches!(
+                resolved.environment.backend,
+                crate::protocol::EnvironmentBackend::Multiplexer {
+                    adapter: crate::protocol::MultiplexerKind::Tmux
+                        | crate::protocol::MultiplexerKind::Herdr,
                 }
+            )
         })
         && db
             .query_row(
@@ -1231,6 +1234,55 @@ impl Journal {
         Ok(label.map(xmsg::client::PendingLaunchLabel::new))
     }
 
+    pub(crate) fn authorize_native_launch(
+        &mut self,
+        admission: i64,
+        identity: &ExecutionIdentity,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+        passed_env_names: &[String],
+    ) -> Result<(), ErrorCode> {
+        let policy = self.runtime_policy.clone().ok_or(ErrorCode::NotSupported)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let valid: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",
+                params![admission, serde_json::to_string(identity).map_err(storage)?],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        if !valid {
+            return Err(ErrorCode::RequestConflict);
+        }
+        let row = dispatch(&tx, admission)?;
+        let revision = authorize(&tx, &row, clock()?)?;
+        if revision != identity.policy_revision {
+            return Err(ErrorCode::RequestConflict);
+        }
+        policy.require_at(
+            &row.resolved,
+            revision,
+            clock,
+            journal::runtime_disabled(&tx)?,
+        )?;
+        policy.callers.require(&tx, admission, revision, clock()?)?;
+        if !passed_env_names.is_empty() {
+            let names = serde_json::to_string(passed_env_names).map_err(storage)?;
+            journal::audit(
+                &tx,
+                &row.principal,
+                &row.request.request_id,
+                &format!("launch_env_names:{names}"),
+                clock()?,
+            )?;
+        }
+        clock()?;
+        tx.commit().map_err(journal::metadata_error)?;
+        Ok(())
+    }
+
     pub(crate) fn spawn_native_backend(
         &mut self,
         admission: i64,
@@ -1244,7 +1296,13 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(journal::metadata_error)?;
-        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",params![admission,serde_json::to_string(identity).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
+        let valid: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",
+                params![admission, serde_json::to_string(identity).map_err(storage)?],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
         if !valid {
             return Err(ErrorCode::RequestConflict);
         }

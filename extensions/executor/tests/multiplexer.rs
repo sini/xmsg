@@ -317,6 +317,8 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             adapter: MultiplexerKind::Tmux,
             executable: tmux,
             socket: Some(root.join("tmux.sock")),
+            session: None,
+            workspace: None,
             session_prefix: "xmsg".into(),
             systemd_run: None,
         }],
@@ -1198,21 +1200,25 @@ fn check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters
     assert!(!ok);
     assert!(stderr.contains("not the pinned sha256"), "{stderr}");
 
-    for kind in [MultiplexerKind::Zellij, MultiplexerKind::Herdr] {
-        let mut other = good.clone();
-        other.multiplexers[0].adapter = kind;
-        other.control.defaults[0].resolved.environment.backend =
-            EnvironmentBackend::Multiplexer { adapter: kind };
-        let (ok, stderr) = check(&write_config(&root, &other));
-        assert!(!ok);
-        assert!(
-            stderr.contains(&format!(
-                "multiplexer adapter {} is not implemented",
-                kind.name()
-            )),
-            "{stderr}"
-        );
-    }
+    let mut zellij = good.clone();
+    zellij.multiplexers[0].adapter = MultiplexerKind::Zellij;
+    zellij.control.defaults[0].resolved.environment.backend = EnvironmentBackend::Multiplexer {
+        adapter: MultiplexerKind::Zellij,
+    };
+    let (ok, stderr) = check(&write_config(&root, &zellij));
+    assert!(!ok);
+    assert!(
+        stderr.contains("multiplexer adapter zellij is not implemented"),
+        "{stderr}"
+    );
+
+    let mut herdr = good.clone();
+    herdr.multiplexers[0].adapter = MultiplexerKind::Herdr;
+    herdr.control.defaults[0].resolved.environment.backend = EnvironmentBackend::Multiplexer {
+        adapter: MultiplexerKind::Herdr,
+    };
+    let (ok, stderr) = check(&write_config(&root, &herdr));
+    assert!(ok, "herdr config should validate cleanly: {stderr}");
 
     let mut unnamed = good.clone();
     unnamed.control.defaults[0].team_id = "team:one".into();

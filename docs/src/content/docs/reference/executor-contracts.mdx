@@ -897,9 +897,19 @@ phase. The dispatch brief still waits for the pane's verified registration.
 The template's
 `resolved.environment.backend` names the adapter.
 
-- **Adapters.** tmux is the only adapter. `zellij` and `herdr` are named, and
-  `check-config` refuses a configuration that selects either:
-  `multiplexer adapter zellij is not implemented; only tmux is`.
+- **Adapters.** `tmux` and `herdr` are implemented (`zellij` is named and
+  refused by `check-config`: `multiplexer adapter zellij is not implemented; only tmux and herdr are`).
+  For `herdr`, `MultiplexerConfig` accepts optional `session` (default `"xmsg"`)
+  and `workspace` fields; `prepare_server` checks `herdr --session <session> status server --json`
+  (`compatible`, `endpoint_compatible`, `protocol >= 22`) and starts a headless
+  `herdr --session <session> server` (in `xmsg-herdr-<hash>.scope` when
+  `systemd_run` is configured) only if none is running. Panes launch via
+  `layout.apply` with `terminal-exec` staying as parent to forward signals and
+  write `terminal-exit-status` (since `herdr` closes exited panes immediately).
+  Briefs use `pane.send_input` after `pane.read` (`source: "visible"`) passes
+  our composer check (`pane.report_agent` / `pane.release_agent` keeps herdr's
+  agent display current). Because `herdr` owns PTYs in its server process,
+  stopping or restarting that `herdr` server ends its teammates.
 - **Configuration checks.** `check-config` also checks that the pinned tmux is
   present with its pinned bytes (`multiplexer tmux is unavailable: …`), that the
   selected multiplexer is configured, that the program has a `terminal` command,

@@ -88,6 +88,12 @@ pub struct MultiplexerConfig {
     /// The server socket; absent means the owner's default server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
+    /// Optional herdr session name (defaults to `xmsg` when omitted for herdr).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Optional herdr workspace id or label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The first part of every session name, `<prefix>-<team>-<session>-g<generation>`.
     #[serde(default = "default_session_prefix")]
     pub session_prefix: String,
@@ -468,9 +474,22 @@ impl RuntimeConfig {
             if !seen.insert(m.adapter) {
                 return Some(format!("multiplexer {name} is configured twice"));
             }
-            if m.adapter != MultiplexerKind::Tmux {
+            if !matches!(m.adapter, MultiplexerKind::Tmux | MultiplexerKind::Herdr) {
                 return Some(format!(
-                    "multiplexer adapter {name} is not implemented; only tmux is"
+                    "multiplexer adapter {name} is not implemented; only tmux and herdr are"
+                ));
+            }
+            if m.session.as_deref().is_some_and(|s| !session_name_part(s)) {
+                return Some(format!(
+                    "multiplexer {name} session must be 1 to 64 letters, digits, _ or -"
+                ));
+            }
+            if m.workspace
+                .as_deref()
+                .is_some_and(|w| w.is_empty() || w.chars().any(char::is_control))
+            {
+                return Some(format!(
+                    "multiplexer {name} workspace must be a non-empty string without control characters"
                 ));
             }
             if !m.executable.path.is_absolute() || !valid_sha256(&m.executable.sha256) {
@@ -520,9 +539,9 @@ impl RuntimeConfig {
                 continue;
             };
             let name = adapter.name();
-            if adapter != MultiplexerKind::Tmux {
+            if !matches!(adapter, MultiplexerKind::Tmux | MultiplexerKind::Herdr) {
                 return Some(format!(
-                    "team {} selects multiplexer adapter {name}, which is not implemented; only tmux is",
+                    "team {} selects multiplexer adapter {name}, which is not implemented; only tmux and herdr are",
                     d.team_id
                 ));
             }
@@ -1689,6 +1708,8 @@ mod tests {
             observe_pane: false,
             executable: config.programs[0].adapter.clone(),
             socket: None,
+            session: None,
+            workspace: None,
             session_prefix: "xmsg".into(),
             systemd_run: None,
         }];
@@ -1848,6 +1869,8 @@ mod tests {
             observe_pane: false,
             executable: terminal.programs[0].adapter.clone(),
             socket: None,
+            session: None,
+            workspace: None,
             session_prefix: "xmsg".into(),
             systemd_run: None,
         }];

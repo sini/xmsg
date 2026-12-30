@@ -496,7 +496,10 @@ impl Journal {
                     || selected.harness == crate::protocol::Harness::Demo
                     || !matches!(selected.environment.backend,
                         crate::protocol::EnvironmentBackend::Headless |
-                        crate::protocol::EnvironmentBackend::Multiplexer { adapter: crate::protocol::MultiplexerKind::Tmux })
+                        crate::protocol::EnvironmentBackend::Multiplexer {
+                            adapter: crate::protocol::MultiplexerKind::Tmux
+                                | crate::protocol::MultiplexerKind::Herdr
+                        })
                 {
                     return Err(ErrorCode::ReplyableBriefUnsupported);
                 }

@@ -468,11 +468,11 @@ export const FEATURES: Record<string, FeatureEntry> = {
 	},
 	'teams.multiplexer': {
 		id: 'teams.multiplexer',
-		title: 'Executor teammates in an attachable tmux session',
+		title: 'Executor teammates in an attachable tmux or herdr session',
 		owner: 'sini',
 		evidence: [{ path: 'extensions/executor/src/protocol.rs', anchor: 'Multiplexer { adapter: MultiplexerKind }' }],
 		plannedSince: '2026-12-05',
-		note: 'tmux adapter only; zellij and herdr are named and refused by check-config.',
+		note: 'tmux and herdr adapters implemented; zellij is named and refused by check-config.',
 	},
 	'teams.program-modes': {
 		id: 'teams.program-modes',
