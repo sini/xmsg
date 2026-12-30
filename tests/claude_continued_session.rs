@@ -170,6 +170,13 @@ async fn wait_for_len(rx: &Arc<Mutex<Vec<String>>>, expected: usize) {
     assert_eq!(rx.lock().unwrap().len(), expected);
 }
 
+/// Copies the list first: an assertion that locks it twice would hang instead of failing.
+#[track_caller]
+fn assert_nothing_received(rx: &Arc<Mutex<Vec<String>>>) {
+    let received = rx.lock().unwrap().clone();
+    assert!(received.is_empty(), "received {received:?}");
+}
+
 async fn agent_send(agent_sock: &Path, body: serde_json::Value) -> serde_json::Value {
     let sock = agent_sock.to_path_buf();
     tokio::task::spawn_blocking(move || xmsg::mcp::call_agent_sock(&sock, &body).unwrap())
@@ -315,6 +322,11 @@ async fn continued_send_reply_awaited_listing_and_restart() {
         .expect("new entry listed");
     assert_eq!(new_entry.status, "live");
 
+    // Mail already queued for OLD_ID stays its own: the observation above delivers it there, once.
+    wait_for_len(&old_rx, 1).await;
+    assert!(old_rx.lock().unwrap()[0].contains("queued-before-move"));
+    old_rx.lock().unwrap().clear();
+
     // Sending by label `"work"` resolves unambiguously to NEW_ID (OLD_ID no longer competes).
     let by_label = surface::send(
         &state,
@@ -327,12 +339,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     .unwrap();
     assert_eq!(by_label.address, format!("{NEW_ID}@local.node"));
     wait_for_len(&new_rx, 1).await;
-    assert_eq!(
-        old_rx.lock().unwrap().len(),
-        0,
-        "old_rx={:?}",
-        *old_rx.lock().unwrap()
-    );
+    assert_nothing_received(&old_rx);
     new_rx.lock().unwrap().clear();
 
     // 2. Send to OLD_ID (with awaits_reply) resolves to NEW_ID, delivers once, names NEW_ID.
@@ -351,12 +358,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     let post_await_id = sent["message_id"].as_str().unwrap().to_string();
     assert_eq!(sent["address"], format!("{NEW_ID}@local.node"));
     wait_for_len(&new_rx, 1).await;
-    assert_eq!(
-        old_rx.lock().unwrap().len(),
-        0,
-        "old_rx={:?}",
-        *old_rx.lock().unwrap()
-    );
+    assert_nothing_received(&old_rx);
 
     // Repeat with same idempotency_key must not deliver a second copy.
     let repeat = agent_send(
@@ -373,12 +375,12 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     assert_eq!(repeat["message_id"], sent["message_id"]);
     assert_eq!(new_rx.lock().unwrap().len(), 1);
 
-    // Pre-existing queued row for OLD_ID remains under OLD_ID (not silently moved).
+    // The queued row is still recorded under OLD_ID (not silently moved).
     {
         let db = state.db.lock().unwrap();
         let count: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM queued_messages WHERE id='mclh-pre-queued' AND instance_id=?1",
+                "SELECT COUNT(*) FROM instance_queue WHERE id='mclh-pre-queued' AND instance_id=?1",
                 [OLD_ID],
                 |r| r.get(0),
             )
@@ -399,12 +401,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     .unwrap();
     assert_eq!(rep_to_old.push_outcome.as_deref(), Some("pushed"));
     wait_for_len(&new_rx, new_before_reply + 1).await;
-    assert_eq!(
-        old_rx.lock().unwrap().len(),
-        0,
-        "old_rx={:?}",
-        *old_rx.lock().unwrap()
-    );
+    assert_nothing_received(&old_rx);
 
     // 4. Awaited replies: NEW_ID answering both pre-move and post-move awaited messages closes both.
     let ans_post = surface::reply(
@@ -457,12 +454,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     .await
     .unwrap();
     assert_eq!(after_restart.address, format!("{NEW_ID}@local.node"));
-    assert_eq!(
-        old_rx.lock().unwrap().len(),
-        0,
-        "old_rx={:?}",
-        *old_rx.lock().unwrap()
-    );
+    assert_nothing_received(&old_rx);
 
     // 6. Owner uses OLD_ID again (appends user turn after continued-in) -> OLD_ID gets its mail.
     write_claude_transcript(
@@ -577,12 +569,7 @@ async fn continued_unregistered_parked_and_subaddress() {
     .unwrap();
     assert_eq!(queued.address, format!("{NEW_ID}@local.node"));
     assert_eq!(queued.outcome, "queued");
-    assert_eq!(
-        old_rx.lock().unwrap().len(),
-        0,
-        "old_rx={:?}",
-        *old_rx.lock().unwrap()
-    );
+    assert_nothing_received(&old_rx);
 }
 
 #[tokio::test]
