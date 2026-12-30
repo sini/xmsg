@@ -1177,8 +1177,10 @@ export type ServerMessage =
 export const EXISTING_PANE_REASONS = new Set([
   "list_socket_unconfigured",
   "switched_off",
+  "no_live_process",
   "shared_process",
   "not_found",
+  "search_incomplete",
   "timed_out",
   "daemon_unavailable",
   "rate_limited",

@@ -2240,8 +2240,10 @@ test("existing pane refusal and unavailable messages use plain words for each fa
   );
   assert.equal(paneErrorReason("unavailable", false, "list_socket_unconfigured"), "This host has no daemon list_socket configured.");
   assert.equal(paneErrorReason("not_found_or_denied", true, "switched_off"), "Pane view is switched off for this session.");
-  assert.equal(paneErrorReason("not_found_or_denied", true, "shared_process"), "Refused: this Codex app-server process is shared across multiple sessions.");
+  assert.equal(paneErrorReason("not_found_or_denied", true, "no_live_process"), "Session has no live process recorded.");
+  assert.equal(paneErrorReason("not_found_or_denied", true, "shared_process"), "Refused: this process is shared across multiple sessions.");
   assert.equal(paneErrorReason("not_found_or_denied", true, "not_found"), "Session is not running in any herdr pane on this host.");
+  assert.equal(paneErrorReason("unavailable", false, "search_incomplete"), "Could not search every pane.");
   assert.equal(paneErrorReason("unavailable", false, "timed_out"), "Pane search timed out (unavailable).");
   assert.equal(paneErrorReason("unavailable", false, "daemon_unavailable"), "Daemon session list is unavailable.");
   assert.equal(paneErrorReason("rate_limited", false, "rate_limited"), "Pane refresh rate limit reached; try again shortly.");
@@ -2249,7 +2251,7 @@ test("existing pane refusal and unavailable messages use plain words for each fa
   assert.equal(paneErrorReason("unavailable", false), "Pane search timed out (unavailable).");
   assert.equal(
     paneErrorReason("not_found_or_denied", true),
-    "Not available for this session (switched off or shared codex app-server).",
+    "Not available for this session (switched off or shared process).",
   );
   assert.equal(paneErrorReason("rate_limited", false), "Pane unavailable.");
 
@@ -2262,7 +2264,8 @@ test("existing pane refusal and unavailable messages use plain words for each fa
     DecodeError,
   );
 
-  // All-sessions reply (session_id: null) never overwrites the selected session's Off override.
+  // All-sessions reply (session_id: null) clears stale session policy and triggers re-fetch,
+  // so if re-fetching fails, refreshPane will still retry after retryAt.
   const target = { key: "k1", node: "n1", session_id: "s1" };
   const initial = {
     key: "k1", node: "n1", session_id: "s1",
@@ -2272,8 +2275,12 @@ test("existing pane refusal and unavailable messages use plain words for each fa
     node: "n1", session_id: null, enabled: true, all_enabled: true, session_override: null, unlocked_by: "all_sessions",
   });
   assert.equal(afterAll.refetchSession, true);
-  assert.equal(afterAll.policy?.enabled, false);
-  assert.equal(afterAll.policy?.session_override, "off");
+  assert.equal(afterAll.policy, null);
+
+  const failedRefetch = recordExistingPolicyError({ id: 11, key: "k1", kind: "get" }, "k1", "unavailable", 20_000);
+  assert.equal(failedRefetch.requestKey, null);
+  assert.equal(failedRefetch.retryAt, 22_000);
+  assert.ok(afterAll.policy?.key !== target.key && failedRefetch.requestKey !== target.key);
 
   const afterRefetch = mergeExistingPanePolicy(afterAll.policy, target, {
     node: "n1", session_id: "s1", enabled: false, all_enabled: true, session_override: "off", unlocked_by: null,

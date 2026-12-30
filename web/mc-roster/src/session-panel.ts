@@ -71,10 +71,14 @@ export function paneErrorReason(code: string, denied: boolean, reason?: string):
       return "This host has no daemon list_socket configured.";
     case "switched_off":
       return "Pane view is switched off for this session.";
+    case "no_live_process":
+      return "Session has no live process recorded.";
     case "shared_process":
-      return "Refused: this Codex app-server process is shared across multiple sessions.";
+      return "Refused: this process is shared across multiple sessions.";
     case "not_found":
       return "Session is not running in any herdr pane on this host.";
+    case "search_incomplete":
+      return "Could not search every pane.";
     case "timed_out":
       return "Pane search timed out (unavailable).";
     case "daemon_unavailable":
@@ -90,7 +94,7 @@ export function paneErrorReason(code: string, denied: boolean, reason?: string):
     return "Pane search timed out (unavailable).";
   }
   if (denied) {
-    return "Not available for this session (switched off or shared codex app-server).";
+    return "Not available for this session (switched off or shared process).";
   }
   return "Pane unavailable.";
 }
@@ -121,7 +125,7 @@ export function mergeExistingPanePolicy(
     return { policy: current, refetchSession: false };
   }
   if (msg.session_id === null) {
-    return { policy: current, refetchSession: true };
+    return { policy: null, refetchSession: true };
   }
   if (msg.session_id !== target.session_id) {
     return { policy: current, refetchSession: false };
