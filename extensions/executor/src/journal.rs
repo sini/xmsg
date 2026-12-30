@@ -217,6 +217,8 @@ impl Journal {
             .map_err(metadata_error)?;
         db.execute_batch(session_controls::SCHEMA)
             .map_err(metadata_error)?;
+        db.execute_batch(crate::existing_pane::SCHEMA)
+            .map_err(metadata_error)?;
         let mut db = db;
         {
             let migration = db

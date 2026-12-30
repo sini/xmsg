@@ -502,6 +502,12 @@ async fn session(
         tokio::time::interval_at(tokio::time::Instant::now() + live_period, live_period);
     live_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pane_reads = tokio::task::JoinSet::new();
+    let mut existing_pane_reads = tokio::task::JoinSet::<(
+        u32,
+        String,
+        String,
+        Result<super::pane_view::ExistingSnapshot, Code>,
+    )>::new();
     type HarnessRead = (
         u32,
         String,
@@ -573,6 +579,25 @@ async fn session(
                     Err(code) => code,
                 };
                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
+            }
+            Some(Ok((id, node, session_id, result))) = existing_pane_reads.join_next(), if !existing_pane_reads.is_empty() => {
+                match result {
+                    Ok(snapshot) => {
+                        let payload = json!({
+                            "v": 1, "type": "existing_pane_view", "re": id, "node": node,
+                            "session_id": session_id, "text": snapshot.text,
+                            "truncated": snapshot.truncated, "unlocked_by": snapshot.unlocked_by
+                        }).to_string();
+                        if payload.len() <= super::pane_view::MAX_FRAME {
+                            if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
+                            continue;
+                        }
+                        if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                    }
+                    Err(code) => {
+                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                    }
+                }
             }
             Some((sequence, binding, frame)) = harness_live_in.recv() => {
                 let Some((active, id, sub)) = harness_subscription.as_ref() else { continue; };
@@ -727,6 +752,65 @@ async fn session(
                                     let result = super::pane_view::capture(&issuer, &record, &target).await;
                                     (id, target, result)
                                 });
+                            }
+                            Ok(ClientMessage::ExistingPaneView { id, node, session_id, .. }) => {
+                                let refused = if !pane_view {
+                                    Some(Code::NotFoundOrDenied)
+                                } else if !existing_pane_reads.is_empty() {
+                                    Some(Code::RateLimited)
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = refused {
+                                    if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                let issuer = issuer.clone();
+                                let record = record.clone();
+                                existing_pane_reads.spawn(async move {
+                                    let result = super::pane_view::existing_capture(&issuer, &record, &node, &session_id).await;
+                                    (id, node, session_id, result)
+                                });
+                            }
+                            Ok(ClientMessage::ExistingPanePolicyGet { id, node, session_id, .. }) => {
+                                if !pane_view {
+                                    if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                match super::pane_view::existing_policy_get(&issuer, &record, &node, session_id.as_deref()).await {
+                                    Ok(policy) => {
+                                        let payload = json!({
+                                            "v": 1, "type": "existing_pane_policy", "re": id, "node": node,
+                                            "session_id": session_id, "enabled": policy.enabled,
+                                            "all_enabled": policy.all_enabled, "session_override": policy.session_override,
+                                            "unlocked_by": policy.unlocked_by
+                                        }).to_string();
+                                        if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
+                                    }
+                                    Err(code) => {
+                                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    }
+                                }
+                            }
+                            Ok(ClientMessage::ExistingPanePolicySet { id, node, all, session_id, mode, .. }) => {
+                                if !pane_view {
+                                    if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                match super::pane_view::existing_policy_set(&issuer, &record, &node, all, session_id.as_deref(), mode.as_deref()).await {
+                                    Ok(policy) => {
+                                        let payload = json!({
+                                            "v": 1, "type": "existing_pane_policy", "re": id, "node": node,
+                                            "session_id": session_id, "enabled": policy.enabled,
+                                            "all_enabled": policy.all_enabled, "session_override": policy.session_override,
+                                            "unlocked_by": policy.unlocked_by
+                                        }).to_string();
+                                        if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
+                                    }
+                                    Err(code) => {
+                                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    }
+                                }
                             }
                             Ok(query @ ClientMessage::History { .. }) => {
                                 #[cfg(feature="mc-contracts")]

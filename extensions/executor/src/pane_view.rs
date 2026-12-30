@@ -25,7 +25,7 @@ use std::{
 const MAX_BYTES: usize = 32 * 1024;
 const COMMAND_BUDGET: Duration = Duration::from_millis(250);
 const MAX_COLS: usize = 160;
-const MAX_ROWS: usize = 50;
+pub(crate) const MAX_ROWS: usize = 50;
 
 fn capture_budget() -> Duration {
     #[cfg(all(debug_assertions, feature = "test-hooks"))]
@@ -60,10 +60,10 @@ pub(crate) struct Request {
     generation: i64,
 }
 
-#[derive(Serialize)]
-struct Snapshot {
-    text: String,
-    truncated: bool,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    pub(crate) text: String,
+    pub(crate) truncated: bool,
 }
 
 pub(crate) struct Source {
@@ -597,7 +597,7 @@ fn command_with_clock(
     result
 }
 
-fn project(raw: &[u8], rows: usize) -> Snapshot {
+pub(crate) fn project(raw: &[u8], rows: usize) -> Snapshot {
     enum State {
         Text,
         Escape,
@@ -679,7 +679,7 @@ fn project(raw: &[u8], rows: usize) -> Snapshot {
     Snapshot { text, truncated }
 }
 
-fn encode(mut snapshot: Snapshot) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn encode(mut snapshot: Snapshot) -> Result<Vec<u8>, ErrorCode> {
     loop {
         let mut bytes = serde_json::to_vec(&WireReply::Ok { result: &snapshot })
             .map_err(|_| ErrorCode::Storage)?;
