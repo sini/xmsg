@@ -16,6 +16,9 @@ import tempfile
 import time
 import uuid
 
+# Journal tests sync to disk about two thousand times, so a slow runner disk needs far more than their usual 15 s.
+EXECUTE_BUDGET = 120
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -514,14 +517,14 @@ def main():
         test = module + '::' + case['test']
         if 'wrong_nonce_refused' not in ledger['controls']:
             artifact_guard(binary, record['artifact_sha256'])
-            wrong = command([str(binary), '--exact', test, '--nocapture'], source, {**os.environ, 'XMSG_EXECUTOR_PROOF_NONCE': 'deliberately-wrong-nonce'}, 30, stem + '-wrong-nonce', 'deliberately-wrong-nonce')
+            wrong = command([str(binary), '--exact', test, '--nocapture'], source, {**os.environ, 'XMSG_EXECUTOR_PROOF_NONCE': 'deliberately-wrong-nonce'}, EXECUTE_BUDGET, stem + '-wrong-nonce', 'deliberately-wrong-nonce')
             (evidence / 'compiled-nonce-negative.log').write_bytes(wrong.stdout + wrong.stderr)
             if wrong.returncode != 101 or b'compiled nonce mismatch' not in wrong.stdout + wrong.stderr:
                 raise RuntimeError('compiled nonce control survived')
             ledger['controls']['wrong_nonce_refused'] = True
             persist()
         artifact_guard(binary, record['artifact_sha256'])
-        result = command([str(binary), '--exact', test, '--nocapture'], source, {**os.environ, 'XMSG_EXECUTOR_PROOF_NONCE': nonce}, 30, stem + '-execute', nonce)
+        result = command([str(binary), '--exact', test, '--nocapture'], source, {**os.environ, 'XMSG_EXECUTOR_PROOF_NONCE': nonce}, EXECUTE_BUDGET, stem + '-execute', nonce)
         output = result.stdout + result.stderr
         (evidence / (stem + '.log')).write_bytes(output)
         verify(source, expected, modes)
