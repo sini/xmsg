@@ -4,7 +4,22 @@ use crate::session_context::{project, Surface};
 
 const SOURCE_ROWS: usize = 201;
 // A full scan of 200 admitted roots needs time to recheck their owner descriptors.
-const CODEX_REGISTRATION_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const CODEX_REGISTRATION_SCAN_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_SCAN_BUDGET: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn codex_registration_scan_budget() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(budget) = TEST_SCAN_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    CODEX_REGISTRATION_SCAN_BUDGET
+}
 pub(crate) const INVENTORY_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) const INVENTORY_RECONCILE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(10);
@@ -339,7 +354,7 @@ pub(crate) fn scan_at_with_alerts(
                 RegistrationState::Registered,
             ),
         ] {
-            let deadline = std::time::Instant::now() + CODEX_REGISTRATION_SCAN_BUDGET;
+            let deadline = std::time::Instant::now() + codex_registration_scan_budget();
             let result = (|| -> rusqlite::Result<()> {
                 let mut statement = connection.prepare(sql)?;
                 let mut rows = statement.query([])?;
