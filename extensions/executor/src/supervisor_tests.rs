@@ -12647,3 +12647,154 @@ fn configure_unsupported_native_mode_produces_typed_startup_failure() {
         "unsupported_native_mode"
     );
 }
+
+#[test]
+fn policy_revision_restart_refuses_spawn_intent_and_waiting_pane_without_aborting_startup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut f = fixture();
+    let now = 100;
+
+    // 1. Dispatch session-1 and leave it at `spawn_intent` (not yet `running`), plus create a
+    //    waiting pane directory (without writing a go file).
+    let _d1 = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-spawn-intent".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+    let id1 = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(1, now).unwrap();
+        j.commit_spawn_intent(&lease, now).unwrap();
+        lease.identity
+    };
+    let s1 = id1.session_id.clone();
+    let exec_dir1 = f.runtime.root.join(&s1).join("g1");
+    std::fs::create_dir_all(&exec_dir1).unwrap();
+    let go_file = exec_dir1.join("herdr.go");
+    assert!(!go_file.exists());
+
+    // Fake supervisor socket for session-1 answering `running = true` while `executions.state == 'spawn_intent'`.
+    let sock1 = supervisor_socket(&f.runtime.root, &s1, 1);
+    std::fs::create_dir_all(sock1.parent().unwrap()).unwrap();
+    let stop_fake = Arc::new(AtomicBool::new(false));
+    let stop_fake_bg = stop_fake.clone();
+    let id1_bg = id1.clone();
+    let listener = UnixListener::bind(&sock1).unwrap();
+    std::fs::set_permissions(&sock1, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fake_handle = std::thread::spawn(move || {
+        while !stop_fake_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut buf);
+                    let hello = SupervisorHello {
+                        identity: id1_bg.clone(),
+                        event_cursor: 0,
+                        diagnostic_pid: std::process::id(),
+                        stopped: false,
+                        running: true,
+                        events: Vec::new(),
+                        compact_not_written: false,
+                    };
+                    let _ = serde_json::to_writer(&mut stream, &hello);
+                    let _ = stream.write_all(b"\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Also dispatch session-2 and mark it `running` at revision 1.
+    let _d2 = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-running-live".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+    let id2 = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(2, now).unwrap();
+        j.commit_spawn_intent(&lease, now).unwrap();
+        j.readopt_running(&lease.identity, std::process::id(), 0, now)
+            .unwrap();
+        lease.identity
+    };
+    let s2 = id2.session_id.clone();
+    let sock2 = supervisor_socket(&f.runtime.root, &s2, 1);
+    std::fs::create_dir_all(sock2.parent().unwrap()).unwrap();
+    let stop_fake2 = Arc::new(AtomicBool::new(false));
+    let stop_fake2_bg = stop_fake2.clone();
+    let id2_bg = id2.clone();
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    std::fs::set_permissions(&sock2, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    listener2.set_nonblocking(true).unwrap();
+    let fake_handle2 = std::thread::spawn(move || {
+        while !stop_fake2_bg.load(Ordering::Acquire) {
+            match listener2.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut buf);
+                    let hello = SupervisorHello {
+                        identity: id2_bg.clone(),
+                        event_cursor: 0,
+                        diagnostic_pid: std::process::id(),
+                        stopped: false,
+                        running: true,
+                        events: Vec::new(),
+                        compact_not_written: false,
+                    };
+                    let _ = serde_json::to_writer(&mut stream, &hello);
+                    let _ = stream.write_all(b"\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3. Raise policy revision to 2 and remove the dispatch grant, then reopen and reconcile.
+    f.config.revision = 2;
+    f.config
+        .grants
+        .retain(|g| g.verb != crate::protocol::Verb::Dispatch);
+    let service2 = restarted_serve(&f);
+    let reconciled =
+        crate::supervisor::reconcile_on_start_with_bus(&f.runtime.root, &service2, now + 1, None)
+            .expect("one failed spawn_intent re-adoption must not abort executor startup");
+
+    stop_fake.store(true, Ordering::Release);
+    stop_fake2.store(true, Ordering::Release);
+    let _ = fake_handle.join();
+    let _ = fake_handle2.join();
+
+    // session-1 (`spawn_intent`) must be settled as `unknown` (never `running`, go_file never written).
+    let obs1 = reconciled
+        .iter()
+        .find(|o| o.identity.session_id == s1)
+        .unwrap();
+    assert_eq!(obs1.state, ExecutionState::Unknown);
+    assert!(
+        !go_file.exists(),
+        "waiting pane go file must not be written"
+    );
+
+    // session-2 (already `running`) must be re-adopted cleanly while keeping its original policy_revision = 1.
+    let obs2 = reconciled
+        .iter()
+        .find(|o| o.identity.session_id == s2)
+        .unwrap();
+    assert_eq!(obs2.state, ExecutionState::Running);
+    assert_eq!(obs2.identity.policy_revision, 1);
+}

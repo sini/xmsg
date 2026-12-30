@@ -1515,10 +1515,23 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(crate::journal::metadata_error)?;
-        let admission:i64=tx.query_row("SELECT admission_id FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3",params![id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
+        let (admission, state): (i64, String) = tx
+            .query_row(
+                "SELECT admission_id,state FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3",
+                params![
+                    id.session_id,
+                    integer(id.generation)?,
+                    serde_json::to_string(id).map_err(storage)?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(storage)?;
         let mut record = dispatch(&tx, admission)?;
         record.request.deadline = None;
-        if authorize(&tx, &record, now)? != id.policy_revision {
+        // Re-adopting an already-running supervisor re-attaches to a process started under the old
+        // policy revision; new spawns and incomplete launches (`spawn_intent`) still require a
+        // matching current authorization.
+        if !(readopt && state == "running") && authorize(&tx, &record, now)? != id.policy_revision {
             return Err(ErrorCode::RequestConflict);
         }
         let changed=tx.execute("UPDATE executions SET state='running',diagnostic_pid=?1,cursor=?2 WHERE session_id=?3 AND generation=?4 AND identity=?5 AND state IN('spawn_intent','running','unknown') AND cursor<=?2",params![i64::from(pid),integer(cursor)?,id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?]).map_err(storage)?;
