@@ -232,7 +232,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            read_continued_in_link(&[sessions_dir.clone()], OLD, Some(cwd)),
+            read_continued_in_link(std::slice::from_ref(&sessions_dir), OLD, Some(cwd)),
             Some(NEW.to_string())
         );
         // Appending a user or assistant record switches the link off.
@@ -263,13 +263,13 @@ mod tests {
             )],
         );
         assert_eq!(
-            read_continued_in_link(&[sessions_dir.clone()], OLD, Some(cwd)),
+            read_continued_in_link(std::slice::from_ref(&sessions_dir), OLD, Some(cwd)),
             None
         );
 
         write_transcript(&sessions_dir, cwd, OLD, &["{not valid json"]);
         assert_eq!(
-            read_continued_in_link(&[sessions_dir.clone()], OLD, Some(cwd)),
+            read_continued_in_link(std::slice::from_ref(&sessions_dir), OLD, Some(cwd)),
             None
         );
 
@@ -326,13 +326,29 @@ mod tests {
         let now = storage::now_epoch_secs();
         // Neither NEW nor NEWER registered -> None
         assert_eq!(
-            resolve_continued_claude_id(&conn, &[], &[sessions_dir.clone()], "n", OLD, now, 3600),
+            resolve_continued_claude_id(
+                &conn,
+                &[],
+                std::slice::from_ref(&sessions_dir),
+                "n",
+                OLD,
+                now,
+                3600
+            ),
             None
         );
         // Register NEW in instance_seen -> resolves to NEW
         storage::mark_live(&conn, NEW, "claude", now).unwrap();
         assert_eq!(
-            resolve_continued_claude_id(&conn, &[], &[sessions_dir.clone()], "n", OLD, now, 3600),
+            resolve_continued_claude_id(
+                &conn,
+                &[],
+                std::slice::from_ref(&sessions_dir),
+                "n",
+                OLD,
+                now,
+                3600
+            ),
             Some(NEW.to_string())
         );
         // Register NEWER too -> resolves to NEWER (last registered, stops on cycle)
