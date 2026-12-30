@@ -6137,3 +6137,548 @@ async fn post_upgrade_ws_transcript_fences_revocation_during_blocked_audit() {
     assert_eq!(resp["type"], "error", "{resp}");
     assert_eq!(resp["code"], "not_found_or_denied", "{resp}");
 }
+
+#[test]
+fn herdr_existing_pane_end_to_end() {
+    use futures_util::{SinkExt, StreamExt};
+    use hyper::header::{self, HeaderValue};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    if std::process::Command::new("herdr")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = dir.path().join("home");
+    let cfg_home = dir.path().join("xdg");
+    let herdr_dir = cfg_home.join("herdr");
+    let sess_dir = herdr_dir.join("sessions").join("e2e");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::set_permissions(&herdr_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&sess_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Start a real scratch herdr server and launch a real child process in w1:p1.
+    let herdr_child = std::process::Command::new("herdr")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .args(["--session", "e2e", "server"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let herdr_sock = sess_dir.join("herdr.sock");
+    let wait_sock = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < wait_sock && !herdr_sock.exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(herdr_sock.exists(), "scratch herdr.sock did not appear");
+    let _herdr_guard = ChildGuard(herdr_child);
+
+    let herdr_rpc = |method: &str, params: Value| -> Value {
+        use std::io::{BufRead, BufReader, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(&herdr_sock).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = serde_json::json!({"id":"1","method":method,"params":params});
+        writeln!(s, "{req}").unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    herdr_rpc(
+        "workspace.create",
+        json!({"cwd": dir.path(), "label": "e2e"}),
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    let sentinel = "MC_E2E_PANE_SENTINEL_9CFP";
+    herdr_rpc(
+        "pane.send_input",
+        json!({
+            "pane_id": "w1:p1",
+            "text": format!("printf '%s\\n' '{sentinel}'; sleep 120"),
+            "keys": ["Enter"],
+        }),
+    );
+    let mut child_pid = None;
+    let wait_child = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < wait_child {
+        let info = herdr_rpc("pane.process_info", json!({"pane_id": "w1:p1"}));
+        let pi = &info["result"]["process_info"];
+        let shell_pid = pi["shell_pid"].as_u64().unwrap_or(0);
+        if let Some(p) = pi["foreground_processes"].as_array().and_then(|arr| {
+            arr.iter().find(|p| {
+                p["pid"].as_u64().unwrap_or(0) != shell_pid && p["name"].as_str() == Some("sleep")
+            })
+        }) {
+            child_pid = p["pid"].as_u64().and_then(|v| u32::try_from(v).ok());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let child_pid = child_pid.unwrap_or_else(|| {
+        let info = herdr_rpc("pane.process_info", json!({"pane_id": "w1:p1"}));
+        let screen = herdr_rpc(
+            "pane.read",
+            json!({"pane_id": "w1:p1", "source": "visible"}),
+        );
+        panic!("sleep child missing; info={info}, screen={screen}");
+    });
+    struct PidGuard(u32);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    let _pid_guard = PidGuard(child_pid);
+
+    let child_start = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
+        .unwrap()
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .to_owned();
+
+    // 2. Start a local daemon HTTP Unix listener serving /v1/recipients?read_only=true&liveness=true.
+    let list_sock = dir.path().join("http.sock");
+    let list_listener = std::os::unix::net::UnixListener::bind(&list_sock).unwrap();
+    std::fs::set_permissions(&list_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let payload_body = serde_json::json!({
+        "read_only": true,
+        "partial": true,
+        "truncated": false,
+        "recipients": [
+            {
+                "address": "s1@fixture.node",
+                "kind": "instance",
+                "harness": "claude",
+                "status": "registered",
+                "node": "fixture.node",
+                "user": "owner",
+                "process_liveness": {
+                    "state": "live",
+                    "reason": "identity_match",
+                    "pid": child_pid,
+                    "start_time": child_start,
+                    "shared_pid_count": 1
+                }
+            },
+            {
+                "address": "s2@fixture.node",
+                "kind": "instance",
+                "harness": "claude",
+                "status": "registered",
+                "node": "fixture.node",
+                "user": "owner",
+                "process_liveness": {
+                    "state": "live",
+                    "reason": "identity_match",
+                    "pid": child_pid,
+                    "start_time": child_start,
+                    "shared_pid_count": 1
+                }
+            },
+            {
+                "address": "s_shared@fixture.node",
+                "kind": "instance",
+                "harness": "codex",
+                "status": "registered",
+                "node": "fixture.node",
+                "user": "owner",
+                "process_liveness": {
+                    "state": "live",
+                    "reason": "identity_match",
+                    "pid": child_pid,
+                    "start_time": child_start,
+                    "shared_pid_count": 2
+                }
+            },
+            {
+                "address": "s_timeout@fixture.node",
+                "kind": "instance",
+                "harness": "claude",
+                "status": "registered",
+                "node": "fixture.node",
+                "user": "owner",
+                "process_liveness": {
+                    "state": "live",
+                    "reason": "identity_match",
+                    "pid": 999_999,
+                    "start_time": "1",
+                    "shared_pid_count": 1
+                }
+            }
+        ],
+        "nodes": [{"node": "fixture.node", "status": "ok"}],
+    })
+    .to_string();
+    let stop_http = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_http_flag = stop_http.clone();
+    list_listener.set_nonblocking(true).unwrap();
+    let _http_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !stop_http_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match list_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload_body.len(),
+                        payload_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3. Build and start xmsg-executor serve against list_sock and scratch XDG_CONFIG_HOME.
+    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".into());
+    let exec_bin = PathBuf::from(&target_dir)
+        .join("debug")
+        .join("xmsg-executor");
+    assert!(
+        exec_bin.exists(),
+        "build xmsg-executor first: {}",
+        exec_bin.display()
+    );
+    let lifecycle_sock = dir.path().join("lifecycle.sock");
+    let owner_cred = dir.path().join("owner.proof");
+    let approval_cred = dir.path().join("approval.proof");
+    std::fs::write(&owner_cred, "0123456789abcdef0123456789abcdef").unwrap();
+    std::fs::write(&approval_cred, "fedcba9876543210fedcba9876543210").unwrap();
+    std::fs::set_permissions(&owner_cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&approval_cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let runtime_root = dir.path().join("rt");
+    std::fs::create_dir_all(&runtime_root).unwrap();
+    std::fs::set_permissions(&runtime_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime_cfg = dir.path().join("runtime.json");
+    std::fs::write(
+        &runtime_cfg,
+        serde_json::json!({
+            "version": 1,
+            "owner_trust": true,
+            "control": {
+                "revision": 1,
+                "local_host": "fixture.node",
+                "grants": [],
+                "profiles": [],
+                "defaults": []
+            },
+            "paths": {
+                "journal": dir.path().join("executor.db"),
+                "lifecycle_socket": lifecycle_sock,
+                "owner_socket": dir.path().join("owner.sock"),
+                "approval_socket": dir.path().join("approval.sock"),
+                "attribution_socket": dir.path().join("attr.sock"),
+                "runtime_root": runtime_root,
+                "owner_credential_file": owner_cred,
+                "approval_credential_file": approval_cred
+            },
+            "programs": [],
+            "workspaces": [],
+            "bus": {
+                "node": "fixture.node",
+                "register_socket": dir.path().join("reg.sock"),
+                "agent_socket": dir.path().join("agent.sock"),
+                "list_socket": list_sock
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&runtime_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut exec_child = std::process::Command::new(&exec_bin)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg_home)
+        .args(["serve", "--config"])
+        .arg(&runtime_cfg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait_lc = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < wait_lc && !lifecycle_sock.exists() {
+        if let Ok(Some(status)) = exec_child.try_wait() {
+            let mut err = String::new();
+            if let Some(mut s) = exec_child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut s, &mut err);
+            }
+            panic!("xmsg-executor exited early ({status}): {err}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _exec_guard = ChildGuard(exec_child);
+    assert!(
+        lifecycle_sock.exists(),
+        "executor lifecycle.sock did not appear"
+    );
+
+    // 4. Connect through real Mission Control WebSocket and exercise all cases.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let oidc = crate::enroll_oidc::signed_fixture::Fixture::new_at(
+            crate::storage::now_epoch_secs(),
+        )
+        .await;
+        let mc_dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _owner) = transport_fixture(&oidc, &mc_dir).await;
+        Arc::get_mut(&mut issuer).unwrap().config.executor = Some(
+            serde_json::from_value(json!({
+                "lifecycle_socket": lifecycle_sock,
+                "node": "fixture.node",
+                "observe": true,
+            }))
+            .unwrap(),
+        );
+        let collector =
+            crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+        let (browser, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+        let mut url = reqwest::Url::parse(&collector.url).unwrap();
+        url.set_scheme("ws").unwrap();
+        url.set_path("/v1/mission-control/session");
+        let mut req = url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("xmsg.mission-control.v1"),
+        );
+        req.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={}", browser.handle)).unwrap(),
+        );
+        req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&issuer.config.public_origin).unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws.send(Message::Text(
+            json!({
+                "v": 1, "type": "hello", "id": 1, "protocol": 1,
+                "capabilities": ["observe", "executor", "transcript", "pane_view"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        async fn next_msg(
+            ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+                      + Unpin),
+        ) -> Value {
+            loop {
+                if let Some(Ok(Message::Text(t))) = ws.next().await {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] != "tick" {
+                        return v;
+                    }
+                }
+            }
+        }
+        let hello = next_msg(&mut ws).await;
+        assert_eq!(hello["type"], "hello", "{hello}");
+
+        // Off by default.
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_policy_get","id":2,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let pol = next_msg(&mut ws).await;
+        assert_eq!(pol["type"], "existing_pane_policy", "{pol}");
+        assert_eq!(pol["enabled"], false);
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":3,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let err = next_msg(&mut ws).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["code"], "not_found_or_denied");
+
+        // Switch on for one session and see the screen.
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_policy_set","id":4,"node":"fixture.node","session_id":"s1","mode":"on"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let pol = next_msg(&mut ws).await;
+        assert_eq!(pol["enabled"], true);
+        assert_eq!(pol["unlocked_by"], "this_session");
+
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":5,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let view = next_msg(&mut ws).await;
+        assert_eq!(view["type"], "existing_pane_view", "{view}");
+        assert!(view["text"].as_str().unwrap().contains(sentinel), "{view}");
+        assert_eq!(view["unlocked_by"], "this_session");
+
+        // Switch off and lose it.
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_policy_set","id":6,"node":"fixture.node","session_id":"s1","mode":"off"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let pol = next_msg(&mut ws).await;
+        assert_eq!(pol["enabled"], false);
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":7,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let err = next_msg(&mut ws).await;
+        assert_eq!(err["code"], "not_found_or_denied");
+
+        // `off` beats `all`: s1 stays off while s2 (unset) becomes viewable.
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_policy_set","id":8,"node":"fixture.node","all":true})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let pol = next_msg(&mut ws).await;
+        assert_eq!(pol["all_enabled"], true);
+
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":9,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_msg(&mut ws).await["code"], "not_found_or_denied");
+
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":10,"node":"fixture.node","session_id":"s2"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let view2 = next_msg(&mut ws).await;
+        assert_eq!(view2["type"], "existing_pane_view", "{view2}");
+        assert_eq!(view2["unlocked_by"], "all_sessions");
+
+        // Shared process refused.
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":11,"node":"fixture.node","session_id":"s_shared"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_msg(&mut ws).await["code"], "not_found_or_denied");
+
+        // Slow/timed-out herdr socket answers unavailable.
+        let slow_dir = herdr_dir.join("sessions").join("slow");
+        std::fs::create_dir_all(&slow_dir).unwrap();
+        std::fs::set_permissions(&slow_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let slow_sock = slow_dir.join("herdr.sock");
+        let slow_listener = std::os::unix::net::UnixListener::bind(&slow_sock).unwrap();
+        std::fs::set_permissions(&slow_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _slow_srv = std::thread::spawn(move || {
+            if let Ok((_s, _)) = slow_listener.accept() {
+                std::thread::sleep(Duration::from_millis(600));
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(5100)).await;
+        ws.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":12,"node":"fixture.node","session_id":"s_timeout"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_msg(&mut ws).await["code"], "unavailable");
+
+        // No executor on host answers not_found_or_denied.
+        let mc_dir_no_exec = tempfile::tempdir().unwrap();
+        let (mut issuer_no_exec, _) = transport_fixture(&oidc, &mc_dir_no_exec).await;
+        Arc::get_mut(&mut issuer_no_exec).unwrap().config.executor = None;
+        let collector_no_exec =
+            crate::observe_collector::tests::Fixture::command_fixture(issuer_no_exec.clone())
+                .await;
+        let (browser_no_exec, _, _) = transport_owner_records(&issuer_no_exec, &oidc.issuer());
+        let mut url2 = reqwest::Url::parse(&collector_no_exec.url).unwrap();
+        url2.set_scheme("ws").unwrap();
+        url2.set_path("/v1/mission-control/session");
+        let mut req2 = url2.as_str().into_client_request().unwrap();
+        req2.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("xmsg.mission-control.v1"),
+        );
+        req2.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={}", browser_no_exec.handle)).unwrap(),
+        );
+        req2.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&issuer_no_exec.config.public_origin).unwrap(),
+        );
+        let (mut ws2, _) = tokio_tungstenite::connect_async(req2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["observe","pane_view"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = next_msg(&mut ws2).await;
+        ws2.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":2,"node":"fixture.node","session_id":"s2"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_msg(&mut ws2).await["code"], "not_found_or_denied");
+    });
+
+    stop_http.store(true, std::sync::atomic::Ordering::Relaxed);
+}
