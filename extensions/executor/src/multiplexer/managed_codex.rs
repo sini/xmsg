@@ -3654,6 +3654,8 @@ else:
                 ResourceBudget, Verb, WorkspaceSpec,
             },
         };
+        // The journal refuses a path through a symlink, as macOS temporary directories have.
+        let root = root.canonicalize().unwrap();
         let runtime = root.join("rt");
         std::fs::create_dir_all(&runtime).unwrap();
         let mut cfg = crate::control::tests::config(
