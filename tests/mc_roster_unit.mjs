@@ -2271,6 +2271,7 @@ test("existing pane refusal and unavailable messages use plain words for each fa
     existingPaneUnavailableReason,
     mergeExistingPanePolicy,
     paneErrorReason,
+    recordExistingPolicyError,
   } = await import("../web/mc-roster/src/session-panel.ts");
   assert.equal(
     existingPaneUnavailableReason({ executorLive: false, hasPaneNode: false, policyEnabled: true, hasToggle: true }),
@@ -2340,4 +2341,14 @@ test("existing pane refusal and unavailable messages use plain words for each fa
   assert.equal(afterRefetch.policy?.enabled, false);
   assert.equal(afterRefetch.policy?.all_enabled, true);
   assert.equal(afterRefetch.policy?.session_override, "off");
+
+  // Failed policy get clears requestKey and schedules retry; failed set shows reason.
+  const failedGet = recordExistingPolicyError({ id: 9, key: "k1", kind: "get" }, "k1", "unavailable", 10_000);
+  assert.equal(failedGet.requestKey, null);
+  assert.equal(failedGet.retryAt, 12_000);
+  assert.equal(failedGet.error, "Could not load pane setting; retrying.");
+  const failedSet = recordExistingPolicyError({ id: 10, key: "k1", kind: "set" }, "k1", "rate_limited", 10_000);
+  assert.equal(failedSet.requestKey, "k1");
+  assert.equal(failedSet.retryAt, null);
+  assert.equal(failedSet.error, "Could not update pane setting (rate limited or override limit reached).");
 });

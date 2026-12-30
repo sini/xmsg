@@ -139,3 +139,25 @@ export function mergeExistingPanePolicy(
     refetchSession: false,
   };
 }
+
+export function recordExistingPolicyError(
+  flight: { id: number; key: string; kind: "get" | "set" },
+  requestKey: string | null,
+  code: string,
+  now: number,
+): { requestKey: string | null; retryAt: number | null; error: string } {
+  if (flight.kind === "get") {
+    return {
+      requestKey: requestKey === flight.key ? null : requestKey,
+      retryAt: requestKey === flight.key ? now + 2000 : null,
+      error: "Could not load pane setting; retrying.",
+    };
+  }
+  return {
+    requestKey,
+    retryAt: null,
+    error: code === "rate_limited"
+      ? "Could not update pane setting (rate limited or override limit reached)."
+      : "Could not update pane setting.",
+  };
+}
