@@ -17,8 +17,35 @@ use tokio::net::UnixListener;
 
 use xmsg::http::{build_router, AppState};
 
-const RENDERED_HOOKS_FIXTURE: &str =
-    include_str!("../ci/tests/fixtures/sockets-dir-unset-linux.json");
+const RENDERED_CLAUDE_PRE_TOOL_USE: &str = r#"[
+  {
+    "matcher": "^mcp__xmsg__(send|reply|inbox|list|replies)$",
+    "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg register claude --hook" }]
+  },
+  {
+    "matcher": "^mcp__plugin_hm_xmsg__(send|reply|inbox|list|replies)$",
+    "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg register claude --hook" }]
+  },
+  {
+    "matcher": "*",
+    "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg activity hook claude", "timeout": 1 }]
+  }
+]"#;
+
+const RENDERED_AGY_PRE_TOOL_USE: &str = r#"{
+  "xmsg-register": [
+    {
+      "matcher": "call_mcp_tool|mcp_xmsg_.*",
+      "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg register agy --hook --event pre-tool-use", "timeout": 5 }]
+    }
+  ],
+  "xmsg-activity": [
+    {
+      "matcher": "*",
+      "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg activity hook agy", "timeout": 1 }]
+    }
+  ]
+}"#;
 
 fn live_start(pid: u32) -> String {
     xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap()
@@ -217,55 +244,30 @@ impl TestDaemon {
 }
 
 fn claude_pre_tool_use_commands_for_tool(tool_name: &str) -> Vec<String> {
-    let fixture: Value = serde_json::from_str(RENDERED_HOOKS_FIXTURE).unwrap();
-    let groups = fixture["claudeHooks"]["PreToolUse"].as_array().unwrap();
+    let groups: Vec<Value> = serde_json::from_str(RENDERED_CLAUDE_PRE_TOOL_USE).unwrap();
     let mut cmds = Vec::new();
-    for g in groups {
+    for g in &groups {
         let matcher = g["matcher"].as_str().unwrap_or("*");
         if matcher_matches_tool(matcher, tool_name) {
             for h in g["hooks"].as_array().unwrap() {
                 cmds.push(h["command"].as_str().unwrap().to_string());
             }
-        }
-    }
-    // `nix/modules/home-manager.nix` adds `matcher: "*"` for `xmsg activity hook claude` when
-    // `cfg.activity.enable` is true (whereas `sockets-dir-unset-linux.json` has `PreToolUse`
-    // register matchers plus `activity` on other events).
-    let activity_group = json!({
-        "matcher": "*",
-        "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg activity hook claude" }]
-    });
-    if matcher_matches_tool(activity_group["matcher"].as_str().unwrap(), tool_name) {
-        for h in activity_group["hooks"].as_array().unwrap() {
-            cmds.push(h["command"].as_str().unwrap().to_string());
         }
     }
     cmds
 }
 
 fn agy_pre_tool_use_commands_for_tool(tool_name: &str) -> Vec<String> {
-    let fixture: Value = serde_json::from_str(RENDERED_HOOKS_FIXTURE).unwrap();
+    let fixture: Value = serde_json::from_str(RENDERED_AGY_PRE_TOOL_USE).unwrap();
     let mut cmds = Vec::new();
-    // xmsg-register PreToolUse from rendered fixture
-    for g in fixture["agyHooks"]["xmsg-register"]["PreToolUse"]
-        .as_array()
-        .unwrap()
-    {
-        let matcher = g["matcher"].as_str().unwrap_or("*");
-        if matcher_matches_tool(matcher, tool_name) {
-            for h in g["hooks"].as_array().unwrap() {
-                cmds.push(h["command"].as_str().unwrap().to_string());
+    for section in ["xmsg-register", "xmsg-activity"] {
+        for g in fixture[section].as_array().unwrap() {
+            let matcher = g["matcher"].as_str().unwrap_or("*");
+            if matcher_matches_tool(matcher, tool_name) {
+                for h in g["hooks"].as_array().unwrap() {
+                    cmds.push(h["command"].as_str().unwrap().to_string());
+                }
             }
-        }
-    }
-    // xmsg-activity PreToolUse (nix/modules/home-manager.nix toolActivity matcher="*")
-    let activity_group = json!({
-        "matcher": "*",
-        "hooks": [{ "type": "command", "command": "@xmsg@/bin/xmsg activity hook agy" }]
-    });
-    if matcher_matches_tool(activity_group["matcher"].as_str().unwrap(), tool_name) {
-        for h in activity_group["hooks"].as_array().unwrap() {
-            cmds.push(h["command"].as_str().unwrap().to_string());
         }
     }
     cmds
