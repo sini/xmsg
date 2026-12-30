@@ -80,6 +80,19 @@ An instance is a live or [parked](/glossary/#parked) conversation in an agent
   [`gone`](/glossary/#gone) (`410`). The same occurs when an `opencode`, `hermes`, or declared
   plugin harness session is deleted, finalized, or disconnected.
 
+### Continued Claude Code sessions
+
+When a Claude Code session is moved into the background (`/bg`), Claude Code writes a `continued-in`
+record in the old session's transcript naming the new session ID (`continuedInSessionId`). If the
+successor is registered for the same UID and the old transcript has no subsequent `user` or
+`assistant` turn, `xmsg` routes sends, replies to earlier messages, and open `awaits_reply`
+completions from the old ID to the last registered successor in the chain, returning the successor's
+address. `list` shows the old ID as `continued` so it does not compete for the session label. If the
+owner resumes the old session with a new `user` or `assistant` turn, the old ID stays reachable as
+before. Sub-addresses (`<old>/<child>`) belong to the old process and do not follow the link.
+`/clear` and `--fork-session` write no `continued-in` record, so nothing changes for them: a fork is
+a separate session on purpose.
+
 ### Declared plugin harnesses
 
 <Status id="xmsg.harness-descriptors" />

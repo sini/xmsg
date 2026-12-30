@@ -5411,8 +5411,9 @@ async fn fed_send_message(
             // C9: a cache-routed send is never queued here. Nothing is recorded, so the
             // sender's re-resolution may bring the same message back.
             if live_only && t.is_parked() {
+                let target_id = t.session().session_id.as_str();
                 return Err(AppError::NotLive(format!(
-                    "'{target_ref}' is not live on {}",
+                    "'{target_id}' is not live on {}",
                     fed_state.node_name
                 )));
             }

@@ -1095,6 +1095,34 @@ pub(crate) async fn resolve_target(
     ref_str: &str,
     reply_ttl: Duration,
 ) -> Result<ResolvedTarget, AppError> {
+    resolve_target_inner(
+        sessions_dirs,
+        agy_config,
+        agy_store,
+        pi_store,
+        svc_store,
+        db,
+        node_name,
+        ref_str,
+        reply_ttl,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_target_inner(
+    sessions_dirs: &[PathBuf],
+    agy_config: &crate::agy::AgyConfig,
+    agy_store: &crate::agy::AgyStore,
+    pi_store: &crate::pi::PiStore,
+    svc_store: &crate::svc::SvcStore,
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    node_name: &str,
+    ref_str: &str,
+    reply_ttl: Duration,
+    follow_continued: bool,
+) -> Result<ResolvedTarget, AppError> {
     let proc_root = &agy_config.proc_root;
     let now = storage::now_epoch_secs();
     let query = registry::SessionsQuery::default();
@@ -1107,7 +1135,7 @@ pub(crate) async fn resolve_target(
             )));
         }
         let ttl_secs = reply_ttl.as_secs() as i64;
-        let parent_target = match Box::pin(resolve_target(
+        let parent_target = match Box::pin(resolve_target_inner(
             sessions_dirs,
             agy_config,
             agy_store,
@@ -1117,6 +1145,7 @@ pub(crate) async fn resolve_target(
             node_name,
             parent_ref,
             reply_ttl,
+            false,
         ))
         .await
         {
@@ -1213,13 +1242,27 @@ pub(crate) async fn resolve_target(
     let is_id = |id: &str| instance && is(id);
 
     // One claim scan answers the Claude half of every step.
-    let (claude_by_id, claude_absence, seen) = crate::claim::with_claim_snapshot(
+    let (continued_id, claude_by_id, claude_absence, seen) = crate::claim::with_claim_snapshot(
         db,
         proc_root,
         sessions_dirs,
         node_name,
         |conn, pairs, entries| {
+            let continued = if follow_continued && instance {
+                crate::claim::continued::resolve_continued_claude_id(
+                    conn,
+                    pairs,
+                    sessions_dirs,
+                    node_name,
+                    ref_str,
+                    now,
+                    reply_ttl.as_secs() as i64,
+                )
+            } else {
+                None
+            };
             (
+                continued,
                 crate::claim::resolve_claude_id_in(conn, pairs, node_name, ref_str),
                 crate::claim::claude_absence_in_snapshot(conn, entries, ref_str),
                 storage::seen_instance(conn, ref_str, now, reply_ttl.as_secs() as i64),
@@ -1228,6 +1271,22 @@ pub(crate) async fn resolve_target(
     )
     .await?;
     let seen = seen.map_err(|e| AppError::Internal(e.to_string()))?;
+
+    if let Some(next_id) = continued_id {
+        return Box::pin(resolve_target_inner(
+            sessions_dirs,
+            agy_config,
+            agy_store,
+            pi_store,
+            svc_store,
+            db,
+            node_name,
+            &next_id,
+            reply_ttl,
+            false,
+        ))
+        .await;
+    }
 
     // 1. Instance IDs.
     if let Some(res) = claude_by_id.filter(|_| instance) {

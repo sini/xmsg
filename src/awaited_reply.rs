@@ -82,6 +82,51 @@ pub(crate) fn complete_registered(
     Ok(())
 }
 
+pub(crate) fn complete_continued_claude(
+    db: &Connection,
+    parent_id: &str,
+    replier_session: &str,
+    reply_id: &str,
+    sessions_dirs: &[std::path::PathBuf],
+) -> rusqlite::Result<()> {
+    let mut statement = db.prepare(
+        "WITH RECURSIVE ancestry(id) AS (
+            SELECT ?1
+            UNION
+            SELECT r.message_id FROM replies r JOIN ancestry a ON r.pushed_message_id = a.id
+         )
+         SELECT m.id, m.session_id
+         FROM ancestry a
+         JOIN messages m ON m.id = a.id
+         JOIN awaited_replies w ON w.message_id = m.id
+         WHERE w.closed = 0
+           AND m.recipient_harness = 'claude'
+           AND m.session_id <> ?2
+           AND (m.return_harness <> 'claude' OR m.return_session_id <> ?2)",
+    )?;
+    let candidates = statement
+        .query_map(params![parent_id, replier_session], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (root, old_session) in candidates {
+        if crate::claim::continued::is_continued_successor(
+            sessions_dirs,
+            &old_session,
+            replier_session,
+        ) {
+            let changed = db.execute(
+                "UPDATE awaited_replies SET closed = 1 WHERE message_id = ?1 AND closed = 0",
+                params![root],
+            )?;
+            if changed > 0 {
+                crate::awaited_stream::complete(db, &root, reply_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn release_awaited(
     db: &Connection,
     message_id: &str,

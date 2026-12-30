@@ -1,0 +1,788 @@
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixListener;
+use xmsg::agy::{new_agy_store, AgyConfig};
+use xmsg::error::AppError;
+use xmsg::fed::{
+    generate_self_signed_ed25519, run_fed_listener, send_federated_message, FedEnvelope, FedState,
+    FedTarget, PeerConfig, PeersMap, RateLimiter,
+};
+use xmsg::http::AppState;
+use xmsg::pi::new_pi_store;
+use xmsg::registry::Session;
+use xmsg::storage;
+use xmsg::surface::{self, ListQuery, Sender};
+use xmsg::svc::new_svc_store;
+
+const OLD_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const NEW_ID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const UNREG_ID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const SENDER_ID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+fn write_fake_proc(proc_root: &Path, pid: u32, starttime: &str, exe: &Path) {
+    let pdir = proc_root.join(pid.to_string());
+    fs::create_dir_all(&pdir).unwrap();
+    let mut fields = vec!["0".to_string(); 52];
+    fields[1] = "(claude)".to_string();
+    fields[2] = "S".to_string();
+    fields[21] = starttime.to_string();
+    fs::write(pdir.join("stat"), fields.join(" ")).unwrap();
+    std::os::unix::fs::symlink(exe, pdir.join("exe")).unwrap();
+}
+
+fn spawn_inbox_collector(sock_path: &Path) -> Arc<Mutex<Vec<String>>> {
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path).unwrap();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let out = Arc::clone(&received);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let out = Arc::clone(&out);
+            tokio::spawn(async move {
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf).await;
+                if !buf.is_empty() {
+                    out.lock().unwrap().push(buf);
+                }
+            });
+        }
+    });
+    received
+}
+
+fn make_claude_session(id: &str, pid: u32, cwd: &Path, label: Option<&str>) -> Session {
+    Session {
+        session_id: id.into(),
+        name: label.map(str::to_string),
+        pid,
+        cwd: cwd.to_str().unwrap().into(),
+        status: "idle".into(),
+        kind: "interactive".into(),
+        entrypoint: Some("cli".into()),
+        version: None,
+        started_at: 1,
+        updated_at: 1,
+        harness: "claude".into(),
+        registered: Some(true),
+    }
+}
+
+fn write_session_file(
+    sessions_dir: &Path,
+    pid: u32,
+    session_id: &str,
+    cwd: &Path,
+    sock: &Path,
+    label: Option<&str>,
+) {
+    let started_ms = (storage::now_epoch_secs() - 10).max(1) as u64 * 1000;
+    let mut val = serde_json::json!({
+        "pid": pid,
+        "sessionId": session_id,
+        "cwd": cwd.to_str().unwrap(),
+        "status": "idle",
+        "startedAt": started_ms,
+        "updatedAt": started_ms,
+        "procStart": pid.to_string(),
+        "messagingSocketPath": sock.to_str().unwrap(),
+        "kind": "interactive",
+        "entrypoint": "cli",
+        "harness": "claude"
+    });
+    if let Some(l) = label {
+        val["name"] = serde_json::json!(l);
+    }
+    fs::write(
+        sessions_dir.join(format!("{pid}.json")),
+        serde_json::to_vec(&val).unwrap(),
+    )
+    .unwrap();
+}
+
+fn write_claude_transcript(dir: &Path, cwd: &Path, id: &str, lines: &[String]) {
+    let encoded = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    let proj = dir.join("projects").join(encoded);
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
+}
+
+fn open_app_state(tmp: &Path, db_path: &Path, node_name: &str) -> Arc<AppState> {
+    fs::set_permissions(tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Connection::open(db_path).unwrap();
+    storage::init_db(&db).unwrap();
+    let (notify_tx, _) = tokio::sync::broadcast::channel(32);
+    let sessions_dir = tmp.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    Arc::new(AppState {
+        node_name: node_name.into(),
+        db: Arc::new(Mutex::new(db)),
+        sessions_dirs: vec![sessions_dir],
+        agy_config: AgyConfig {
+            presence_dir: tmp.join("presence"),
+            proc_locks_path: tmp.join("locks"),
+            proc_root: tmp.join("proc"),
+            agy_bin: "agy".into(),
+            trusted_agy_exes: vec![],
+            brain_dir: tmp.join("brain"),
+            ..Default::default()
+        },
+        agy_store: new_agy_store(),
+        pi_store: new_pi_store(),
+        pi_notify_tx: notify_tx.clone(),
+        svc_store: new_svc_store(),
+        svc_notify_tx: notify_tx.clone(),
+        notify_tx,
+        fed_state: None,
+        max_body: 65536,
+        max_attachment_bytes: xmsg::attachments::DEFAULT_MAX_ATTACHMENT_BYTES,
+        request_counter: AtomicU64::new(1),
+        reply_ttl: Duration::from_secs(3600),
+        idempotency_ttl: Duration::from_secs(3600),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+    })
+}
+
+async fn wait_for_len(rx: &Arc<Mutex<Vec<String>>>, expected: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if rx.lock().unwrap().len() >= expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rx.lock().unwrap().len(), expected);
+}
+
+async fn agent_send(agent_sock: &Path, body: serde_json::Value) -> serde_json::Value {
+    let sock = agent_sock.to_path_buf();
+    tokio::task::spawn_blocking(move || xmsg::mcp::call_agent_sock(&sock, &body).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn continued_send_reply_awaited_listing_and_restart() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("xmsg.db");
+    let proc_root = tmp.path().join("proc");
+    let claude_exe = tmp.path().join("claude-bin");
+    fs::write(&claude_exe, b"fake").unwrap();
+    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let sender_pid = std::process::id();
+    let sender_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), sender_pid).unwrap();
+    write_fake_proc(&proc_root, 7001, "7001", &claude_exe);
+    write_fake_proc(&proc_root, 7002, "7002", &claude_exe);
+    write_fake_proc(
+        &proc_root,
+        sender_pid,
+        &sender_start,
+        &std::env::current_exe().unwrap(),
+    );
+
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let sender_cwd = tmp.path().join("sender-dir");
+    fs::create_dir_all(&sender_cwd).unwrap();
+    let sessions_dir = tmp.path().join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    let old_sock = tmp.path().join("old.sock");
+    let new_sock = tmp.path().join("new.sock");
+    let sender_sock = tmp.path().join("sender.sock");
+    let old_rx = spawn_inbox_collector(&old_sock);
+    let new_rx = spawn_inbox_collector(&new_sock);
+    let sender_rx = spawn_inbox_collector(&sender_sock);
+
+    write_session_file(&sessions_dir, 7001, OLD_ID, &cwd, &old_sock, Some("work"));
+    write_session_file(&sessions_dir, 7002, NEW_ID, &cwd, &new_sock, Some("work"));
+    write_session_file(
+        &sessions_dir,
+        sender_pid,
+        SENDER_ID,
+        &sender_cwd,
+        &sender_sock,
+        Some("sender"),
+    );
+    {
+        // Ensure sender session file has exact procStart matching LIVE_PROC_ROOT
+        let sf = sessions_dir.join(format!("{sender_pid}.json"));
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&sf).unwrap()).unwrap();
+        v["procStart"] = serde_json::json!(sender_start);
+        fs::write(&sf, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+
+    let state = open_app_state(tmp.path(), &db_path, "local.node");
+    let agent_sock = tmp.path().join("agent.sock");
+    let agent_listener = UnixListener::bind(&agent_sock).unwrap();
+    let agent_server = tokio::spawn(xmsg::agent::run_agent_server_with_listener(
+        agent_listener,
+        Arc::clone(&state),
+        unsafe { libc::geteuid() },
+    ));
+
+    let session_old = make_claude_session(OLD_ID, 7001, &cwd, Some("work"));
+    let session_new = make_claude_session(NEW_ID, 7002, &cwd, Some("work"));
+    let session_sender = make_claude_session(SENDER_ID, sender_pid, &cwd, Some("sender"));
+
+    // Seed an earlier message sent by OLD_ID before the move, and an awaited send to OLD_ID before the move.
+    let earlier = surface::send(
+        &state,
+        &Sender::Session(session_old.clone()),
+        SENDER_ID,
+        "before-move",
+        Some("mclh-earlier"),
+    )
+    .await
+    .unwrap();
+    let pre_move_await = agent_send(
+        &agent_sock,
+        serde_json::json!({
+            "action": "send",
+            "to": OLD_ID,
+            "text": "pre-move-await",
+            "idempotency_key": "mclh-pre-await",
+            "awaits_reply": true,
+        }),
+    )
+    .await;
+    assert_eq!(pre_move_await["status"], "ok", "{pre_move_await}");
+    let pre_await_id = pre_move_await["message_id"].as_str().unwrap().to_string();
+    wait_for_len(&old_rx, 1).await;
+    old_rx.lock().unwrap().clear();
+
+    // Seed a queued message already stored for OLD_ID before the move.
+    {
+        let db = state.db.lock().unwrap();
+        let now = storage::now_epoch_secs();
+        storage::insert_queued(
+            &db,
+            &storage::QueuedMessage {
+                id: "mclh-pre-queued".into(),
+                instance_id: OLD_ID.into(),
+                created_at: now,
+                expires_at: now + 3600,
+                from_name: "sender".into(),
+                body: "queued-before-move".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    // Write continued-in + cost-state tail into OLD_ID's transcript.
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[
+            format!(r#"{{"type":"user","sessionId":"{OLD_ID}","message":"hi"}}"#),
+            format!(
+                r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{NEW_ID}"}}"#
+            ),
+            format!(r#"{{"type":"cost-state","sessionId":"{OLD_ID}","totalCostUSD":0.01}}"#),
+        ],
+    );
+
+    // 1. Listing marks OLD_ID as `continued`, while NEW_ID stays `live`.
+    let listed = surface::list(&state, &ListQuery::default()).await.unwrap();
+    let old_entry = listed
+        .recipients
+        .iter()
+        .find(|r| r.address == format!("{OLD_ID}@local.node"))
+        .expect("old entry listed");
+    assert_eq!(old_entry.status, "continued");
+    let new_entry = listed
+        .recipients
+        .iter()
+        .find(|r| r.address == format!("{NEW_ID}@local.node"))
+        .expect("new entry listed");
+    assert_eq!(new_entry.status, "live");
+
+    // Sending by label `"work"` resolves unambiguously to NEW_ID (OLD_ID no longer competes).
+    let by_label = surface::send(
+        &state,
+        &Sender::Session(session_sender.clone()),
+        "work",
+        "by-label",
+        Some("mclh-by-label"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_label.address, format!("{NEW_ID}@local.node"));
+    wait_for_len(&new_rx, 1).await;
+    assert_eq!(
+        old_rx.lock().unwrap().len(),
+        0,
+        "old_rx={:?}",
+        *old_rx.lock().unwrap()
+    );
+    new_rx.lock().unwrap().clear();
+
+    // 2. Send to OLD_ID (with awaits_reply) resolves to NEW_ID, delivers once, names NEW_ID.
+    let sent = agent_send(
+        &agent_sock,
+        serde_json::json!({
+            "action": "send",
+            "to": OLD_ID,
+            "text": "hello-after-move",
+            "idempotency_key": "mclh-send-1",
+            "awaits_reply": true,
+        }),
+    )
+    .await;
+    assert_eq!(sent["status"], "ok", "{sent}");
+    let post_await_id = sent["message_id"].as_str().unwrap().to_string();
+    assert_eq!(sent["address"], format!("{NEW_ID}@local.node"));
+    wait_for_len(&new_rx, 1).await;
+    assert_eq!(
+        old_rx.lock().unwrap().len(),
+        0,
+        "old_rx={:?}",
+        *old_rx.lock().unwrap()
+    );
+
+    // Repeat with same idempotency_key must not deliver a second copy.
+    let repeat = agent_send(
+        &agent_sock,
+        serde_json::json!({
+            "action": "send",
+            "to": OLD_ID,
+            "text": "hello-after-move",
+            "idempotency_key": "mclh-send-1",
+            "awaits_reply": true,
+        }),
+    )
+    .await;
+    assert_eq!(repeat["message_id"], sent["message_id"]);
+    assert_eq!(new_rx.lock().unwrap().len(), 1);
+
+    // Pre-existing queued row for OLD_ID remains under OLD_ID (not silently moved).
+    {
+        let db = state.db.lock().unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM queued_messages WHERE id='mclh-pre-queued' AND instance_id=?1",
+                [OLD_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // 3. Reply to earlier message sent by OLD_ID pushes to NEW_ID's socket.
+    let new_before_reply = new_rx.lock().unwrap().len();
+    let rep_to_old = surface::reply(
+        &state,
+        &session_sender,
+        &earlier.message_id,
+        "reply-to-old",
+        Some("mclh-rep-old"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_to_old.push_outcome.as_deref(), Some("pushed"));
+    wait_for_len(&new_rx, new_before_reply + 1).await;
+    assert_eq!(
+        old_rx.lock().unwrap().len(),
+        0,
+        "old_rx={:?}",
+        *old_rx.lock().unwrap()
+    );
+
+    // 4. Awaited replies: NEW_ID answering both pre-move and post-move awaited messages closes both.
+    let ans_post = surface::reply(
+        &state,
+        &session_new,
+        &post_await_id,
+        "answer-post",
+        Some("mclh-ans-post"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans_post.push_outcome.as_deref(), Some("pushed"));
+    let ans_pre = surface::reply(
+        &state,
+        &session_new,
+        &pre_await_id,
+        "answer-pre",
+        Some("mclh-ans-pre"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans_pre.push_outcome.as_deref(), Some("pushed"));
+    wait_for_len(&sender_rx, 2).await;
+    {
+        let db = state.db.lock().unwrap();
+        let open_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM awaited_replies WHERE closed = 0 AND message_id IN (?1, ?2)",
+                [&post_await_id, &pre_await_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            open_count, 0,
+            "both awaited replies must close when successor answers"
+        );
+    }
+
+    // 5. Daemon restart between move and send still routes OLD_ID -> NEW_ID.
+    agent_server.abort();
+    drop(state);
+    let restarted = open_app_state(tmp.path(), &db_path, "local.node");
+    let after_restart = surface::send(
+        &restarted,
+        &Sender::Session(session_sender.clone()),
+        OLD_ID,
+        "after-restart",
+        Some("mclh-restart"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_restart.address, format!("{NEW_ID}@local.node"));
+    assert_eq!(
+        old_rx.lock().unwrap().len(),
+        0,
+        "old_rx={:?}",
+        *old_rx.lock().unwrap()
+    );
+
+    // 6. Owner uses OLD_ID again (appends user turn after continued-in) -> OLD_ID gets its mail.
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[
+            format!(r#"{{"type":"user","sessionId":"{OLD_ID}","message":"hi"}}"#),
+            format!(
+                r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{NEW_ID}"}}"#
+            ),
+            format!(r#"{{"type":"cost-state","sessionId":"{OLD_ID}","totalCostUSD":0.01}}"#),
+            format!(r#"{{"type":"user","sessionId":"{OLD_ID}","message":"owner-is-back"}}"#),
+        ],
+    );
+    let back = surface::send(
+        &restarted,
+        &Sender::Session(session_sender),
+        OLD_ID,
+        "to-owner-again",
+        Some("mclh-back"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(back.address, format!("{OLD_ID}@local.node"));
+    wait_for_len(&old_rx, 1).await;
+}
+
+#[tokio::test]
+async fn continued_unregistered_parked_and_subaddress() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("xmsg.db");
+    let proc_root = tmp.path().join("proc");
+    let claude_exe = tmp.path().join("claude-bin");
+    fs::write(&claude_exe, b"fake").unwrap();
+    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    write_fake_proc(&proc_root, 7101, "7101", &claude_exe);
+
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let sessions_dir = tmp.path().join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let old_sock = tmp.path().join("old.sock");
+    let old_rx = spawn_inbox_collector(&old_sock);
+    write_session_file(&sessions_dir, 7101, OLD_ID, &cwd, &old_sock, Some("work"));
+
+    let state = open_app_state(tmp.path(), &db_path, "local.node");
+
+    // 1. Unregistered successor changes nothing.
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{UNREG_ID}"}}"#
+        )],
+    );
+    let resolved_unreg = surface::send(
+        &state,
+        &Sender::Anonymous("tester".into()),
+        OLD_ID,
+        "to-unreg",
+        Some("mclh-unreg"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved_unreg.address, format!("{OLD_ID}@local.node"));
+    wait_for_len(&old_rx, 1).await;
+    old_rx.lock().unwrap().clear();
+
+    // 2. Subaddress `<old>/<child>` does NOT follow continued-in even when NEW_ID is registered.
+    {
+        let db = state.db.lock().unwrap();
+        let now = storage::now_epoch_secs();
+        storage::mark_live(&db, NEW_ID, "claude", now).unwrap();
+        storage::subagent_bind_spawn(&db, OLD_ID, "child-1", Some("worker"), None, now).unwrap();
+    }
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{NEW_ID}"}}"#
+        )],
+    );
+    let sub_sent = surface::send(
+        &state,
+        &Sender::Anonymous("tester".into()),
+        &format!("{OLD_ID}/worker"),
+        "to-subagent",
+        Some("mclh-subagent"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        sub_sent.address.starts_with(OLD_ID),
+        "subaddress must stay on OLD_ID: {}",
+        sub_sent.address
+    );
+    wait_for_len(&old_rx, 1).await;
+    old_rx.lock().unwrap().clear();
+
+    // 3. Registered-but-not-live NEW_ID answers as parked NEW_ID, never falling back to OLD_ID.
+    let queued = surface::send(
+        &state,
+        &Sender::Anonymous("tester".into()),
+        OLD_ID,
+        "to-parked-successor",
+        Some("mclh-parked"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued.address, format!("{NEW_ID}@local.node"));
+    assert_eq!(queued.outcome, "queued");
+    assert_eq!(
+        old_rx.lock().unwrap().len(),
+        0,
+        "old_rx={:?}",
+        *old_rx.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn continued_federation_authority_enforces_successor_targets() {
+    let tmp = TempDir::new().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let proc_root = tmp.path().join("proc");
+    let claude_exe = tmp.path().join("claude-bin");
+    fs::write(&claude_exe, b"fake").unwrap();
+    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    write_fake_proc(&proc_root, 7201, "7201", &claude_exe);
+    write_fake_proc(&proc_root, 7202, "7202", &claude_exe);
+
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let sessions_dir = tmp.path().join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let old_sock = tmp.path().join("old.sock");
+    let new_sock = tmp.path().join("new.sock");
+    let _old_rx = spawn_inbox_collector(&old_sock);
+    let new_rx = spawn_inbox_collector(&new_sock);
+    write_session_file(&sessions_dir, 7201, OLD_ID, &cwd, &old_sock, Some("work"));
+    write_session_file(&sessions_dir, 7202, NEW_ID, &cwd, &new_sock, Some("work"));
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{NEW_ID}"}}"#
+        )],
+    );
+
+    let (alice_cert, alice_key, alice_pin) = generate_self_signed_ed25519("alice.node").unwrap();
+    let (bob_cert, bob_key, bob_pin) = generate_self_signed_ed25519("bob.node").unwrap();
+    let (srv_cert, srv_key, srv_pin) = generate_self_signed_ed25519("srv.node").unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap().to_string();
+
+    let srv_db = Connection::open_in_memory().unwrap();
+    storage::init_db(&srv_db).unwrap();
+    let (notify_tx, _) = tokio::sync::broadcast::channel(32);
+    let srv_fed = Arc::new(FedState {
+        discovery: Default::default(),
+        node_name: "srv.node".into(),
+        peers: Arc::new(PeersMap::new(HashMap::from([
+            (
+                "alice.node".into(),
+                PeerConfig {
+                    name: "alice.node".into(),
+                    pin: Some(alice_pin),
+                    allow: vec!["send".into()],
+                    targets: Some(vec![OLD_ID.into()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bob.node".into(),
+                PeerConfig {
+                    name: "bob.node".into(),
+                    pin: Some(bob_pin),
+                    allow: vec!["send".into()],
+                    targets: Some(vec![NEW_ID.into()]),
+                    ..Default::default()
+                },
+            ),
+        ])))
+        .into(),
+        cert_der: srv_cert,
+        cert_chain_der: vec![],
+        key_der: srv_key,
+        rate_limiter: Arc::new(RateLimiter::new(60, 20)),
+        db: Arc::new(Mutex::new(srv_db)),
+        sessions_dirs: vec![sessions_dir],
+        agy_config: AgyConfig {
+            presence_dir: tmp.path().join("presence"),
+            proc_locks_path: tmp.path().join("locks"),
+            proc_root,
+            agy_bin: "agy".into(),
+            trusted_agy_exes: vec![],
+            brain_dir: tmp.path().join("brain"),
+            ..Default::default()
+        },
+        agy_store: new_agy_store(),
+        pi_store: new_pi_store(),
+        pi_notify_tx: notify_tx.clone(),
+        svc_store: new_svc_store(),
+        svc_notify_tx: notify_tx.clone(),
+        notify_tx,
+        max_body: 65536,
+        max_attachment_bytes: xmsg::attachments::DEFAULT_MAX_ATTACHMENT_BYTES,
+        is_leaf: false,
+        leaf_principal: None,
+        outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+        dynamic_tls: Default::default(),
+        reply_ttl: Duration::from_secs(3600),
+        list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
+    });
+
+    let srv_handle = tokio::spawn(run_fed_listener(listener, Arc::clone(&srv_fed)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let make_client_state = |name: &str, cert: Vec<u8>, key: Vec<u8>| {
+        let db = Connection::open_in_memory().unwrap();
+        storage::init_db(&db).unwrap();
+        let (ntx, _) = tokio::sync::broadcast::channel(16);
+        FedState {
+            discovery: Default::default(),
+            node_name: name.into(),
+            peers: Arc::new(PeersMap::new(HashMap::from([(
+                "srv.node".into(),
+                PeerConfig {
+                    name: "srv.node".into(),
+                    address: srv_addr.clone(),
+                    pin: Some(srv_pin.clone()),
+                    allow: vec!["send".into()],
+                    ..Default::default()
+                },
+            )])))
+            .into(),
+            cert_der: cert,
+            cert_chain_der: vec![],
+            key_der: key,
+            rate_limiter: Arc::new(RateLimiter::new(60, 20)),
+            db: Arc::new(Mutex::new(db)),
+            sessions_dirs: vec![],
+            agy_config: AgyConfig::default(),
+            agy_store: new_agy_store(),
+            pi_store: new_pi_store(),
+            pi_notify_tx: ntx.clone(),
+            svc_store: new_svc_store(),
+            svc_notify_tx: ntx.clone(),
+            notify_tx: ntx,
+            max_body: 65536,
+            max_attachment_bytes: xmsg::attachments::DEFAULT_MAX_ATTACHMENT_BYTES,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: Duration::from_secs(3600),
+            list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
+        }
+    };
+
+    let alice_state = make_client_state("alice.node", alice_cert, alice_key);
+    let bob_state = make_client_state("bob.node", bob_cert, bob_key);
+
+    // Alice is allowed ONLY for OLD_ID, NOT NEW_ID -> denied!
+    let alice_err = send_federated_message(
+        &alice_state,
+        "srv.node",
+        &FedEnvelope {
+            v: 2,
+            id: "mclh-fed-alice".into(),
+            origin: storage::Origin::service("svc", "alice.node"),
+            to: FedTarget {
+                selection: None,
+                r#ref: OLD_ID.into(),
+                expires_at: None,
+            },
+            body: "from-alice".into(),
+            thread_id: "thr-alice".into(),
+            created_at: 1,
+            forwarded: None,
+            attachments: vec![],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(alice_err, AppError::OpDenied(_)),
+        "alice allowed only on OLD_ID must be denied for NEW_ID: {alice_err:?}"
+    );
+
+    // Positive control: Bob is allowed for NEW_ID -> succeeds and delivers to NEW_ID!
+    let bob_ok = send_federated_message(
+        &bob_state,
+        "srv.node",
+        &FedEnvelope {
+            v: 2,
+            id: "mclh-fed-bob".into(),
+            origin: storage::Origin::service("svc", "bob.node"),
+            to: FedTarget {
+                selection: None,
+                r#ref: OLD_ID.into(),
+                expires_at: None,
+            },
+            body: "from-bob".into(),
+            thread_id: "thr-bob".into(),
+            created_at: 1,
+            forwarded: None,
+            attachments: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bob_ok.session_id, NEW_ID);
+    wait_for_len(&new_rx, 1).await;
+
+    srv_handle.abort();
+}

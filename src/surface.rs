@@ -866,17 +866,31 @@ pub(crate) async fn listing_live(
     {
         let db = local.db.lock().map_err(db_err)?;
         let _ = storage::purge_instance_seen(&db, now, reply_ttl.as_secs() as i64);
-        for (claim, e) in pairs {
+        for (claim, e) in &pairs {
             let parent_addr = claim.address();
             current_regs.insert((parent_addr.clone(), "claude".to_string()), claim.reg());
-            out.push(live_entry(
+            let mut entry = live_entry(
                 &parent_addr,
                 false,
                 "claude",
-                e.name,
+                e.name.clone(),
                 user,
                 claim.created_at,
-            ));
+            );
+            if crate::claim::continued::resolve_continued_claude_id(
+                &db,
+                &pairs,
+                local.sessions_dirs,
+                local.node_name,
+                &parent_addr,
+                now,
+                reply_ttl.as_secs() as i64,
+            )
+            .is_some()
+            {
+                entry.status = "continued".to_string();
+            }
+            out.push(entry);
             for sub in storage::list_subagents_for_parent(&db, &parent_addr).map_err(db_err)? {
                 if !sub.is_live(now) {
                     continue;
@@ -2468,16 +2482,17 @@ pub(crate) async fn push_reply_presented(
 
     match ret_harness {
         "claude" => {
-            match crate::claim::resolve_claude_session_and_deliver(
+            match crate::claim::resolve_claude_session_and_deliver_continued(
                 local.db,
                 &local.agy_config.proc_root,
                 local.sessions_dirs,
                 local.node_name,
                 ret_session_id,
+                local.reply_ttl.as_secs() as i64,
             )
             .await
             {
-                Ok((_session, socket_path)) if socket_path.exists() => {
+                Ok((_target_id, _session, socket_path)) if socket_path.exists() => {
                     // Deliberate parity: local Send (`deliver_with_in_reply_to_until`) passes
                     // `|| None` for `check_owner` (only `deliver_federated_until` attaches an owner
                     // tag), so local Claude Reply uses `encode_transport_line` (`owner = None`).
@@ -2501,14 +2516,14 @@ pub(crate) async fn push_reply_presented(
                         }
                     }
                 }
-                Ok(_) => (
+                Ok((target_id, _, _)) => (
                     "sender_gone",
-                    Some("gone: claude inbox socket missing".to_string()),
+                    Some(format!("gone: claude inbox socket missing for {target_id}")),
                 ),
-                Err(e @ (AppError::Gone { .. } | AppError::NotFound(_))) => {
+                Err((_target_id, e @ (AppError::Gone { .. } | AppError::NotFound(_)))) => {
                     ("sender_gone", Some(format_app_error(&e)))
                 }
-                Err(e) => ("push_failed", Some(format_app_error(&e))),
+                Err((_target_id, e)) => ("push_failed", Some(format_app_error(&e))),
             }
         }
         "agy" => {
@@ -5272,6 +5287,16 @@ async fn deliver_reply(
                 registration.as_deref(),
             )
             .map_err(db_err)?;
+            if caller.harness == "claude" {
+                crate::awaited_reply::complete_continued_claude(
+                    &tx,
+                    message_id,
+                    &caller.session_id,
+                    &reply_id,
+                    state.local().sessions_dirs,
+                )
+                .map_err(db_err)?;
+            }
         }
         tx.commit().map_err(db_err)?;
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());
