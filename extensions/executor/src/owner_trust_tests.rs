@@ -557,7 +557,7 @@ fn existing_pane_view_refuses_wrong_peer_uid() {
             session_id: "s1".into(),
         },
     };
-    let wrong_peer = crate::unix::PeerWitness {
+    let wrong_peer = crate::auth::PeerWitness {
         uid: xmsg::client::current_uid() + 1,
         pid: Some(1234),
     };
