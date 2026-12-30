@@ -1670,3 +1670,55 @@ fn claude_observe_retry_safe_when_journal_busy_between_two_observe_calls() {
         Ok(Receipt::Completed((&marker).into()))
     );
 }
+
+#[test]
+fn rv2_role_handover_between_reserve_and_final_transaction() {
+    for (label, moved, unlisted) in [
+        ("control", false, false),
+        ("handover", true, false),
+        ("unlisted", false, true),
+    ] {
+        let (_dir, _cfg, mut j) = setup();
+        let a = Fake {
+            gated: true,
+            ..Fake::default()
+        };
+        let r = review(&mut j, &a, "op");
+        j.db.execute(
+            "UPDATE configuration SET body=json_set(body,'$.approval',json('{\"approvers\":[{\"kind\":\"role\",\"name\":\"o\"}],\"notify\":[]}'))",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO role_holders(role,session_address,epoch,updated_at) VALUES('o','a@n',1,0)",
+            [],
+        )
+        .unwrap();
+        let auth = serde_json::to_string(&DecisionAuthority::Role {
+            door: DecisionDoor::ApprovalChannel,
+            role: "o".into(),
+            session: "a@n".into(),
+            epoch: 1,
+        })
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO compact_decisions(digest,allowed,consumed,decided_ms,authority) VALUES(?1,1,0,100000,?2)",
+            params![r.digest().unwrap(), auth],
+        )
+        .unwrap();
+        let _res = reserve(&mut j, &actor(), &r, &a, &NOW).unwrap();
+        if moved {
+            j.db.execute("UPDATE role_holders SET session_address='b@n',epoch=2", [])
+                .unwrap();
+        }
+        if unlisted {
+            j.db.execute(
+                "UPDATE configuration SET body=json_set(body,'$.approval',json('{\"approvers\":[{\"kind\":\"operator\"}],\"notify\":[]}'))",
+                [],
+            )
+            .unwrap();
+        }
+        let bar = barrier(&mut j, &actor(), &r, &a, &NOW);
+        assert_eq!(bar.is_ok(), !moved && !unlisted, "{label}: {bar:?}");
+    }
+}

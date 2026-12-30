@@ -170,15 +170,35 @@ pub struct OwnerConfig {
     pub compact_claude_enabled: bool,
 }
 impl OwnerConfig {
+    #[cfg(test)]
     pub(crate) fn validate(&self) -> Result<(), ErrorCode> {
         self.validate_with_bridge(false)
     }
+    #[cfg(test)]
     pub(crate) fn validate_with_bridge(&self, bridge_configured: bool) -> Result<(), ErrorCode> {
         self.validate_config(bridge_configured)
             .map_err(|_| ErrorCode::InvalidConfiguration)
     }
 
+    pub(crate) fn validate_with_bridge_and_owner_trust(
+        &self,
+        bridge_configured: bool,
+        owner_trust: bool,
+    ) -> Result<(), ErrorCode> {
+        self.validate_config_with_owner_trust(bridge_configured, owner_trust)
+            .map_err(|_| ErrorCode::InvalidConfiguration)
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_config(&self, bridge_configured: bool) -> Result<(), String> {
+        self.validate_config_with_owner_trust(bridge_configured, false)
+    }
+
+    pub(crate) fn validate_config_with_owner_trust(
+        &self,
+        bridge_configured: bool,
+        owner_trust: bool,
+    ) -> Result<(), String> {
         let limits = &self.stall_notice_limits;
         if !(1..=256).contains(&limits.per_session)
             || !(1..=16).contains(&limits.attempts)
@@ -212,7 +232,7 @@ impl OwnerConfig {
         if let Some(reason) = self
             .approval
             .as_ref()
-            .and_then(|a| a.refusal_with_bridge(bridge_configured))
+            .and_then(|a| a.refusal_with_bridge_and_owner_trust(bridge_configured, owner_trust))
         {
             return Err(format!("control.approval: {reason}"));
         }
@@ -372,6 +392,12 @@ pub enum AdminCommand {
         request_id: String,
         expected_revision: u64,
         profile_id: String,
+    },
+    SetRoleHolder {
+        request_id: String,
+        expected_revision: u64,
+        role: String,
+        session_address: String,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,27 +589,9 @@ impl ControlService {
         configuration: OwnerConfig,
         credentials: ProvisionedCredentials,
     ) -> Result<Self, ErrorCode> {
-        configuration.validate()?;
-        let database_path = crate::unix::private_parent(path, uid)?;
-        let mut epoch = [0u8; 16];
-        getrandom::fill(&mut epoch).map_err(|_| ErrorCode::Storage)?;
-        Ok(Self {
-            journal: Mutex::new(Journal::open(&database_path, &configuration)?),
-            uid,
-            pane_source: None,
-            credentials,
-            attestor: Box::new(auth::Unavailable),
-            next_call: AtomicU64::new(1),
-            bridge: None,
-            owner_trust: false,
-            runtime_epoch: hex::encode(epoch),
-            clock: Box::new(SystemClock),
-            #[cfg(test)]
-            after_attestation: Mutex::new(None),
-            #[cfg(test)]
-            on_journal_contended: Mutex::new(None),
-        })
+        Self::open_inner(path, uid, configuration, credentials, None, false)
     }
+
     pub fn open_with_daemon_attribution(
         path: &Path,
         uid: u32,
@@ -592,27 +600,9 @@ impl ControlService {
         bridge: DaemonAttributionConfig,
     ) -> Result<Self, ErrorCode> {
         bridge.validate(uid)?;
-        configuration.validate_with_bridge(true)?;
-        let database_path = crate::unix::private_parent(path, uid)?;
-        let mut epoch = [0u8; 16];
-        getrandom::fill(&mut epoch).map_err(|_| ErrorCode::Storage)?;
-        Ok(Self {
-            journal: Mutex::new(Journal::open(&database_path, &configuration)?),
-            uid,
-            pane_source: None,
-            credentials,
-            attestor: Box::new(auth::Unavailable),
-            next_call: AtomicU64::new(1),
-            bridge: Some(bridge),
-            owner_trust: false,
-            runtime_epoch: hex::encode(epoch),
-            clock: Box::new(SystemClock),
-            #[cfg(test)]
-            after_attestation: Mutex::new(None),
-            #[cfg(test)]
-            on_journal_contended: Mutex::new(None),
-        })
+        Self::open_inner(path, uid, configuration, credentials, Some(bridge), false)
     }
+
     /// Attests every same-UID lifecycle caller as the owner; no daemon bridge is consulted.
     pub fn open_owner_trust(
         path: &Path,
@@ -620,15 +610,16 @@ impl ControlService {
         configuration: OwnerConfig,
         credentials: ProvisionedCredentials,
     ) -> Result<Self, ErrorCode> {
-        let mut service = Self::open(path, uid, configuration, credentials)?;
+        let mut service = Self::open_inner(path, uid, configuration, credentials, None, true)?;
         service.attestor = Box::new(auth::OwnerUid);
-        service.owner_trust = true;
         Ok(service)
     }
+
     #[cfg(test)]
     pub(crate) fn set_attestor(&mut self, attestor: Box<dyn crate::auth::HostAttestor>) {
         self.attestor = attestor;
     }
+
     #[cfg(test)]
     pub(crate) fn open_owner_trust_with_bridge(
         path: &Path,
@@ -639,10 +630,39 @@ impl ControlService {
     ) -> Result<Self, ErrorCode> {
         bridge.validate(uid)?;
         let mut service =
-            Self::open_with_daemon_attribution(path, uid, configuration, credentials, bridge)?;
+            Self::open_inner(path, uid, configuration, credentials, Some(bridge), true)?;
         service.attestor = Box::new(auth::OwnerUid);
-        service.owner_trust = true;
         Ok(service)
+    }
+
+    fn open_inner(
+        path: &Path,
+        uid: u32,
+        configuration: OwnerConfig,
+        credentials: ProvisionedCredentials,
+        bridge: Option<DaemonAttributionConfig>,
+        owner_trust: bool,
+    ) -> Result<Self, ErrorCode> {
+        configuration.validate_with_bridge_and_owner_trust(bridge.is_some(), owner_trust)?;
+        let database_path = crate::unix::private_parent(path, uid)?;
+        let mut epoch = [0u8; 16];
+        getrandom::fill(&mut epoch).map_err(|_| ErrorCode::Storage)?;
+        Ok(Self {
+            journal: Mutex::new(Journal::open(&database_path, &configuration)?),
+            uid,
+            pane_source: None,
+            credentials,
+            attestor: Box::new(auth::Unavailable),
+            next_call: AtomicU64::new(1),
+            bridge,
+            owner_trust,
+            runtime_epoch: hex::encode(epoch),
+            clock: Box::new(SystemClock),
+            #[cfg(test)]
+            after_attestation: Mutex::new(None),
+            #[cfg(test)]
+            on_journal_contended: Mutex::new(None),
+        })
     }
     pub(crate) fn owner_trust_enabled(&self) -> bool {
         self.owner_trust
@@ -1091,6 +1111,16 @@ impl ControlService {
         now: i64,
     ) -> Result<u64, ErrorCode> {
         self.authorize_role(peer, credential, CredentialRole::Owner)?;
+        if matches!(command, AdminCommand::SetRoleHolder { .. }) && !self.owner_trust {
+            return Err(ErrorCode::GrantDenied);
+        }
+        if let AdminCommand::ReplacePolicy {
+            configuration: ref new,
+            ..
+        } = command
+        {
+            new.validate_with_bridge_and_owner_trust(self.bridge.is_some(), self.owner_trust)?;
+        }
         self.journal
             .lock()
             .map_err(|_| ErrorCode::Storage)?
@@ -1123,6 +1153,26 @@ impl ControlService {
             return Err(ErrorCode::CredentialDenied);
         }
         Ok(())
+    }
+
+    pub(crate) fn role_action(
+        &self,
+        peer: PeerWitness,
+        credential: &[u8],
+        call: crate::approval::ApprovalChannelRoleCall,
+    ) -> Result<serde_json::Value, ErrorCode> {
+        self.authorize_role(peer, credential, CredentialRole::ApprovalChannel)?;
+        if !self.owner_trust {
+            return Err(ErrorCode::GrantDenied);
+        }
+        let now = self.clock.now();
+        if now <= 0 {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        self.journal
+            .lock()
+            .map_err(|_| ErrorCode::Storage)?
+            .role_action(call, now)
     }
 
     pub(crate) fn native_approval(

@@ -1612,6 +1612,7 @@ class MissionControlClient {
                 "activity",
                 "executor",
                 "commands",
+                "decision_decider_v1",
                 "send",
                 "transcript",
                 "harness_transcript",
