@@ -560,6 +560,10 @@ name = "peer_executor_rights"
 path = "tests/peer_executor_rights.rs"
 required-features = ["daemon"]
 [[test]]
+name = "approver_role"
+path = "tests/approver_role.rs"
+required-features = ["daemon"]
+[[test]]
 name = "service_exec"
 path = "tests/service_exec.rs"
 required-features = ["daemon"]

@@ -454,19 +454,35 @@ pub(crate) fn decide_in_tx(
     clock: &dyn WallClock,
 ) -> Result<()> {
     let cfg = config(tx)?;
-    if !matches!(
-        authority,
+    let policy = cfg.approval.unwrap_or_default();
+    match authority {
         DecisionAuthority::ApprovalChannel {
             door: DecisionDoor::ApprovalChannel,
             ..
+        } => {
+            if !policy.approvers.contains(&ApproverSelector::Operator {}) {
+                return Err(ErrorCode::GrantDenied);
+            }
         }
-    ) || !cfg
-        .approval
-        .unwrap_or_default()
-        .approvers
-        .contains(&ApproverSelector::Operator {})
-    {
-        return Err(ErrorCode::GrantDenied);
+        DecisionAuthority::Role {
+            door: DecisionDoor::ApprovalChannel,
+            role,
+            session,
+            epoch,
+        } => {
+            let listed = policy
+                .approvers
+                .iter()
+                .any(|s| matches!(s, ApproverSelector::Role { name } if name == role));
+            if !listed {
+                return Err(ErrorCode::GrantDenied);
+            }
+            let current = crate::journal::role_holder_in_tx(tx, role)?;
+            if current != Some((session.clone(), *epoch)) {
+                return Err(ErrorCode::GrantDenied);
+            }
+        }
+        _ => return Err(ErrorCode::GrantDenied),
     }
     let review = prepared_review_by_digest(tx, digest)?.ok_or(ErrorCode::PendingMismatch)?;
     if !review.gated || review.policy != cfg.revision {
@@ -713,7 +729,7 @@ pub(crate) fn discover_claude_capability(
         capability_revision: revision,
     }
 }
-fn valid_time(r: &Review, clock: &dyn WallClock) -> Result<i64> {
+pub(crate) fn valid_time(r: &Review, clock: &dyn WallClock) -> Result<i64> {
     let now = clock.now_ms();
     let window = review_window_ms(r.gated);
     if now <= 0 || now >= r.expires || now < r.expires - window {
@@ -738,7 +754,65 @@ fn recheck(
     {
         return Err(ErrorCode::RequestConflict);
     }
-    valid_time(r, clock)
+    let now = valid_time(r, clock)?;
+    if r.gated {
+        check_gated_authority(tx, r, now, false)?;
+    }
+    Ok(now)
+}
+
+pub(crate) fn check_gated_authority(
+    tx: &Transaction,
+    r: &Review,
+    now: i64,
+    require_unconsumed: bool,
+) -> Result<()> {
+    let sql = if require_unconsumed {
+        "SELECT authority FROM compact_decisions WHERE digest=? AND allowed=1 AND consumed=0 AND decided_ms<=?"
+    } else {
+        "SELECT authority FROM compact_decisions WHERE digest=? AND allowed=1 AND decided_ms<=?"
+    };
+    let authority_raw: Option<String> = tx
+        .query_row(sql, params![r.digest()?, now], |row| row.get(0))
+        .optional()
+        .map_err(metadata_error)?;
+    let Some(authority_raw) = authority_raw else {
+        return Err(ErrorCode::ApprovalChannelRequired);
+    };
+    let authority: DecisionAuthority =
+        serde_json::from_str(&authority_raw).map_err(|_| ErrorCode::Storage)?;
+    let cfg = config(tx)?;
+    let policy = cfg.approval.unwrap_or_default();
+    match &authority {
+        DecisionAuthority::ApprovalChannel {
+            door: DecisionDoor::ApprovalChannel,
+            ..
+        } => {
+            if !policy.approvers.contains(&ApproverSelector::Operator {}) {
+                return Err(ErrorCode::GrantDenied);
+            }
+            Ok(())
+        }
+        DecisionAuthority::Role {
+            door: DecisionDoor::ApprovalChannel,
+            role,
+            session,
+            epoch,
+        } => {
+            let listed = policy
+                .approvers
+                .iter()
+                .any(|s| matches!(s, ApproverSelector::Role { name } if name == role));
+            if !listed {
+                return Err(ErrorCode::GrantDenied);
+            }
+            if crate::journal::role_holder_in_tx(tx, role)? != Some((session.clone(), *epoch)) {
+                return Err(ErrorCode::GrantDenied);
+            }
+            Ok(())
+        }
+        _ => Err(ErrorCode::GrantDenied),
+    }
 }
 
 fn reserve(
@@ -759,10 +833,13 @@ fn reserve(
     require_available(&tx, &target(&r.command))?;
     let now = recheck(&tx, actor, r, manager, clock)?;
     if r.gated {
-        let consumed=tx.execute(
-            "UPDATE compact_decisions SET consumed=1 WHERE digest=? AND allowed=1 AND consumed=0 AND decided_ms<=?",
-            params![r.digest()?,now],
-        ).map_err(metadata_error)?;
+        check_gated_authority(&tx, r, now, true)?;
+        let consumed = tx
+            .execute(
+                "UPDATE compact_decisions SET consumed=1 WHERE digest=? AND allowed=1 AND consumed=0 AND decided_ms<=?",
+                params![r.digest()?, now],
+            )
+            .map_err(metadata_error)?;
         if consumed != 1 {
             return Err(ErrorCode::ApprovalChannelRequired);
         }
@@ -771,7 +848,7 @@ fn reserve(
     tx.commit().map_err(metadata_error)?;
     Ok(None)
 }
-fn barrier(
+pub(crate) fn barrier(
     j: &mut Journal,
     actor: &TrustedPrincipal,
     r: &Review,
@@ -833,6 +910,49 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     )
     .map_err(metadata_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_prepared(
+    db: &rusqlite::Connection,
+    session_id: &str,
+    generation: u64,
+    policy: u64,
+    expires_ms: i64,
+) -> Result<String> {
+    let review = Review {
+        command: Command {
+            execution: ExecutionRef {
+                node: "host-a".into(),
+                session_id: session_id.into(),
+                generation,
+                turn_id: None,
+            },
+            epoch: 1,
+            revision: vec![1],
+            reason: Reason::Operator,
+            op: "op-1".into(),
+        },
+        actor: "owner".into(),
+        identity: "{\"session_id\":\"sess-c\",\"generation\":1}".into(),
+        binding: None,
+        policy,
+        gated: true,
+        expires: expires_ms,
+        nonce: [1; 16],
+    };
+    let digest = review.digest()?;
+    db.execute(
+        "INSERT OR REPLACE INTO compactions VALUES('owner','op-1',?1,?2,1,?3,?4,'prepared')",
+        params![
+            session_id,
+            generation as i64,
+            digest,
+            serde_json::to_string(&review).map_err(storage)?
+        ],
+    )
+    .map_err(metadata_error)?;
+    Ok(digest)
 }
 
 #[cfg(test)]

@@ -1069,7 +1069,8 @@ Omitting the policy gives these settings:
 
 - `approvers` is a closed list of exact-match selectors; there is no wildcard.
   `operator` uses the approval channel below: the approval socket, the approval credential and
-  a fresh per-request confirmation.
+  a fresh per-request confirmation; `{ "kind": "role", "name": "<role>" }` (unreleased; requires `owner_trust`)
+  delegates approval-channel decisions to a daemon-verified main session holding that role.
 - `{ "kind": "agent", "principal": "<verified xmsg principal>" }`:
   a named agent answering on the lifecycle door, admitted only with a verified
   attribution from the [daemon caller-attribution bridge](#daemon-caller-attribution-bridge)
@@ -1099,7 +1100,7 @@ Omitting the policy gives these settings:
 - The executor policy selects the approval channel or an expressly named agent.
   Mission Control separately checks the browser's scoped `approve` permission.
   Remote approval also requires an executor `approve` grant for the exact remote
-  principal and target. Templates cannot grant approval through `lifecycle_verbs`.
+  principal and target (which also covers reviewing pending compaction approvals). Templates cannot grant approval through `lifecycle_verbs`.
   Editing the executor policy changes its revision and makes parked requests stale.
 - Nothing approves automatically. A decision is recorded only for an admitted
   `approve` request; a request nobody answers expires and is cancelled.
@@ -1133,9 +1134,10 @@ approval-channel names.
 ### Who decided
 
 Each recorded decision stores its `decider`:
-`{"kind":"approval_channel","door":"approval_channel"}` for the approval channel, or
+`{"kind":"approval_channel","door":"approval_channel"}` for the approval channel,
 `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}` for
-the agent door. Each kind has its own record shape. Decisions recorded before the
+the agent door, or `{"kind":"role","door":"approval_channel","role":…,"session":…,"epoch":…}`
+for a delegated approver role (unreleased). Each kind has its own record shape. Decisions recorded before the
 field existed read as approval-channel decisions. Status
 shows the newest as [`last_decision`](#status-attention).
 
@@ -2055,6 +2057,43 @@ cannot create an unbounded worker queue. Same-UID code can occupy all four
 slots, making attribution unavailable; ordinary messaging remains independent.
 Expiry is checked again after the executor acquires its admission lock and at
 the effect boundary.
+
+### Delegated approver role (unreleased)
+
+This capability is planned and unreleased. With `owner_trust` enabled, an approval
+policy (`control.approval.approvers`) may include `{"kind": "role", "name": "<role>"}`
+(without `owner_trust`, `role` selectors are refused). The owner assigns the initial
+holder (`<session_id>@<node>` on the executor's own node, never a label, service, or
+subagent) via `xmsg-executor set-role-holder`. A current holder may stage a successor
+with `handover` or cancel it with `withdraw`; only the named successor may `accept`,
+which advances the role `epoch` and invalidates prior-epoch decisions and handovers.
+Removing a role from an adopted policy deletes its holder and pending handover in the
+same transaction.
+
+The daemon constructs the `session` carrier from `http.sock` peer credentials (`pid`
+and process `start_time`) and refuses requests on `http.sock` that supply a `carrier`
+or `operator` field, or come from anything other than a main session of a supported
+harness (`claude`, `codex`, `agy`, or `pi` with its own session ID, no parent/subagent,
+and not a `svc`/`daemon`; background main sessions such as Claude `kind: "bg"` are
+allowed). Other harnesses, services, and subagents cannot hold the role because they
+do not have a verified parentless main harness session identity; for Codex, calls
+missing runtime `_meta` (`sessionId`/`threadId`), unregistered sessions, or subagents
+are refused at caller tracing before reaching the executor. The
+executor verifies the live OS process (`pid`, `start_time`) and process lineage against
+parked executions (refusing when lineage cannot be determined, including on macOS).
+Audit rows record `role:<name>` as principal and `<session>@<node>` as
+`carrier_asserted_actor`. "Who decided" (`last_decision.decider`) includes `role`
+(with `role`, `session`, and `epoch` stored in the `role_decisions` side table while
+`decisions.decider` stays `r19`-compatible `agent` form). Rollback order: remove
+`role` from the policy, restart the new executor so it adopts the non-role policy,
+stop or wait for live executions with pending role decisions to settle (an undelivered
+role decision becomes `cancelled` on restart or under `r19`), then roll
+back to `r19`. Within one UID, this is a cooperative rule, not a trust
+boundary; if a subagent shares its parent's PID on `http.sock` without a distinct
+session record, the daemon cannot distinguish them by OS peer credentials.
+An unknown session `kind` can take the role (only `subagent`, `daemon`, and
+`svc` harnesses are blocked), and a small race window remains in the supervisor's
+later Claude write.
 
 ## Remote principal
 

@@ -313,7 +313,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["label_manage_v2", ...ATTENTION_CAPABILITIES, "observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["label_manage_v2", ...ATTENTION_CAPABILITIES, "observe", "activity", "executor", "commands", "approval_review_detail_v1", "decision_decider_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "endpoint_custom_title", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -554,7 +554,11 @@ export interface ExecutorAttention {
   not_supported: ("awaiting_answer" | "scheduled_wake")[];
   refused_permissions: number;
   pending_approval?: ExecutorPendingApproval;
-  last_decision?: { approval_id: string; delivery?: string };
+  last_decision?: {
+    approval_id: string;
+    delivery?: string;
+    decider?: { kind: string; actor?: string; role?: string; session?: string };
+  };
   blocked?: ExecutorAttentionBlock | null;
   stall?: {
     reason: ExecutorStallReason;
@@ -1615,11 +1619,21 @@ function decodeExecutorView(raw: unknown): ExecutorView {
     }
     if (att.last_decision !== undefined && att.last_decision !== null) {
       const c = `${a}.last_decision`;
-      const ld = asObject(att.last_decision, c, new Set(["approval_id", "delivery"]));
+      const ld = asObject(att.last_decision, c, new Set(["approval_id", "delivery", "decider"]));
       attention.last_decision = {
         approval_id: asString(ld.approval_id, `${c}.approval_id`),
         ...(ld.delivery !== undefined ? { delivery: asString(ld.delivery, `${c}.delivery`) } : {}),
       };
+      if (ld.decider !== undefined && ld.decider !== null) {
+        const dc = `${c}.decider`;
+        const d = asObject(ld.decider, dc, new Set(["kind", "actor", "role", "session"]));
+        attention.last_decision.decider = {
+          kind: asString(d.kind, `${dc}.kind`),
+          ...(d.actor !== undefined ? { actor: asString(d.actor, `${dc}.actor`) } : {}),
+          ...(d.role !== undefined ? { role: asString(d.role, `${dc}.role`) } : {}),
+          ...(d.session !== undefined ? { session: asString(d.session, `${dc}.session`) } : {}),
+        };
+      }
     }
     if (att.blocked !== undefined && att.blocked !== null) {
       const blocked = asObject(

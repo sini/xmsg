@@ -2206,3 +2206,62 @@ test("transient error and live gap classifiers keep refusals and policy/generati
     assert.equal(isTransientLiveGap(reason), false, reason);
   }
 });
+
+test("executor last_decision decodes r19 base shape, operator decision, and role decision", () => {
+  const row = (ld) => ({
+    session_id: "s1",
+    generation: 1,
+    team_id: "t1",
+    harness: "claude",
+    repo_identity: "r1",
+    base_revision: "b1",
+    state: "working",
+    ready: true,
+    address: null,
+    observed_at: 1,
+    attention: {
+      state: "working",
+      stop_reason: null,
+      not_supported: [],
+      refused_permissions: 0,
+      ...(ld ? { last_decision: ld } : {}),
+    },
+  });
+  const decode = (ld) => decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "event",
+    sub: "roster",
+    seq: 1,
+    cursor: "c",
+    at: 1,
+    delta: {
+      kind: "executor_changed",
+      node: "n1",
+      delivery: "live",
+      observed_at: 1,
+      available: { state: "ok" },
+      truncated: false,
+      sessions: [row(ld)],
+      templates: [],
+      commands: [],
+    },
+  })).delta.sessions[0].attention.last_decision;
+
+  assert.deepEqual(decode({ approval_id: "a", delivery: "submitted" }), {
+    approval_id: "a",
+    delivery: "submitted",
+  });
+  assert.deepEqual(decode({ approval_id: "a", delivery: "submitted", decider: { kind: "approval_channel" } }), {
+    approval_id: "a",
+    delivery: "submitted",
+    decider: { kind: "approval_channel" },
+  });
+  assert.deepEqual(
+    decode({ approval_id: "a", delivery: "submitted", decider: { kind: "role", role: "orchestrator", session: "x@n" } }),
+    {
+      approval_id: "a",
+      delivery: "submitted",
+      decider: { kind: "role", role: "orchestrator", session: "x@n" },
+    },
+  );
+});

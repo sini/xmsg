@@ -2836,7 +2836,10 @@ impl Issuer {
             issuer,
             subject,
             ..
-        } = state.approval_decision_carrier(record_id).ok()??;
+        } = state.approval_decision_carrier(record_id).ok()??
+        else {
+            return None;
+        };
         Some(RemoteActorConfig {
             iss: issuer,
             sub: subject,
@@ -2865,7 +2868,10 @@ impl Issuer {
                 issuer,
                 subject,
                 ..
-            } = state.approval_decision_carrier(record_id).ok()??;
+            } = state.approval_decision_carrier(record_id).ok()??
+            else {
+                return None;
+            };
             return Some(DecideActor {
                 identity: RemoteActorConfig {
                     iss: issuer,

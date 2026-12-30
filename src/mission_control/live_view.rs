@@ -135,7 +135,10 @@ pub(super) fn actor(
         issuer,
         subject,
         ..
-    } = state.approval_decision_carrier(&record.record_id).ok()??;
+    } = state.approval_decision_carrier(&record.record_id).ok()??
+    else {
+        return None;
+    };
     Some(super::executor_wire::RemoteActorConfig {
         iss: issuer,
         sub: subject,

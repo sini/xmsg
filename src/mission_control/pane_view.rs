@@ -143,7 +143,10 @@ fn remote_actor(
         issuer,
         subject,
         ..
-    } = state.approval_decision_carrier(&record.record_id).ok()??;
+    } = state.approval_decision_carrier(&record.record_id).ok()??
+    else {
+        return None;
+    };
     Some(RemoteActorConfig {
         iss: issuer,
         sub: subject,

@@ -9641,3 +9641,207 @@ fn f1_retry_metadata_caps_busy_timeout_to_remaining_deadline() {
             .unwrap();
     assert_eq!(restored, 5000);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn role_decision_refused_by_submit_native_decision_returns_to_pending_for_operator() {
+    use std::os::unix::process::CommandExt;
+
+    let mut f = fixture();
+    let op = pending_decision(&mut f);
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("30");
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut kid = cmd.spawn().unwrap();
+    let policy = crate::approval::ApprovalPolicy {
+        approvers: vec![
+            crate::approval::ApproverSelector::Role {
+                name: "orchestrator".into(),
+            },
+            crate::approval::ApproverSelector::Operator {},
+        ],
+        notify: vec![],
+    };
+    f.configuration.owner_trust = true;
+    f.configuration.control.approval = Some(policy.clone());
+    let rp = replace_adapter_policy(&f);
+    {
+        let mut j = f.service.journal.lock().unwrap();
+        j.runtime_policy = Some(rp);
+        j.db.execute(
+            "UPDATE configuration SET body=json_set(body,'$.approval',json(?1))",
+            [serde_json::to_string(&policy).unwrap()],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO role_holders(role,session_address,epoch,updated_at) VALUES('orchestrator','orch-1@node',1,0)",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "UPDATE executions SET diagnostic_pid=?1",
+            [i64::from(kid.id())],
+        )
+        .unwrap();
+    }
+
+    let pid = std::process::id();
+    let start_time = crate::journal::read_proc_stat(pid)
+        .unwrap()
+        .starttime
+        .unwrap();
+    let mut role_call = op.clone();
+    role_call.carrier = Some(crate::approval::ApprovalChannelCarrier::Session {
+        address: "orch-1@node".into(),
+        pid,
+        start_time: start_time.clone(),
+    });
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, role_call.clone())
+        .unwrap();
+
+    // Handover advances epoch to 2 and moves holder to orch-2@node before delivery.
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE role_holders SET session_address='orch-2@node',epoch=2 WHERE role='orchestrator'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let Action::Approve(ref approve_args) = op.request.action else {
+        panic!("expected Approve action");
+    };
+    let approval_id = approve_args.approval_id.clone();
+    let call_submit = |f: &mut Fixture, at: i64| -> (Result<(), ErrorCode>, Vec<u8>) {
+        use std::io::Read;
+        let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let result = {
+            let mut io = crate::supervisor::DeadlineIo::new(
+                &mut writer,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+            .unwrap();
+            f.service.journal.lock().unwrap().submit_native_decision(
+                &approval_id,
+                &mut f.driver,
+                EPOCH,
+                &|| Ok(at),
+                &mut io,
+            )
+        };
+        drop(writer);
+        let mut wire = vec![];
+        reader.read_to_end(&mut wire).unwrap();
+        (result, wire)
+    };
+
+    // submit_native_decision refuses the stale role decision, resets to pending, deletes
+    // role_decisions, clears the replay entry so former holder retry gets GrantDenied, and
+    // audits role:orchestrator.
+    let (res, wire) = call_submit(&mut f, 105);
+    assert_eq!(res, Err(ErrorCode::GrantDenied));
+    assert!(wire.is_empty());
+
+    {
+        let j = f.service.journal.lock().unwrap();
+        let state: String =
+            j.db.query_row(
+                "SELECT state FROM native_pending WHERE approval_id=?1",
+                [&approval_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "pending");
+        let rd_count: i64 =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM role_decisions WHERE approval_id=?1",
+                [&approval_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rd_count, 0);
+        let audit_principal: String = j
+            .db
+            .query_row(
+                "SELECT principal FROM audit WHERE event LIKE 'native_decision_refused:%' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_principal, "role:orchestrator");
+    }
+
+    // Former holder's retry reports GrantDenied, not allow_once.
+    assert!(matches!(
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, role_call.clone()),
+        Err(ErrorCode::GrantDenied)
+    ));
+
+    // Same request_id with different content is refused (RequestConflict) because requests row is kept.
+    let mut changed_role_call = role_call.clone();
+    if let Action::Approve(ref mut a) = changed_role_call.request.action {
+        a.decision = crate::protocol::Decision::Deny;
+    }
+    assert!(matches!(
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, changed_role_call),
+        Err(ErrorCode::RequestConflict)
+    ));
+
+    // Agent decider's requests row survives refused delivery too.
+    {
+        let j = f.service.journal.lock().unwrap();
+        let req_count: i64 =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM requests WHERE request_id=?1",
+                [&role_call.request.request_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req_count, 1);
+    }
+
+    // Operator approves -> Status / journal_reports shows ApprovalChannel, not Role.
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, op.clone())
+        .unwrap();
+    // Former holder's retry STILL reports GrantDenied even after operator decides.
+    assert!(matches!(
+        f.service.native_approval(peer(), APPROVAL_PROOF, role_call),
+        Err(ErrorCode::GrantDenied)
+    ));
+    let (res2, wire2) = call_submit(&mut f, 106);
+    assert_eq!(res2, Ok(()));
+    assert!(!wire2.is_empty());
+    {
+        let j = f.service.journal.lock().unwrap();
+        let (status, _) = crate::execution::journal_reports(
+            &j.db,
+            &Target::Session {
+                session_id: "session-1".into(),
+            },
+            106,
+        )
+        .unwrap();
+        let last = status.attention.last_decision.expect("last_decision");
+        assert!(
+            matches!(
+                last.decider,
+                crate::approval::DecisionAuthority::ApprovalChannel { .. }
+            ),
+            "expected ApprovalChannel, got {:?}",
+            last.decider
+        );
+    }
+
+    let _ = kid.kill();
+    let _ = kid.wait();
+}

@@ -236,6 +236,19 @@ export function decisionDelivery(approvalId: string, last: ExecutorSessionRow["a
   return d === "submitted" ? "Response submitted" : d === "unknown" ? "Delivery unknown" : d ? "Not submitted" : "";
 }
 
+/** Human-readable decider label from `attention.last_decision`, or `""` when absent. */
+export function decisionDeciderLabel(last: ExecutorSessionRow["attention"]["last_decision"]): string {
+  const dec = last?.decider;
+  if (!dec) return "";
+  if (dec.kind === "role") {
+    const role = dec.role ?? "role";
+    return dec.session ? `role ${role} (${dec.session})` : `role ${role}`;
+  }
+  if (dec.kind === "approval_channel") return "";
+  if (dec.actor) return dec.actor;
+  return dec.kind;
+}
+
 export function approvalDecisionKey(node: string, sessionId: string, generation: number, approvalRef: string): string {
   return JSON.stringify([node, sessionId, generation, approvalRef]);
 }

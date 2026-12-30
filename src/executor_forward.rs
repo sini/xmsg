@@ -1069,6 +1069,225 @@ fn forward_approval(
     )
 }
 
+pub(crate) fn session_approval_review(
+    db: &Arc<Db>,
+    carrier: crate::mission_control::executor_wire::ApprovalChannelDecisionCarrier,
+    session_id: &str,
+    generation: u64,
+    approval_id: &str,
+    review_detail: bool,
+    deadline: Instant,
+) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    let target = configured(db).ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "executor forward approval not configured".to_owned(),
+    ))?;
+    let config = target.config.approval.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "executor approval channel not configured".to_owned(),
+    ))?;
+    let pending = exact_pending(
+        config,
+        session_id,
+        generation,
+        &ReviewArgs {
+            approval_id: approval_id.to_owned(),
+            review_detail,
+        },
+        &carrier,
+        deadline,
+        || true,
+    )
+    .map_err(|(code, _)| match code {
+        "approval_denied" => (StatusCode::FORBIDDEN, code.to_owned()),
+        "approval_unreachable" => (StatusCode::BAD_GATEWAY, code.to_owned()),
+        _ => (StatusCode::BAD_REQUEST, code.to_owned()),
+    })?;
+    let result = pending.as_ref().map(|pending| {
+        let allow_once = pending
+            .options
+            .iter()
+            .find(|option| option.kind == "allow_once" && field(&option.option_id))
+            .map(|option| &option.option_id);
+        let mut review = serde_json::json!({
+            "approval_id": approval_id,
+            "session_id": session_id,
+            "generation": generation,
+            "turn_id": pending.turn_id,
+            "operation_digest": pending.operation_digest,
+            "expires_at": pending.expires_at,
+            "tool_label": pending.tool_label(),
+            "allow_once_option_id": allow_once,
+            "reject_once_option_id": reject_once_option(pending)
+                .filter(|option_id| field(option_id) && *option_id != "@cancel"),
+        });
+        if let Some(action) = pending.action() {
+            review["action"] = serde_json::json!(action);
+        }
+        if review_detail {
+            if let Some(detail) = pending
+                .review_detail
+                .clone()
+                .and_then(|detail| detail.revalidated())
+            {
+                review["review_detail"] = serde_json::json!(detail);
+            }
+        }
+        review
+    });
+    Ok(serde_json::json!({ "status": "ok", "result": result }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn session_approval_decide(
+    db: &Arc<Db>,
+    carrier: crate::mission_control::executor_wire::ApprovalChannelDecisionCarrier,
+    session_id: &str,
+    generation: u64,
+    turn_id: &str,
+    approval_id: &str,
+    operation_digest: &str,
+    option_id: &str,
+    decision_kind: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+    use crate::mission_control::executor_wire::{
+        approval_decide_call, ApprovalChannelDecideParams, ControlReply, ExchangeError, WireReply,
+    };
+    use axum::http::StatusCode;
+    let target = configured(db).ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "executor forward approval not configured".to_owned(),
+    ))?;
+    let config = target.config.approval.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "executor approval channel not configured".to_owned(),
+    ))?;
+    let pending = exact_pending(
+        config,
+        session_id,
+        generation,
+        &ReviewArgs {
+            approval_id: approval_id.to_owned(),
+            review_detail: false,
+        },
+        &carrier,
+        deadline,
+        || true,
+    )
+    .map_err(|(code, _)| match code {
+        "approval_denied" => (StatusCode::FORBIDDEN, code.to_owned()),
+        "approval_unreachable" => (StatusCode::BAD_GATEWAY, code.to_owned()),
+        _ => (StatusCode::BAD_REQUEST, code.to_owned()),
+    })?
+    .ok_or((StatusCode::CONFLICT, "approval_stale".to_owned()))?;
+    let decision = match decision_kind {
+        "allow_once"
+            if pending
+                .options
+                .iter()
+                .any(|o| o.option_id == option_id && o.kind == "allow_once") =>
+        {
+            "allow_once"
+        }
+        "deny" => match reject_once_option(&pending) {
+            Some(oid) if oid != "@cancel" && oid == option_id => "deny",
+            None if option_id == "@cancel" => "deny",
+            _ => return Err((StatusCode::CONFLICT, "approval_stale".to_owned())),
+        },
+        _ => return Err((StatusCode::BAD_REQUEST, "approval_shape".to_owned())),
+    };
+    if pending.operation_digest != operation_digest || pending.turn_id != turn_id {
+        return Err((StatusCode::CONFLICT, "approval_stale".to_owned()));
+    }
+    let request_id = format!("sess-approve-{}", ulid::Ulid::new());
+    let now = chrono::Utc::now().timestamp();
+    let call = approval_decide_call(&ApprovalChannelDecideParams {
+        request_id: &request_id,
+        session_id,
+        generation,
+        turn_id,
+        approval_id,
+        operation_digest,
+        policy_revision: &pending.policy_revision.to_string(),
+        expires_at: pending.expires_at,
+        option_id,
+        decision,
+        confirmed_at: now,
+        carrier: Some(&carrier),
+    })
+    .map_err(|_| (StatusCode::BAD_REQUEST, "approval_shape".to_owned()))?;
+    let line = exchange_node_approval(config, &call, deadline, || true).map_err(|e| match e {
+        ExchangeError::Unreachable | ExchangeError::Unattested => {
+            (StatusCode::BAD_GATEWAY, "approval_unreachable".to_owned())
+        }
+        ExchangeError::MalformedRequest => (StatusCode::BAD_REQUEST, "approval_shape".to_owned()),
+        ExchangeError::Ambiguous | ExchangeError::NodeRefused(_) | ExchangeError::Withdrawn => {
+            (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned())
+        }
+    })?;
+    let reply: WireReply<ControlReply> = serde_json::from_slice(&line)
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned()))?;
+    match reply {
+        WireReply::Ok { result } if result.request_id == request_id => {
+            serde_json::from_slice(&line)
+                .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned()))
+        }
+        WireReply::Ok { .. } => Err((StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned())),
+        WireReply::Error { code } => Err((
+            StatusCode::FORBIDDEN,
+            serde_json::to_value(code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "grant_denied".to_owned()),
+        )),
+    }
+}
+
+pub(crate) fn session_role_action(
+    db: &Arc<Db>,
+    carrier: crate::mission_control::executor_wire::ApprovalChannelDecisionCarrier,
+    operation: &str,
+    role: &str,
+    successor: Option<&str>,
+    deadline: Instant,
+) -> Result<serde_json::Value, (axum::http::StatusCode, String)> {
+    use crate::mission_control::executor_wire::{ExchangeError, WireReply};
+    use axum::http::StatusCode;
+    let target = configured(db).ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "executor forward approval not configured".to_owned(),
+    ))?;
+    let config = target.config.approval.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "executor approval channel not configured".to_owned(),
+    ))?;
+    let mut call = serde_json::json!({
+        "operation": operation,
+        "role": role,
+        "carrier": carrier,
+    });
+    if let Some(s) = successor {
+        call["successor"] = serde_json::Value::String(s.to_owned());
+    }
+    let line = exchange_node_approval(config, &call, deadline, || true).map_err(|e| match e {
+        ExchangeError::Unreachable | ExchangeError::Unattested => {
+            (StatusCode::BAD_GATEWAY, "approval_unreachable".to_owned())
+        }
+        ExchangeError::MalformedRequest => (StatusCode::BAD_REQUEST, "role_shape".to_owned()),
+        ExchangeError::Ambiguous | ExchangeError::NodeRefused(_) | ExchangeError::Withdrawn => {
+            (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned())
+        }
+    })?;
+    let reply: WireReply<serde_json::Value> = serde_json::from_slice(&line)
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned()))?;
+    match reply {
+        WireReply::Ok { result } => Ok(serde_json::json!({ "status": "ok", "result": result })),
+        WireReply::Error { code } => Err((StatusCode::FORBIDDEN, code)),
+    }
+}
+
 fn exchange_node_approval(
     config: &ApprovalConfig,
     body: &impl Serialize,

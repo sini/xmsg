@@ -189,6 +189,25 @@ impl Journal {
                 profile_id TEXT NOT NULL, profile_revision TEXT NOT NULL,
                 pid INTEGER NOT NULL, proc_start TEXT NOT NULL, boot_id TEXT NOT NULL, launch_label TEXT,
                 PRIMARY KEY(session_id,generation)
+             );
+             CREATE TABLE IF NOT EXISTS role_holders(
+                role TEXT PRIMARY KEY,
+                session_address TEXT NOT NULL,
+                epoch INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS role_handovers(
+                role TEXT PRIMARY KEY,
+                from_session TEXT NOT NULL,
+                from_epoch INTEGER NOT NULL,
+                to_session TEXT NOT NULL,
+                initiated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS role_decisions(
+                approval_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                session_address TEXT NOT NULL,
+                epoch INTEGER NOT NULL
              );",
         )
         .map_err(metadata_error)?;
@@ -952,8 +971,17 @@ impl Journal {
                 request_id,
                 expected_revision,
                 ..
+            }
+            | AdminCommand::SetRoleHolder {
+                request_id,
+                expected_revision,
+                ..
             } => (request_id.clone(), *expected_revision),
         };
+        let owner_trust = self
+            .runtime_policy
+            .as_deref()
+            .is_some_and(|p| p.configuration.owner_trust);
         if record_command {
             let prior:Option<(String,i64)>=tx.query_row("SELECT input_digest,response_revision FROM owner_record_requests WHERE request_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(metadata_error)?;
             if let Some((digest, revision)) = prior {
@@ -1007,11 +1035,45 @@ impl Journal {
             AdminCommand::ReplacePolicy {
                 configuration: new, ..
             } => {
-                new.validate()?;
+                new.validate_with_bridge_and_owner_trust(false, owner_trust)?;
                 if new.revision != configuration.revision + 1 {
                     return Err(ErrorCode::InvalidConfiguration);
                 }
                 configuration = new;
+                prune_removed_roles(&tx, &configuration)?;
+            }
+            AdminCommand::SetRoleHolder {
+                role,
+                session_address,
+                ..
+            } => {
+                if !crate::approval::is_valid_main_session_address(&session_address) {
+                    return Err(ErrorCode::InvalidConfiguration);
+                }
+                let configured = configuration.approval.as_ref().is_some_and(|p| {
+                    p.approvers.iter().any(|s| {
+                        matches!(s, crate::approval::ApproverSelector::Role { name } if name == &role)
+                    })
+                });
+                if !configured {
+                    return Err(ErrorCode::InvalidConfiguration);
+                }
+                tx.execute(
+                    "INSERT INTO role_holders(role,session_address,epoch,updated_at) VALUES(?1,?2,1,?3)
+                     ON CONFLICT(role) DO UPDATE SET session_address=excluded.session_address,epoch=role_holders.epoch+1,updated_at=excluded.updated_at",
+                    params![role, session_address, now],
+                )
+                .map_err(metadata_error)?;
+                tx.execute("DELETE FROM role_handovers WHERE role=?1", [&role])
+                    .map_err(metadata_error)?;
+                audit_with_actor(
+                    &tx,
+                    "owner-admin",
+                    &id,
+                    "role_holder_set",
+                    now,
+                    Some(&session_address),
+                )?;
             }
             AdminCommand::RevokeProfile { profile_id, .. } => {
                 let profile = configuration
@@ -1092,17 +1154,54 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(metadata_error)?;
         let now = clock()?;
-        let historical = match replay(&tx, "approval-channel", &request.request_id, &input)? {
-            Some(reply) => Some(reply),
-            None => replay(&tx, "human-channel", &request.request_id, &input)?,
+        let (historical, replay_principal) = if matches!(
+            carrier,
+            Some(crate::approval::ApprovalChannelCarrier::Session { .. })
+        ) {
+            let role_principal: Option<String> = tx
+                .query_row(
+                    "SELECT principal FROM requests WHERE request_id=?1 AND principal LIKE 'role:%' LIMIT 1",
+                    [&request.request_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(metadata_error)?;
+            match role_principal {
+                Some(p) => (replay(&tx, &p, &request.request_id, &input)?, p),
+                None => (None, "approval-channel".to_owned()),
+            }
+        } else {
+            let reply = match replay(&tx, "approval-channel", &request.request_id, &input)? {
+                Some(reply) => Some(reply),
+                None => replay(&tx, "human-channel", &request.request_id, &input)?,
+            };
+            (reply, "approval-channel".to_owned())
         };
         if let Some(reply) = historical {
-            approval_audit(
+            if matches!(
+                carrier,
+                Some(crate::approval::ApprovalChannelCarrier::Session { .. })
+            ) {
+                if let Action::Approve(_) = &request.action {
+                    let refused: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM audit WHERE principal=?1 AND request_id=?2 AND event LIKE 'native_decision_refused:%')",
+                            params![&replay_principal, &request.request_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(metadata_error)?;
+                    if refused {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                }
+            }
+            audit_with_actor(
                 &tx,
-                asserted_actor,
+                &replay_principal,
                 &request.request_id,
                 "historical_replay",
                 now,
+                asserted_actor,
             )?;
             tx.commit().map_err(metadata_error)?;
             return Ok(reply);
@@ -1112,9 +1211,12 @@ impl Journal {
         };
         let configuration = config(&tx)?;
         let approval_allowed = configuration.approval.as_ref().is_none_or(|p| {
-            p.approvers
-                .iter()
-                .any(|s| matches!(s, crate::approval::ApproverSelector::Operator {}))
+            p.approvers.iter().any(|s| match &carrier {
+                Some(crate::approval::ApprovalChannelCarrier::Session { .. }) => {
+                    matches!(s, crate::approval::ApproverSelector::Role { .. })
+                }
+                _ => matches!(s, crate::approval::ApproverSelector::Operator {}),
+            })
         });
         if !approval_allowed {
             return Err(ErrorCode::ApprovalChannelRequired);
@@ -1197,9 +1299,49 @@ impl Journal {
                     self.0
                 }
             }
-            let decider = crate::approval::DecisionAuthority::ApprovalChannel {
-                door: crate::approval::DecisionDoor::ApprovalChannel,
-                carrier: carrier.clone(),
+            let (decider, audit_principal, asserted_actor_owned): (
+                crate::approval::DecisionAuthority,
+                String,
+                Option<String>,
+            ) = match &carrier {
+                Some(crate::approval::ApprovalChannelCarrier::Session {
+                    address,
+                    pid,
+                    start_time,
+                }) => {
+                    if !runtime_policy
+                        .as_deref()
+                        .is_some_and(|p| p.configuration.owner_trust)
+                    {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                    let (role, epoch) = resolve_role_holder_in_tx(
+                        &tx,
+                        &configuration,
+                        address,
+                        *pid,
+                        start_time,
+                        Some((target_session, target_generation)),
+                    )?;
+                    (
+                        crate::approval::DecisionAuthority::Role {
+                            door: crate::approval::DecisionDoor::ApprovalChannel,
+                            role: role.clone(),
+                            session: address.clone(),
+                            epoch,
+                        },
+                        format!("role:{role}"),
+                        Some(address.clone()),
+                    )
+                }
+                _ => (
+                    crate::approval::DecisionAuthority::ApprovalChannel {
+                        door: crate::approval::DecisionDoor::ApprovalChannel,
+                        carrier: carrier.clone(),
+                    },
+                    "approval-channel".to_owned(),
+                    asserted_actor.map(str::to_owned),
+                ),
             };
             // `decide_native_permission` receives `now` in whole seconds while `prepare` records
             // millisecond timestamps. If the decision falls in the same second as `prepare`, keep
@@ -1249,21 +1391,23 @@ impl Journal {
                 },
             };
             tx.execute(
-                "INSERT INTO requests VALUES('approval-channel',?1,?2,?3,?4)",
+                "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
                 params![
+                    audit_principal,
                     request.request_id,
                     input,
-                    fingerprint("approval-channel", &input, &args.operation_digest),
+                    fingerprint(&audit_principal, &input, &args.operation_digest),
                     serde_json::to_string(&reply).map_err(storage)?
                 ],
             )
             .map_err(metadata_error)?;
-            approval_audit(
+            audit_with_actor(
                 &tx,
-                asserted_actor,
+                &audit_principal,
                 &request.request_id,
                 "compaction_decision_recorded",
                 now,
+                asserted_actor_owned.as_deref(),
             )?;
             tx.commit().map_err(metadata_error)?;
             return Ok(reply);
@@ -1297,6 +1441,50 @@ impl Journal {
                 None => {}
             }
         }
+        let (decider, actor_owned, asserted_actor_owned): (
+            crate::approval::DecisionAuthority,
+            String,
+            Option<String>,
+        ) = match &carrier {
+            Some(crate::approval::ApprovalChannelCarrier::Session {
+                address,
+                pid,
+                start_time,
+            }) => {
+                if !runtime_policy
+                    .as_deref()
+                    .is_some_and(|p| p.configuration.owner_trust)
+                {
+                    return Err(ErrorCode::GrantDenied);
+                }
+                let (role, epoch) = resolve_role_holder_in_tx(
+                    &tx,
+                    &configuration,
+                    address,
+                    *pid,
+                    start_time,
+                    Some((session_id, *generation)),
+                )?;
+                (
+                    crate::approval::DecisionAuthority::Role {
+                        door: crate::approval::DecisionDoor::ApprovalChannel,
+                        role: role.clone(),
+                        session: address.clone(),
+                        epoch,
+                    },
+                    format!("role:{role}"),
+                    Some(address.clone()),
+                )
+            }
+            _ => (
+                crate::approval::DecisionAuthority::ApprovalChannel {
+                    door: crate::approval::DecisionDoor::ApprovalChannel,
+                    carrier: carrier.clone(),
+                },
+                "approval-channel".to_owned(),
+                asserted_actor.map(str::to_owned),
+            ),
+        };
         let (decision, native, at) = record_approval_decision(
             &tx,
             &configuration,
@@ -1306,16 +1494,13 @@ impl Journal {
                 session_id,
                 generation: *generation,
                 turn_id,
-                decider: crate::approval::DecisionAuthority::ApprovalChannel {
-                    door: crate::approval::DecisionDoor::ApprovalChannel,
-                    carrier: carrier.clone(),
-                },
+                decider,
                 authority: crate::approval::DecisionCallAuthority::ApprovalChannel(
                     confirmation.as_ref(),
                 ),
-                actor: "approval-channel",
+                actor: &actor_owned,
                 carrier: carrier.as_ref(),
-                asserted_actor,
+                asserted_actor: asserted_actor_owned.as_deref(),
             },
             clock,
             runtime_policy.as_deref(),
@@ -1352,18 +1537,19 @@ impl Journal {
             },
         };
         tx.execute(
-            "INSERT INTO requests VALUES('approval-channel',?1,?2,?3,?4)",
+            "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
             params![
+                &actor_owned,
                 request.request_id,
                 input,
-                fingerprint("approval-channel", &input, &args.operation_digest),
+                fingerprint(&actor_owned, &input, &args.operation_digest),
                 serde_json::to_string(&reply).map_err(storage)?
             ],
         )
         .map_err(metadata_error)?;
-        approval_audit(
+        audit_with_actor(
             &tx,
-            asserted_actor,
+            &actor_owned,
             &request.request_id,
             if native {
                 "native_pending_decision_consumed"
@@ -1371,6 +1557,7 @@ impl Journal {
                 "fake_pending_decision_consumed"
             },
             at,
+            asserted_actor_owned.as_deref(),
         )?;
         tx.commit().map_err(metadata_error)?;
         Ok(reply)
@@ -1646,6 +1833,18 @@ fn record_approval_decision(
     } else {
         serde_json::to_string(request).map_err(storage)?
     };
+    let stored_decider = match &decider {
+        crate::approval::DecisionAuthority::Role { session, .. } => {
+            // Store an r19-readable Agent decider in `decisions` (with inert attestor_epoch)
+            // and keep `(role, session, epoch)` in `role_decisions` so r19 rollbacks can read `decisions`.
+            crate::approval::DecisionAuthority::Agent {
+                door: crate::approval::DecisionDoor::ApprovalChannel,
+                principal: format!("agent:{session}"),
+                attestor_epoch: String::new(),
+            }
+        }
+        other => other.clone(),
+    };
     tx.execute(
         "INSERT OR REPLACE INTO decisions VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
@@ -1656,17 +1855,37 @@ fn record_approval_decision(
             turn_id,
             serde_json::to_string(&args.decision).map_err(storage)?,
             payload,
-            serde_json::to_string(&decider).map_err(storage)?
+            serde_json::to_string(&stored_decider).map_err(storage)?
         ],
     )
     .map_err(storage)?;
+    if let crate::approval::DecisionAuthority::Role {
+        role,
+        session,
+        epoch,
+        ..
+    } = &decider
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO role_decisions(approval_id,role,session_address,epoch) VALUES(?1,?2,?3,?4)",
+            params![args.approval_id, role, session, sql_u64(*epoch)?],
+        )
+        .map_err(storage)?;
+    } else {
+        tx.execute(
+            "DELETE FROM role_decisions WHERE approval_id=?1",
+            [&args.approval_id],
+        )
+        .map_err(storage)?;
+    }
     match authority {
-        crate::approval::DecisionCallAuthority::ApprovalChannel(_) => approval_audit(
+        crate::approval::DecisionCallAuthority::ApprovalChannel(_) => audit_with_actor(
             tx,
-            asserted_actor,
+            actor,
             &args.approval_id,
             "native_decision_recorded",
             at,
+            asserted_actor,
         )?,
         crate::approval::DecisionCallAuthority::Agent(_) => {
             audit(tx, actor, &args.approval_id, "native_decision_recorded", at)?
@@ -2078,6 +2297,7 @@ fn reconcile_control(db: &mut Connection, file: &OwnerConfig) -> Result<(), Erro
                     params![sql_u64(file.revision)?, body],
                 )
                 .map_err(metadata_error)?;
+                prune_removed_roles(&tx, file)?;
                 audit(
                     &tx,
                     "owner-config",
@@ -2157,6 +2377,7 @@ pub(crate) fn audit(
     .map_err(metadata_error)?;
     Ok(())
 }
+#[allow(dead_code)]
 fn approval_audit(
     tx: &Transaction<'_>,
     carrier_asserted_actor: Option<&str>,
@@ -2164,13 +2385,380 @@ fn approval_audit(
     event: &str,
     now: i64,
 ) -> Result<(), ErrorCode> {
+    audit_with_actor(
+        tx,
+        "approval-channel",
+        id,
+        event,
+        now,
+        carrier_asserted_actor,
+    )
+}
+
+pub(crate) fn audit_with_actor(
+    tx: &Transaction<'_>,
+    principal: &str,
+    id: &str,
+    event: &str,
+    now: i64,
+    carrier_asserted_actor: Option<&str>,
+) -> Result<(), ErrorCode> {
     tx.execute(
         "INSERT INTO audit(principal,request_id,event,at,carrier_asserted_actor)
-         VALUES('approval-channel',?1,?2,?3,?4)",
-        params![id, event, now, carrier_asserted_actor],
+         VALUES(?1,?2,?3,?4,?5)",
+        params![principal, id, event, now, carrier_asserted_actor],
     )
     .map_err(metadata_error)?;
     Ok(())
+}
+
+pub(crate) fn prune_removed_roles(
+    tx: &Transaction<'_>,
+    configuration: &OwnerConfig,
+) -> Result<(), ErrorCode> {
+    let active_roles: Vec<&str> = configuration
+        .approval
+        .as_ref()
+        .map(|p| {
+            p.approvers
+                .iter()
+                .filter_map(|s| match s {
+                    crate::approval::ApproverSelector::Role { name } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut stmt = tx
+        .prepare("SELECT role FROM role_holders")
+        .map_err(metadata_error)?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(metadata_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(metadata_error)?;
+    for role in existing {
+        if !active_roles.contains(&role.as_str()) {
+            tx.execute("DELETE FROM role_holders WHERE role=?1", [&role])
+                .map_err(metadata_error)?;
+            tx.execute("DELETE FROM role_handovers WHERE role=?1", [&role])
+                .map_err(metadata_error)?;
+        }
+    }
+    let mut hstmt = tx
+        .prepare("SELECT role FROM role_handovers")
+        .map_err(metadata_error)?;
+    let pending: Vec<String> = hstmt
+        .query_map([], |r| r.get(0))
+        .map_err(metadata_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(metadata_error)?;
+    for role in pending {
+        if !active_roles.contains(&role.as_str()) {
+            tx.execute("DELETE FROM role_handovers WHERE role=?1", [&role])
+                .map_err(metadata_error)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_live_process(pid: u32, start_time: &str) -> Result<(), ErrorCode> {
+    if pid == 0 || start_time.is_empty() {
+        return Err(ErrorCode::AttestationUnavailable);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = read_proc_stat(pid).map_err(|_| ErrorCode::AttestationUnavailable)?;
+        if stat.starttime.as_deref() != Some(start_time) {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let actual =
+            crate::supervisor::process_start(pid).ok_or(ErrorCode::AttestationUnavailable)?;
+        if actual.to_string() != start_time {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_session_not_in_parked_lineage(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    generation: u64,
+    caller_address: &str,
+    caller_pid: u32,
+    caller_start_time: &str,
+) -> Result<(), ErrorCode> {
+    verify_live_process(caller_pid, caller_start_time)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (tx, session_id, generation, caller_address);
+        Err(ErrorCode::AttestationUnavailable)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut stmt = tx
+            .prepare("SELECT address FROM bus_addresses WHERE session_id=?1")
+            .map_err(metadata_error)?;
+        let addresses: Vec<String> = stmt
+            .query_map([session_id], |r| r.get(0))
+            .map_err(metadata_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(metadata_error)?;
+        if addresses
+            .iter()
+            .any(|addr| caller_address == addr || caller_address.starts_with(&format!("{addr}/")))
+        {
+            return Err(ErrorCode::GrantDenied);
+        }
+        let gen_i64 = sql_u64(generation)?;
+        let mut exec_pids: Vec<u32> = Vec::new();
+        let mut diag_stmt = tx
+            .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid IS NOT NULL")
+            .map_err(metadata_error)?;
+        for raw in diag_stmt
+            .query_map(params![session_id, gen_i64], |r| r.get::<_, i64>(0))
+            .map_err(metadata_error)?
+        {
+            let pid = u32::try_from(raw.map_err(metadata_error)?)
+                .map_err(|_| ErrorCode::AttestationUnavailable)?;
+            if pid > 0 && !exec_pids.contains(&pid) {
+                exec_pids.push(pid);
+            }
+        }
+        let mut attach_stmt = tx
+            .prepare("SELECT record FROM execution_terminals WHERE session_id=?1 AND generation=?2")
+            .map_err(metadata_error)?;
+        for raw in attach_stmt
+            .query_map(params![session_id, gen_i64], |r| r.get::<_, String>(0))
+            .map_err(metadata_error)?
+        {
+            let raw = raw.map_err(metadata_error)?;
+            if let Ok(attach) = serde_json::from_str::<crate::protocol::TerminalAttach>(&raw) {
+                if attach.pid > 0 && !exec_pids.contains(&attach.pid) {
+                    exec_pids.push(attach.pid);
+                }
+            }
+        }
+        let mut pub_stmt = tx
+            .prepare("SELECT pid FROM public_launch_records WHERE session_id=?1 AND generation=?2")
+            .map_err(metadata_error)?;
+        for raw in pub_stmt
+            .query_map(params![session_id, gen_i64], |r| r.get::<_, i64>(0))
+            .map_err(metadata_error)?
+        {
+            let pid = u32::try_from(raw.map_err(metadata_error)?)
+                .map_err(|_| ErrorCode::AttestationUnavailable)?;
+            if pid > 0 && !exec_pids.contains(&pid) {
+                exec_pids.push(pid);
+            }
+        }
+        if exec_pids.is_empty() {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
+        for exec_pid in exec_pids {
+            if pid_in_execution_lineage(caller_pid, exec_pid)? {
+                return Err(ErrorCode::GrantDenied);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn role_holder_in_tx(
+    tx: &Transaction<'_>,
+    role: &str,
+) -> Result<Option<(String, u64)>, ErrorCode> {
+    let row: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT session_address,epoch FROM role_holders WHERE role=?1",
+            [role],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    row.map(|(addr, epoch)| {
+        let epoch = u64::try_from(epoch).map_err(storage)?;
+        Ok((addr, epoch))
+    })
+    .transpose()
+}
+
+pub(crate) fn resolve_role_holder_in_tx(
+    tx: &Transaction<'_>,
+    configuration: &OwnerConfig,
+    address: &str,
+    pid: u32,
+    start_time: &str,
+    parked: Option<(&str, u64)>,
+) -> Result<(String, u64), ErrorCode> {
+    if !crate::approval::is_valid_main_session_address(address) {
+        return Err(ErrorCode::MalformedFrame);
+    }
+    verify_live_process(pid, start_time)?;
+    if let Some((session_id, generation)) = parked {
+        verify_session_not_in_parked_lineage(tx, session_id, generation, address, pid, start_time)?;
+    }
+    let Some(policy) = configuration.approval.as_ref() else {
+        return Err(ErrorCode::GrantDenied);
+    };
+    for selector in &policy.approvers {
+        if let crate::approval::ApproverSelector::Role { name } = selector {
+            if let Some((holder, epoch)) = role_holder_in_tx(tx, name)? {
+                if holder == address {
+                    return Ok((name.clone(), epoch));
+                }
+            }
+        }
+    }
+    Err(ErrorCode::GrantDenied)
+}
+
+impl Journal {
+    pub(crate) fn role_action(
+        &mut self,
+        call: crate::approval::ApprovalChannelRoleCall,
+        now: i64,
+    ) -> Result<serde_json::Value, ErrorCode> {
+        let owner_trust = self
+            .runtime_policy
+            .as_deref()
+            .is_some_and(|p| p.configuration.owner_trust);
+        if !owner_trust {
+            return Err(ErrorCode::GrantDenied);
+        }
+        let crate::approval::ApprovalChannelCarrier::Session {
+            address,
+            pid,
+            start_time,
+        } = &call.carrier
+        else {
+            return Err(ErrorCode::GrantDenied);
+        };
+        call.carrier.validate()?;
+        verify_live_process(*pid, start_time)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(metadata_error)?;
+        let configuration = config(&tx)?;
+        let configured = configuration.approval.as_ref().is_some_and(|p| {
+            p.approvers.iter().any(|s| {
+                matches!(s, crate::approval::ApproverSelector::Role { name } if name == &call.role)
+            })
+        });
+        if !configured {
+            return Err(ErrorCode::GrantDenied);
+        }
+        let (holder, epoch) = role_holder_in_tx(&tx, &call.role)?.ok_or(ErrorCode::GrantDenied)?;
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
+        let audit_id = format!("role-{}-{now}-{}", call.role, hex::encode(nonce));
+        let principal = format!("role:{}", call.role);
+        let reply = match call.operation {
+            crate::approval::RoleOperation::Handover => {
+                if holder != *address {
+                    return Err(ErrorCode::GrantDenied);
+                }
+                let successor = call.successor.as_deref().ok_or(ErrorCode::MalformedFrame)?;
+                if !crate::approval::is_valid_main_session_address(successor)
+                    || successor == address
+                {
+                    return Err(ErrorCode::MalformedFrame);
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO role_handovers(role,from_session,from_epoch,to_session,initiated_at)
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![call.role, address, sql_u64(epoch)?, successor, now],
+                )
+                .map_err(metadata_error)?;
+                let actor = format!("{address}->{successor}");
+                audit_with_actor(
+                    &tx,
+                    &principal,
+                    &audit_id,
+                    "role_handover_initiated",
+                    now,
+                    Some(&actor),
+                )?;
+                serde_json::json!({
+                    "role": call.role,
+                    "holder": address,
+                    "epoch": epoch,
+                    "successor": successor,
+                    "state": "pending",
+                })
+            }
+            crate::approval::RoleOperation::Withdraw => {
+                if holder != *address {
+                    return Err(ErrorCode::GrantDenied);
+                }
+                tx.execute("DELETE FROM role_handovers WHERE role=?1", [&call.role])
+                    .map_err(metadata_error)?;
+                audit_with_actor(
+                    &tx,
+                    &principal,
+                    &audit_id,
+                    "role_handover_withdrawn",
+                    now,
+                    Some(address),
+                )?;
+                serde_json::json!({
+                    "role": call.role,
+                    "holder": address,
+                    "epoch": epoch,
+                    "state": "withdrawn",
+                })
+            }
+            crate::approval::RoleOperation::Accept => {
+                let pending: Option<(String, i64, String)> = tx
+                    .query_row(
+                        "SELECT from_session,from_epoch,to_session FROM role_handovers WHERE role=?1",
+                        [&call.role],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(metadata_error)?;
+                let Some((from_session, from_epoch, to_session)) = pending else {
+                    return Err(ErrorCode::PendingMismatch);
+                };
+                let from_epoch = u64::try_from(from_epoch).map_err(storage)?;
+                if holder != from_session || epoch != from_epoch || to_session != *address {
+                    return Err(ErrorCode::GrantDenied);
+                }
+                let next_epoch = epoch + 1;
+                tx.execute(
+                    "UPDATE role_holders SET session_address=?1,epoch=?2,updated_at=?3 WHERE role=?4",
+                    params![address, sql_u64(next_epoch)?, now, call.role],
+                )
+                .map_err(metadata_error)?;
+                tx.execute("DELETE FROM role_handovers WHERE role=?1", [&call.role])
+                    .map_err(metadata_error)?;
+                let actor = format!("{from_session}->{address}");
+                audit_with_actor(
+                    &tx,
+                    &principal,
+                    &audit_id,
+                    "role_handover_accepted",
+                    now,
+                    Some(&actor),
+                )?;
+                serde_json::json!({
+                    "role": call.role,
+                    "previous_holder": from_session,
+                    "holder": address,
+                    "epoch": next_epoch,
+                    "state": "accepted",
+                })
+            }
+        };
+        tx.commit().map_err(metadata_error)?;
+        Ok(reply)
+    }
 }
 
 pub(crate) fn session(
