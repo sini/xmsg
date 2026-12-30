@@ -243,8 +243,18 @@ pub(super) fn decode_for_role_with_public(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "choice_view" | "label_set" | "history"
-        | "decision_history" | "pane_view" | "harness_live"
+        "prepare"
+        | "commit"
+        | "lookup"
+        | "choice_view"
+        | "label_set"
+        | "history"
+        | "decision_history"
+        | "pane_view"
+        | "existing_pane_view"
+        | "existing_pane_policy_get"
+        | "existing_pane_policy_set"
+        | "harness_live"
             if viewer =>
         {
             return Err(RequestError {
@@ -270,8 +280,20 @@ pub(super) fn decode_for_role_with_public(
                 reply,
             })
         }
-        "hello" | "subscribe" | "unsubscribe" | "history" | "decision_history" | "pane_view"
-        | "transcript" | "harness_transcript" | "harness_live" | "message_body" | "text_batch" => {}
+        "hello"
+        | "subscribe"
+        | "unsubscribe"
+        | "history"
+        | "decision_history"
+        | "pane_view"
+        | "existing_pane_view"
+        | "existing_pane_policy_get"
+        | "existing_pane_policy_set"
+        | "transcript"
+        | "harness_transcript"
+        | "harness_live"
+        | "message_body"
+        | "text_batch" => {}
         "prepare" | "commit" | "lookup" | "choice_view" | "label_set" => {
             return Err(RequestError {
                 code: Code::Unsupported,
