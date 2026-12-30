@@ -1487,6 +1487,53 @@ fn multiplexer_teammate_is_readopted_by_a_restarted_serve() {
 }
 
 #[test]
+fn multiplexer_teammate_readopts_across_raised_policy_revision_and_stops() {
+    let Some(mut f) = start(&[]) else { return };
+    let before = f.dispatch();
+    let session = "xmsg-team-session-1-g1";
+
+    // Raise control.revision and remove `send` from lifecycle_verbs, keeping `status` and `stop`.
+    f.configuration.control.revision = 2;
+    for default in &mut f.configuration.control.defaults {
+        default
+            .lifecycle_verbs
+            .retain(|v| *v != xmsg_executor::protocol::Verb::Send);
+    }
+    write_private(&f.config, &serde_json::to_vec(&f.configuration).unwrap());
+    f.restart_serve();
+
+    let after = f.status_until("readopted", |s| s["attach"].is_object());
+    assert_eq!(after["state"], "working", "{after}");
+    assert_eq!(after["attach"], before["attach"], "{after}");
+    assert!(f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    let pid = after["attach"]["pid"].as_u64().unwrap();
+    assert!(alive(pid));
+
+    // Removed permission (`send`) is refused under the new policy.
+    let send_out = f.call_once(&json!({
+        "request": {
+            "version": 1,
+            "request_id": "req-send-after-rev2",
+            "verb": "send",
+            "target": { "kind": "execution", "session_id": "session-1", "generation": 1 },
+            "args": { "text": "hello" }
+        }
+    }));
+    let send_json: Value = serde_json::from_slice(&send_out.stdout).unwrap();
+    assert_eq!(
+        send_json["receipt"]["authorization"]["state"], "denied",
+        "send must be denied: {send_json}"
+    );
+
+    // Owner can still stop the live tmux execution.
+    f.stop(json!({}));
+    let stopped = f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(stopped.get("attach").is_none(), "{stopped}");
+    assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    assert!(wait_gone(pid));
+}
+
+#[test]
 fn multiplexer_runtime_starts_in_the_configured_systemd_scope() {
     let (Some(systemd_run), Some(systemctl)) = (find("systemd-run"), find("systemctl")) else {
         eprintln!("skipped: systemd user scopes are unavailable");

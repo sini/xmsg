@@ -1515,15 +1515,56 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(crate::journal::metadata_error)?;
-        let admission:i64=tx.query_row("SELECT admission_id FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3",params![id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
+        let (admission, state, diagnostic_pid): (i64, String, Option<i64>) = tx
+            .query_row(
+                "SELECT admission_id,state,diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3",
+                params![
+                    id.session_id,
+                    integer(id.generation)?,
+                    serde_json::to_string(id).map_err(storage)?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(storage)?;
         let mut record = dispatch(&tx, admission)?;
         record.request.deadline = None;
-        if authorize(&tx, &record, now)? != id.policy_revision {
+        // Re-adopting a previously-running supervisor (`running` or `unknown` with the matching
+        // recorded `diagnostic_pid`) re-attaches to a process started under the old policy
+        // revision; new spawns and incomplete launches (`spawn_intent`) still require a matching
+        // current authorization.
+        let had_reached_running = state == "running"
+            || (state == "unknown"
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM audit a JOIN admissions m ON m.principal=a.principal AND m.request_id=a.request_id WHERE m.id=?1 AND a.event='execution_running')",
+                        params![admission],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(storage)?);
+        if !(readopt && had_reached_running && diagnostic_pid == Some(i64::from(pid)))
+            && authorize(&tx, &record, now)? != id.policy_revision
+        {
             return Err(ErrorCode::RequestConflict);
         }
         let changed=tx.execute("UPDATE executions SET state='running',diagnostic_pid=?1,cursor=?2 WHERE session_id=?3 AND generation=?4 AND identity=?5 AND state IN('spawn_intent','running','unknown') AND cursor<=?2",params![i64::from(pid),integer(cursor)?,id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?]).map_err(storage)?;
         if changed != 1 {
             return Err(ErrorCode::StaleGeneration);
+        }
+        if state != "unknown" {
+            tx.execute(
+                "INSERT INTO audit(principal,request_id,event,at)
+                 SELECT a.principal,a.request_id,'execution_running',?2
+                 FROM admissions a
+                 WHERE a.id=?1
+                   AND NOT EXISTS(
+                       SELECT 1 FROM audit e
+                       WHERE e.principal=a.principal
+                         AND e.request_id=a.request_id
+                         AND e.event='execution_running'
+                   )",
+                params![admission, now],
+            )
+            .map_err(storage)?;
         }
         tx.execute(
             if readopt {
