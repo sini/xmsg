@@ -714,7 +714,10 @@ fn is_herdr_key_name(key: &str) -> bool {
     (key.starts_with("C-") || key.starts_with("M-")) && key.len() == 3
 }
 
-fn connect_unix_before(socket: &Path, deadline: Instant) -> Result<UnixStream, ErrorCode> {
+pub(crate) fn connect_unix_before(
+    socket: &Path,
+    deadline: Instant,
+) -> Result<UnixStream, ErrorCode> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;

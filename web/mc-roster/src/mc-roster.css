@@ -171,6 +171,14 @@ h1, h2, h3, h4, th {
   font-size: 0.85rem;
 }
 
+.mc-btn-active {
+  border-color: var(--sl-color-accent);
+  border-width: 2px;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .mc-node {
   margin-bottom: 1.5rem;
   border: 1px solid var(--sl-color-gray-5);

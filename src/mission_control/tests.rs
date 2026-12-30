@@ -6938,6 +6938,23 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
         let after = ws_m.next().await.unwrap().unwrap();
         let after_val: Value = serde_json::from_str(after.to_text().unwrap()).unwrap();
         assert_eq!(after_val["re"], 3, "ws must remain open after masked frame: {after_val}");
+
+        // Old-client compatibility: errors for non-existing-pane requests must never include "reason".
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"pane_view","id":4,"node":"fixture.node","session_id":"s1","generation":1})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let legacy_err = ws_m.next().await.unwrap().unwrap();
+        let legacy_val: Value = serde_json::from_str(legacy_err.to_text().unwrap()).unwrap();
+        assert_eq!(legacy_val["type"], "error");
+        assert_eq!(legacy_val["re"], 4);
+        assert!(
+            legacy_val.get("reason").is_none(),
+            "non-existing-pane errors must not include reason for older clients: {legacy_val}"
+        );
         mask_thread.join().unwrap();
     });
 

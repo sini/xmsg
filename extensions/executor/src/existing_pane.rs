@@ -24,8 +24,9 @@ pub(crate) const MAX_EXISTING_PANE_OVERRIDES: usize = 4096;
 const MAX_HERDR_SOCKETS: usize = 16;
 const MAX_PANES_PER_SOCKET: usize = 100;
 const RPC_BUDGET: Duration = Duration::from_millis(250);
-const DISCOVERY_BUDGET: Duration = Duration::from_secs(2);
-const DAEMON_READ_BUDGET: Duration = Duration::from_secs(2);
+const DISCOVERY_BUDGET: Duration = Duration::from_millis(1000);
+const DAEMON_READ_BUDGET: Duration = Duration::from_millis(750);
+const CONNECT_BUDGET: Duration = Duration::from_millis(200);
 const MAX_DAEMON_HTTP_BYTES: usize = 4 * 1024 * 1024;
 const DISCOVERY_WORKERS: usize = 8;
 
@@ -234,7 +235,10 @@ pub(crate) fn discover_herdr_sockets() -> Vec<PathBuf> {
     let herdr_dir = cfg_dir.join("herdr");
     let mut out = Vec::new();
     let default_sock = herdr_dir.join("herdr.sock");
-    if default_sock.exists() && UnixStream::connect(&default_sock).is_ok() {
+    if default_sock.exists()
+        && crate::multiplexer::connect_unix_before(&default_sock, Instant::now() + CONNECT_BUDGET)
+            .is_ok()
+    {
         out.push(default_sock);
     }
     if let Ok(entries) = std::fs::read_dir(herdr_dir.join("sessions")) {
@@ -243,7 +247,10 @@ pub(crate) fn discover_herdr_sockets() -> Vec<PathBuf> {
                 break;
             }
             let sock = entry.path().join("herdr.sock");
-            if sock.exists() && UnixStream::connect(&sock).is_ok() {
+            if sock.exists()
+                && crate::multiplexer::connect_unix_before(&sock, Instant::now() + CONNECT_BUDGET)
+                    .is_ok()
+            {
                 out.push(sock);
             }
         }
@@ -361,7 +368,11 @@ pub(crate) fn query_daemon_session(
     session_id: &str,
 ) -> Result<DaemonSessionInfo, ErrorCode> {
     let deadline = Instant::now() + DAEMON_READ_BUDGET;
-    let mut stream = UnixStream::connect(list_socket).map_err(|_| ErrorCode::SocketUnavailable)?;
+    let mut stream =
+        crate::multiplexer::connect_unix_before(list_socket, deadline).map_err(|e| match e {
+            ErrorCode::DeadlineExpired => ErrorCode::DeadlineExpired,
+            _ => ErrorCode::SocketUnavailable,
+        })?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -422,7 +433,7 @@ pub(crate) fn query_daemon_session(
     let snap: DaemonSnapshot =
         serde_json::from_slice(body).map_err(|_| ErrorCode::MalformedFrame)?;
     if snap.truncated {
-        return Err(ErrorCode::DeadlineExpired);
+        return Err(ErrorCode::SearchIncomplete);
     }
     let found = snap
         .recipients
@@ -435,12 +446,15 @@ pub(crate) fn query_daemon_session(
             short == session_id || r.address == session_id
         })
         .ok_or(ErrorCode::NotFound)?;
-    let live = found.process_liveness.ok_or(ErrorCode::NotSupported)?;
-    let pid = live.pid.filter(|&p| p > 0).ok_or(ErrorCode::NotSupported)?;
+    let live = found.process_liveness.ok_or(ErrorCode::UnknownTarget)?;
+    let pid = live
+        .pid
+        .filter(|&p| p > 0)
+        .ok_or(ErrorCode::UnknownTarget)?;
     let start_time = live
         .start_time
         .filter(|s| !s.is_empty() && s != "0")
-        .ok_or(ErrorCode::NotSupported)?;
+        .ok_or(ErrorCode::UnknownTarget)?;
     // Absent shared_pid_count is treated as unknown (never 1).
     let shared_pid_count = live.shared_pid_count.ok_or(ErrorCode::NotSupported)?;
     if shared_pid_count != 1 {
@@ -514,13 +528,14 @@ fn scan_socket_for_pane(
     }
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let matches = Mutex::new(Vec::new());
+    let saw_timeout = std::sync::atomic::AtomicBool::new(false);
     let saw_incomplete = std::sync::atomic::AtomicBool::new(panes_truncated);
     let workers = panes.len().min(DISCOVERY_WORKERS);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
                 if Instant::now() >= deadline {
-                    saw_incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
+                    saw_timeout.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
                 let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -535,6 +550,9 @@ fn scan_socket_for_pane(
                         }
                     }
                     Ok(false) => {}
+                    Err(ErrorCode::DeadlineExpired) => {
+                        saw_timeout.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Err(_) => {
                         saw_incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -556,8 +574,11 @@ fn scan_socket_for_pane(
             panes.len(),
         )));
     }
-    if saw_incomplete.load(std::sync::atomic::Ordering::Relaxed) {
+    if saw_timeout.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ErrorCode::DeadlineExpired);
+    }
+    if saw_incomplete.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ErrorCode::SearchIncomplete);
     }
     Ok(None)
 }
@@ -637,10 +658,11 @@ pub(crate) fn read_pane_from_sockets(
     } else {
         let mut seen_stamps = HashSet::new();
         let mut found_matches = Vec::new();
+        let mut saw_timeout = false;
         let mut saw_incomplete = sockets.len() > MAX_HERDR_SOCKETS;
         for sock in sockets.iter().take(MAX_HERDR_SOCKETS) {
             if Instant::now() >= deadline {
-                saw_incomplete = true;
+                saw_timeout = true;
                 break;
             }
             let Ok(stamp) = herdr_socket_stamp(sock, uid) else {
@@ -653,6 +675,7 @@ pub(crate) fn read_pane_from_sockets(
                 Ok(Some((pane, _))) => found_matches.push(pane),
                 Ok(None) => {}
                 Err(ErrorCode::StaleGeneration) => return Err(ErrorCode::StaleGeneration),
+                Err(ErrorCode::DeadlineExpired) => saw_timeout = true,
                 Err(_) => saw_incomplete = true,
             }
         }
@@ -660,8 +683,10 @@ pub(crate) fn read_pane_from_sockets(
             return Err(ErrorCode::StaleGeneration);
         }
         let Some(chosen) = found_matches.into_iter().next() else {
-            return Err(if saw_incomplete {
+            return Err(if saw_timeout {
                 ErrorCode::DeadlineExpired
+            } else if saw_incomplete {
+                ErrorCode::SearchIncomplete
             } else {
                 ErrorCode::NotFound
             });
@@ -1128,7 +1153,7 @@ mod tests {
         );
         t1.join().unwrap();
 
-        // 2. truncated: true must return DeadlineExpired (unavailable).
+        // 2. truncated: true must return SearchIncomplete (could not search every pane).
         let trunc_sock = dir.path().join("trunc.sock");
         let l2 = UnixListener::bind(&trunc_sock).unwrap();
         let t2 = std::thread::spawn(move || {
@@ -1145,11 +1170,32 @@ mod tests {
         });
         assert_eq!(
             query_daemon_session(&trunc_sock, "s1").unwrap_err(),
-            ErrorCode::DeadlineExpired
+            ErrorCode::SearchIncomplete
         );
         t2.join().unwrap();
 
-        // 3. Slow drip (1 byte per 800ms) hits the single 2s overall deadline, not >4s.
+        // 2b. Missing live process returns UnknownTarget (distinct from NotSupported shared process).
+        let nolive_sock = dir.path().join("nolive.sock");
+        let l2b = UnixListener::bind(&nolive_sock).unwrap();
+        let t2b = std::thread::spawn(move || {
+            let (mut s, _) = l2b.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let body = r#"{"recipients":[{"address":"s1@host","process_liveness":null}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        assert_eq!(
+            query_daemon_session(&nolive_sock, "s1").unwrap_err(),
+            ErrorCode::UnknownTarget
+        );
+        t2b.join().unwrap();
+
+        // 3. Slow drip hits the 750ms overall daemon deadline (<1500ms), shorter than MC's 2s limit.
         let drip_sock = dir.path().join("drip.sock");
         let l3 = UnixListener::bind(&drip_sock).unwrap();
         let t3 = std::thread::spawn(move || {
@@ -1158,7 +1204,7 @@ mod tests {
             let _ = s.read(&mut buf);
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n{");
             for _ in 0..4 {
-                std::thread::sleep(Duration::from_millis(800));
+                std::thread::sleep(Duration::from_millis(400));
                 if s.write_all(b" ").is_err() {
                     break;
                 }
@@ -1169,7 +1215,7 @@ mod tests {
             query_daemon_session(&drip_sock, "s1").unwrap_err(),
             ErrorCode::DeadlineExpired
         );
-        assert!(started.elapsed() < Duration::from_millis(3200));
+        assert!(started.elapsed() < Duration::from_millis(1500));
         t3.join().unwrap();
     }
 
@@ -1267,7 +1313,7 @@ mod tests {
                 "owner",
                 "r1",
                 101,
-                &[sock_start.clone()]
+                std::slice::from_ref(&sock_start)
             )
             .unwrap_err(),
             ErrorCode::NotFound
@@ -1315,7 +1361,7 @@ mod tests {
                 "owner",
                 "r2",
                 102,
-                &[sock_after_proc.clone()]
+                std::slice::from_ref(&sock_after_proc)
             )
             .unwrap_err(),
             ErrorCode::StaleGeneration
@@ -1359,7 +1405,7 @@ mod tests {
                 "owner",
                 "r3",
                 103,
-                &[sock_after_set.clone()]
+                std::slice::from_ref(&sock_after_set)
             )
             .unwrap_err(),
             ErrorCode::GrantDenied
@@ -1431,7 +1477,7 @@ mod tests {
             "owner",
             "r5",
             105,
-            &[sock_tall.clone()],
+            std::slice::from_ref(&sock_tall),
         )
         .unwrap();
         let WireReply::Ok { result } =
@@ -1446,7 +1492,7 @@ mod tests {
         stop_fake_herdr(&sock_tall);
         ht.join().unwrap();
 
-        // 6. RPC error during scan returns DeadlineExpired (unavailable), never NotFound.
+        // 6. RPC error during scan returns SearchIncomplete (could not search every pane), never NotFound.
         let sock_err = dir_path.join("err.sock");
         let he = spawn_fake_herdr(&sock_err, |method, _| match method {
             "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
@@ -1460,10 +1506,10 @@ mod tests {
                 "owner",
                 "r6",
                 106,
-                &[sock_err.clone()]
+                std::slice::from_ref(&sock_err)
             )
             .unwrap_err(),
-            ErrorCode::DeadlineExpired
+            ErrorCode::SearchIncomplete
         );
         stop_fake_herdr(&sock_err);
         he.join().unwrap();

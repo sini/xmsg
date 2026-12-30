@@ -273,6 +273,18 @@ struct ExistingPaneSnapshot {
 }
 
 impl ControlService {
+    fn handle_existing_pane_view_frame(
+        &self,
+        frame: ExistingPaneViewFrame,
+        peer: PeerWitness,
+        now: i64,
+    ) -> Result<ExistingPaneSnapshot, ErrorCode> {
+        if peer.uid != self.uid || !self.owner_trust_enabled() {
+            return Err(ErrorCode::PeerUid);
+        }
+        self.read_existing_pane(frame.existing_pane_view, peer, now)
+    }
+
     fn read_existing_pane(
         &self,
         ask: ExistingPaneRequest,
@@ -393,11 +405,7 @@ impl ControlService {
             };
         }
         if let Ok(frame) = serde_json::from_slice::<ExistingPaneViewFrame>(&body) {
-            let result = if peer.uid != self.uid || !self.owner_trust_enabled() {
-                Err(ErrorCode::PeerUid)
-            } else {
-                self.read_existing_pane(frame.existing_pane_view, peer, now())
-            };
+            let result = self.handle_existing_pane_view_frame(frame, peer, now());
             return reply(&mut stream, result);
         }
         if let Ok(frame) = serde_json::from_slice::<ExistingPanePolicyFrame>(&body) {
@@ -610,5 +618,28 @@ mod tests {
         BufReader::new(stream).read_line(&mut line).unwrap();
         assert_eq!(line, "hello\n");
         client.join().unwrap();
+    }
+
+    #[test]
+    fn existing_pane_view_refuses_wrong_peer_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpath = dir.path().join("journal.sqlite");
+        let journal = crate::journal::Journal::open_or_create(&jpath).unwrap();
+        let service = ControlService::for_test(journal).with_owner_trust(true);
+        let frame = ExistingPaneViewFrame {
+            existing_pane_view: ExistingPaneRequest {
+                session_id: "s1".into(),
+            },
+        };
+        let wrong_peer = PeerWitness {
+            uid: service.uid + 1,
+            pid: Some(1234),
+        };
+        assert_eq!(
+            service
+                .handle_existing_pane_view_frame(frame, wrong_peer, 100)
+                .unwrap_err(),
+            ErrorCode::PeerUid
+        );
     }
 }
