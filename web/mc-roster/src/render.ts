@@ -193,6 +193,7 @@ export interface RenderCallbacks {
     session_override: string | null;
     unlocked_by: string | null;
   } | null;
+  existingPanePolicyError?: string | null;
   onExistingPaneSet?: {
     setAll: (enabled: boolean) => void;
     setSession: (mode: "on" | "off" | "unset") => void;
@@ -2217,18 +2218,27 @@ export class RosterRenderer {
       allBtn.type = "button";
       allBtn.addEventListener("click", () => cb.onExistingPaneSet?.setAll(!policy.all_enabled));
       controls.appendChild(allBtn);
-      const nextMode: "on" | "off" | "unset" =
-        policy.session_override === "on" ? "off" : policy.session_override === "off" ? "unset" : "on";
-      const sessLabel = policy.session_override === "on"
-        ? "This session: On"
-        : policy.session_override === "off"
-        ? "This session: Off"
-        : "This session: Default";
-      const sessBtn = el("button", "mc-btn mc-btn-small", sessLabel);
-      sessBtn.type = "button";
-      sessBtn.addEventListener("click", () => cb.onExistingPaneSet?.setSession(nextMode));
-      controls.appendChild(sessBtn);
+      const currentMode: "on" | "off" | "unset" =
+        policy.session_override === "on" ? "on" : policy.session_override === "off" ? "off" : "unset";
+      for (const [mode, label] of [
+        ["on", "This session: On"],
+        ["off", "This session: Off"],
+        ["unset", "This session: Default"],
+      ] as const) {
+        const btn = el(
+          "button",
+          mode === currentMode ? "mc-btn mc-btn-small mc-btn-active" : "mc-btn mc-btn-small",
+          label,
+        );
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", String(mode === currentMode));
+        btn.addEventListener("click", () => cb.onExistingPaneSet?.setSession(mode));
+        controls.appendChild(btn);
+      }
       pane.appendChild(controls);
+    }
+    if (isExisting && cb.existingPanePolicyError) {
+      pane.appendChild(el("p", "mc-muted", cb.existingPanePolicyError));
     }
     if (cb.onTogglePane && !paneUnavailable) {
       const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");

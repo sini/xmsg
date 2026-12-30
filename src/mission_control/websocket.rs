@@ -500,7 +500,13 @@ async fn session(
         u32,
         String,
         String,
-        Result<super::pane_view::ExistingSnapshot, Code>,
+        Result<super::pane_view::ExistingSnapshot, super::pane_view::ExistingCaptureError>,
+    )>::new();
+    let mut existing_policy_ops = tokio::task::JoinSet::<(
+        u32,
+        String,
+        Option<String>,
+        Result<super::pane_view::ExistingPolicy, Code>,
     )>::new();
     type HarnessRead = (
         u32,
@@ -575,18 +581,28 @@ async fn session(
                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
             }
             Some(Ok((id, node, session_id, result))) = existing_pane_reads.join_next(), if !existing_pane_reads.is_empty() => {
-                match result {
+                let (code, reason) = match result {
                     Ok(snapshot) => {
-                        let payload = json!({
-                            "v": 1, "type": "existing_pane_view", "re": id, "node": node,
-                            "session_id": session_id, "text": snapshot.text,
-                            "truncated": snapshot.truncated, "unlocked_by": snapshot.unlocked_by
-                        }).to_string();
-                        if payload.len() <= super::pane_view::MAX_FRAME {
-                            if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
-                            continue;
+                        match send_existing_pane(&mut socket, &writer, &issuer, &record, id, &node, &session_id, snapshot).await {
+                            Ok(()) => continue,
+                            Err(WriteFailure::ScopeBeforeHandoff) => (Code::NotFoundOrDenied, None),
+                            Err(WriteFailure::Ended) => break,
                         }
-                        if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                    }
+                    Err(err) => (err.code, Some(err.reason)),
+                };
+                if send_error_with_reason(&mut socket, Some(id), code, reason, false).await.is_err() { break; }
+            }
+            Some(Ok((id, node, session_id, result))) = existing_policy_ops.join_next(), if !existing_policy_ops.is_empty() => {
+                match result {
+                    Ok(policy) => {
+                        let payload = json!({
+                            "v": 1, "type": "existing_pane_policy", "re": id, "node": node,
+                            "session_id": session_id, "enabled": policy.enabled,
+                            "all_enabled": policy.all_enabled, "session_override": policy.session_override,
+                            "unlocked_by": policy.unlocked_by
+                        }).to_string();
+                        if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
                     }
                     Err(code) => {
                         if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
@@ -749,14 +765,14 @@ async fn session(
                             }
                             Ok(ClientMessage::ExistingPaneView { id, node, session_id, .. }) => {
                                 let refused = if !pane_view {
-                                    Some(Code::NotFoundOrDenied)
+                                    Some((Code::NotFoundOrDenied, Some("unsupported")))
                                 } else if !existing_pane_reads.is_empty() {
-                                    Some(Code::RateLimited)
+                                    Some((Code::RateLimited, Some("rate_limited")))
                                 } else {
                                     None
                                 };
-                                if let Some(code) = refused {
-                                    if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                if let Some((code, reason)) = refused {
+                                    if send_error_with_reason(&mut socket, Some(id), code, reason, false).await.is_err() { break; }
                                     continue;
                                 }
                                 let issuer = issuer.clone();
@@ -771,40 +787,32 @@ async fn session(
                                     if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
                                     continue;
                                 }
-                                match super::pane_view::existing_policy_get(&issuer, &record, &node, session_id.as_deref()).await {
-                                    Ok(policy) => {
-                                        let payload = json!({
-                                            "v": 1, "type": "existing_pane_policy", "re": id, "node": node,
-                                            "session_id": session_id, "enabled": policy.enabled,
-                                            "all_enabled": policy.all_enabled, "session_override": policy.session_override,
-                                            "unlocked_by": policy.unlocked_by
-                                        }).to_string();
-                                        if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
-                                    }
-                                    Err(code) => {
-                                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
-                                    }
+                                if existing_policy_ops.len() >= 8 {
+                                    if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() { break; }
+                                    continue;
                                 }
+                                let issuer = issuer.clone();
+                                let record = record.clone();
+                                existing_policy_ops.spawn(async move {
+                                    let result = super::pane_view::existing_policy_get(&issuer, &record, &node, session_id.as_deref()).await;
+                                    (id, node, session_id, result)
+                                });
                             }
                             Ok(ClientMessage::ExistingPanePolicySet { id, node, all, session_id, mode, .. }) => {
                                 if !pane_view {
                                     if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
                                     continue;
                                 }
-                                match super::pane_view::existing_policy_set(&issuer, &record, &node, all, session_id.as_deref(), mode.as_deref()).await {
-                                    Ok(policy) => {
-                                        let payload = json!({
-                                            "v": 1, "type": "existing_pane_policy", "re": id, "node": node,
-                                            "session_id": session_id, "enabled": policy.enabled,
-                                            "all_enabled": policy.all_enabled, "session_override": policy.session_override,
-                                            "unlocked_by": policy.unlocked_by
-                                        }).to_string();
-                                        if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
-                                    }
-                                    Err(code) => {
-                                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
-                                    }
+                                if existing_policy_ops.len() >= 8 {
+                                    if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() { break; }
+                                    continue;
                                 }
+                                let issuer = issuer.clone();
+                                let record = record.clone();
+                                existing_policy_ops.spawn(async move {
+                                    let result = super::pane_view::existing_policy_set(&issuer, &record, &node, all, session_id.as_deref(), mode.as_deref()).await;
+                                    (id, node, session_id, result)
+                                });
                             }
                             Ok(query @ ClientMessage::History { .. }) => {
                                 #[cfg(feature="mc-contracts")]
@@ -1939,9 +1947,22 @@ async fn send_error(
     code: Code,
     fatal: bool,
 ) -> Result<(), Error> {
+    send_error_with_reason(socket, reply, code, None, fatal).await
+}
+
+async fn send_error_with_reason(
+    socket: &mut Socket,
+    reply: Option<u32>,
+    code: Code,
+    reason: Option<&str>,
+    fatal: bool,
+) -> Result<(), Error> {
     let mut json = json!({"v":1,"type":"error","code":code,"fatal":fatal});
     if let Some(reply) = reply {
         json["re"] = json!(reply);
+    }
+    if let Some(reason) = reason {
+        json["reason"] = json!(reason);
     }
     socket.send(Message::Text(json.to_string().into())).await
 }
@@ -1990,6 +2011,33 @@ async fn send_pane(
             bytes,
             snapshot.remote.as_ref(),
         )
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_existing_pane(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    issuer: &Issuer,
+    record: &Record,
+    id: u32,
+    node: &str,
+    session_id: &str,
+    snapshot: super::pane_view::ExistingSnapshot,
+) -> Result<(), WriteFailure> {
+    let bytes = snapshot.text.len();
+    let payload = json!({
+        "v": 1, "type": "existing_pane_view", "re": id, "node": node,
+        "session_id": session_id, "text": snapshot.text,
+        "truncated": snapshot.truncated, "unlocked_by": snapshot.unlocked_by
+    })
+    .to_string();
+    if payload.len() > super::pane_view::MAX_FRAME {
+        return Err(WriteFailure::ScopeBeforeHandoff);
+    }
+    send_audited_frame(socket, writer, &[node], payload, None, false, |state, _| {
+        super::pane_view::existing_complete(issuer, state, record, node, session_id, bytes)
     })
     .await
 }

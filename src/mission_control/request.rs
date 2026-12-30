@@ -763,3 +763,88 @@ fn live_error_detail_uses_negotiated_browser_capability() {
     }
     assert_eq!(Code::Forbidden.for_live_client(false), Code::Forbidden);
 }
+
+#[cfg(test)]
+#[test]
+fn every_request_variant_is_in_decoder_allowlist() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "hello",
+            r#"{"v":1,"type":"hello","id":1,"protocol":1,"capabilities":[]}"#,
+        ),
+        (
+            "subscribe",
+            r#"{"v":1,"type":"subscribe","id":2,"sub":"s1","scope":{"kind":"fleet"}}"#,
+        ),
+        (
+            "unsubscribe",
+            r#"{"v":1,"type":"unsubscribe","id":3,"sub":"s1"}"#,
+        ),
+        (
+            "pane_view",
+            r#"{"v":1,"type":"pane_view","id":4,"node":"n1","session_id":"s1","generation":1}"#,
+        ),
+        (
+            "existing_pane_view",
+            r#"{"v":1,"type":"existing_pane_view","id":5,"node":"n1","session_id":"s1"}"#,
+        ),
+        (
+            "existing_pane_policy_get",
+            r#"{"v":1,"type":"existing_pane_policy_get","id":6,"node":"n1"}"#,
+        ),
+        (
+            "existing_pane_policy_set",
+            r#"{"v":1,"type":"existing_pane_policy_set","id":7,"node":"n1","all":true}"#,
+        ),
+        (
+            "history",
+            r#"{"v":1,"type":"history","id":8,"scope":{"kind":"fleet"}}"#,
+        ),
+        (
+            "harness_transcript",
+            r#"{"v":1,"type":"harness_transcript","id":9,"node":"n1","session":"00000000-0000-4000-8000-000000000001"}"#,
+        ),
+        (
+            "harness_live",
+            r#"{"v":1,"type":"harness_live","id":10,"sub":"l1","node":"n1","query":{"session":"00000000-0000-4000-8000-000000000001","checkpoint":null}}"#,
+        ),
+        (
+            "transcript",
+            r#"{"v":1,"type":"transcript","id":11,"node":"n1","message_id":"m1"}"#,
+        ),
+        (
+            "message_body",
+            r#"{"v":1,"type":"message_body","id":12,"node":"n1","message_id":"m1"}"#,
+        ),
+        (
+            "text_batch",
+            r#"{"v":1,"type":"text_batch","id":13,"items":[{"node":"n1","message_id":"m1"}]}"#,
+        ),
+        (
+            "decision_history",
+            r#"{"v":1,"type":"decision_history","id":14}"#,
+        ),
+    ];
+
+    for (expected_type, raw) in cases {
+        let req = decode_for_role_with_public(raw.as_bytes(), 16, 4096, false, false, false)
+            .unwrap_or_else(|e| panic!("{expected_type} failed to decode: {e:?}"));
+        let actual_type = match req {
+            Request::Hello { .. } => "hello",
+            Request::Subscribe { .. } => "subscribe",
+            Request::Unsubscribe { .. } => "unsubscribe",
+            Request::PaneView { .. } => "pane_view",
+            Request::ExistingPaneView { .. } => "existing_pane_view",
+            Request::ExistingPanePolicyGet { .. } => "existing_pane_policy_get",
+            Request::ExistingPanePolicySet { .. } => "existing_pane_policy_set",
+            Request::History { .. } => "history",
+            Request::HarnessTranscript { .. } => "harness_transcript",
+            Request::HarnessLive { .. } => "harness_live",
+            Request::Transcript { .. } => "transcript",
+            Request::MessageBody { .. } => "message_body",
+            Request::TextBatch { .. } => "text_batch",
+            Request::DecisionHistory { .. } => "decision_history",
+        };
+        assert_eq!(actual_type, *expected_type);
+    }
+}

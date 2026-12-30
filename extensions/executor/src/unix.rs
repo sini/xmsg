@@ -283,7 +283,10 @@ impl ControlService {
             .existing_pane_ctx
             .as_ref()
             .ok_or(ErrorCode::NotSupported)?;
-        let list_socket = ctx.list_socket.as_deref().ok_or(ErrorCode::NotSupported)?;
+        let list_socket = ctx
+            .list_socket
+            .as_deref()
+            .ok_or(ErrorCode::InvalidConfiguration)?;
         let info = crate::existing_pane::query_daemon_session(list_socket, &ask.session_id)?;
         let actor = format!(
             "local-owner:uid={}:pid={}",

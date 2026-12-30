@@ -5,7 +5,15 @@ import { probeUpgradeAuth, SessionClient } from "./session-client.ts";
 import { isTransientClientError, isTransientLiveGap, reconnectDelay } from "./socket-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
-import { endpointSelection as agentSelection, executorSelection, paneErrorReason, sessionPanel, type TreeSelection } from "./session-panel.ts";
+import {
+  endpointSelection as agentSelection,
+  executorSelection,
+  mergeExistingPanePolicy,
+  paneErrorReason,
+  sessionPanel,
+  type ExistingPanePolicyState,
+  type TreeSelection,
+} from "./session-panel.ts";
 import { newCommandRequestId, approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
@@ -113,16 +121,11 @@ class MissionControlClient {
     unavailableReason?: string;
     unlockedBy?: string;
   } | null = null;
-  private existingPanePolicy: {
-    key: string;
-    node: string;
-    session_id: string;
-    enabled: boolean;
-    all_enabled: boolean;
-    session_override: string | null;
-    unlocked_by: string | null;
-  } | null = null;
+  private existingPanePolicy: ExistingPanePolicyState | null = null;
   private existingPolicyRequestKey: string | null = null;
+  private existingPolicyInFlight: { id: number; key: string; kind: "get" | "set" } | null = null;
+  private existingPolicyRetryAt = 0;
+  private existingPanePolicyError: string | null = null;
   // A retired panel still occupies the request slot until its response arrives.
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
@@ -357,10 +360,14 @@ class MissionControlClient {
       } : undefined,
       pane: this.pane,
       existingPanePolicy: this.existingPanePolicy,
+      existingPanePolicyError: this.existingPanePolicyError,
       onExistingPaneSet: paneTarget?.kind === "existing" ? {
         setAll: (enabled: boolean) => {
+          const reqId = this.nextId++;
+          this.existingPolicyInFlight = { id: reqId, key: paneTarget.key, kind: "set" };
+          this.existingPanePolicyError = null;
           this.sendJson({
-            v: 1, type: "existing_pane_policy_set", id: this.nextId++,
+            v: 1, type: "existing_pane_policy_set", id: reqId,
             node: paneTarget.node, all: enabled,
           });
           if (!enabled && this.pane?.key === paneTarget.key && this.existingPanePolicy?.session_override !== "on") {
@@ -369,8 +376,11 @@ class MissionControlClient {
           this.renderNow();
         },
         setSession: (mode: "on" | "off" | "unset") => {
+          const reqId = this.nextId++;
+          this.existingPolicyInFlight = { id: reqId, key: paneTarget.key, kind: "set" };
+          this.existingPanePolicyError = null;
           this.sendJson({
-            v: 1, type: "existing_pane_policy_set", id: this.nextId++,
+            v: 1, type: "existing_pane_policy_set", id: reqId,
             node: paneTarget.node, session_id: paneTarget.session_id, mode,
           });
           if (mode === "off" && this.pane?.key === paneTarget.key) {
@@ -646,24 +656,33 @@ class MissionControlClient {
   }
 
   private refreshPane(target: ReturnType<MissionControlClient["paneTarget"]>): void {
+    const now = performance.now();
     if (target?.kind === "existing") {
-      if (this.existingPanePolicy?.key !== target.key && this.existingPolicyRequestKey !== target.key) {
+      if (
+        this.existingPanePolicy?.key !== target.key &&
+        this.existingPolicyRequestKey !== target.key &&
+        now >= this.existingPolicyRetryAt
+      ) {
+        const reqId = this.nextId++;
         this.existingPolicyRequestKey = target.key;
+        this.existingPolicyInFlight = { id: reqId, key: target.key, kind: "get" };
         this.sendJson({
-          v: 1, type: "existing_pane_policy_get", id: this.nextId++,
+          v: 1, type: "existing_pane_policy_get", id: reqId,
           node: target.node, session_id: target.session_id,
         });
       }
     } else {
       this.existingPanePolicy = null;
       this.existingPolicyRequestKey = null;
+      this.existingPolicyInFlight = null;
+      this.existingPolicyRetryAt = 0;
+      this.existingPanePolicyError = null;
     }
     const pane = this.pane;
     if (!pane || !target || target.key !== pane.key) {
       this.pane = null;
       return;
     }
-    const now = performance.now();
     if (this.paneInFlight !== null || now < pane.nextAt) return;
     pane.nextAt = now + PANE_REFRESH_MS;
     pane.requestId = this.nextId++;
@@ -684,22 +703,46 @@ class MissionControlClient {
   private receivePane(msg: ServerMessage): boolean {
     if (msg.type === "existing_pane_policy") {
       const target = this.paneTarget();
-      if (target?.kind === "existing" && target.node === msg.node &&
-          (msg.session_id === null || msg.session_id === target.session_id)) {
-        this.existingPanePolicy = {
-          key: target.key,
-          node: msg.node,
-          session_id: target.session_id,
-          enabled: msg.enabled,
-          all_enabled: msg.all_enabled,
-          session_override: msg.session_override,
-          unlocked_by: msg.unlocked_by,
-        };
+      if (this.existingPolicyInFlight?.id === msg.re) {
+        this.existingPolicyInFlight = null;
+      }
+      const merged = mergeExistingPanePolicy(this.existingPanePolicy, target, msg);
+      this.existingPanePolicy = merged.policy;
+      if (merged.refetchSession && target?.kind === "existing") {
+        const reqId = this.nextId++;
+        this.existingPolicyRequestKey = target.key;
+        this.existingPolicyInFlight = { id: reqId, key: target.key, kind: "get" };
+        this.sendJson({
+          v: 1, type: "existing_pane_policy_get", id: reqId,
+          node: target.node, session_id: target.session_id,
+        });
+        return true;
+      }
+      if (target?.kind === "existing" && target.node === msg.node && msg.session_id === target.session_id) {
+        this.existingPanePolicyError = null;
+        this.existingPolicyRetryAt = 0;
         if (!msg.enabled && this.pane?.key === target.key) {
           this.pane = null;
         }
         this.renderNow();
       }
+      return true;
+    }
+    if (msg.type === "error" && this.existingPolicyInFlight && msg.re === this.existingPolicyInFlight.id) {
+      const flight = this.existingPolicyInFlight;
+      this.existingPolicyInFlight = null;
+      if (flight.kind === "get") {
+        if (this.existingPolicyRequestKey === flight.key) {
+          this.existingPolicyRequestKey = null;
+          this.existingPolicyRetryAt = performance.now() + 2000;
+        }
+        this.existingPanePolicyError = "Could not load pane setting; retrying.";
+      } else {
+        this.existingPanePolicyError = msg.code === "rate_limited"
+          ? "Could not update pane setting (rate limited or override limit reached)."
+          : "Could not update pane setting.";
+      }
+      this.renderNow();
       return true;
     }
     if (msg.type !== "pane_view" && msg.type !== "existing_pane_view" && msg.type !== "error") return false;
@@ -709,6 +752,9 @@ class MissionControlClient {
     if (authorityLost) {
       this.pane = null;
       this.existingPanePolicy = null;
+      this.existingPolicyRequestKey = null;
+      this.existingPolicyInFlight = null;
+      this.existingPanePolicyError = null;
       this.paneNodes.clear();
       this.renderNow();
     }
@@ -722,7 +768,7 @@ class MissionControlClient {
       if (msg.type === "error") {
         pane.snapshot = undefined;
         pane.unavailable = true;
-        pane.unavailableReason = paneErrorReason(msg.code, denied);
+        pane.unavailableReason = paneErrorReason(msg.code, denied, msg.reason);
         if (denied) pane.nextAt = Infinity;
       } else if (msg.type === "existing_pane_view" && target.kind === "existing" &&
           msg.node === target.node && msg.session_id === target.session_id) {

@@ -1172,7 +1172,19 @@ export type ServerMessage =
   | TextItem
   | { v: 1; type: "text_batch_done"; re: number }
   | { v: 1; type: "decision_history_page"; re: number; sources: unknown[] }
-  | { v: 1; type: "error"; re?: number; code: string; fatal: boolean; resolution_failure?: LabelFailure };
+  | { v: 1; type: "error"; re?: number; code: string; reason?: string; fatal: boolean; resolution_failure?: LabelFailure };
+
+export const EXISTING_PANE_REASONS = new Set([
+  "list_socket_unconfigured",
+  "switched_off",
+  "shared_process",
+  "not_found",
+  "timed_out",
+  "daemon_unavailable",
+  "rate_limited",
+  "unsupported",
+  "unavailable",
+] as const);
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
 const ACTIVITY_KEYS = new Set(["state", "block", "reason", "state_epoch", "incarnation", "revision", "changed_at", "fresh_at"]);
@@ -2269,7 +2281,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return { v: 1, type: "decision_history_page", re: asInt(o.re, "dh", 1), sources };
     }
     case "error": {
-      asObject(o, "error", new Set(["resolution_failure", "v", "type", "re", "code", "fatal"]));
+      asObject(o, "error", new Set(["resolution_failure", "v", "type", "re", "code", "reason", "fatal"]));
       const out: Extract<ServerMessage, { type: "error" }> = {
         v: 1,
         type: "error",
@@ -2278,6 +2290,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         fatal: asBool(o.fatal, "error.fatal"),
       };
       if (o.re !== undefined) out.re = asInt(o.re, "error.re", 1);
+      if (o.reason !== undefined) out.reason = asEnum(o.reason, EXISTING_PANE_REASONS, "error.reason");
       return out;
     }
     default:
