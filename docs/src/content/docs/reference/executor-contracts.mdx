@@ -1050,6 +1050,8 @@ Omitting the policy gives these settings:
 
 - `approvers` is a closed list of exact-match selectors; there is no wildcard.
   `operator` uses the approval channel below: the approval socket, the approval credential and
+  a fresh confirmation; `{ "kind": "role", "name": "<role>" }` (unreleased; requires `owner_trust`)
+  delegates approval-channel decisions to a daemon-verified main session holding that role.
   a fresh per-request confirmation.
 - `{ "kind": "agent", "principal": "<verified xmsg principal>" }`:
   a named agent answering on the lifecycle door, admitted only with a verified
@@ -1114,9 +1116,10 @@ approval-channel names.
 ### Who decided
 
 Each recorded decision stores its `decider`:
-`{"kind":"approval_channel","door":"approval_channel"}` for the approval channel, or
+`{"kind":"approval_channel","door":"approval_channel"}` for the approval channel,
 `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}` for
-the agent door. Each kind has its own record shape. Decisions recorded before the
+the agent door, or `{"kind":"role","door":"approval_channel","role":…,"session":…,"epoch":…}`
+for a delegated approver role (unreleased). Each kind has its own record shape. Decisions recorded before the
 field existed read as approval-channel decisions. Status
 shows the newest as [`last_decision`](#status-attention).
 
@@ -2051,7 +2054,13 @@ same transaction.
 
 The daemon constructs the `session` carrier from `http.sock` peer credentials (`pid`
 and process `start_time`) and refuses requests on `http.sock` that supply a `carrier`
-or `operator` field, or come from anything other than a main harness session. The
+or `operator` field, or come from anything other than a main session of a supported
+harness (`claude`, `codex`, `agy`, or `pi` with its own session ID, no parent/subagent,
+and not a `svc`/`daemon`; background main sessions such as Claude `kind: "bg"` are
+allowed). Other harnesses, services, and subagents cannot hold the role because they
+do not have a verified parentless main harness session identity; for Codex, calls
+missing runtime `_meta` (`sessionId`/`threadId`), unregistered sessions, or subagents
+are refused at caller tracing before reaching the executor. The
 executor verifies the live OS process (`pid`, `start_time`) and process lineage against
 parked executions (refusing when lineage cannot be determined, including on macOS).
 Audit rows record `role:<name>` as principal and `<session>@<node>` as
@@ -2059,7 +2068,9 @@ Audit rows record `role:<name>` as principal and `<session>@<node>` as
 (with `role`, `session`, and `epoch` stored in the `role_decisions` side table while
 `decisions.decider` stays `r19`-compatible `agent` form). Rollback order: remove
 `role` from the policy, restart the new executor so it adopts the non-role policy,
-then roll back to `r19`. Within one UID, this is a cooperative rule, not a trust
+stop or wait for live executions with pending role decisions to settle (an undelivered
+role decision stays `decision_recorded` and cannot take effect under `r19`), then roll
+back to `r19`. Within one UID, this is a cooperative rule, not a trust
 boundary; if a subagent shares its parent's PID on `http.sock` without a distinct
 session record, the daemon cannot distinguish them by OS peer credentials.
 

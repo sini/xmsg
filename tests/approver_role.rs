@@ -182,6 +182,7 @@ print(json.dumps({"status": status, "body": val}))
     )
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn real_daemon_and_executor_approver_role_e2e() {
     let Some(python) = find_on_path("python3").and_then(|p| p.canonicalize().ok()) else {
@@ -798,6 +799,43 @@ print(json.loads(bdy)["nodes"][0]["node"])
         "subagent of current holder must not decide approval: {st} {body}"
     );
 
+    // Background main session (`kind: "bg"`) of supported harness is allowed on http.sock.
+    let (st, bg_review) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/review",
+        &json!({
+            "session_id": exec_session_id,
+            "generation": exec_generation,
+            "approval_id": approval_id
+        }),
+        Some((&sessions_dir, orch2_id, "bg")),
+    );
+    assert_eq!(
+        st, 200,
+        "bg main session review must be allowed: {bg_review}"
+    );
+
+    // Changed operation_digest on decide -> refused.
+    let (st, bad_dig) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": exec_session_id,
+            "generation": exec_generation,
+            "turn_id": turn_id,
+            "approval_id": approval_id,
+            "operation_digest": "0".repeat(64),
+            "option_id": "once"
+        }),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert!(
+        st == 400 || st == 403 || st == 409,
+        "changed digest must be refused: {st} {bad_dig}"
+    );
+
     // Current holder (orch-2) decides via agent.sock.
     let (st, body) = unix_post_from_child(
         &python,
@@ -901,7 +939,7 @@ print(json.dumps({"status": status, "body": raw}))
         "registered service must be refused: {svc_val}"
     );
 
-    // 9. Cleanly stop execution and supervisor.
+    // 9. Cleanly stop execution and wait for supervisor/harness to exit.
     let _ = lifecycle_call(&json!({
         "request": {
             "version": 1,
@@ -911,6 +949,114 @@ print(json.dumps({"status": status, "body": raw}))
             "args": {}
         }
     }));
+    let stop_deadline = Instant::now() + Duration::from_secs(10);
+    let mut stop_poll = 0_u64;
+    loop {
+        stop_poll += 1;
+        let st_reply = lifecycle_call(&json!({
+            "request": {
+                "version": 1,
+                "request_id": format!("req-stop-poll-{stop_poll}"),
+                "verb": "status",
+                "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+                "args": { "max_events": 16, "max_text_bytes": 4096 }
+            }
+        }));
+        let state = st_reply["result"]["status"]["state"].as_str().unwrap_or("");
+        if matches!(state, "stopped" | "ended") {
+            break;
+        }
+        assert!(
+            Instant::now() < stop_deadline,
+            "timed out waiting for execution stop: {st_reply}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn executor_forward_socket_alone_installs_forwarding() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::Builder::new()
+        .prefix("xm-fwd-only-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let xdg_state = root.join("state");
+    let xdg_rt = root.join("rt");
+    let xdg_cfg = root.join("cfg");
+    let sessions_dir = xdg_state.join("xmsg/sessions");
+    for d in [&home, &xdg_state, &xdg_rt, &xdg_cfg, &sessions_dir] {
+        private_dir(d);
+    }
+
+    let fwd_sock = xdg_rt.join("fwd.sock");
+    let listener = UnixListener::bind(&fwd_sock).unwrap();
+    let srv_handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["request"]["verb"], "list");
+        let resp = json!({ "status": "ok", "result": { "list": { "sessions": [] } } });
+        let mut out = serde_json::to_vec(&resp).unwrap();
+        out.push(b'\n');
+        stream.write_all(&out).unwrap();
+    });
+
+    let http_sock = xdg_rt.join("http.sock");
+    let reg_sock = xdg_rt.join("register.sock");
+    let daemon_db = xdg_state.join("xmsg/xmsg.db");
+    private_dir(daemon_db.parent().unwrap());
+    let mut daemon_child = spawn::command(XMSG_BIN)
+        .args([
+            "serve",
+            "--register-sock",
+            reg_sock.to_str().unwrap(),
+            "--db-path",
+            daemon_db.to_str().unwrap(),
+            "--http-sock",
+            http_sock.to_str().unwrap(),
+            "--sessions-dir",
+            sessions_dir.to_str().unwrap(),
+            "--executor-forward-socket",
+            fwd_sock.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&http_sock, &mut daemon_child, "xmsgd");
+    let _guard = ChildGuard(daemon_child);
+
+    // Send an executor forward call via Unix socket to verify forwarding is installed without approval flags.
+    let mut client = std::os::unix::net::UnixStream::connect(&fwd_sock).unwrap();
+    let mut req = serde_json::to_vec(&json!({
+        "request": {
+            "version": 1,
+            "request_id": "req-fwd-only-1",
+            "verb": "list",
+            "args": { "max_sessions": 8 }
+        }
+    }))
+    .unwrap();
+    req.push(b'\n');
+    client.write_all(&req).unwrap();
+    let mut resp = String::new();
+    BufReader::new(client).read_line(&mut resp).unwrap();
+    let v: Value = serde_json::from_str(&resp).unwrap();
+    assert_eq!(
+        v["status"], "ok",
+        "forwarding must work without approval flags: {v}"
+    );
+    srv_handle.join().unwrap();
 }
 
 #[test]

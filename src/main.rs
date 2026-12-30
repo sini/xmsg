@@ -3242,24 +3242,33 @@ async fn run_serve(
         xmsg::public_selection::disable(&db, xmsg::storage::now_epoch_secs())
             .map_err(|e| format!("failed to close public activation intervals: {e}"))?;
     }
-    if let (Some(socket), Some(approval_sock), Some(approval_cred)) = (
-        &args.executor_forward_socket,
-        &args.approval_socket,
-        &args.approval_credential_file,
-    ) {
-        if !socket.is_absolute() || !approval_sock.is_absolute() || !approval_cred.is_absolute() {
+    if let Some(socket) = &args.executor_forward_socket {
+        if !socket.is_absolute() {
             return Err(format!(
-                "--executor-forward-socket, --approval-socket, and --approval-credential-file must be absolute: {}",
+                "--executor-forward-socket must be absolute: {}",
                 socket.display()
             )
             .into());
         }
+        let approval = match (&args.approval_socket, &args.approval_credential_file) {
+            (Some(approval_sock), Some(approval_cred)) => {
+                if !approval_sock.is_absolute() || !approval_cred.is_absolute() {
+                    return Err(format!(
+                        "--approval-socket and --approval-credential-file must be absolute: {}",
+                        approval_sock.display()
+                    )
+                    .into());
+                }
+                Some(xmsg::executor_forward::ApprovalConfig {
+                    socket: approval_sock.clone(),
+                    credential_file: approval_cred.clone(),
+                })
+            }
+            _ => None,
+        };
         let config = xmsg::executor_forward::Config {
             socket: socket.clone(),
-            approval: Some(xmsg::executor_forward::ApprovalConfig {
-                socket: approval_sock.clone(),
-                credential_file: approval_cred.clone(),
-            }),
+            approval,
             read_retention_secs: args.executor_forward_read_retention_secs,
             effect_retention_secs: args.executor_forward_effect_retention_secs,
         };

@@ -1084,8 +1084,18 @@ fn compaction_commit_prepare_refuses_stale_holder_and_epoch() {
                 self.0
             }
         }
-        let clock = FixedClock(now_secs());
-        let res = crate::journal::compaction::test_reserve(&mut j, "sess-c", 1, &clock);
+        let tx = j.db.transaction().unwrap();
+        let raw: String = tx
+            .query_row(
+                "SELECT review FROM compactions WHERE actor='owner' AND op='op-1' AND session_id='sess-c'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let review: crate::journal::compaction::Review = serde_json::from_str(&raw).unwrap();
+        let now_ms =
+            crate::journal::compaction::valid_time(&review, &FixedClock(now_secs())).unwrap();
+        let res = crate::journal::compaction::check_gated_authority(&tx, &review, now_ms, true);
         assert_eq!(res, Err(ErrorCode::GrantDenied));
     }
     let _ = kid.kill();

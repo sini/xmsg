@@ -244,6 +244,7 @@ export function decisionDeciderLabel(last: ExecutorSessionRow["attention"]["last
     const role = dec.role ?? "role";
     return dec.session ? `role ${role} (${dec.session})` : `role ${role}`;
   }
+  if (dec.kind === "approval_channel") return "";
   if (dec.actor) return dec.actor;
   return dec.kind;
 }

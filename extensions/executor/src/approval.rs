@@ -1230,6 +1230,24 @@ impl crate::journal::Journal {
                 };
                 if let Some(actor) = actor {
                     let now = clock().unwrap_or(0);
+                    let role_row: Option<String> = tx
+                        .query_row(
+                            "SELECT role FROM role_decisions WHERE approval_id=?1",
+                            [approval_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(crate::journal::metadata_error)?;
+                    let audit_principal = role_row
+                        .as_deref()
+                        .map(|r| format!("role:{r}"))
+                        .unwrap_or_else(|| actor.to_owned());
+                    let request_id = match &stored_call {
+                        StoredDecisionCall::Agent(call) => call.request.request_id.as_str(),
+                        StoredDecisionCall::ApprovalChannel(call) => {
+                            call.request.request_id.as_str()
+                        }
+                    };
                     let changed = tx
                         .execute(
                             "UPDATE native_pending SET state='pending' WHERE approval_id=?1 AND state='decision_recorded'",
@@ -1245,16 +1263,23 @@ impl crate::journal::Journal {
                         )
                         .map_err(crate::journal::metadata_error)?;
                         tx.execute(
-                            "INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,?3,?4)",
+                            "DELETE FROM role_decisions WHERE approval_id=?1",
+                            [approval_id],
+                        )
+                        .map_err(crate::journal::metadata_error)?;
+                        tx.execute(
+                            "DELETE FROM requests WHERE principal=?1 AND request_id=?2",
+                            params![&audit_principal, request_id],
+                        )
+                        .map_err(crate::journal::metadata_error)?;
+                        tx.execute(
+                            "INSERT INTO audit(principal,request_id,event,at,carrier_asserted_actor) VALUES(?1,?2,?3,?4,?5)",
                             params![
-                                actor,
-                                match &stored_call {
-                                    StoredDecisionCall::Agent(call) => &call.request.request_id,
-                                    StoredDecisionCall::ApprovalChannel(call) =>
-                                        &call.request.request_id,
-                                },
+                                &audit_principal,
+                                request_id,
                                 format!("native_decision_refused: {err}"),
-                                now
+                                now,
+                                if role_row.is_some() { Some(actor) } else { None }
                             ],
                         )
                         .map_err(|_| ErrorCode::Storage)?;

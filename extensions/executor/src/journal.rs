@@ -1851,6 +1851,12 @@ fn record_approval_decision(
             params![args.approval_id, role, session, sql_u64(*epoch)?],
         )
         .map_err(storage)?;
+    } else {
+        tx.execute(
+            "DELETE FROM role_decisions WHERE approval_id=?1",
+            [&args.approval_id],
+        )
+        .map_err(storage)?;
     }
     match authority {
         crate::approval::DecisionCallAuthority::ApprovalChannel(_) => audit_with_actor(

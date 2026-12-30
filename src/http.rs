@@ -284,10 +284,8 @@ async fn resolve_main_session_carrier(
         .map_err(|_| AppError::Denied("caller process start time unavailable".to_owned()))?;
     let session = surface::trace_caller_peer(state, cred).await?;
     let is_main_harness = matches!(session.harness.as_str(), "claude" | "codex" | "agy" | "pi")
-        && matches!(
-            session.kind.as_str(),
-            "interactive" | "headless" | "instance"
-        )
+        && session.kind != "subagent"
+        && session.kind != "daemon"
         && !session.session_id.contains('/')
         && !session.session_id.is_empty();
     if !is_main_harness {
