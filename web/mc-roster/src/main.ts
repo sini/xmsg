@@ -5,7 +5,7 @@ import { probeUpgradeAuth, SessionClient } from "./session-client.ts";
 import { isTransientClientError, isTransientLiveGap, reconnectDelay } from "./socket-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
-import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
+import { endpointSelection as agentSelection, executorSelection, paneErrorReason, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { newCommandRequestId, approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
@@ -722,11 +722,7 @@ class MissionControlClient {
       if (msg.type === "error") {
         pane.snapshot = undefined;
         pane.unavailable = true;
-        pane.unavailableReason = msg.code === "unavailable"
-          ? "Pane search timed out (unavailable)."
-          : denied
-          ? "Not available for this session (switched off or shared codex app-server)."
-          : "Pane unavailable.";
+        pane.unavailableReason = paneErrorReason(msg.code, denied);
         if (denied) pane.nextAt = Infinity;
       } else if (msg.type === "existing_pane_view" && target.kind === "existing" &&
           msg.node === target.node && msg.session_id === target.session_id) {
