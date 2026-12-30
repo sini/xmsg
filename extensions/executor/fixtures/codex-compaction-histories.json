@@ -1,0 +1,332 @@
+{
+  "0.169.1": {
+    "manual": [
+      {
+        "id": "01a2c552-0104-73a3-9a43-96b4e3e68a77",
+        "rootTurnId": "01a2c552-0104-73a3-9a43-96b4e3e68a77",
+        "items": [
+          {
+            "type": "contextCompaction",
+            "id": "01a2c552-0108-7a01-a288-e2b28b01923e",
+            "startedAtMs": 1798606815496,
+            "completedAtMs": 1798606815712
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606815,
+        "completedAt": 1798606815,
+        "durationMs": 220
+      },
+      {
+        "id": "01a2c551-ffcc-7a52-b40f-84c6961c6285",
+        "rootTurnId": "01a2c551-ffcc-7a52-b40f-84c6961c6285",
+        "items": [
+          {
+            "type": "userMessage",
+            "id": "01a2c552-001e-7b23-b565-d0274e75cd02",
+            "clientId": null,
+            "content": [
+              {
+                "type": "text",
+                "text": "hi",
+                "text_elements": []
+              }
+            ],
+            "startedAtMs": 1798606815264,
+            "completedAtMs": 1798606815264
+          },
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "m1",
+            "text": "summary text",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1798606815482,
+            "completedAtMs": 1798606815482
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606815,
+        "completedAt": 1798606815,
+        "durationMs": 301
+      }
+    ],
+    "automatic_after_failed_manual": [
+      {
+        "id": "01a2c54b-499b-73e0-8650-01ac23e09a8e",
+        "rootTurnId": "01a2c54b-499b-73e0-8650-01ac23e09a8e",
+        "items": [
+          {
+            "type": "contextCompaction",
+            "id": "01a2c54b-499f-7fc2-aa83-4fe6d94d4d87",
+            "startedAtMs": 1798606375327,
+            "completedAtMs": 1798606375542
+          },
+          {
+            "type": "userMessage",
+            "id": "01a2c54b-4a79-73e3-92fb-c3100f682de7",
+            "clientId": null,
+            "content": [
+              {
+                "type": "text",
+                "text": "again",
+                "text_elements": []
+              }
+            ],
+            "startedAtMs": 1798606375545,
+            "completedAtMs": 1798606375545
+          },
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "m4",
+            "text": "summary text",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1798606375756,
+            "completedAtMs": 1798606375756
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606375,
+        "completedAt": 1798606375,
+        "durationMs": 434
+      },
+      {
+        "id": "01a2c54b-48bd-7151-87ce-818fc868b1d0",
+        "rootTurnId": "01a2c54b-48bd-7151-87ce-818fc868b1d0",
+        "items": [],
+        "itemsView": "full",
+        "status": "failed",
+        "error": {
+          "message": "{\"error\":{\"message\":\"mock refusal\",\"type\":\"invalid_request_error\"}}",
+          "codexErrorInfo": "other",
+          "additionalDetails": null,
+          "misalignment": null
+        },
+        "startedAt": 1798606375,
+        "completedAt": 1798606375,
+        "durationMs": 217
+      },
+      {
+        "id": "01a2c54b-47b9-7d22-a5ca-96f17f68c1d2",
+        "rootTurnId": "01a2c54b-47b9-7d22-a5ca-96f17f68c1d2",
+        "items": [
+          {
+            "type": "userMessage",
+            "id": "01a2c54b-47e3-7300-a89e-5e0047740330",
+            "clientId": null,
+            "content": [
+              {
+                "type": "text",
+                "text": "hi",
+                "text_elements": []
+              }
+            ],
+            "startedAtMs": 1798606374884,
+            "completedAtMs": 1798606374884
+          },
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "m1",
+            "text": "summary text",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1798606375096,
+            "completedAtMs": 1798606375096
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606374,
+        "completedAt": 1798606375,
+        "durationMs": 256
+      }
+    ]
+  },
+  "0.179.0": {
+    "manual": [
+      {
+        "id": "01a2c552-0560-73a3-a414-ce9b5e41731b",
+        "clientTurnId": null,
+        "rootTurnId": "01a2c552-0560-73a3-a414-ce9b5e41731b",
+        "items": [
+          {
+            "type": "contextCompaction",
+            "id": "01a2c552-0564-76d1-8bca-78e5dbb63935",
+            "startedAtMs": 1798606816612,
+            "completedAtMs": 1798606816832
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606816,
+        "completedAt": 1798606816,
+        "durationMs": 225,
+        "metadata": null
+      },
+      {
+        "id": "01a2c552-0435-7621-856c-1640682188b9",
+        "clientTurnId": null,
+        "rootTurnId": "01a2c552-0435-7621-856c-1640682188b9",
+        "items": [
+          {
+            "type": "userMessage",
+            "id": "01a2c552-045b-71a2-a13b-38220834c653",
+            "clientId": null,
+            "content": [
+              {
+                "type": "text",
+                "text": "hi",
+                "text_elements": []
+              }
+            ],
+            "startedAtMs": 1798606816348,
+            "completedAtMs": 1798606816348
+          },
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "m1",
+            "text": "summary text",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1798606816600,
+            "completedAtMs": 1798606816600
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606816,
+        "completedAt": 1798606816,
+        "durationMs": 291,
+        "metadata": null
+      }
+    ],
+    "automatic_after_failed_manual": [
+      {
+        "id": "01a2c54b-44c2-7700-8f36-973df0f7c0d4",
+        "clientTurnId": null,
+        "rootTurnId": "01a2c54b-44c2-7700-8f36-973df0f7c0d4",
+        "items": [
+          {
+            "type": "contextCompaction",
+            "id": "01a2c54b-44c7-72c0-8175-752ea33a96de",
+            "startedAtMs": 1798606374087,
+            "completedAtMs": 1798606374307
+          },
+          {
+            "type": "userMessage",
+            "id": "01a2c54b-45a7-7511-afff-d710c4b9e60e",
+            "clientId": null,
+            "content": [
+              {
+                "type": "text",
+                "text": "again",
+                "text_elements": []
+              }
+            ],
+            "startedAtMs": 1798606374311,
+            "completedAtMs": 1798606374311
+          },
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "m4",
+            "text": "summary text",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1798606374527,
+            "completedAtMs": 1798606374527
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606374,
+        "completedAt": 1798606374,
+        "durationMs": 447,
+        "metadata": null
+      },
+      {
+        "id": "01a2c54b-43df-71a1-af59-8e600bb364b2",
+        "clientTurnId": null,
+        "rootTurnId": "01a2c54b-43df-71a1-af59-8e600bb364b2",
+        "items": [],
+        "itemsView": "full",
+        "status": "failed",
+        "error": {
+          "message": "{\"error\":{\"message\":\"mock refusal\",\"type\":\"invalid_request_error\"}}",
+          "codexErrorInfo": "other",
+          "additionalDetails": null,
+          "misalignment": null
+        },
+        "startedAt": 1798606373,
+        "completedAt": 1798606374,
+        "durationMs": 222,
+        "metadata": null
+      },
+      {
+        "id": "01a2c54b-42cf-70e1-88c5-a914cf061462",
+        "clientTurnId": null,
+        "rootTurnId": "01a2c54b-42cf-70e1-88c5-a914cf061462",
+        "items": [
+          {
+            "type": "userMessage",
+            "id": "01a2c54b-42ed-7e90-ab8f-60438b087ecf",
+            "clientId": null,
+            "content": [
+              {
+                "type": "text",
+                "text": "hi",
+                "text_elements": []
+              }
+            ],
+            "startedAtMs": 1798606373613,
+            "completedAtMs": 1798606373613
+          },
+          {
+            "type": "agentMessage",
+            "moderation": null,
+            "id": "m1",
+            "text": "summary text",
+            "phase": null,
+            "memoryCitation": null,
+            "delivery": null,
+            "questions": null,
+            "startedAtMs": 1798606373829,
+            "completedAtMs": 1798606373830
+          }
+        ],
+        "itemsView": "full",
+        "status": "completed",
+        "error": null,
+        "startedAt": 1798606373,
+        "completedAt": 1798606373,
+        "durationMs": 250,
+        "metadata": null
+      }
+    ]
+  }
+}

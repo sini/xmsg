@@ -484,6 +484,7 @@
   "multiplexer::managed_codex::tests::oversized_recovery_response_marks_unknown_without_retried_loop",
   "multiplexer::managed_codex::tests::reconnect_reattaches_and_receives_post_reconnect_events",
   "multiplexer::managed_codex::tests::recovery_continues_after_an_unusable_compaction_turn",
+  "multiplexer::managed_codex::tests::recovery_matches_only_the_manual_compaction_in_captured_histories",
   "multiplexer::managed_codex::tests::recovery_older_than_page_limit_marks_unknown",
   "multiplexer::managed_codex::tests::recovery_without_stored_baseline_marks_unknown",
   "multiplexer::managed_codex::tests::thread_read_recovery_ignores_unrelated_turns_and_recovers_once_across_restart",

@@ -1014,19 +1014,23 @@ fn recover_compaction_with_client(
             if turn.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
                 continue;
             }
-            if let Some(items) = turn.get("items").and_then(serde_json::Value::as_array) {
-                for it in items {
-                    if it.get("type").and_then(serde_json::Value::as_str)
-                        == Some(crate::journal::compaction::history::CODEX_COMPACT_ITEM_TYPE)
-                    {
-                        if let Some(item_id) = it
-                            .get("id")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            candidates.push((turn_id.to_owned(), item_id.to_owned()));
-                        }
-                    }
+            // A manual compaction is alone in its turn. One beside other items is Codex's own.
+            let Some([item]) = turn
+                .get("items")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+            else {
+                continue;
+            };
+            if item.get("type").and_then(serde_json::Value::as_str)
+                == Some(crate::journal::compaction::history::CODEX_COMPACT_ITEM_TYPE)
+            {
+                if let Some(item_id) = item
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidates.push((turn_id.to_owned(), item_id.to_owned()));
                 }
             }
         }
@@ -4031,7 +4035,7 @@ else:
                     turn_id: None,
                 },
                 expected_context_epoch: 1,
-                capability_revision: crate::journal::compaction::capability_revision(&cfg),
+                capability_revision: crate::journal::compaction::capability_revision(cfg),
                 reason: "manual".into(),
             })),
         };
@@ -4158,7 +4162,7 @@ else:
             None,
         )
         .unwrap();
-        let mut recover = |j: &mut crate::journal::Journal| {
+        let recover = |j: &mut crate::journal::Journal| {
             let position: i64 =
                 j.db.query_row(
                     "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=1",
@@ -4175,7 +4179,67 @@ else:
         j.db.execute("UPDATE compactions SET state='submitted'", [])
             .unwrap();
         assert!(recover(&mut j).unwrap().is_none());
+        let replayed = crate::journal::compaction::history::observe_open_codex_compaction(
+            &mut j,
+            &binding,
+            2,
+            &codex_compact_turn_frames("thr-again", "turn-c", "cc-again"),
+        );
+        assert!(replayed.unwrap().is_none());
         assert_eq!(compaction_state(&j, &id.session_id), "submitted");
+    }
+
+    /// Histories captured from the pinned Codex versions. In the second, the manual compaction
+    /// failed and Codex compacted on its own inside the next ordinary turn.
+    #[test]
+    fn recovery_matches_only_the_manual_compaction_in_captured_histories() {
+        let captured: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/codex-compaction-histories.json"
+        ))
+        .unwrap();
+        for (version, _, _) in crate::journal::compaction::history::CODEX_PINNED_SCHEMAS {
+            for case in ["manual", "automatic_after_failed_manual"] {
+                let turns = captured[version][case].as_array().unwrap().clone();
+                let expected = match case {
+                    "manual" => RecoveryOutcome::Matched {
+                        turn_id: turns[0]["id"].as_str().unwrap().into(),
+                        item_id: turns[0]["items"][0]["id"].as_str().unwrap().into(),
+                    },
+                    _ => RecoveryOutcome::StillOpen,
+                };
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(
+                    dir.path().join(COMPACT_BASELINE_FILE),
+                    serde_json::json!({"thread_id": "thr", "baseline_turn_id": turns.last().unwrap()["id"]})
+                        .to_string(),
+                )
+                .unwrap();
+                let (mut srv, cli) = UnixStream::pair().unwrap();
+                let mut client = WsUnixClient {
+                    stream: cli,
+                    buf: Vec::new(),
+                };
+                let server = std::thread::spawn(move || {
+                    let request = read_masked_ws_json(&mut srv);
+                    assert_eq!(request["method"], "thread/turns/list");
+                    let reply = serde_json::json!({
+                        "id": request["id"],
+                        "result": {"data": turns, "nextCursor": null}
+                    });
+                    send_unmasked_ws_frame(&mut srv, true, 0x1, reply.to_string().as_bytes());
+                });
+                let outcome = recover_compaction_with_client(
+                    &mut client,
+                    &mut 1,
+                    "thr",
+                    dir.path(),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+                server.join().unwrap();
+                assert_eq!(outcome, expected, "{version} {case}");
+            }
+        }
     }
 
     /// A real compaction takes seconds, and the supervisor drains many times within it.

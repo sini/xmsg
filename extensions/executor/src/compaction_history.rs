@@ -370,7 +370,29 @@ pub(crate) fn observe_open_codex_compaction(
             return Ok(None);
         }
     }
+    // Lines are read again after a busy journal, when a newer operation may already be open.
+    for frame in frames.iter().filter(|f| f["method"] == "item/completed") {
+        if let Some(item) = frame["params"]["item"]["id"].as_str() {
+            if codex_item_recorded(j, native, item)? {
+                return Ok(None);
+            }
+        }
+    }
     observe_codex(j, native, &digest, turn_id.as_deref(), position, frames)
+}
+
+/// Whether this compaction already ended an earlier operation.
+fn codex_item_recorded(j: &Journal, native: &NativeBinding, item_id: &str) -> Result<bool> {
+    j.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM context_markers WHERE session_id=?1 AND generation=?2 AND boundary=?3)",
+        params![
+            &native.identity.session_id,
+            sql_u64(native.identity.generation)?,
+            item_id
+        ],
+        |r| r.get(0),
+    )
+    .map_err(metadata_error)
 }
 
 pub(crate) fn record_codex_compact_baseline(
@@ -501,15 +523,7 @@ pub(crate) fn reconcile_open_codex_from_match(
     if baseline.as_deref() == Some(turn_id) {
         return Ok(None);
     }
-    let already_recorded: bool = j
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM context_markers WHERE session_id=?1 AND generation=?2 AND boundary=?3)",
-            params![&native.identity.session_id, gen, item_id],
-            |r| r.get(0),
-        )
-        .map_err(metadata_error)?;
-    if already_recorded {
+    if codex_item_recorded(j, native, item_id)? {
         return Ok(None);
     }
     let now_ms = std::time::SystemTime::now()
