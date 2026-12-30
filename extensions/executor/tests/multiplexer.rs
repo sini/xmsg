@@ -5372,7 +5372,10 @@ exit 7
 
     // Brief delivered once, containing the assigned team-brief message.
     let wait_brief = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < wait_brief && !brief_log.exists() {
+    // The shell creates the file before it writes the line.
+    while Instant::now() < wait_brief
+        && !std::fs::read_to_string(&brief_log).is_ok_and(|text| text.ends_with('\n'))
+    {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(brief_log.exists(), "starter brief was never delivered");

@@ -4753,7 +4753,10 @@ print(json.dumps({
             ad.submit_line(&attach, &rt_dir, "n1", "hello-dual", comp_deadline)
                 .unwrap();
             let wait_brief = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < wait_brief && !log.exists() {
+            // The shell creates the file before it writes the line.
+            while Instant::now() < wait_brief
+                && !std::fs::read_to_string(&log).is_ok_and(|text| text.ends_with('\n'))
+            {
                 std::thread::sleep(Duration::from_millis(30));
             }
             assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "hello-dual");
