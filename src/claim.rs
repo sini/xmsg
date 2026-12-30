@@ -1,3 +1,4 @@
+pub(crate) mod continued;
 mod lineage;
 
 use rusqlite::{params, Connection, Result};
@@ -1597,6 +1598,43 @@ pub async fn resolve_claude_session_and_deliver(
     )
     .await?
     .map_err(|error| error.unwrap_or_else(|| claude_absence_from_files(sessions_dirs, ref_str)))
+}
+
+pub(crate) async fn resolve_claude_session_and_deliver_continued(
+    db: &Arc<Mutex<Connection>>,
+    proc_root: &Path,
+    sessions_dirs: &[PathBuf],
+    node_name: &str,
+    ref_str: &str,
+    ttl_secs: i64,
+) -> Result<(String, Session, PathBuf), (String, AppError)> {
+    let now = now_epoch_secs();
+    // Read transcripts outside the database mutex.
+    let chain = continued::collect_continued_chain(sessions_dirs, ref_str, None);
+    let (target_id, res) = with_claim_snapshot(
+        db,
+        proc_root,
+        sessions_dirs,
+        node_name,
+        |conn, pairs, entries| {
+            let target_id = continued::select_registered_successor(
+                conn, pairs, node_name, &chain, now, ttl_secs,
+            )
+            .unwrap_or_else(|| ref_str.to_string());
+            let res = resolve_claude_in_snapshot(conn, entries, pairs, node_name, &target_id);
+            (target_id, res)
+        },
+    )
+    .await
+    .map_err(|e| (ref_str.to_string(), e))?;
+    match res {
+        Ok((session, sock)) => Ok((target_id, session, sock)),
+        Err(err) => {
+            let app_err =
+                err.unwrap_or_else(|| claude_absence_from_files(sessions_dirs, &target_id));
+            Err((target_id, app_err))
+        }
+    }
 }
 
 #[cfg(test)]

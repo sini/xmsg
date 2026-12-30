@@ -327,6 +327,7 @@
       {"tests": 6, "desc": "federated response body-read classification and Codex recovery non-gone withdrawal tests"},
       {"tests": 3, "desc": "owner-authorized delegated approver role forwarding and MC decision_decider_v1 tests"},
       {"tests": 3, "desc": "owner-authorized delegated approver role Linux e2e, lost-reply refusal and executable fixture writer tests", "platforms": ["linux"]},
+      {"tests": 8, "desc": "Claude continued-in session routing, reply, awaited-reply, listing, handoff, and federation authority tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -339,6 +340,7 @@
     "tests/approver_role.rs",
     "tests/claude_adapter.rs",
     "tests/claude_compact_e2e.rs",
+    "tests/claude_continued_session.rs",
     "tests/claude_lstart_macos.rs",
     "tests/codex_compact_e2e.rs",
     "tests/discovery_mdns.rs",

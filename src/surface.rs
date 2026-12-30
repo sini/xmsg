@@ -863,20 +863,44 @@ pub(crate) async fn listing_live(
     let mut current_regs: std::collections::HashMap<(String, String), String> =
         std::collections::HashMap::new();
     let now = storage::now_epoch_secs();
+    // Read transcripts outside the database mutex.
+    let continued_chains: Vec<Vec<String>> = pairs
+        .iter()
+        .map(|(claim, e)| {
+            crate::claim::continued::collect_continued_chain(
+                local.sessions_dirs,
+                &claim.address(),
+                Some(e.cwd.as_str()),
+            )
+        })
+        .collect();
     {
         let db = local.db.lock().map_err(db_err)?;
         let _ = storage::purge_instance_seen(&db, now, reply_ttl.as_secs() as i64);
-        for (claim, e) in pairs {
+        for ((claim, e), chain) in pairs.iter().zip(continued_chains.iter()) {
             let parent_addr = claim.address();
             current_regs.insert((parent_addr.clone(), "claude".to_string()), claim.reg());
-            out.push(live_entry(
+            let mut entry = live_entry(
                 &parent_addr,
                 false,
                 "claude",
-                e.name,
+                e.name.clone(),
                 user,
                 claim.created_at,
-            ));
+            );
+            if crate::claim::continued::select_registered_successor(
+                &db,
+                &pairs,
+                local.node_name,
+                chain,
+                now,
+                reply_ttl.as_secs() as i64,
+            )
+            .is_some()
+            {
+                entry.status = "continued".to_string();
+            }
+            out.push(entry);
             for sub in storage::list_subagents_for_parent(&db, &parent_addr).map_err(db_err)? {
                 if !sub.is_live(now) {
                     continue;
@@ -2488,16 +2512,17 @@ pub(crate) async fn push_reply_presented(
 
     match ret_harness {
         "claude" => {
-            match crate::claim::resolve_claude_session_and_deliver(
+            match crate::claim::resolve_claude_session_and_deliver_continued(
                 local.db,
                 &local.agy_config.proc_root,
                 local.sessions_dirs,
                 local.node_name,
                 ret_session_id,
+                local.reply_ttl.as_secs() as i64,
             )
             .await
             {
-                Ok((_session, socket_path)) if socket_path.exists() => {
+                Ok((_target_id, _session, socket_path)) if socket_path.exists() => {
                     // Deliberate parity: local Send (`deliver_with_in_reply_to_until`) passes
                     // `|| None` for `check_owner` (only `deliver_federated_until` attaches an owner
                     // tag), so local Claude Reply uses `encode_transport_line` (`owner = None`).
@@ -2521,14 +2546,14 @@ pub(crate) async fn push_reply_presented(
                         }
                     }
                 }
-                Ok(_) => (
+                Ok((target_id, _, _)) => (
                     "sender_gone",
-                    Some("gone: claude inbox socket missing".to_string()),
+                    Some(format!("gone: claude inbox socket missing for {target_id}")),
                 ),
-                Err(e @ (AppError::Gone { .. } | AppError::NotFound(_))) => {
+                Err((_target_id, e @ (AppError::Gone { .. } | AppError::NotFound(_)))) => {
                     ("sender_gone", Some(format_app_error(&e)))
                 }
-                Err(e) => ("push_failed", Some(format_app_error(&e))),
+                Err((_target_id, e)) => ("push_failed", Some(format_app_error(&e))),
             }
         }
         "agy" => {
@@ -5278,6 +5303,16 @@ async fn deliver_reply(
             )
             .map_err(db_err)?
         };
+        let continued_candidates = if completes && caller.harness == "claude" {
+            crate::awaited_reply::collect_continued_claude_candidates(
+                &tx,
+                message_id,
+                &caller.session_id,
+            )
+            .map_err(db_err)?
+        } else {
+            Vec::new()
+        };
         if completes {
             let registration = watch_registration.filter(|reg| {
                 crate::awaited_reply::watch_registration(&state.local(), &tx, caller).as_ref()
@@ -5298,6 +5333,31 @@ async fn deliver_reply(
         let _ = storage::purge_messages(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_mail_acceptance(&db, state.reply_ttl.as_secs());
         let mut record = reply_attachments(&db, record)?;
+        drop(db);
+        if !continued_candidates.is_empty() {
+            let matched_roots: Vec<String> = continued_candidates
+                .into_iter()
+                .filter(|(_, old_session)| {
+                    crate::claim::continued::is_continued_successor(
+                        state.local().sessions_dirs,
+                        old_session,
+                        &caller.session_id,
+                    )
+                })
+                .map(|(root, _)| root)
+                .collect();
+            if !matched_roots.is_empty() {
+                let db = state.db.lock().map_err(db_err)?;
+                let tx2 = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
+                crate::awaited_reply::close_continued_claude_candidates(
+                    &tx2,
+                    &matched_roots,
+                    &reply_id,
+                )
+                .map_err(db_err)?;
+                tx2.commit().map_err(db_err)?;
+            }
+        }
         record.push_error = push_error;
         record
     };

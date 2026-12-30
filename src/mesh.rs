@@ -328,7 +328,7 @@ fn choose(views: Vec<View>, label: &str, scope: &str) -> Result<Option<Choice>, 
                 services.insert(address, view.route.clone());
             } else if entry.kind == "instance" && entry.label.as_deref() == Some(label) {
                 match entry.status.as_str() {
-                    "parked" | "pinned" | "inactive" => continue,
+                    "parked" | "pinned" | "inactive" | "continued" => continue,
                     "live" => {}
                     _ => {
                         uncertain = true;

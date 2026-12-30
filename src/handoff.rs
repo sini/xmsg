@@ -471,10 +471,9 @@ pub async fn handoff_handler(
         let (key, entries, st) = res.map_err(|e| AppError::Internal(e.to_string()))?;
         if st.status != "ok" {
             unasked.push(key);
-        } else if entries
-            .iter()
-            .any(|e| e.kind == "instance" && e.id == id && e.status == "live")
-        {
+        } else if entries.iter().any(|e| {
+            e.kind == "instance" && e.id == id && (e.status == "live" || e.status == "continued")
+        }) {
             live.push(key);
         }
     }
