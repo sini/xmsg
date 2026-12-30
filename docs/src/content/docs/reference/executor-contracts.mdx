@@ -416,25 +416,31 @@ reasons: `disabled_by_config`, `not_managed`, `method_not_advertised`,
 `no_control`, `no_adapter`).
 
 In the first-pass Codex adapter (`thread/compact/start` / `contextCompaction`,
-verified against `codex` `0.169.1` and `0.179.0` schemas), Commit requires idle
-state plus the exclusive turn fence, verifies the kept WebSocket is attached to
-the worker's thread (`thread/resume` with `excludeTurns: true`), sends
+verified against `codex` `0.166.0`, `0.169.1`, and `0.179.0` schemas), Commit
+requires idle state plus the exclusive turn fence, verifies the kept WebSocket
+is attached to the worker's thread (`thread/resume` with `excludeTurns: true`),
+records the pre-submission baseline turn ID via `thread/turns/list` (`limit: 1`,
+`sortDirection: "desc"`, or explicit `"none"` for an unmaterialized/empty thread)
+over a separate short-lived connection within one shared deadline, sends
 `thread/compact/start` once, and on the `{}` ack records `Submitted`
 (`thread_id`, `ack_at_ms`) without advancing `context_epoch`. `Submitted` means
 delivery succeeded while completion is still pending. The kept WebSocket attaches
 to the thread as soon as its ID is known (from `thread/started` or a single
 root `thread/list`) and re-attaches after every reconnect so live `turn/*`,
 `item/*`, and `thread/tokenUsage/updated` notifications arrive. Only a fenced
-`contextCompaction` turn started after the ack that reaches `turn/completed`
-(`status=completed`) advances to `Completed` (epoch + 1, one marker). If the
-connection drops or the executor restarts while an operation remains `Submitted`
-or `Unknown`, the supervising loop reconciles via `thread/read`
-(`includeTurns=true`) and completes only from a matching finished
-`contextCompaction` turn not already recorded as a marker — never resubmitting.
-For tmux-managed Codex sessions, the kept app-server WS runtime exposes
-`codex-compact.sock` (`0600`) and reports `supported` only while connected and
-attached (`no_commit_path` when down or unattached; attach failure refuses
-`not_written` before submission); it accepts only the attested supervising
+`contextCompaction` turn started after the baseline that reaches `turn/completed`
+(`status=completed`) advances to `Completed` (epoch + 1, one marker); a live
+completion after the baseline also completes an operation in `Unknown`. If the
+connection drops, the executor restarts while an operation remains `Submitted`
+or `Unknown`, or 60 s elapse without completion, recovery paginates
+`thread/turns/list` newest-first over a separate short-lived connection (without
+`thread/resume`, never touching the live WS), stops at the baseline turn, and
+completes only when there is a single new finished `contextCompaction` turn —
+never resubmitting. For tmux-managed Codex sessions, the kept app-server WS
+runtime exposes `codex-compact.sock` (`0600`) and reports `supported` only while
+connected and attached (`no_commit_path` when down or unattached; attach,
+baseline, or deadline refusal before `thread/compact/start` returns `not_written`
+and leaves the operation `NotWritten`); it accepts only the attested supervising
 executor process (UID, PID, and process starttime) via `sup.sock` and executes
 one `thread/compact/start` command per gated admission. When `approval` is
 configured, `Prepare` returns the review's `expires_unix_ms` and digest, and

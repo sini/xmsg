@@ -450,13 +450,20 @@ fn check_compact_target(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubmitOutcome {
+    Unknown,
+    NotWritten,
+    Submitted,
+}
+
 struct ManagedCompactManager<'a> {
     db: &'a rusqlite::Connection,
     runtime_root: Option<std::path::PathBuf>,
     identity: crate::execution::ExecutionIdentity,
     thread_id: String,
     now_ms: i64,
-    submit_ack: std::cell::Cell<bool>,
+    submit_outcome: std::cell::Cell<SubmitOutcome>,
 }
 
 impl compaction::Manager for ManagedCompactManager<'_> {
@@ -536,12 +543,14 @@ impl compaction::Manager for ManagedCompactManager<'_> {
         if crate::supervisor::frame_until(&mut stream, &req, deadline).is_err() {
             return;
         }
-        if crate::supervisor::read_frame_until::<crate::supervisor::SupervisorHello>(
+        if let Ok(hello) = crate::supervisor::read_frame_until::<crate::supervisor::SupervisorHello>(
             &stream, deadline,
-        )
-        .is_ok()
-        {
-            self.submit_ack.set(true);
+        ) {
+            self.submit_outcome.set(if hello.compact_not_written {
+                SubmitOutcome::NotWritten
+            } else {
+                SubmitOutcome::Submitted
+            });
         }
     }
 }
@@ -602,7 +611,7 @@ impl Journal {
                     identity: binding.identity,
                     thread_id: binding.native_session_id,
                     now_ms,
-                    submit_ack: std::cell::Cell::new(false),
+                    submit_outcome: std::cell::Cell::new(SubmitOutcome::Unknown),
                 };
                 compaction::prepare(self, principal, compact_cmd, &mgr, clock)?
             };
@@ -736,27 +745,43 @@ impl Journal {
                 identity: binding.identity,
                 thread_id: binding.native_session_id.clone(),
                 now_ms,
-                submit_ack: std::cell::Cell::new(false),
+                submit_outcome: std::cell::Cell::new(SubmitOutcome::Unknown),
             };
             let receipt = compaction::commit(self, principal, &review, &mgr, clock)?;
-            let final_receipt = if mgr.submit_ack.get() {
-                let busy_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                loop {
-                    match compaction::acknowledge_submitted(
-                        self,
-                        principal,
-                        &op,
-                        &binding.native_session_id,
-                        now_ms.max(1),
-                    ) {
-                        Err(ErrorCode::JournalBusy) if std::time::Instant::now() < busy_until => {
-                            std::thread::sleep(std::time::Duration::from_millis(5));
+            let final_receipt = match mgr.submit_outcome.get() {
+                SubmitOutcome::Submitted => {
+                    let busy_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        match compaction::acknowledge_submitted(
+                            self,
+                            principal,
+                            &op,
+                            &binding.native_session_id,
+                            now_ms.max(1),
+                        ) {
+                            Err(ErrorCode::JournalBusy)
+                                if std::time::Instant::now() < busy_until =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            other => break other,
                         }
-                        other => break other,
-                    }
-                }?
-            } else {
-                receipt
+                    }?
+                }
+                SubmitOutcome::NotWritten => {
+                    let busy_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        match compaction::mark_not_written(self, principal, &op) {
+                            Err(ErrorCode::JournalBusy)
+                                if std::time::Instant::now() < busy_until =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            other => break other,
+                        }
+                    }?
+                }
+                SubmitOutcome::Unknown => receipt,
             };
             return compaction_receipt_to_result(supplied.command, principal.id(), final_receipt);
         }

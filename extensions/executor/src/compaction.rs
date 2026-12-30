@@ -554,6 +554,24 @@ pub(crate) fn acknowledge_submitted(
     })
 }
 
+pub(crate) fn mark_not_written(
+    j: &mut Journal,
+    actor: &TrustedPrincipal,
+    op: &str,
+) -> Result<Receipt> {
+    let tx = immediate(j)?;
+    let (review, state) = read(&tx, actor, op)?;
+    if state == Receipt::NotWritten {
+        return Ok(state);
+    }
+    if state != Receipt::Unknown {
+        return Err(ErrorCode::RequestConflict);
+    }
+    transition(&tx, &review, "unknown", "not_written")?;
+    tx.commit().map_err(metadata_error)?;
+    Ok(Receipt::NotWritten)
+}
+
 /// Shared compaction capability revision derived from the active owner configuration.
 pub(crate) fn capability_revision(cfg: &OwnerConfig) -> Vec<u8> {
     cfg.revision.to_le_bytes().to_vec()

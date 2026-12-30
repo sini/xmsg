@@ -5358,6 +5358,7 @@ fn mismatched_live_hello_cannot_publish_running_state() {
                         stopped: false,
                         running: true,
                         events: Vec::new(),
+                        compact_not_written: false,
                     },
                 )
                 .unwrap();

@@ -350,6 +350,21 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn now_monotonic_ms() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid pointer to initialized `timespec` for `CLOCK_MONOTONIC`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+}
+
 pub(super) fn run(
     handoff: TerminalExec,
     directory: &Path,
@@ -447,7 +462,6 @@ pub(super) fn run(
     let mut next_attach_at = Instant::now();
     const MAX_RECOVERY_TRIES: u32 = 6;
     const RECOVERY_IDLE_WAIT: Duration = Duration::from_secs(60);
-    const COMPACT_SUBMIT_DEADLINE: Duration = Duration::from_millis(4000);
     let mut recovery_backoff =
         xmsg::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
     let mut next_recovery_at = Instant::now();
@@ -500,15 +514,24 @@ pub(super) fn run(
                 });
                 if authorized {
                     match read_compact_socket_request(&mut stream) {
-                        Some(CompactSocketRequest::ThreadRead) => {
-                            let _ = writeln!(
-                                stream,
-                                "{}",
-                                serde_json::json!({"error": {"message": "use_telemetry_recovery"}})
-                            );
-                        }
-                        Some(CompactSocketRequest::Compact { thread_id }) => {
-                            let compact_deadline = Instant::now() + COMPACT_SUBMIT_DEADLINE;
+                        Some(CompactSocketRequest::Compact {
+                            thread_id,
+                            deadline_mono_ms,
+                        }) => {
+                            let remaining = deadline_mono_ms
+                                .map(|dl| {
+                                    Duration::from_millis(dl.saturating_sub(now_monotonic_ms()))
+                                })
+                                .unwrap_or_else(|| Duration::from_millis(2500));
+                            if remaining.is_zero() {
+                                let _ = writeln!(
+                                    stream,
+                                    "{}",
+                                    serde_json::json!({"ack": false, "reason": "not_written"})
+                                );
+                                continue;
+                            }
+                            let compact_deadline = Instant::now() + remaining;
                             let attach_ok = if recorder.thread_left {
                                 false
                             } else if attached_thread.as_deref() == Some(thread_id.as_str()) {
@@ -1026,8 +1049,10 @@ fn fetch_and_record_compaction_baseline(
 }
 
 enum CompactSocketRequest {
-    Compact { thread_id: String },
-    ThreadRead,
+    Compact {
+        thread_id: String,
+        deadline_mono_ms: Option<u64>,
+    },
 }
 
 fn read_compact_socket_request(stream: &mut UnixStream) -> Option<CompactSocketRequest> {
@@ -1045,11 +1070,11 @@ fn read_compact_socket_request(stream: &mut UnixStream) -> Option<CompactSocketR
         .as_str()
         .map(str::to_owned)
         .filter(|s| !s.is_empty())?;
-    if v["action"].as_str() == Some("thread_read") {
-        Some(CompactSocketRequest::ThreadRead)
-    } else {
-        Some(CompactSocketRequest::Compact { thread_id })
-    }
+    let deadline_mono_ms = v["deadline_mono_ms"].as_u64();
+    Some(CompactSocketRequest::Compact {
+        thread_id,
+        deadline_mono_ms,
+    })
 }
 
 fn try_attach_thread(
@@ -2441,6 +2466,7 @@ else:
                         stopped: false,
                         running: true,
                         events: vec![],
+                        compact_not_written: false,
                     };
                     crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
                 } else {
@@ -2597,7 +2623,7 @@ else:
 
         assert!(matches!(
             read_compact_socket_request(&mut accepted),
-            Some(CompactSocketRequest::Compact { ref thread_id }) if thread_id == "thr-nb"
+            Some(CompactSocketRequest::Compact { ref thread_id, .. }) if thread_id == "thr-nb"
         ));
         client.join().unwrap();
     }
@@ -2892,6 +2918,7 @@ else:
                 stopped: false,
                 running: true,
                 events: vec![],
+                compact_not_written: false,
             };
             crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
         });
@@ -2937,7 +2964,16 @@ else:
         drop(j);
         let mut j2 = Journal::open(&db_path, &cfg).unwrap();
 
-        // 1. Unrelated finished turn AND unrecorded earlier automatic compaction (in baseline) must NOT complete it
+        // 1. Unrelated finished turn AND unrecorded earlier automatic compaction (baseline) must NOT complete it
+        std::fs::write(
+            runtime.join(COMPACT_BASELINE_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "thread_id": "thr-rec-1",
+                "baseline_turn_id": "turn-auto-old",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         crate::journal::compaction::history::record_codex_compact_baseline(
             &mut j2,
             "sess-rec",
@@ -2946,20 +2982,40 @@ else:
             Some("turn-auto-old"),
         )
         .unwrap();
-        let unrelated = serde_json::json!({
-            "result": {
-                "thread": {
-                    "id": "thr-rec-1",
-                    "turns": [
-                        {"id": "turn-normal", "status": "completed", "items": [{"id": "m-1", "type": "agentMessage"}]},
+        let (mut srv_unrel, cli_unrel) = UnixStream::pair().unwrap();
+        let mut ws_unrel = WsUnixClient {
+            stream: cli_unrel,
+            buf: Vec::new(),
+        };
+        let thr_unrel = std::thread::spawn(move || {
+            let req = read_masked_ws_json(&mut srv_unrel);
+            assert_eq!(req["method"], "thread/turns/list");
+            let id = req["id"].as_u64().unwrap();
+            let resp = serde_json::json!({
+                "id": id,
+                "result": {
+                    "data": [
+                        {"id": "turn-after-unrel", "status": "completed", "items": [{"id": "m-1", "type": "agentMessage"}]},
                         {"id": "turn-auto-old", "status": "completed", "items": [{"id": "cc-auto-old", "type": "contextCompaction"}]}
-                    ]
+                    ],
+                    "nextCursor": null
                 }
-            }
+            });
+            send_unmasked_ws_frame(&mut srv_unrel, true, 0x1, resp.to_string().as_bytes());
         });
-        assert!(!j2
-            .reconcile_open_codex_from_thread_read(&id, &unrelated)
-            .unwrap());
+        let mut rpc_id = 1u64;
+        assert_eq!(
+            recover_compaction_with_client(
+                &mut ws_unrel,
+                &mut rpc_id,
+                "thr-rec-1",
+                &runtime,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap(),
+            RecoveryOutcome::StillOpen
+        );
+        thr_unrel.join().unwrap();
         let (mid_status, _) = journal_reports(
             &j2.db,
             &Target::Session {
@@ -2971,24 +3027,75 @@ else:
         assert_eq!(mid_status.context.unwrap().epoch.get(), 1);
 
         // 2. Matching new finished compaction turn completes once (epoch 1 -> 2), and replay is a no-op
-        let matched = serde_json::json!({
-            "result": {
-                "thread": {
-                    "id": "thr-rec-1",
-                    "turns": [
-                        {"id": "turn-normal", "status": "completed", "items": [{"id": "m-1", "type": "agentMessage"}]},
+        let (mut srv_match, cli_match) = UnixStream::pair().unwrap();
+        let mut ws_match = WsUnixClient {
+            stream: cli_match,
+            buf: Vec::new(),
+        };
+        let thr_match = std::thread::spawn(move || {
+            let req = read_masked_ws_json(&mut srv_match);
+            assert_eq!(req["method"], "thread/turns/list");
+            let id = req["id"].as_u64().unwrap();
+            let resp = serde_json::json!({
+                "id": id,
+                "result": {
+                    "data": [
+                        {"id": "turn-compact-1", "status": "completed", "items": [{"id": "cc-rec-1", "type": "contextCompaction"}]},
                         {"id": "turn-auto-old", "status": "completed", "items": [{"id": "cc-auto-old", "type": "contextCompaction"}]},
-                        {"id": "turn-compact-1", "status": "completed", "items": [{"id": "cc-rec-1", "type": "contextCompaction"}]}
-                    ]
+                        {"id": "turn-normal", "status": "completed", "items": [{"id": "m-1", "type": "agentMessage"}]}
+                    ],
+                    "nextCursor": null
                 }
-            }
+            });
+            send_unmasked_ws_frame(&mut srv_match, true, 0x1, resp.to_string().as_bytes());
         });
-        assert!(j2
-            .reconcile_open_codex_from_thread_read(&id, &matched)
-            .unwrap());
-        assert!(!j2
-            .reconcile_open_codex_from_thread_read(&id, &matched)
-            .unwrap());
+        let matched = recover_compaction_with_client(
+            &mut ws_match,
+            &mut rpc_id,
+            "thr-rec-1",
+            &runtime,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        thr_match.join().unwrap();
+        assert_eq!(
+            matched,
+            RecoveryOutcome::Matched {
+                turn_id: "turn-compact-1".into(),
+                item_id: "cc-rec-1".into(),
+            }
+        );
+        let binding2 = crate::lifecycle::binding(&j2.db, &id.session_id, id.generation).unwrap();
+        let pos1: i64 = j2
+            .db
+            .query_row(
+                "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=1",
+                rusqlite::params![&id.session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            crate::journal::compaction::history::reconcile_open_codex_from_match(
+                &mut j2,
+                &binding2,
+                pos1,
+                "turn-compact-1",
+                "cc-rec-1",
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            crate::journal::compaction::history::reconcile_open_codex_from_match(
+                &mut j2,
+                &binding2,
+                pos1 + 1,
+                "turn-compact-1",
+                "cc-rec-1",
+            )
+            .unwrap()
+            .is_none()
+        );
         let (done_status, _) = journal_reports(
             &j2.db,
             &Target::Session {
@@ -3303,6 +3410,7 @@ else:
                 stopped: false,
                 running: true,
                 events: vec![],
+                compact_not_written: false,
             };
             crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
         });
@@ -3738,6 +3846,7 @@ else:
                 stopped: false,
                 running: true,
                 events: vec![],
+                compact_not_written: false,
             };
             crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
         });
@@ -3871,6 +3980,209 @@ else:
         // No COMPACT_BASELINE_FILE or compact/start was written.
         assert!(!dir.path().join(COMPACT_BASELINE_FILE).exists());
         srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn control_compact_deadline_expired_late_accept_sends_no_compact_start() {
+        let jdir = tempfile::tempdir().unwrap();
+        let root = jdir.path().canonicalize().unwrap();
+        let (_cfg, mut j, id, _binding) =
+            setup_codex_journal_session(&root, "sess-late", "thr-late");
+        let rt = root.join("rt");
+        let compact_sock = rt.join(COMPACT_SOCKET);
+        let listener = std::os::unix::net::UnixListener::bind(&compact_sock).unwrap();
+        let compact_start_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let compact_start_flag = compact_start_sent.clone();
+        let accept_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Simulate the managed process being busy (e.g. in a recovery read) longer than control()'s budget.
+            std::thread::sleep(Duration::from_millis(2600));
+            let req = read_compact_socket_request(&mut stream).unwrap();
+            let CompactSocketRequest::Compact {
+                deadline_mono_ms, ..
+            } = req;
+            let remaining = deadline_mono_ms
+                .map(|dl| Duration::from_millis(dl.saturating_sub(now_monotonic_ms())))
+                .unwrap_or(Duration::ZERO);
+            if remaining.is_zero() {
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    serde_json::json!({"ack": false, "reason": "not_written"})
+                );
+            } else {
+                compact_start_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = writeln!(stream, "{}", serde_json::json!({"ack": true}));
+            }
+        });
+
+        let (mut cli_stream, srv_stream) = UnixStream::pair().unwrap();
+        let req = crate::supervisor::SupervisorRequest::Compact {
+            identity: id.clone(),
+            thread_id: "thr-late".into(),
+            digest: format!("{:064x}", 9u8),
+        };
+        crate::supervisor::frame_until(
+            &mut cli_stream,
+            &req,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        let attach = crate::multiplexer::TerminalAttach {
+            kind: crate::protocol::MultiplexerKind::Tmux,
+            session: "xmsg-sess-late".into(),
+            pane: "%0".into(),
+            pid: std::process::id(),
+            socket: Some(root.join("tmux.sock")),
+            command: "tmux attach".into(),
+        };
+        let adapter = crate::multiplexer::adapter(&crate::runtime_config::MultiplexerConfig {
+            adapter: crate::protocol::MultiplexerKind::Tmux,
+            session_prefix: "xmsg".into(),
+            executable: crate::runtime_config::PinnedExecutable {
+                path: PathBuf::from("/bin/true"),
+                sha256: "0".repeat(64),
+            },
+            socket: None,
+            systemd_run: None,
+            observe_pane: false,
+        })
+        .unwrap();
+        let res = crate::multiplexer::control(
+            &mut j,
+            &id,
+            adapter.as_ref(),
+            &attach,
+            &rt,
+            srv_stream,
+            Instant::now() + Duration::from_secs(2),
+        );
+        // Either control() timed out reading from compact_sock or received not_written; either way no compact/start was sent.
+        let _ = res;
+        accept_thread.join().unwrap();
+        assert!(!compact_start_sent.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn baseline_refused_records_not_written_and_ignores_automatic_compaction() {
+        use xmsg::client::session_controls::{
+            Command, CommandAction, CommandResult, CompactCommandArgs, Effect, ExecutionRef,
+        };
+        let jdir = tempfile::tempdir().unwrap();
+        let root = jdir.path().canonicalize().unwrap();
+        let (cfg, mut j, id, binding) = setup_codex_journal_session(&root, "sess-nw", "thr-nw");
+        let sup_sock = crate::supervisor::supervisor_socket(&root.join("rt"), "sess-nw", 1);
+        std::fs::create_dir_all(sup_sock.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sup_sock).unwrap();
+        let id_srv = id.clone();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _req: crate::supervisor::SupervisorRequest =
+                crate::supervisor::read_frame_until(&stream, deadline).unwrap();
+            let hello = crate::supervisor::SupervisorHello {
+                identity: id_srv,
+                event_cursor: 0,
+                diagnostic_pid: std::process::id(),
+                stopped: false,
+                running: true,
+                events: vec![],
+                compact_not_written: true,
+            };
+            crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
+        });
+        let _rt_guard =
+            crate::journal::session_controls::TestRuntimeRootGuard::set(root.join("rt"));
+        struct FixedClock(i64);
+        impl crate::control::WallClock for FixedClock {
+            fn now(&self) -> i64 {
+                self.0
+            }
+        }
+        let clock = FixedClock(1005);
+        let principal =
+            crate::auth::TrustedPrincipal::fixture_attested("worker", "fixture", "first");
+        let cmd = Command {
+            operation_id: "op-nw".into(),
+            action: CommandAction::Compact(Box::new(CompactCommandArgs {
+                execution: ExecutionRef {
+                    node: cfg.local_host.clone(),
+                    session_id: "sess-nw".into(),
+                    generation: 1,
+                    turn_id: None,
+                },
+                expected_context_epoch: 1,
+                capability_revision: crate::journal::compaction::capability_revision(&cfg),
+                reason: "manual".into(),
+            })),
+        };
+        let CommandResult::Prepared(approval) =
+            j.prepare_session_control(&principal, cmd, &clock).unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        let CommandResult::Compaction(receipt) = j
+            .commit_session_control(&principal, approval, &clock)
+            .unwrap()
+        else {
+            panic!("expected Compaction");
+        };
+        assert_eq!(receipt.effect, Effect::Refused);
+        srv.join().unwrap();
+
+        let state_before: String =
+            j.db.query_row(
+                "SELECT state FROM compactions WHERE session_id='sess-nw' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_before, "not_written");
+
+        // Now an automatic compaction completes on the thread: the not_written operation must NOT complete.
+        let pos: i64 =
+            j.db.query_row(
+                "SELECT cursor + 1 FROM executions WHERE session_id='sess-nw' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let auto_frames = [
+            serde_json::json!({
+                "method": "turn/started",
+                "params": {"threadId": "thr-nw", "turn": {"id": "turn-auto-2", "status": "inProgress"}}
+            }),
+            serde_json::json!({
+                "method": "item/started",
+                "params": {"threadId": "thr-nw", "turnId": "turn-auto-2", "startedAtMs": 1006, "item": {"id": "cc-auto-2", "type": "contextCompaction"}}
+            }),
+            serde_json::json!({
+                "method": "item/completed",
+                "params": {"threadId": "thr-nw", "turnId": "turn-auto-2", "completedAtMs": 1007, "item": {"id": "cc-auto-2", "type": "contextCompaction"}}
+            }),
+            serde_json::json!({
+                "method": "turn/completed",
+                "params": {"threadId": "thr-nw", "turnId": "turn-auto-2", "turn": {"id": "turn-auto-2", "status": "completed"}}
+            }),
+        ];
+        assert!(
+            crate::journal::compaction::history::observe_open_codex_compaction(
+                &mut j,
+                &binding,
+                pos,
+                &auto_frames,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let state_after: String =
+            j.db.query_row(
+                "SELECT state FROM compactions WHERE session_id='sess-nw' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_after, "not_written");
     }
 }
 

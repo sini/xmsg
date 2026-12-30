@@ -1879,16 +1879,24 @@ fn control(
         SupervisorRequest::Compact {
             thread_id, digest, ..
         } => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(SupervisorError::BackendUnavailable);
-            }
+            let compact_budget = Duration::from_millis(2500);
+            let compact_deadline = Instant::now() + compact_budget;
+            let deadline_mono_ms =
+                managed_codex::now_monotonic_ms().saturating_add(compact_budget.as_millis() as u64);
             let compact_sock = directory.join(managed_codex::COMPACT_SOCKET);
             let mut cs = UnixStream::connect(&compact_sock)
                 .map_err(|_| SupervisorError::BackendUnavailable)?;
+            let remaining = compact_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SupervisorError::BackendUnavailable);
+            }
             let _ = cs.set_read_timeout(Some(remaining));
             let _ = cs.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
-            let req = serde_json::json!({"thread_id": thread_id, "digest": digest});
+            let req = serde_json::json!({
+                "thread_id": thread_id,
+                "digest": digest,
+                "deadline_mono_ms": deadline_mono_ms,
+            });
             writeln!(cs, "{req}").map_err(|_| SupervisorError::BackendUnavailable)?;
             let mut line = String::new();
             let n = {
@@ -1899,14 +1907,23 @@ fn control(
             if n == 0 {
                 return Err(SupervisorError::BackendUnavailable);
             }
-            let ack = serde_json::from_str::<serde_json::Value>(&line)
-                .ok()
+            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+            let ack = parsed
+                .as_ref()
                 .and_then(|v| v["ack"].as_bool())
                 .unwrap_or(false);
             if !ack {
-                return Err(SupervisorError::BackendUnavailable);
+                let not_written =
+                    parsed.as_ref().and_then(|v| v["reason"].as_str()) == Some("not_written");
+                if not_written {
+                    reply.compact_not_written = true;
+                } else {
+                    return Err(SupervisorError::BackendUnavailable);
+                }
             }
-            false
+            let reply_deadline = deadline.max(compact_deadline);
+            let replied = crate::supervisor::frame_until(&mut stream, &reply, reply_deadline);
+            return replied.map(|()| false);
         }
     };
     // A stop has happened whether or not its caller is still there to read the reply.
@@ -1939,6 +1956,7 @@ fn hello(
         stopped: false,
         running,
         events: vec![],
+        compact_not_written: false,
     })
 }
 

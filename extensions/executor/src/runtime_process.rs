@@ -1936,6 +1936,7 @@ impl Session {
             running: self.backend.try_wait()?.is_none(),
             stopped: false,
             events: vec![],
+            compact_not_written: false,
         })
     }
     /// An expired parked request is answered with Cancel and recorded, never left waiting.

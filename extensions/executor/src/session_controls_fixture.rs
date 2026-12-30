@@ -897,6 +897,7 @@ fn compaction_approval_channel_oracles() {
                 stopped: false,
                 running: true,
                 events: vec![],
+                compact_not_written: false,
             };
             crate::supervisor::frame_until(&mut stream, &hello, deadline).unwrap();
         }

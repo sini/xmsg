@@ -516,6 +516,8 @@ pub(crate) struct SupervisorHello {
     pub(crate) stopped: bool,
     pub(crate) running: bool,
     pub(crate) events: Vec<SupervisorEvent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) compact_not_written: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2469,6 +2471,7 @@ fn run_fixture_supervisor_until(
         stopped: false,
         running: backend_live(&mut backend, output_fd)?,
         events: Vec::new(),
+        compact_not_written: false,
     };
     let _ = frame_until(&mut startup, &hello, expires);
     drop(startup);

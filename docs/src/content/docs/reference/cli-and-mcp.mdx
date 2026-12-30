@@ -44,12 +44,14 @@ before preparing a request. It never sends a prompt or falls back to Replace.
 When enabled on a managed session, `xmsg session compact` distinguishes
 `Submitted` (Codex `{}` ack or Claude ACP `session/prompt` acceptance — delivery
 succeeded while completion is pending; `context_epoch` stays unchanged until
-the live attached stream observes completion or `thread/read` `includeTurns=true`
-reconciles a matching finished `contextCompaction` turn after a reconnect or
-executor restart, never resubmitting), `Completed` (observed Codex
-`contextCompaction` turn with `status=completed` or Claude ACP `compact` tool
-update with `status=completed` and `rawOutput.trigger=manual`, epoch + 1), and
-`Unknown` (do not resubmit).
+the live attached stream observes completion or `thread/turns/list` reconciles
+a single new finished `contextCompaction` turn after the recorded pre-submission
+baseline after a reconnect, executor restart, or 60 s idle wait, never
+resubmitting), `Completed` (observed Codex `contextCompaction` turn with
+`status=completed` or Claude ACP `compact` tool update with `status=completed`
+and `rawOutput.trigger=manual`, epoch + 1), `NotWritten` (pre-submission attach
+or baseline refused before `thread/compact/start`), and `Unknown` (do not
+resubmit; a live completion after the baseline turn still completes it).
 
 `xmsg usage tap` passes stdin verbatim to stdout within a bounded 64 KiB / 50 ms budget
 and forwards parsed `ContextOccupancy` to `agent.sock` fail-open.

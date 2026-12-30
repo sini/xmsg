@@ -1749,33 +1749,6 @@ impl Journal {
         Ok(Some(binding.native_session_id))
     }
 
-    pub(crate) fn reconcile_open_codex_from_thread_read(
-        &mut self,
-        id: &ExecutionIdentity,
-        thread_read: &serde_json::Value,
-    ) -> Result<bool, ErrorCode> {
-        let Ok(binding) = crate::lifecycle::binding(&self.db, &id.session_id, id.generation) else {
-            return Ok(false);
-        };
-        let pos: i64 = self
-            .db
-            .query_row(
-                "SELECT cursor + 1 FROM executions WHERE session_id=?1 AND generation=?2",
-                params![id.session_id, integer(id.generation)?],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        Ok(
-            journal::compaction::history::reconcile_open_codex_from_thread_read(
-                self,
-                &binding,
-                pos,
-                thread_read,
-            )?
-            .is_some(),
-        )
-    }
-
     pub(crate) fn set_bus_address(
         &mut self,
         id: &ExecutionIdentity,
