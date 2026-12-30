@@ -83,6 +83,8 @@ enum Commands {
         #[command(subcommand)]
         command: xmsg::session_cli::Session,
     },
+    /// Read or decide executor approvals and hand over an approval role as a verified session
+    Approval(operator::ApprovalArgs),
     /// Collect authorized read-only observation metadata
     ObserveCollector(xmsg::observe_collector::Args),
 
@@ -951,6 +953,7 @@ fn main_from_args(
 
     match cli.command {
         Commands::Session { command } => command.run()?,
+        Commands::Approval(args) => operator::approval(args)?,
         Commands::ObserveCollector(args) => {
             // The collector logs its own warnings, with or without an embedded leaf; on stderr,
             // so `observe-collector admin` output stays parseable.
@@ -3239,6 +3242,37 @@ async fn run_serve(
         xmsg::public_selection::disable(&db, xmsg::storage::now_epoch_secs())
             .map_err(|e| format!("failed to close public activation intervals: {e}"))?;
     }
+    if let Some(socket) = &args.executor_forward_socket {
+        if !socket.is_absolute() {
+            return Err(format!(
+                "--executor-forward-socket must be absolute: {}",
+                socket.display()
+            )
+            .into());
+        }
+        let approval = args
+            .approval_socket
+            .as_ref()
+            .zip(args.approval_credential_file.as_ref())
+            .map(|(socket, credential)| {
+                if !socket.is_absolute() || !credential.is_absolute() {
+                    return Err("approval socket and credential file must be absolute");
+                }
+                Ok(xmsg::executor_forward::ApprovalConfig {
+                    socket: socket.clone(),
+                    credential_file: credential.clone(),
+                })
+            })
+            .transpose()?;
+        let config = xmsg::executor_forward::Config {
+            socket: socket.clone(),
+            approval,
+            read_retention_secs: args.executor_forward_read_retention_secs,
+            effect_retention_secs: args.executor_forward_effect_retention_secs,
+        };
+        bg_tasks.push(xmsg::executor_forward::spawn_prune(db.clone(), &config));
+        xmsg::executor_forward::install(&db, config);
+    }
     let fed_state = if args.peers_file.is_some() || identity_outcome.is_some() {
         let mut peers = match &args.peers_file {
             Some(peers_file) => xmsg::fed::PeersMap::load_from_file_for(peers_file, own.as_ref())
@@ -3317,37 +3351,6 @@ async fn run_serve(
                     }
                 }
             }));
-        }
-        if let Some(socket) = &args.executor_forward_socket {
-            if !socket.is_absolute() {
-                return Err(format!(
-                    "--executor-forward-socket must be absolute: {}",
-                    socket.display()
-                )
-                .into());
-            }
-            let approval = args
-                .approval_socket
-                .as_ref()
-                .zip(args.approval_credential_file.as_ref())
-                .map(|(socket, credential)| {
-                    if !socket.is_absolute() || !credential.is_absolute() {
-                        return Err("approval socket and credential file must be absolute");
-                    }
-                    Ok(xmsg::executor_forward::ApprovalConfig {
-                        socket: socket.clone(),
-                        credential_file: credential.clone(),
-                    })
-                })
-                .transpose()?;
-            let config = xmsg::executor_forward::Config {
-                socket: socket.clone(),
-                approval,
-                read_retention_secs: args.executor_forward_read_retention_secs,
-                effect_retention_secs: args.executor_forward_effect_retention_secs,
-            };
-            bg_tasks.push(xmsg::executor_forward::spawn_prune(db.clone(), &config));
-            xmsg::executor_forward::install(&db, config);
         }
 
         let (reset_tx, _) = tokio::sync::watch::channel(0_u64);

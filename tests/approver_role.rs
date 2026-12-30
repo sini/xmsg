@@ -1,0 +1,830 @@
+#[path = "support/spawn.rs"]
+mod spawn;
+
+use serde_json::{json, Value};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const XMSG_BIN: &str = env!("CARGO_BIN_EXE_xmsg");
+
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|cand| cand.is_file())
+}
+
+fn find_executor_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("XMSG_EXECUTOR_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("xmsg-executor");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            if let Some(parent) = dir.parent() {
+                let debug_bin = parent.join("xmsg-executor");
+                if debug_bin.is_file() {
+                    return Some(debug_bin);
+                }
+            }
+        }
+    }
+    let fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("extensions/executor/target/debug/xmsg-executor");
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    if std::env::var_os("XMSG_REQUIRE_EXECUTOR").as_deref() == Some(OsStr::new("1")) {
+        panic!("XMSG_REQUIRE_EXECUTOR=1 set but xmsg-executor binary was not found");
+    }
+    None
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn private_dir(p: &Path) {
+    fs::create_dir_all(p).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn write_private(p: &Path, bytes: &[u8]) {
+    if let Some(parent) = p.parent() {
+        private_dir(parent);
+    }
+    fs::write(p, bytes).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn sha256_file(p: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(fs::read(p).unwrap()))
+}
+
+fn wait_for_socket(sock: &Path, child: &mut Child, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("{name} exited early: {st}; stderr: {err}");
+        }
+        if sock.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {name} socket {}", sock.display());
+}
+
+/// Runs `python3` as a real child process that posts JSON to `agent.sock` over HTTP/1.1 Unix socket,
+/// so `resolve_caller_session_peer` sees that child's distinct PID and `/proc/<pid>/stat` start time.
+fn unix_post_from_child(
+    python: &Path,
+    sock: &Path,
+    path: &str,
+    body: &Value,
+    register_claude_dir: Option<(&Path, &str, &str)>,
+) -> (u16, Value) {
+    let script = r#"
+import json, os, socket, sys
+sock_path, req_path, body_str = sys.argv[1], sys.argv[2], sys.argv[3]
+reg_dir = sys.argv[4] if len(sys.argv) > 4 else ""
+sess_id = sys.argv[5] if len(sys.argv) > 5 else ""
+kind = sys.argv[6] if len(sys.argv) > 6 else "instance"
+if reg_dir:
+    os.makedirs(reg_dir, mode=0o700, exist_ok=True)
+    p = os.path.join(reg_dir, f"{os.getpid()}.json")
+    raw_stat = open(f"/proc/{os.getpid()}/stat").read()
+    proc_start = raw_stat.rsplit(") ", 1)[1].split()[19]
+    with open(p, "w") as f:
+        json.dump({
+            "sessionId": sess_id,
+            "pid": os.getpid(),
+            "cwd": "/tmp",
+            "status": "idle",
+            "startedAt": 1700000000000,
+            "updatedAt": 1700000000000,
+            "procStart": proc_start,
+            "messagingSocketPath": os.path.join(os.path.dirname(sock_path), f"sess-{os.getpid()}.sock"),
+            "kind": kind,
+            "entrypoint": "cli"
+        }, f)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+raw_body = body_str.encode()
+req = (
+    f"POST {req_path} HTTP/1.1\r\n"
+    f"Host: localhost\r\n"
+    f"Content-Type: application/json\r\n"
+    f"Content-Length: {len(raw_body)}\r\n"
+    f"Connection: close\r\n\r\n"
+).encode() + raw_body
+s.sendall(req)
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d:
+        break
+    chunks.append(d)
+s.close()
+if reg_dir:
+    try:
+        os.unlink(os.path.join(reg_dir, f"{os.getpid()}.json"))
+    except OSError:
+        pass
+resp = b"".join(chunks).decode("utf-8", errors="replace")
+head, _, bdy = resp.partition("\r\n\r\n")
+status = int(head.splitlines()[0].split()[1])
+try:
+    val = json.loads(bdy)
+except Exception:
+    val = {"raw": bdy}
+print(json.dumps({"status": status, "body": val}))
+"#;
+    let mut cmd = Command::new(python);
+    cmd.arg("-c")
+        .arg(script)
+        .arg(sock)
+        .arg(path)
+        .arg(body.to_string());
+    if let Some((reg_dir, sess_id, kind)) = register_claude_dir {
+        cmd.arg(reg_dir).arg(sess_id).arg(kind);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "python caller failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    (
+        parsed["status"].as_u64().unwrap() as u16,
+        parsed["body"].clone(),
+    )
+}
+
+#[test]
+fn real_daemon_and_executor_approver_role_e2e() {
+    let Some(python) = find_on_path("python3").and_then(|p| p.canonicalize().ok()) else {
+        if std::env::var_os("XMSG_REQUIRE_EXECUTOR").as_deref() == Some(OsStr::new("1")) {
+            panic!("python3 required");
+        }
+        eprintln!("skipped: python3 not on PATH");
+        return;
+    };
+    let Some(executor) = find_executor_bin().and_then(|p| p.canonicalize().ok()) else {
+        eprintln!("skipped: xmsg-executor binary not found");
+        return;
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("xm-role-e2e-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let xdg_state = root.join("state");
+    let xdg_rt = root.join("rt");
+    let xdg_cfg = root.join("cfg");
+    let sessions_dir = home.join(".claude/sessions");
+    for p in [&home, &xdg_state, &xdg_rt, &xdg_cfg, &sessions_dir] {
+        private_dir(p);
+    }
+
+    // 1. Configure and start real xmsg-executor with owner_trust + role "orchestrator".
+    let exec_dir = root.join("exec");
+    private_dir(&exec_dir);
+    let owner_cred = exec_dir.join("owner.cred");
+    let approval_cred = exec_dir.join("approval.cred");
+    write_private(&owner_cred, &[b'o'; 40]);
+    write_private(&approval_cred, &[b'a'; 40]);
+    let owner_sock = exec_dir.join("owner.sock");
+    let lifecycle_sock = exec_dir.join("lifecycle.sock");
+    let approval_sock = exec_dir.join("approval.sock");
+    let journal_path = exec_dir.join("journal.db");
+    let exec_ws = exec_dir.join("ws");
+    private_dir(&exec_ws);
+    let worktrees = exec_dir.join("worktrees");
+    private_dir(&worktrees);
+    let runtime_root = exec_dir.join("runtime");
+    private_dir(&runtime_root);
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&exec_ws)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+            "-q"
+        ])
+        .current_dir(&exec_ws)
+        .status()
+        .unwrap()
+        .success());
+    let base_rev = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&exec_ws)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let git_bin = find_on_path("git").unwrap().canonicalize().unwrap();
+    let harness_sh = exec_dir.join("harness.sh");
+    let acp_py = exec_dir.join("acp.py");
+    write_private(
+        &acp_py,
+        br#"import json, sys
+pending = None
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    m = msg.get("method")
+    p = msg.get("params") or {}
+    if m == "initialize":
+        res = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}
+    elif m == "session/new":
+        res = {"sessionId": "s1"}
+    elif m == "session/set_mode":
+        res = {}
+    elif m == "session/set_config_option":
+        res = {"configOptions": [{"id": "model", "type": "select", "currentValue": "fixture-native-model"}, {"id": "mode", "type": "select", "currentValue": "default"}]}
+    elif m == "session/prompt":
+        pending = mid
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": {"toolCallId": "tc-1", "title": "Test action", "kind": "other"},
+                "options": [
+                    {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject once", "kind": "reject_once"}
+                ]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    elif m is None and mid == "perm-1" and pending is not None:
+        pid = pending
+        pending = None
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}}) + "\n")
+        sys.stdout.flush()
+        continue
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    );
+    fs::write(
+        &harness_sh,
+        format!(
+            "#!/bin/sh\nexec {} -u {}\n",
+            python.display(),
+            acp_py.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&harness_sh, fs::Permissions::from_mode(0o700)).unwrap();
+    let harness_sha = sha256_file(&harness_sh);
+
+    let exec_cfg = json!({
+        "version": 1,
+        "owner_trust": true,
+        "paths": {
+            "owner_socket": owner_sock,
+            "lifecycle_socket": lifecycle_sock,
+            "approval_socket": approval_sock,
+            "attribution_socket": exec_dir.join("attribution.sock"),
+            "journal": journal_path,
+            "runtime_root": runtime_root,
+            "owner_credential_file": owner_cred,
+            "approval_credential_file": approval_cred
+        },
+        "control": {
+            "revision": 1,
+            "local_host": "cortex",
+            "approval": {
+                "approvers": [{ "kind": "role", "name": "orchestrator" }],
+                "notify": []
+            },
+            "profiles": [{
+                "id": "safe",
+                "revision": "1",
+                "project": "project",
+                "harness": "claude",
+                "environment": "headless",
+                "mode": "safe",
+                "enabled": true,
+                "owner_selected": false,
+                "typed_choices": false,
+                "claude_auto_without_bypass": false,
+                "claude_session_mcp": false
+            }],
+            "defaults": [{
+                "team_id": "team-1",
+                "profile_id": "safe",
+                "resolved": {
+                    "harness": "claude",
+                    "model": { "provider": "fixture", "name": "no-model" },
+                    "environment": {
+                        "id": "headless",
+                        "executor": "local",
+                        "host": "cortex",
+                        "backend": "headless",
+                        "project": "project",
+                        "profile": "safe"
+                    },
+                    "profile": {
+                        "mode": "safe",
+                        "owner_selection_required": false,
+                        "protections": {
+                            "hard_denials": { "state": "unknown", "reason": "fixture" },
+                            "approval_checkpoints": { "state": "unknown", "reason": "fixture" }
+                        }
+                    },
+                    "qualification": {
+                        "pin_id": "claude-acp-v1",
+                        "adapter_version": "0.108.0",
+                        "runtime_version": "2.1.327",
+                        "protocol_version": 1,
+                        "profile": "safe",
+                        "native_mode": "default",
+                        "review_mode": "approval_channel_only",
+                        "protocol_schema": "fixture-schema",
+                        "model": { "provider": "fixture", "name": "no-model" },
+                        "effective_config_digest": "a".repeat(64)
+                    },
+                    "workspace": {
+                        "repo_identity": "repo",
+                        "base_revision": base_rev,
+                        "destination_selector": "owned",
+                        "context_refs": [],
+                        "patch_ref": null
+                    },
+                    "required_capabilities": [],
+                    "budget": {
+                        "worker_slots": 1,
+                        "reviewer_slots": 0,
+                        "max_wall_ms": 600000,
+                        "max_content_bytes": 65536,
+                        "max_prompt_turns": 10
+                    }
+                },
+                "lifecycle_verbs": ["send", "steer", "interrupt", "resume", "stop", "status"]
+            }],
+            "grants": [{
+                "principal": "owner",
+                "verb": "dispatch",
+                "target": { "kind": "team", "team_id": "team-1" }
+            }]
+        },
+        "programs": [{
+            "pin_id": "claude-acp-v1",
+            "adapter": { "path": harness_sh, "sha256": harness_sha },
+            "native": { "path": harness_sh, "sha256": harness_sha },
+            "arguments": [],
+            "native_mode": "default",
+            "model": { "provider": "fixture", "name": "no-model" },
+            "native_model_id": "fixture-native-model"
+        }],
+        "workspaces": [{
+            "repo_id": "repo",
+            "repository": exec_ws,
+            "approved_root": worktrees,
+            "base_revision": base_rev,
+            "destination_selector": "owned"
+        }],
+        "launch_environment": {
+            "search_path": [git_bin.parent().unwrap(), harness_sh.parent().unwrap()]
+        },
+        "multiplexers": []
+    });
+    let exec_cfg_path = exec_dir.join("config.json");
+    write_private(&exec_cfg_path, exec_cfg.to_string().as_bytes());
+
+    if !Command::new(&executor)
+        .args(["check-config", "--config"])
+        .arg(&exec_cfg_path)
+        .status()
+        .unwrap()
+        .success()
+    {
+        let out = Command::new(&executor)
+            .args(["check-config", "--config"])
+            .arg(&exec_cfg_path)
+            .output()
+            .unwrap();
+        panic!(
+            "check-config failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mut exec_child = Command::new(&executor)
+        .args(["serve", "--config"])
+        .arg(&exec_cfg_path)
+        .env("HOME", &home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&approval_sock, &mut exec_child, "xmsg-executor");
+    let _exec_guard = ChildGuard(exec_child);
+
+    // 2. Start real xmsg daemon wired to the executor's approval channel.
+    let http_sock = xdg_rt.join("http.sock");
+    let daemon_db = xdg_state.join("xmsg/xmsg.db");
+    private_dir(daemon_db.parent().unwrap());
+    let mut daemon_child = spawn::command(XMSG_BIN)
+        .args([
+            "serve",
+            "--db-path",
+            daemon_db.to_str().unwrap(),
+            "--http-sock",
+            http_sock.to_str().unwrap(),
+            "--sessions-dir",
+            sessions_dir.to_str().unwrap(),
+            "--executor-forward-socket",
+            lifecycle_sock.to_str().unwrap(),
+            "--approval-socket",
+            approval_sock.to_str().unwrap(),
+            "--approval-credential-file",
+            approval_cred.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&http_sock, &mut daemon_child, "xmsg serve");
+    let _daemon_guard = ChildGuard(daemon_child);
+
+    // Discover the daemon's own node name from /v1/recipients.
+    let node_name = {
+        let script = r#"
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b"GET /v1/recipients HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+chunks = []
+while True:
+    d = s.recv(4096)
+    if not d: break
+    chunks.append(d)
+s.close()
+_, _, bdy = b"".join(chunks).decode().partition("\r\n\r\n")
+print(json.loads(bdy)["nodes"][0]["node"])
+"#;
+        let out = Command::new(&python)
+            .arg("-c")
+            .arg(script)
+            .arg(&http_sock)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let orch1_id = "0199cecf-0001-7000-8000-000000000001";
+    let orch2_id = "0199cecf-0002-7000-8000-000000000002";
+    let orch3_id = "0199cecf-0003-7000-8000-000000000003";
+    let third_id = "0199cecf-0004-7000-8000-000000000004";
+    let orch1_addr = format!("{orch1_id}@{node_name}");
+    let orch2_addr = format!("{orch2_id}@{node_name}");
+    let orch3_addr = format!("{orch3_id}@{node_name}");
+
+    // 3. Refusals before holder is set:
+    // (a) Unknown caller (not registered in sessions_dir) -> refused.
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/accept",
+        &json!({"role": "orchestrator"}),
+        None,
+    );
+    assert!(
+        matches!(st, 403 | 404),
+        "unknown caller must be refused: {st}"
+    );
+
+    // (b) Caller-supplied carrier field on agent.sock -> refused (400 BadRequest).
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": "s1",
+            "generation": 1,
+            "turn_id": "t1",
+            "approval_id": "a1",
+            "operation_digest": "d1",
+            "option_id": "once",
+            "carrier": {"kind": "session", "address": format!("forged@{node_name}"), "pid": 1, "start_time": "1"}
+        }),
+        Some((&sessions_dir, orch1_id, "interactive")),
+    );
+    assert_eq!(st, 400, "caller-supplied carrier must be refused");
+
+    // (c) Caller asking for operator decision on agent.sock -> refused (400 BadRequest).
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": "s1",
+            "generation": 1,
+            "turn_id": "t1",
+            "approval_id": "a1",
+            "operation_digest": "d1",
+            "option_id": "once",
+            "operator": true
+        }),
+        Some((&sessions_dir, orch1_id, "interactive")),
+    );
+    assert_eq!(st, 400, "operator field on agent.sock must be refused");
+
+    // (d) Subagent caller -> refused (403).
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/accept",
+        &json!({"role": "orchestrator"}),
+        Some((&sessions_dir, orch1_id, "subagent")),
+    );
+    assert_eq!(st, 403, "subagent caller must be refused");
+
+    // (e) No holder set yet -> handover refused (403).
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/handover",
+        &json!({"role": "orchestrator", "successor": orch2_addr}),
+        Some((&sessions_dir, orch1_id, "interactive")),
+    );
+    assert_eq!(st, 403, "handover without holder must be refused");
+
+    // 4. Owner sets first holder via xmsg-executor set-role-holder.
+    let set_out = Command::new(&executor)
+        .args([
+            "set-role-holder",
+            "--config",
+            exec_cfg_path.to_str().unwrap(),
+            "--expected-revision",
+            "1",
+            "--role",
+            "orchestrator",
+            "--session",
+            &orch1_addr,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        set_out.status.success(),
+        "set-role-holder failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+
+    // 5. Handover via real agent.sock:
+    // orch-1 names orch-2 -> third session cannot accept -> orch-2 accepts -> orch-1 loses role.
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/handover",
+        &json!({"role": "orchestrator", "successor": orch2_addr}),
+        Some((&sessions_dir, orch1_id, "interactive")),
+    );
+    assert_eq!(st, 200, "handover failed: {body}");
+    assert_eq!(body["result"]["state"], "pending");
+
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/accept",
+        &json!({"role": "orchestrator"}),
+        Some((&sessions_dir, third_id, "interactive")),
+    );
+    assert_eq!(st, 403, "third session must not accept role");
+
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/accept",
+        &json!({"role": "orchestrator"}),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert_eq!(st, 200, "successor accept failed: {body}");
+    assert_eq!(body["result"]["holder"], orch2_addr);
+    assert_eq!(body["result"]["epoch"], 2);
+
+    let (st, _) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/handover",
+        &json!({"role": "orchestrator", "successor": orch3_addr}),
+        Some((&sessions_dir, orch1_id, "interactive")),
+    );
+    assert_eq!(st, 403, "old holder must no longer hold role");
+
+    // 6. Real approval review + decide via agent.sock + xmsg-executor.
+    let lifecycle_call = |payload: &Value| -> Value {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(&lifecycle_sock).unwrap();
+        let mut line = serde_json::to_vec(payload).unwrap();
+        line.push(b'\n');
+        stream.write_all(&line).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        BufReader::new(stream).read_line(&mut resp).unwrap();
+        serde_json::from_str(&resp).unwrap()
+    };
+
+    let disp = lifecycle_call(&json!({
+        "request": {
+            "version": 1,
+            "request_id": "req-dispatch-1",
+            "verb": "dispatch",
+            "target": { "kind": "team", "team_id": "team-1" },
+            "args": {
+                "brief": "test role approval"
+            }
+        }
+    }));
+    assert_eq!(disp["status"], "ok", "dispatch failed: {disp}");
+    let exec_session_id = disp["result"]["dispatch"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing session_id in {disp}"))
+        .to_owned();
+    let exec_generation = disp["result"]["receipt"]["admission"]["generation"]
+        .as_u64()
+        .unwrap_or(1);
+
+    let send_resp = lifecycle_call(&json!({
+        "request": {
+            "version": 1,
+            "request_id": "req-send-1",
+            "verb": "send",
+            "target": { "kind": "session", "session_id": exec_session_id },
+            "args": { "text": "demo approval" }
+        }
+    }));
+    assert_eq!(send_resp["status"], "ok", "send failed: {send_resp}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut poll_idx = 0_u64;
+    let pending_status = loop {
+        poll_idx += 1;
+        let st_reply = lifecycle_call(&json!({
+            "request": {
+                "version": 1,
+                "request_id": format!("req-status-poll-{poll_idx}"),
+                "verb": "status",
+                "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+                "args": { "max_events": 32, "max_text_bytes": 65536 }
+            }
+        }));
+        assert_eq!(st_reply["status"], "ok", "status failed: {st_reply}");
+        let pending = &st_reply["result"]["status"]["attention"]["pending_approval"];
+        if pending.is_object() && pending["approval_ref"].is_string() {
+            break pending.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending approval in status: {st_reply}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let approval_id = pending_status["approval_ref"].as_str().unwrap();
+
+    let (st, review_body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/review",
+        &json!({
+            "session_id": exec_session_id,
+            "generation": exec_generation,
+            "approval_id": approval_id
+        }),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert_eq!(st, 200, "review failed: {review_body}");
+    let turn_id = review_body["result"]["turn_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing turn_id in {review_body}"));
+    let op_digest = review_body["result"]["operation_digest"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing operation_digest in {review_body}"));
+
+    // Old holder (orch-1) cannot decide.
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": exec_session_id,
+            "generation": exec_generation,
+            "turn_id": turn_id,
+            "approval_id": approval_id,
+            "operation_digest": op_digest,
+            "option_id": "once"
+        }),
+        Some((&sessions_dir, orch1_id, "interactive")),
+    );
+    assert!(
+        st == 400 || st == 403,
+        "old holder must not decide approval: {st} {body}"
+    );
+
+    // Current holder (orch-2) decides via agent.sock.
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": exec_session_id,
+            "generation": exec_generation,
+            "turn_id": turn_id,
+            "approval_id": approval_id,
+            "operation_digest": op_digest,
+            "option_id": "once"
+        }),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert_eq!(st, 200, "current holder decide failed: {body}");
+
+    // Verify status reports LastDecisionSummary with decider == "role:orchestrator".
+    let st_reply = lifecycle_call(&json!({
+        "request": {
+            "version": 1,
+            "request_id": "req-status-1",
+            "verb": "status",
+            "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+            "args": { "max_events": 32, "max_text_bytes": 65536 }
+        }
+    }));
+    assert_eq!(st_reply["status"], "ok", "status failed: {st_reply}");
+    let last_dec = &st_reply["result"]["status"]["attention"]["last_decision"];
+    assert_eq!(
+        last_dec["decider"],
+        json!({
+            "kind": "role",
+            "door": "approval_channel",
+            "role": "orchestrator",
+            "session": orch2_addr,
+            "epoch": 2
+        })
+    );
+
+    // 7. CLI smoke check: xmsg approval subcommands exist and --yes is rejected.
+    let help_out = Command::new(XMSG_BIN)
+        .args(["approval", "--help"])
+        .output()
+        .unwrap();
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    for sub in ["review", "decide", "handover", "withdraw", "accept"] {
+        assert!(help_txt.contains(sub), "missing subcommand {sub}");
+    }
+    let yes_out = Command::new(XMSG_BIN)
+        .args(["approval", "decide", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!yes_out.status.success(), "--yes must not be accepted");
+}

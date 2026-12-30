@@ -348,10 +348,22 @@ pub(crate) struct PendingApprovalSummary {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct LastDecisionDecider {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LastDecisionSummary {
     pub approval_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider: Option<LastDecisionDecider>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1168,9 +1180,24 @@ impl ExecutorPoller {
                                             matches!(*d, "submitted" | "unknown" | "not_submitted")
                                         })
                                         .map(bound_str);
+                                    let decider = v.get("decider").and_then(|d| {
+                                        let kind = d.get("kind")?.as_str()?;
+                                        Some(LastDecisionDecider {
+                                            kind: bound_str(kind),
+                                            role: d
+                                                .get("role")
+                                                .and_then(|x| x.as_str())
+                                                .map(bound_str),
+                                            session: d
+                                                .get("session")
+                                                .and_then(|x| x.as_str())
+                                                .map(bound_str),
+                                        })
+                                    });
                                     Some(LastDecisionSummary {
                                         approval_id: bound_str(approval_id),
                                         delivery,
+                                        decider,
                                     })
                                 }),
                             },
@@ -1499,6 +1526,11 @@ pub(crate) enum ApprovalChannelDecisionCarrier {
         issuer: String,
         subject: String,
         actor: String,
+    },
+    Session {
+        address: String,
+        pid: u32,
+        start_time: String,
     },
 }
 
@@ -4007,6 +4039,11 @@ mod tests {
             Some(LastDecisionSummary {
                 approval_id: "appr-1".into(),
                 delivery: Some("unknown".into()),
+                decider: Some(LastDecisionDecider {
+                    kind: "approval_channel".into(),
+                    role: None,
+                    session: None,
+                }),
             })
         );
 
@@ -4023,6 +4060,11 @@ mod tests {
             Some(LastDecisionSummary {
                 approval_id: "appr-legacy".into(),
                 delivery: None,
+                decider: Some(LastDecisionDecider {
+                    kind: "approval_channel".into(),
+                    role: None,
+                    session: None,
+                }),
             })
         );
     }

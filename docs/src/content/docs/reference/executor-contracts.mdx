@@ -2037,6 +2037,27 @@ slots, making attribution unavailable; ordinary messaging remains independent.
 Expiry is checked again after the executor acquires its admission lock and at
 the effect boundary.
 
+### Delegated approver role
+
+With `owner_trust` enabled, an approval policy may include `{"kind": "role", "name": "<role>"}`
+(without `owner_trust`, `role` selectors are refused). The owner assigns the initial
+holder (`<session_id>@<node>` on the executor's own node, never a label, service, or
+subagent) via `xmsg-executor set-role-holder`. A current holder may stage a successor
+with `handover` or cancel it with `withdraw`; only the named successor may `accept`,
+which advances the role `epoch` and invalidates prior-epoch decisions and handovers.
+Removing a role from an adopted policy deletes its holder and pending handover in the
+same transaction.
+
+The daemon constructs the `session` carrier from `agent.sock` peer credentials (`pid`
+and process `start_time`) and refuses requests on `agent.sock` that supply a `carrier`
+or `operator` field, or come from a subagent or service. The executor verifies the live
+OS process (`pid`, `start_time`) and process lineage against parked executions (refusing
+when lineage cannot be determined, including on macOS). Audit rows record `role:<name>`
+as principal and `<session>@<node>` as `carrier_asserted_actor`; `last_decision.decider`
+records `role`, `session`, and `epoch`. Within one UID, this is a cooperative rule, not
+a trust boundary; if a subagent shares its parent's PID on `agent.sock` without a distinct
+session record, the daemon cannot distinguish them by OS peer credentials.
+
 ## Remote principal
 
 <Status id="mission-control.remote-executors" />

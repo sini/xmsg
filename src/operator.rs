@@ -737,3 +737,163 @@ pub fn tag(args: TagArgs) -> Result<()> {
         Ok(())
     }
 }
+
+#[derive(Args, Debug)]
+pub struct ApprovalArgs {
+    #[command(subcommand)]
+    action: ApprovalAction,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum ApprovalAction {
+    /// Read a pending executor approval request as a verified role holder
+    Review {
+        #[command(flatten)]
+        options: Options,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long)]
+        detail: bool,
+    },
+    /// Decide a pending executor approval by approval id, digest, and option
+    Decide {
+        #[command(flatten)]
+        options: Options,
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        generation: u64,
+        #[arg(long)]
+        turn: String,
+        #[arg(long)]
+        approval_id: String,
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        option: String,
+        #[arg(long, default_value = "allow_once")]
+        decision: String,
+    },
+    /// Name a successor session for an approval role you currently hold
+    Handover {
+        #[command(flatten)]
+        options: Options,
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        successor: String,
+    },
+    /// Withdraw a pending role handover you initiated
+    Withdraw {
+        #[command(flatten)]
+        options: Options,
+        #[arg(long)]
+        role: String,
+    },
+    /// Accept a pending role handover naming your session
+    Accept {
+        #[command(flatten)]
+        options: Options,
+        #[arg(long)]
+        role: String,
+    },
+}
+
+pub fn approval(args: ApprovalArgs) -> Result<()> {
+    match args.action {
+        ApprovalAction::Review {
+            options,
+            session,
+            generation,
+            approval_id,
+            detail,
+        } => {
+            let body = json!({
+                "session_id": session,
+                "generation": generation,
+                "approval_id": approval_id,
+                "review_detail": detail,
+            });
+            let value = request(
+                &options,
+                "POST",
+                endpoint(&["v1", "executor", "approval", "review"]),
+                Some(body),
+                Duration::from_secs(5),
+            )?;
+            print_json(&value, true)
+        }
+        ApprovalAction::Decide {
+            options,
+            session,
+            generation,
+            turn,
+            approval_id,
+            digest,
+            option,
+            decision,
+        } => {
+            let body = json!({
+                "session_id": session,
+                "generation": generation,
+                "turn_id": turn,
+                "approval_id": approval_id,
+                "operation_digest": digest,
+                "option_id": option,
+                "decision": decision,
+            });
+            let value = request(
+                &options,
+                "POST",
+                endpoint(&["v1", "executor", "approval", "decide"]),
+                Some(body),
+                Duration::from_secs(5),
+            )?;
+            print_json(&value, true)
+        }
+        ApprovalAction::Handover {
+            options,
+            role,
+            successor,
+        } => {
+            let body = json!({
+                "role": role,
+                "successor": successor,
+            });
+            let value = request(
+                &options,
+                "POST",
+                endpoint(&["v1", "executor", "role", "handover"]),
+                Some(body),
+                Duration::from_secs(5),
+            )?;
+            print_json(&value, true)
+        }
+        ApprovalAction::Withdraw { options, role } => {
+            let body = json!({ "role": role });
+            let value = request(
+                &options,
+                "POST",
+                endpoint(&["v1", "executor", "role", "withdraw"]),
+                Some(body),
+                Duration::from_secs(5),
+            )?;
+            print_json(&value, true)
+        }
+        ApprovalAction::Accept { options, role } => {
+            let body = json!({ "role": role });
+            let value = request(
+                &options,
+                "POST",
+                endpoint(&["v1", "executor", "role", "accept"]),
+                Some(body),
+                Duration::from_secs(5),
+            )?;
+            print_json(&value, true)
+        }
+    }
+}
