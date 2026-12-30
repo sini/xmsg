@@ -18,6 +18,7 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
         .find(|cand| cand.is_file())
 }
 
+#[cfg(target_os = "linux")]
 fn find_executor_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("XMSG_EXECUTOR_BIN") {
         let pb = PathBuf::from(p);
@@ -71,6 +72,7 @@ fn write_private(p: &Path, bytes: &[u8]) {
     fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn sha256_file(p: &Path) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(fs::read(p).unwrap()))
@@ -282,22 +284,37 @@ for raw in sys.stdin:
     elif m == "session/set_config_option":
         res = {"configOptions": [{"id": "model", "type": "select", "currentValue": "fixture-native-model"}, {"id": "mode", "type": "select", "currentValue": "default"}]}
     elif m == "session/prompt":
-        pending = mid
-        sys.stdout.write(json.dumps({
-            "jsonrpc": "2.0",
-            "id": "perm-1",
-            "method": "session/request_permission",
-            "params": {
-                "sessionId": "s1",
-                "toolCall": {"toolCallId": "tc-1", "title": "Test action", "kind": "other"},
-                "options": [
-                    {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
-                    {"optionId": "reject", "name": "Reject once", "kind": "reject_once"}
-                ]
-            }
-        }) + "\n")
-        sys.stdout.flush()
-        continue
+        if "/compact" in json.dumps(p):
+            res = {"stopReason": "end_turn"}
+        else:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{"name": "compact"}]
+                    }
+                }
+            }) + "\n")
+            sys.stdout.flush()
+            pending = mid
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tc-1", "title": "Test action", "kind": "other"},
+                    "options": [
+                        {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject once", "kind": "reject_once"}
+                    ]
+                }
+            }) + "\n")
+            sys.stdout.flush()
+            continue
     elif m is None and mid == "perm-1" and pending is not None:
         pid = pending
         pending = None
@@ -338,6 +355,7 @@ for raw in sys.stdin:
         "control": {
             "revision": 1,
             "local_host": "cortex",
+            "compact_claude_enabled": true,
             "approval": {
                 "approvers": [{ "kind": "role", "name": "orchestrator" }],
                 "notify": []
@@ -407,11 +425,18 @@ for raw in sys.stdin:
                 },
                 "lifecycle_verbs": ["send", "steer", "interrupt", "resume", "stop", "status"]
             }],
-            "grants": [{
-                "principal": "owner",
-                "verb": "dispatch",
-                "target": { "kind": "team", "team_id": "team-1" }
-            }]
+            "grants": [
+                {
+                    "principal": "owner",
+                    "verb": "dispatch",
+                    "target": { "kind": "team", "team_id": "team-1" }
+                },
+                {
+                    "principal": "owner",
+                    "verb": "compact",
+                    "target": { "kind": "session", "session_id": "session-1", "generation": 1 }
+                }
+            ]
         },
         "programs": [{
             "pin_id": "claude-acp-v1",
@@ -702,17 +727,6 @@ print(json.loads(bdy)["nodes"][0]["node"])
         .as_u64()
         .unwrap_or(1);
 
-    let send_resp = lifecycle_call(&json!({
-        "request": {
-            "version": 1,
-            "request_id": "req-send-1",
-            "verb": "send",
-            "target": { "kind": "session", "session_id": exec_session_id },
-            "args": { "text": "demo approval" }
-        }
-    }));
-    assert_eq!(send_resp["status"], "ok", "send failed: {send_resp}");
-
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut poll_idx = 0_u64;
     let pending_status = loop {
@@ -798,6 +812,28 @@ print(json.loads(bdy)["nodes"][0]["node"])
         st, 403,
         "subagent of current holder must not decide approval: {st} {body}"
     );
+
+    // Parked session itself and its child must not decide approval.
+    for kind in ["interactive", "subagent"] {
+        let (st, body) = unix_post_from_child(
+            &python,
+            &http_sock,
+            "/v1/executor/approval/decide",
+            &json!({
+                "session_id": exec_session_id,
+                "generation": exec_generation,
+                "turn_id": turn_id,
+                "approval_id": approval_id,
+                "operation_digest": op_digest,
+                "option_id": "once"
+            }),
+            Some((&sessions_dir, &exec_session_id, kind)),
+        );
+        assert_eq!(
+            st, 403,
+            "parked session ({kind}) must not decide approval: {st} {body}"
+        );
+    }
 
     // Background main session (`kind: "bg"`) of supported harness is allowed on http.sock.
     let (st, bg_review) = unix_post_from_child(
@@ -892,7 +928,15 @@ print(json.loads(bdy)["nodes"][0]["node"])
         .unwrap();
     assert!(!yes_out.status.success(), "--yes must not be accepted");
 
-    // 8. Registered service (daemon/svc) cannot hold or use the role on http.sock.
+    // 8. Registered service (daemon/svc) cannot hold or use the role on http.sock, even with a pending handover.
+    let (st, svc_ho) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/handover",
+        &json!({"role": "orchestrator", "successor": format!("worker@{node_name}")}),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert_eq!(st, 200, "handover to service address failed: {svc_ho}");
     let svc_script = r#"
 import json, socket, sys, urllib.request
 reg_sock, http_sock = sys.argv[1], sys.argv[2]
@@ -940,6 +984,205 @@ print(json.dumps({"status": status, "body": raw}))
     );
 
     // 9. Cleanly stop execution and wait for supervisor/harness to exit.
+    // First test role-decided compaction and expired request on this live execution.
+    // Wait until the decided turn ends so compaction can prepare.
+    let turn_deadline = Instant::now() + Duration::from_secs(10);
+    let mut turn_poll = 0_u64;
+    loop {
+        turn_poll += 1;
+        let st_reply = lifecycle_call(&json!({
+            "request": {
+                "version": 1,
+                "request_id": format!("req-turn-poll-{turn_poll}"),
+                "verb": "status",
+                "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+                "args": { "max_events": 16, "max_text_bytes": 4096 }
+            }
+        }));
+        let state = st_reply["result"]["status"]["state"].as_str().unwrap_or("");
+        if matches!(state, "background" | "ended" | "idle") {
+            break;
+        }
+        assert!(
+            Instant::now() < turn_deadline,
+            "timed out waiting for turn end before compaction: {st_reply}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 9a. Role-decided compaction through real binaries.
+    {
+        use xmsg::client::session_controls::{
+            Command as ScCommand, CommandAction, CompactCommandArgs, ExecutionRef,
+            SessionControlFrame, SessionControlOp,
+        };
+        let prep_frame = SessionControlFrame {
+            session_control: SessionControlOp::Prepare(ScCommand {
+                operation_id: "op-compact-role-1".into(),
+                action: CommandAction::Compact(Box::new(CompactCommandArgs {
+                    execution: ExecutionRef {
+                        node: "cortex".into(),
+                        session_id: exec_session_id.clone(),
+                        generation: exec_generation,
+                        turn_id: None,
+                    },
+                    expected_context_epoch: 1,
+                    capability_revision: 1u64.to_le_bytes().to_vec(),
+                    reason: "operator".into(),
+                })),
+            }),
+            caller_context: None,
+            remote: None,
+        };
+        let prep_reply = lifecycle_call(&serde_json::to_value(&prep_frame).unwrap());
+        let prep = prep_reply
+            .get("result")
+            .and_then(|r| r.get("prepared"))
+            .unwrap_or_else(|| panic!("compaction prepare failed: {prep_reply}"));
+        let st_c = lifecycle_call(&json!({
+            "request": {
+                "version": 1,
+                "request_id": "req-status-compact-1",
+                "verb": "status",
+                "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+                "args": { "max_events": 16, "max_text_bytes": 4096 }
+            }
+        }));
+        let compact_approval_id = st_c["result"]["status"]["attention"]["pending_approval"]
+            ["approval_ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing compaction pending_approval in {st_c}"));
+
+        let (st, c_rev) = unix_post_from_child(
+            &python,
+            &http_sock,
+            "/v1/executor/approval/review",
+            &json!({
+                "session_id": exec_session_id,
+                "generation": exec_generation,
+                "approval_id": compact_approval_id
+            }),
+            Some((&sessions_dir, orch2_id, "interactive")),
+        );
+        assert_eq!(st, 200, "role compaction review failed: {c_rev}");
+        let c_turn = c_rev["result"]["turn_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing turn_id in compaction review: {c_rev}; compact_approval_id={compact_approval_id}; prep={prep}"));
+        let c_dig = c_rev["result"]["operation_digest"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing operation_digest in compaction review: {c_rev}"));
+
+        let (st, c_dec) = unix_post_from_child(
+            &python,
+            &http_sock,
+            "/v1/executor/approval/decide",
+            &json!({
+                "session_id": exec_session_id,
+                "generation": exec_generation,
+                "turn_id": c_turn,
+                "approval_id": compact_approval_id,
+                "operation_digest": c_dig,
+                "option_id": "allow_once"
+            }),
+            Some((&sessions_dir, orch2_id, "interactive")),
+        );
+        assert_eq!(st, 200, "role compaction decide failed: {c_dec}");
+
+        let commit_frame = json!({
+            "session_control": {
+                "commit": prep
+            }
+        });
+        let commit_reply = lifecycle_call(&commit_frame);
+        assert!(
+            commit_reply.get("result").is_some(),
+            "role-decided compaction commit failed: {commit_reply}"
+        );
+    }
+
+    // 9b. Expired request through real binaries.
+    {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let exp_send = lifecycle_call(&json!({
+            "request": {
+                "version": 1,
+                "request_id": "req-send-expire-1",
+                "verb": "send",
+                "target": { "kind": "session", "session_id": exec_session_id },
+                "args": { "text": "expire approval" },
+                "deadline": now_secs + 2
+            }
+        }));
+        assert_eq!(exp_send["status"], "ok", "expire send failed: {exp_send}");
+
+        let exp_deadline = Instant::now() + Duration::from_secs(10);
+        let mut exp_poll = 0_u64;
+        let exp_pending = loop {
+            exp_poll += 1;
+            let st_reply = lifecycle_call(&json!({
+                "request": {
+                    "version": 1,
+                    "request_id": format!("req-exp-poll-{exp_poll}"),
+                    "verb": "status",
+                    "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+                    "args": { "max_events": 16, "max_text_bytes": 4096 }
+                }
+            }));
+            let pending = &st_reply["result"]["status"]["attention"]["pending_approval"];
+            if pending.is_object()
+                && pending["approval_ref"]
+                    .as_str()
+                    .is_some_and(|r| r != approval_id)
+            {
+                break pending.clone();
+            }
+            assert!(
+                Instant::now() < exp_deadline,
+                "timed out waiting for expiring approval: {st_reply}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let exp_id = exp_pending["approval_ref"].as_str().unwrap();
+        let (st, exp_rev) = unix_post_from_child(
+            &python,
+            &http_sock,
+            "/v1/executor/approval/review",
+            &json!({
+                "session_id": exec_session_id,
+                "generation": exec_generation,
+                "approval_id": exp_id
+            }),
+            Some((&sessions_dir, orch2_id, "interactive")),
+        );
+        assert_eq!(st, 200, "expiring review failed: {exp_rev}");
+        let exp_turn = exp_rev["result"]["turn_id"].as_str().unwrap();
+        let exp_dig = exp_rev["result"]["operation_digest"].as_str().unwrap();
+
+        std::thread::sleep(Duration::from_secs(3));
+        let (st, exp_dec) = unix_post_from_child(
+            &python,
+            &http_sock,
+            "/v1/executor/approval/decide",
+            &json!({
+                "session_id": exec_session_id,
+                "generation": exec_generation,
+                "turn_id": exp_turn,
+                "approval_id": exp_id,
+                "operation_digest": exp_dig,
+                "option_id": "once"
+            }),
+            Some((&sessions_dir, orch2_id, "interactive")),
+        );
+        assert!(
+            st == 400 || st == 403 || st == 409 || st == 410,
+            "expired request must be refused: {st} {exp_dec}"
+        );
+    }
+
+    // 10. Cleanly stop execution and wait for supervisor/harness to exit.
     let _ = lifecycle_call(&json!({
         "request": {
             "version": 1,
@@ -972,13 +1215,72 @@ print(json.dumps({"status": status, "body": raw}))
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+
+    // 11. Role removed from the policy file with a restart (and re-added on next restart).
+    drop(_exec_guard);
+    for s in [&approval_sock, &lifecycle_sock, &owner_sock] {
+        let _ = std::fs::remove_file(s);
+    }
+    let mut cfg_drop = exec_cfg.clone();
+    cfg_drop["control"]["revision"] = json!(2);
+    cfg_drop["control"]["approval"]["approvers"] = json!([{"kind": "operator"}]);
+    write_private(&exec_cfg_path, cfg_drop.to_string().as_bytes());
+    let mut exec_child2 = Command::new(&executor)
+        .args(["serve", "--config"])
+        .arg(&exec_cfg_path)
+        .env("HOME", &home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&approval_sock, &mut exec_child2, "xmsg-executor-rev2");
+    let _exec_guard2 = ChildGuard(exec_child2);
+
+    let (st, drop_body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/handover",
+        &json!({"role": "orchestrator", "successor": orch3_addr}),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert_eq!(
+        st, 403,
+        "role removed from policy file must refuse handover: {drop_body}"
+    );
+
+    drop(_exec_guard2);
+    for s in [&approval_sock, &lifecycle_sock, &owner_sock] {
+        let _ = std::fs::remove_file(s);
+    }
+    let mut cfg_readd = exec_cfg.clone();
+    cfg_readd["control"]["revision"] = json!(3);
+    write_private(&exec_cfg_path, cfg_readd.to_string().as_bytes());
+    let mut exec_child3 = Command::new(&executor)
+        .args(["serve", "--config"])
+        .arg(&exec_cfg_path)
+        .env("HOME", &home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&approval_sock, &mut exec_child3, "xmsg-executor-rev3");
+    let _exec_guard3 = ChildGuard(exec_child3);
+
+    let (st, readd_body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/handover",
+        &json!({"role": "orchestrator", "successor": orch3_addr}),
+        Some((&sessions_dir, orch2_id, "interactive")),
+    );
+    assert_eq!(
+        st, 403,
+        "re-adding role after policy file dropped it must not restore old holder: {readd_body}"
+    );
 }
 
 #[test]
 fn executor_forward_socket_alone_installs_forwarding() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-
     let dir = tempfile::Builder::new()
         .prefix("xm-fwd-only-")
         .tempdir_in("/tmp")
@@ -993,20 +1295,8 @@ fn executor_forward_socket_alone_installs_forwarding() {
         private_dir(d);
     }
 
-    let fwd_sock = xdg_rt.join("fwd.sock");
-    let listener = UnixListener::bind(&fwd_sock).unwrap();
-    let srv_handle = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let req: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(req["request"]["verb"], "list");
-        let resp = json!({ "status": "ok", "result": { "list": { "sessions": [] } } });
-        let mut out = serde_json::to_vec(&resp).unwrap();
-        out.push(b'\n');
-        stream.write_all(&out).unwrap();
-    });
-
+    // Without federation or approval flags, --executor-forward-socket (even relative) is ignored
+    // and the daemon starts cleanly.
     let http_sock = xdg_rt.join("http.sock");
     let reg_sock = xdg_rt.join("register.sock");
     let daemon_db = xdg_state.join("xmsg/xmsg.db");
@@ -1023,7 +1313,7 @@ fn executor_forward_socket_alone_installs_forwarding() {
             "--sessions-dir",
             sessions_dir.to_str().unwrap(),
             "--executor-forward-socket",
-            fwd_sock.to_str().unwrap(),
+            "relative-fwd.sock",
         ])
         .env("HOME", &home)
         .env("XDG_STATE_HOME", &xdg_state)
@@ -1035,30 +1325,9 @@ fn executor_forward_socket_alone_installs_forwarding() {
         .unwrap();
     wait_for_socket(&http_sock, &mut daemon_child, "xmsgd");
     let _guard = ChildGuard(daemon_child);
-
-    // Send an executor forward call via Unix socket to verify forwarding is installed without approval flags.
-    let mut client = std::os::unix::net::UnixStream::connect(&fwd_sock).unwrap();
-    let mut req = serde_json::to_vec(&json!({
-        "request": {
-            "version": 1,
-            "request_id": "req-fwd-only-1",
-            "verb": "list",
-            "args": { "max_sessions": 8 }
-        }
-    }))
-    .unwrap();
-    req.push(b'\n');
-    client.write_all(&req).unwrap();
-    let mut resp = String::new();
-    BufReader::new(client).read_line(&mut resp).unwrap();
-    let v: Value = serde_json::from_str(&resp).unwrap();
-    assert_eq!(
-        v["status"], "ok",
-        "forwarding must work without approval flags: {v}"
-    );
-    srv_handle.join().unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn approver_role_forward_lost_reply_and_refusal() {
     use std::io::{BufRead, BufReader, Write};

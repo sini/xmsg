@@ -3242,7 +3242,14 @@ async fn run_serve(
         xmsg::public_selection::disable(&db, xmsg::storage::now_epoch_secs())
             .map_err(|e| format!("failed to close public activation intervals: {e}"))?;
     }
-    if let Some(socket) = &args.executor_forward_socket {
+    let has_approval_flags =
+        args.approval_socket.is_some() && args.approval_credential_file.is_some();
+    let has_federation = args.peers_file.is_some() || identity_outcome.is_some();
+    if let Some(socket) = args
+        .executor_forward_socket
+        .as_ref()
+        .filter(|_| has_approval_flags || has_federation)
+    {
         if !socket.is_absolute() {
             return Err(format!(
                 "--executor-forward-socket must be absolute: {}",

@@ -1050,9 +1050,8 @@ Omitting the policy gives these settings:
 
 - `approvers` is a closed list of exact-match selectors; there is no wildcard.
   `operator` uses the approval channel below: the approval socket, the approval credential and
-  a fresh confirmation; `{ "kind": "role", "name": "<role>" }` (unreleased; requires `owner_trust`)
+  a fresh per-request confirmation; `{ "kind": "role", "name": "<role>" }` (unreleased; requires `owner_trust`)
   delegates approval-channel decisions to a daemon-verified main session holding that role.
-  a fresh per-request confirmation.
 - `{ "kind": "agent", "principal": "<verified xmsg principal>" }`:
   a named agent answering on the lifecycle door, admitted only with a verified
   attribution from the [daemon caller-attribution bridge](#daemon-caller-attribution-bridge)
@@ -2069,10 +2068,13 @@ Audit rows record `role:<name>` as principal and `<session>@<node>` as
 `decisions.decider` stays `r19`-compatible `agent` form). Rollback order: remove
 `role` from the policy, restart the new executor so it adopts the non-role policy,
 stop or wait for live executions with pending role decisions to settle (an undelivered
-role decision stays `decision_recorded` and cannot take effect under `r19`), then roll
+role decision becomes `cancelled` on restart or under `r19`), then roll
 back to `r19`. Within one UID, this is a cooperative rule, not a trust
 boundary; if a subagent shares its parent's PID on `http.sock` without a distinct
 session record, the daemon cannot distinguish them by OS peer credentials.
+An unknown session `kind` can take the role (only `subagent`, `daemon`, and
+`svc` harnesses are blocked), and a small race window remains in the supervisor's
+later Claude write.
 
 ## Remote principal
 

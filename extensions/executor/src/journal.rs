@@ -1175,6 +1175,23 @@ impl Journal {
             (reply, "approval-channel".to_owned())
         };
         if let Some(reply) = historical {
+            if matches!(
+                carrier,
+                Some(crate::approval::ApprovalChannelCarrier::Session { .. })
+            ) {
+                if let Action::Approve(args) = &request.action {
+                    let refused: bool = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM decisions WHERE approval_id=?1 AND request_id=?2 AND decision='\"refused\"')",
+                            params![args.approval_id, request.request_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(metadata_error)?;
+                    if refused {
+                        return Err(ErrorCode::GrantDenied);
+                    }
+                }
+            }
             audit_with_actor(
                 &tx,
                 &replay_principal,

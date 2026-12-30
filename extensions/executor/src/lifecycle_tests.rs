@@ -9780,9 +9780,34 @@ fn role_decision_refused_by_submit_native_decision_returns_to_pending_for_operat
 
     // Former holder's retry reports GrantDenied, not allow_once.
     assert!(matches!(
-        f.service.native_approval(peer(), APPROVAL_PROOF, role_call),
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, role_call.clone()),
         Err(ErrorCode::GrantDenied)
     ));
+
+    // Same request_id with different content is refused (RequestConflict) because requests row is kept.
+    let mut changed_role_call = role_call.clone();
+    if let Action::Approve(ref mut a) = changed_role_call.request.action {
+        a.decision = crate::protocol::Decision::Deny;
+    }
+    assert!(matches!(
+        f.service
+            .native_approval(peer(), APPROVAL_PROOF, changed_role_call),
+        Err(ErrorCode::RequestConflict)
+    ));
+
+    // Agent decider's requests row survives refused delivery too.
+    {
+        let j = f.service.journal.lock().unwrap();
+        let req_count: i64 =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM requests WHERE request_id=?1",
+                [&role_call.request.request_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req_count, 1);
+    }
 
     // Operator approves -> Status / journal_reports shows ApprovalChannel, not Role.
     f.service

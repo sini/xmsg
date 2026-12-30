@@ -1020,7 +1020,7 @@ impl crate::journal::Journal {
             )
             .optional()
             .map_err(crate::journal::metadata_error)?;
-        let pending = match raw {
+        let (pending, is_native) = match raw {
             Some(raw) => {
                 let pending: NativePending =
                     serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
@@ -1030,7 +1030,7 @@ impl crate::journal::Journal {
                 {
                     return Err(ErrorCode::PendingMismatch);
                 }
-                pending
+                (pending, true)
             }
             None => {
                 let now_ms = clock()?.saturating_mul(1000);
@@ -1044,7 +1044,7 @@ impl crate::journal::Journal {
                 else {
                     return Ok(None);
                 };
-                pending
+                (pending, false)
             }
         };
         let configuration = crate::journal::config(&tx)?;
@@ -1095,6 +1095,9 @@ impl crate::journal::Journal {
             )? {
                 return Err(ErrorCode::GrantDenied);
             }
+        }
+        if !is_native {
+            return Ok(Some(pending));
         }
         match require_current_pending(&tx, &pending, policy.as_deref(), clock) {
             Ok(()) => Ok(Some(pending)),
@@ -1265,11 +1268,6 @@ impl crate::journal::Journal {
                         tx.execute(
                             "DELETE FROM role_decisions WHERE approval_id=?1",
                             [approval_id],
-                        )
-                        .map_err(crate::journal::metadata_error)?;
-                        tx.execute(
-                            "DELETE FROM requests WHERE principal=?1 AND request_id=?2",
-                            params![&audit_principal, request_id],
                         )
                         .map_err(crate::journal::metadata_error)?;
                         tx.execute(

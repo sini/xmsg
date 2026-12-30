@@ -1,3 +1,4 @@
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use crate::{
     approval::{
         ApprovalChannelCarrier, ApprovalChannelConfirmation, ApprovalChannelDecisionCall,
@@ -59,6 +60,7 @@ fn open_service(c: &RuntimeConfig) -> ControlService {
     .unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn live_self() -> (u32, String) {
     let pid = std::process::id();
     #[cfg(target_os = "linux")]
