@@ -314,10 +314,11 @@ can be viewed read-only from the session panel (`Herdr pane (unmanaged)`). Both 
 is on.
 
 - **Switch on for one session:** In Mission Control, select the session and click **This session:
-  Default** -> **On** (or **Off** to keep it off). From the host CLI:
+  On**, **Off**, or **Default**. From the host CLI:
   `xmsg-executor existing-pane --config <runtime.json> set-session <session_id> on|off|unset`.
 - **Switch on for all sessions on this host:** Click **All sessions: Off** -> **On**, or run:
   `xmsg-executor existing-pane --config <runtime.json> set-all on|off`.
+- **Host requirement:** The host's executor config must set `bus.list_socket`.
 
 Unmanaged panes show **Not managed: no restart, exit status, compaction, or approvals**, name which
 setting unlocked them, and never store or log pane text. Shared-server Codex sessions (where

@@ -50,8 +50,11 @@ export function existingPaneUnavailableReason(opts: {
   policyEnabled?: boolean;
   hasToggle: boolean;
 }): string | undefined {
-  if (!opts.executorLive || !opts.hasPaneNode) {
+  if (!opts.hasPaneNode) {
     return "This host has no executor configured.";
+  }
+  if (!opts.executorLive) {
+    return "Executor on this host is unavailable or unreachable.";
   }
   if (opts.policyEnabled === false) {
     return "Pane view is switched off for this session.";
@@ -62,7 +65,27 @@ export function existingPaneUnavailableReason(opts: {
   return undefined;
 }
 
-export function paneErrorReason(code: string, denied: boolean): string {
+export function paneErrorReason(code: string, denied: boolean, reason?: string): string {
+  switch (reason) {
+    case "list_socket_unconfigured":
+      return "This host has no daemon list_socket configured.";
+    case "switched_off":
+      return "Pane view is switched off for this session.";
+    case "shared_process":
+      return "Refused: this Codex app-server process is shared across multiple sessions.";
+    case "not_found":
+      return "Session is not running in any herdr pane on this host.";
+    case "timed_out":
+      return "Pane search timed out (unavailable).";
+    case "daemon_unavailable":
+      return "Daemon session list is unavailable.";
+    case "rate_limited":
+      return "Pane refresh rate limit reached; try again shortly.";
+    case "unsupported":
+      return "Pane view is not supported for this session.";
+    case "unavailable":
+      return "Pane unavailable.";
+  }
   if (code === "unavailable") {
     return "Pane search timed out (unavailable).";
   }
@@ -70,4 +93,49 @@ export function paneErrorReason(code: string, denied: boolean): string {
     return "Not available for this session (switched off or shared codex app-server).";
   }
   return "Pane unavailable.";
+}
+
+export interface ExistingPanePolicyState {
+  key: string;
+  node: string;
+  session_id: string;
+  enabled: boolean;
+  all_enabled: boolean;
+  session_override: string | null;
+  unlocked_by: string | null;
+}
+
+export function mergeExistingPanePolicy(
+  current: ExistingPanePolicyState | null,
+  target: { key: string; node: string; session_id: string } | null,
+  msg: {
+    node: string;
+    session_id: string | null;
+    enabled: boolean;
+    all_enabled: boolean;
+    session_override: string | null;
+    unlocked_by: string | null;
+  },
+): { policy: ExistingPanePolicyState | null; refetchSession: boolean } {
+  if (!target || target.node !== msg.node) {
+    return { policy: current, refetchSession: false };
+  }
+  if (msg.session_id === null) {
+    return { policy: current, refetchSession: true };
+  }
+  if (msg.session_id !== target.session_id) {
+    return { policy: current, refetchSession: false };
+  }
+  return {
+    policy: {
+      key: target.key,
+      node: msg.node,
+      session_id: target.session_id,
+      enabled: msg.enabled,
+      all_enabled: msg.all_enabled,
+      session_override: msg.session_override,
+      unlocked_by: msg.unlocked_by,
+    },
+    refetchSession: false,
+  };
 }
