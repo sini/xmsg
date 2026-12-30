@@ -1738,18 +1738,8 @@ pub(crate) fn drain_managed_codex_telemetry(
     identity: &ExecutionIdentity,
     directory: &Path,
 ) -> Result<(), SupervisorError> {
-    let path = directory.join(managed_codex::TELEMETRY_FILE);
-    let ingest_path = directory.join(format!("{}.ingest", managed_codex::TELEMETRY_FILE));
-    let ingest_exists = std::fs::symlink_metadata(&ingest_path)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() > 0);
-    if !ingest_exists {
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if !meta.file_type().is_symlink() && meta.len() > 0 {
-                let _ = std::fs::rename(&path, &ingest_path);
-            }
-        }
-    }
-    if let Ok(raw) = std::fs::read_to_string(&ingest_path) {
+    // An unreadable file is tried again next round: ending supervision would take the TUI with it.
+    if let Ok(Some(raw)) = managed_codex::rotated_telemetry(directory) {
         let mut events: Vec<ManagedCodexTelemetryEvent> = Vec::new();
         for line in raw.lines() {
             let Ok(item) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -1769,9 +1759,14 @@ pub(crate) fn drain_managed_codex_telemetry(
                 if let Some(frame) = item.get("frame").cloned() {
                     events.push(ManagedCodexTelemetryEvent::TokenUsage(observed, frame));
                 }
-            } else if item["kind"] == "compact_frame" {
-                if let Some(frame) = item.get("frame").cloned() {
-                    events.push(ManagedCodexTelemetryEvent::CompactFrame(frame));
+            } else if item["kind"] == "compact_turn" {
+                if let Some(frames) = item["frames"].as_array() {
+                    events.extend(
+                        frames
+                            .iter()
+                            .cloned()
+                            .map(ManagedCodexTelemetryEvent::CompactFrame),
+                    );
                 }
             } else if item["kind"] == "compact_baseline" {
                 if let Some(tid) = item["thread_id"].as_str().filter(|s| !s.is_empty()) {
@@ -1811,7 +1806,7 @@ pub(crate) fn drain_managed_codex_telemetry(
                 .unwrap_or(0);
             journal.ingest_managed_codex_telemetry_events(identity, &events, now_ms)?;
         }
-        let _ = std::fs::remove_file(&ingest_path);
+        let _ = std::fs::remove_file(directory.join(managed_codex::INGEST_FILE));
     }
 
     let req_path = directory.join(managed_codex::COMPACT_RECOVERY_REQ);

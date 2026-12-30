@@ -232,8 +232,12 @@ if args[0] == "app-server":
     def emit_completion(conn):
         now_ms = int(time.time() * 1000)
         write_ws_text(conn, {{"method": "turn/started", "params": {{"threadId": "thr-e2e-1", "turn": {{"id": "turn-c-1", "status": "inProgress"}}}}}})
+        # A real compaction takes seconds; the executor reads events many times within it.
+        time.sleep(0.25)
         write_ws_text(conn, {{"method": "item/started", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "startedAtMs": now_ms, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+        time.sleep(0.25)
         write_ws_text(conn, {{"method": "item/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "completedAtMs": now_ms + 1, "item": {{"id": "cc-1", "type": "contextCompaction"}}}}}})
+        time.sleep(0.25)
         write_ws_text(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-e2e-1", "turnId": "turn-c-1", "turn": {{"id": "turn-c-1", "status": "completed"}}}}}})
         time.sleep(0.2)
         write_ws_text(conn, {{

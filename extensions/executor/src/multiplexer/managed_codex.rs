@@ -4,7 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
     io::{ErrorKind, Read, Write},
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -139,6 +145,8 @@ fn pinned_socket(directory: &Path) -> Result<PathBuf, SupervisorError> {
 }
 
 pub(crate) const TELEMETRY_FILE: &str = "codex-telemetry.ndjson";
+pub(crate) const INGEST_FILE: &str = "codex-telemetry.ndjson.ingest";
+const MAX_COMPACT_TURN_FRAMES: usize = 8;
 pub(crate) const COMPACT_SOCKET: &str = "codex-compact.sock";
 pub(crate) const COMPACT_RECOVERY_REQ: &str = "compact-recovery.req";
 pub(crate) const COMPACT_BASELINE_FILE: &str = "codex-compact-baseline.json";
@@ -152,9 +160,21 @@ pub(crate) struct TelemetryRecorder {
     thread_recorded: Option<String>,
     thread_left: bool,
     commit_path_live: Option<bool>,
+    /// The worker thread's current turn, held until it ends: a drain between two frames of one
+    /// compaction would otherwise see neither half as complete.
+    compact_turn: Vec<serde_json::Value>,
+    /// Set when a turn holding a compaction ended: whether all of its frames were seen.
+    compact_ended: Option<bool>,
 }
 
 impl TelemetryRecorder {
+    fn on_worker_thread(&self, params: &serde_json::Value) -> bool {
+        match (&self.thread_recorded, params["threadId"].as_str()) {
+            (Some(own), Some(seen)) => own == seen,
+            _ => true,
+        }
+    }
+
     pub(crate) fn set_commit_path_live(
         &mut self,
         directory: &Path,
@@ -193,16 +213,9 @@ impl TelemetryRecorder {
                 {
                     self.current_turn_id = Some(turn_id.to_owned());
                 }
-                let mut forwarded = frame.clone();
-                if forwarded.get("emittedAtMs").is_none() {
-                    forwarded["emittedAtMs"] = serde_json::json!(observed_at_ms);
+                if self.on_worker_thread(params) {
+                    self.compact_turn = vec![with_emitted_at(frame, observed_at_ms)];
                 }
-                let line = serde_json::json!({
-                    "kind": "compact_frame",
-                    "observed_at_ms": observed_at_ms,
-                    "frame": forwarded,
-                });
-                append_telemetry_line(directory, &line);
             }
             "thread/started" => {
                 // Ignore child/subagent threads; only bind the worker's root thread.
@@ -287,32 +300,96 @@ impl TelemetryRecorder {
                 if method == "turn/completed" {
                     self.current_turn_id = None;
                 }
-                let is_compact_item = matches!(method, "item/started" | "item/completed")
-                    && params
+                if !self.on_worker_thread(params) {
+                    return;
+                }
+                if method != "turn/completed" {
+                    if params
                         .pointer("/item/type")
                         .and_then(serde_json::Value::as_str)
-                        == Some("contextCompaction");
-                let is_completed_turn = method == "turn/completed"
-                    && params
+                        == Some("contextCompaction")
+                        && self.compact_turn.len() < MAX_COMPACT_TURN_FRAMES
+                    {
+                        self.compact_turn
+                            .push(with_emitted_at(frame, observed_at_ms));
+                    }
+                    return;
+                }
+                let mut frames = std::mem::take(&mut self.compact_turn);
+                let holds_compaction = frames.iter().any(|f| f["method"] != "turn/started");
+                if !holds_compaction
+                    || params
                         .pointer("/turn/status")
                         .and_then(serde_json::Value::as_str)
-                        == Some("completed");
-                if is_compact_item || is_completed_turn {
-                    let mut forwarded = frame.clone();
-                    if forwarded.get("emittedAtMs").is_none() {
-                        forwarded["emittedAtMs"] = serde_json::json!(observed_at_ms);
-                    }
-                    let line = serde_json::json!({
-                        "kind": "compact_frame",
-                        "observed_at_ms": observed_at_ms,
-                        "frame": forwarded,
-                    });
-                    append_telemetry_line(directory, &line);
+                        != Some("completed")
+                {
+                    return;
                 }
+                frames.push(with_emitted_at(frame, observed_at_ms));
+                self.compact_ended = Some(frames.len() == 4);
+                append_telemetry_line(
+                    directory,
+                    &serde_json::json!({
+                        "kind": "compact_turn",
+                        "observed_at_ms": observed_at_ms,
+                        "frames": frames,
+                    }),
+                );
             }
             _ => {}
         }
     }
+}
+
+fn with_emitted_at(frame: &serde_json::Value, observed_at_ms: i64) -> serde_json::Value {
+    let mut frame = frame.clone();
+    if frame.get("emittedAtMs").is_none() {
+        frame["emittedAtMs"] = serde_json::json!(observed_at_ms);
+    }
+    frame
+}
+
+/// `Ok(false)` when `wait` is false and another process holds the lock.
+fn lock_telemetry(file: &std::fs::File, wait: bool) -> std::io::Result<bool> {
+    let operation = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+    loop {
+        // SAFETY: `file` is an open descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Rotates the recorder's file and returns every line written to it. `None`: nothing to read, or
+/// a line is being written now. The caller removes `INGEST_FILE` once it has stored the lines.
+pub(crate) fn rotated_telemetry(directory: &Path) -> std::io::Result<Option<String>> {
+    let path = directory.join(TELEMETRY_FILE);
+    let ingest = directory.join(INGEST_FILE);
+    let filled = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.len() > 0)
+    };
+    if !filled(&ingest) && filled(&path) {
+        std::fs::rename(&path, &ingest)?;
+    }
+    let mut file = match std::fs::File::open(&ingest) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // A writer that opened the file before the rename finishes its line first.
+    if !lock_telemetry(&file, false)? {
+        return Ok(None);
+    }
+    let mut lines = String::new();
+    file.read_to_string(&mut lines)?;
+    Ok(Some(lines))
 }
 
 fn append_telemetry_line(directory: &Path, line: &serde_json::Value) {
@@ -331,12 +408,22 @@ fn try_append_telemetry_line(
     }
     let mut encoded = serde_json::to_vec(line).map_err(|_| SupervisorError::BackendUnavailable)?;
     encoded.push(b'\n');
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| SupervisorError::BackendUnavailable)?;
+    let mut file = loop {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| SupervisorError::BackendUnavailable)?;
+        lock_telemetry(&file, true)?;
+        // Rotated between the open and the lock: its reader may have finished with it.
+        let opened = file.metadata()?;
+        if std::fs::symlink_metadata(&path)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (opened.dev(), opened.ino()))
+        {
+            break file;
+        }
+    };
     file.write_all(&encoded)
         .and_then(|()| file.flush())
         .map_err(|_| SupervisorError::BackendUnavailable)?;
@@ -701,20 +788,22 @@ pub(super) fn run(
                     }
                 }
             }
+            match recorder.compact_ended.take() {
+                Some(true) => {
+                    compact_pending = false;
+                    compact_started_at = None;
+                    recovery_due = false;
+                }
+                // Part of the compaction was missed, so read the finished turn back.
+                Some(false) if compact_pending => {
+                    recovery_due = true;
+                    next_recovery_at = Instant::now();
+                }
+                _ => {}
+            }
             match client.try_read_text(Duration::from_millis(50)) {
                 Ok(Some(frame)) => {
                     reconnect_backoff.reset();
-                    if frame.get("method").and_then(serde_json::Value::as_str)
-                        == Some("turn/completed")
-                        && frame
-                            .pointer("/params/turn/status")
-                            .and_then(serde_json::Value::as_str)
-                            == Some("completed")
-                    {
-                        compact_pending = false;
-                        compact_started_at = None;
-                        recovery_due = false;
-                    }
                     recorder.observe_frame(directory, &frame, now_unix_ms());
                     if recorder.thread_left {
                         attached_thread = None;
@@ -3824,15 +3913,84 @@ else:
     }
 
     #[test]
-    fn live_completion_completes_operation_in_unknown_state() {
+    fn no_telemetry_line_is_lost_while_the_file_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TELEMETRY_FILE);
+        let ingest = dir.path().join(INGEST_FILE);
+        let line = |n: u64| serde_json::json!({ "n": n });
+
+        // Rotated while a writer is still in the file: nothing is read until its line is there.
+        try_append_telemetry_line(dir.path(), &line(1)).unwrap();
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        assert!(lock_telemetry(&writer, true).unwrap());
+        assert_eq!(rotated_telemetry(dir.path()).unwrap(), None);
+        writeln!(writer, "{}", line(2)).unwrap();
+        drop(writer);
+        assert_eq!(
+            rotated_telemetry(dir.path()).unwrap().unwrap(),
+            format!("{}\n{}\n", line(1), line(2))
+        );
+        std::fs::remove_file(&ingest).unwrap();
+
+        // Rotated and stored while a writer waits for the lock: it must not write to that file.
+        try_append_telemetry_line(dir.path(), &line(3)).unwrap();
+        let reader = std::fs::File::open(&path).unwrap();
+        assert!(lock_telemetry(&reader, true).unwrap());
+        let directory = dir.path().to_owned();
+        let waiting = std::thread::spawn(move || {
+            try_append_telemetry_line(&directory, &serde_json::json!({ "n": 4 })).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::rename(&path, &ingest).unwrap();
+        std::fs::remove_file(&ingest).unwrap();
+        try_append_telemetry_line(dir.path(), &line(5)).unwrap();
+        drop(reader);
+        waiting.join().unwrap();
+        assert_eq!(
+            rotated_telemetry(dir.path()).unwrap().unwrap(),
+            format!("{}\n{}\n", line(5), line(4))
+        );
+    }
+
+    #[test]
+    fn a_compaction_turn_reports_whether_every_frame_was_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = TelemetryRecorder {
+            thread_recorded: Some("thr".into()),
+            ..Default::default()
+        };
+        let frames = codex_compact_turn_frames("thr", "turn-c", "cc");
+        // Attached after the turn began.
+        for frame in &frames[2..] {
+            rec.observe_frame(dir.path(), frame, 1000);
+        }
+        assert_eq!(rec.compact_ended.take(), Some(false));
+        // An ordinary turn says nothing about a compaction.
+        for frame in [&frames[0], &frames[3]] {
+            rec.observe_frame(dir.path(), frame, 1000);
+        }
+        assert_eq!(rec.compact_ended.take(), None);
+        // Another thread's turn neither ends nor replaces the worker's.
+        let other = codex_compact_turn_frames("child", "turn-x", "cc-x");
+        for frame in [
+            &frames[0], &other[0], &frames[1], &other[3], &frames[2], &frames[3],
+        ] {
+            rec.observe_frame(dir.path(), frame, 1000);
+        }
+        assert_eq!(rec.compact_ended.take(), Some(true));
+    }
+
+    /// Prepares and commits one compaction against a mock supervisor, leaving it submitted.
+    fn submit_codex_compaction(
+        root: &Path,
+        cfg: &crate::control::OwnerConfig,
+        j: &mut crate::journal::Journal,
+        id: &crate::multiplexer::ExecutionIdentity,
+    ) {
         use xmsg::client::session_controls::{
             Command, CommandAction, CommandResult, CompactCommandArgs, Effect, ExecutionRef,
         };
-        let jdir = tempfile::tempdir().unwrap();
-        let root = jdir.path().canonicalize().unwrap();
-        let (cfg, mut j, id, binding) =
-            setup_codex_journal_session(&root, "sess-unk-live", "thr-ul");
-        let sup_sock = crate::supervisor::supervisor_socket(&root.join("rt"), "sess-unk-live", 1);
+        let sup_sock = crate::supervisor::supervisor_socket(&root.join("rt"), &id.session_id, 1);
         std::fs::create_dir_all(sup_sock.parent().unwrap()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&sup_sock).unwrap();
         let id_srv = id.clone();
@@ -3864,11 +4022,11 @@ else:
         let principal =
             crate::auth::TrustedPrincipal::fixture_attested("worker", "fixture", "first");
         let cmd = Command {
-            operation_id: "op-ul".into(),
+            operation_id: "op-open".into(),
             action: CommandAction::Compact(Box::new(CompactCommandArgs {
                 execution: ExecutionRef {
                     node: cfg.local_host.clone(),
-                    session_id: "sess-unk-live".into(),
+                    session_id: id.session_id.clone(),
                     generation: 1,
                     turn_id: None,
                 },
@@ -3890,6 +4048,51 @@ else:
         };
         assert_eq!(sub.effect, Effect::Submitted);
         srv.join().unwrap();
+    }
+
+    fn codex_compact_turn_frames(thread: &str, turn: &str, item: &str) -> [serde_json::Value; 4] {
+        [
+            serde_json::json!({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn, "status": "inProgress"}}}),
+            serde_json::json!({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "startedAtMs": 1001, "item": {"id": item, "type": "contextCompaction"}}}),
+            serde_json::json!({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "completedAtMs": 1002, "item": {"id": item, "type": "contextCompaction"}}}),
+            serde_json::json!({"method": "turn/completed", "params": {"threadId": thread, "turnId": turn, "turn": {"id": turn, "status": "completed"}}}),
+        ]
+    }
+
+    /// A real compaction takes seconds, and the supervisor drains many times within it.
+    #[test]
+    fn compaction_completes_when_drained_between_its_frames() {
+        let jdir = tempfile::tempdir().unwrap();
+        let root = jdir.path().canonicalize().unwrap();
+        let (cfg, mut j, id, _binding) =
+            setup_codex_journal_session(&root, "sess-split", "thr-split");
+        let runtime = root.join("rt");
+        submit_codex_compaction(&root, &cfg, &mut j, &id);
+        let mut rec = TelemetryRecorder {
+            thread_recorded: Some("thr-split".into()),
+            ..Default::default()
+        };
+        for frame in codex_compact_turn_frames("thr-split", "turn-c", "cc-split") {
+            rec.observe_frame(&runtime, &frame, 1000);
+            crate::multiplexer::drain_managed_codex_telemetry(&mut j, &id, &runtime).unwrap();
+        }
+        let state: String =
+            j.db.query_row(
+                "SELECT state FROM compactions WHERE session_id=?1",
+                [&id.session_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "completed");
+    }
+
+    #[test]
+    fn live_completion_completes_operation_in_unknown_state() {
+        let jdir = tempfile::tempdir().unwrap();
+        let root = jdir.path().canonicalize().unwrap();
+        let (cfg, mut j, id, binding) =
+            setup_codex_journal_session(&root, "sess-unk-live", "thr-ul");
+        submit_codex_compaction(&root, &cfg, &mut j, &id);
 
         crate::journal::compaction::history::mark_open_codex_unknown(&mut j, &binding).unwrap();
         let state_before: String =
