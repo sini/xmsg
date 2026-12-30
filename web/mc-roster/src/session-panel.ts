@@ -43,3 +43,31 @@ export function sessionPanel(store: RosterStore, nodeName: string, selection: Tr
     approval: executor?.attention.state === "awaiting_approval" ? executor.attention.pending_approval : undefined,
   };
 }
+
+export function existingPaneUnavailableReason(opts: {
+  executorLive: boolean;
+  hasPaneNode: boolean;
+  policyEnabled?: boolean;
+  hasToggle: boolean;
+}): string | undefined {
+  if (!opts.executorLive || !opts.hasPaneNode) {
+    return "This host has no executor configured.";
+  }
+  if (opts.policyEnabled === false) {
+    return "Pane view is switched off for this session.";
+  }
+  if (!opts.hasToggle) {
+    return "Pane access is not advertised for this node.";
+  }
+  return undefined;
+}
+
+export function paneErrorReason(code: string, denied: boolean): string {
+  if (code === "unavailable") {
+    return "Pane search timed out (unavailable).";
+  }
+  if (denied) {
+    return "Not available for this session (switched off or shared codex app-server).";
+  }
+  return "Pane unavailable.";
+}

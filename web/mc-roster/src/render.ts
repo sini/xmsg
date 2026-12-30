@@ -17,7 +17,13 @@ import {
   transcriptKey,
 } from "./projection.ts";
 import { buildTree } from "./tree.ts";
-import { advertisedEndpoint, endpointSelection, executorSelection, sessionPanel } from "./session-panel.ts";
+import {
+  advertisedEndpoint,
+  endpointSelection,
+  executorSelection,
+  existingPaneUnavailableReason,
+  sessionPanel,
+} from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
@@ -2185,11 +2191,12 @@ export class RosterRenderer {
 
     const isExisting = !executor && descriptor?.kind === "instance";
     const paneUnavailable = isExisting
-      ? (!data.executorLive || !cb.paneNodes.has(node.node)
-          ? "This host has no executor configured."
-          : cb.existingPanePolicy && !cb.existingPanePolicy.enabled
-          ? "Pane view is switched off for this session."
-          : !cb.onTogglePane ? "Pane access is not advertised for this node." : undefined)
+      ? existingPaneUnavailableReason({
+          executorLive: data.executorLive,
+          hasPaneNode: cb.paneNodes.has(node.node),
+          policyEnabled: cb.existingPanePolicy?.enabled,
+          hasToggle: !!cb.onTogglePane,
+        })
       : (executorUnavailable ??
           (executor?.backend !== "tmux" ? "This execution has no tmux pane."
             : !cb.onTogglePane ? "Pane access is not advertised for this node." : undefined));
