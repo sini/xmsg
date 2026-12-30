@@ -863,10 +863,21 @@ pub(crate) async fn listing_live(
     let mut current_regs: std::collections::HashMap<(String, String), String> =
         std::collections::HashMap::new();
     let now = storage::now_epoch_secs();
+    // Read transcripts outside the database mutex.
+    let continued_chains: Vec<Vec<String>> = pairs
+        .iter()
+        .map(|(claim, e)| {
+            crate::claim::continued::collect_continued_chain(
+                local.sessions_dirs,
+                &claim.address(),
+                Some(e.cwd.as_str()),
+            )
+        })
+        .collect();
     {
         let db = local.db.lock().map_err(db_err)?;
         let _ = storage::purge_instance_seen(&db, now, reply_ttl.as_secs() as i64);
-        for (claim, e) in &pairs {
+        for ((claim, e), chain) in pairs.iter().zip(continued_chains.iter()) {
             let parent_addr = claim.address();
             current_regs.insert((parent_addr.clone(), "claude".to_string()), claim.reg());
             let mut entry = live_entry(
@@ -877,12 +888,11 @@ pub(crate) async fn listing_live(
                 user,
                 claim.created_at,
             );
-            if crate::claim::continued::resolve_continued_claude_id(
+            if crate::claim::continued::select_registered_successor(
                 &db,
                 &pairs,
-                local.sessions_dirs,
                 local.node_name,
-                &parent_addr,
+                chain,
                 now,
                 reply_ttl.as_secs() as i64,
             )
@@ -5273,6 +5283,16 @@ async fn deliver_reply(
             )
             .map_err(db_err)?
         };
+        let continued_candidates = if completes && caller.harness == "claude" {
+            crate::awaited_reply::collect_continued_claude_candidates(
+                &tx,
+                message_id,
+                &caller.session_id,
+            )
+            .map_err(db_err)?
+        } else {
+            Vec::new()
+        };
         if completes {
             let registration = watch_registration.filter(|reg| {
                 crate::awaited_reply::watch_registration(&state.local(), &tx, caller).as_ref()
@@ -5287,22 +5307,37 @@ async fn deliver_reply(
                 registration.as_deref(),
             )
             .map_err(db_err)?;
-            if caller.harness == "claude" {
-                crate::awaited_reply::complete_continued_claude(
-                    &tx,
-                    message_id,
-                    &caller.session_id,
-                    &reply_id,
-                    state.local().sessions_dirs,
-                )
-                .map_err(db_err)?;
-            }
         }
         tx.commit().map_err(db_err)?;
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_messages(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_mail_acceptance(&db, state.reply_ttl.as_secs());
         let mut record = reply_attachments(&db, record)?;
+        drop(db);
+        if !continued_candidates.is_empty() {
+            let matched_roots: Vec<String> = continued_candidates
+                .into_iter()
+                .filter(|(_, old_session)| {
+                    crate::claim::continued::is_continued_successor(
+                        state.local().sessions_dirs,
+                        old_session,
+                        &caller.session_id,
+                    )
+                })
+                .map(|(root, _)| root)
+                .collect();
+            if !matched_roots.is_empty() {
+                let db = state.db.lock().map_err(db_err)?;
+                let tx2 = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
+                crate::awaited_reply::close_continued_claude_candidates(
+                    &tx2,
+                    &matched_roots,
+                    &reply_id,
+                )
+                .map_err(db_err)?;
+                tx2.commit().map_err(db_err)?;
+            }
+        }
         record.push_error = push_error;
         record
     };

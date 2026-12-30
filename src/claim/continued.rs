@@ -15,9 +15,20 @@ const TAIL_READ_BYTES: u64 = 64 * 1024;
 const MAX_CONTINUED_HOPS: usize = 8;
 const MAX_PROJECT_DIRS: usize = 4096;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirLink {
+    Absent,
+    FoundNoLink,
+    Link(String),
+}
+
 /// Read `<old_id>.jsonl` in `sessions_dir`'s sibling `projects` tree (same UID) and
 /// return the `continuedInSessionId` if the bounded tail has a matching `continued-in`
 /// record with no subsequent `user` or `assistant` record.
+///
+/// A transcript that is found decides (`FoundNoLink` stops the search); only absence
+/// continues across other project directories. When multiple project directories hold
+/// `<old_id>.jsonl` without a matching hint, the most recently modified file decides.
 pub(crate) fn read_continued_in_link(
     sessions_dirs: &[PathBuf],
     old_id: &str,
@@ -27,6 +38,7 @@ pub(crate) fn read_continued_in_link(
         return None;
     }
     let filename = format!("{old_id}.jsonl");
+    let mut best_unhinted: Option<(std::time::SystemTime, DirLink)> = None;
     for sessions_dir in sessions_dirs {
         let Some(root) = sessions_dir.parent() else {
             continue;
@@ -40,8 +52,10 @@ pub(crate) fn read_continued_in_link(
         }
         if let Some(cwd) = cwd_hint.filter(|s| !s.is_empty()) {
             let dir = projects_dir.join(encode_claude_project_dir(cwd));
-            if let Some(link) = read_link_from_dir(&dir, &filename, old_id) {
-                return Some(link);
+            match read_link_from_dir(&dir, &filename, old_id) {
+                (DirLink::Link(link), _) => return Some(link),
+                (DirLink::FoundNoLink, _) => return None,
+                (DirLink::Absent, _) => {}
             }
         }
         let Ok(entries) = std::fs::read_dir(&projects_dir) else {
@@ -51,23 +65,53 @@ pub(crate) fn read_continued_in_link(
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            if let Some(link) = read_link_from_dir(&entry.path(), &filename, old_id) {
-                return Some(link);
+            let (res, modified) = read_link_from_dir(&entry.path(), &filename, old_id);
+            if matches!(res, DirLink::Absent) {
+                continue;
+            }
+            let mtime = modified.unwrap_or(std::time::UNIX_EPOCH);
+            let replace = best_unhinted
+                .as_ref()
+                .is_none_or(|(best_t, _)| mtime > *best_t);
+            if replace {
+                best_unhinted = Some((mtime, res));
             }
         }
     }
-    None
+    match best_unhinted {
+        Some((_, DirLink::Link(link))) => Some(link),
+        _ => None,
+    }
 }
 
-fn read_link_from_dir(dir: &Path, filename: &str, old_id: &str) -> Option<String> {
-    let owned_dir = transcript_fs::open_owned_directory(dir).ok()?;
-    let mut file = transcript_fs::open_owned_file(&owned_dir, filename.as_ref()).ok()?;
-    let len = file.metadata().ok()?.len();
+fn read_link_from_dir(
+    dir: &Path,
+    filename: &str,
+    old_id: &str,
+) -> (DirLink, Option<std::time::SystemTime>) {
+    let Ok(owned_dir) = transcript_fs::open_owned_directory(dir) else {
+        return (DirLink::Absent, None);
+    };
+    let Ok(mut file) = transcript_fs::open_owned_file(&owned_dir, filename.as_ref()) else {
+        return (DirLink::Absent, None);
+    };
+    let Ok(meta) = file.metadata() else {
+        return (DirLink::FoundNoLink, None);
+    };
+    let modified = meta.modified().ok();
+    let len = meta.len();
     let start = len.saturating_sub(TAIL_READ_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (DirLink::FoundNoLink, modified);
+    }
     let mut buf = Vec::new();
-    file.take(TAIL_READ_BYTES).read_to_end(&mut buf).ok()?;
-    parse_continued_in_tail(&buf, start > 0, old_id)
+    if file.take(TAIL_READ_BYTES).read_to_end(&mut buf).is_err() {
+        return (DirLink::FoundNoLink, modified);
+    }
+    match parse_continued_in_tail(&buf, start > 0, old_id) {
+        Some(link) => (DirLink::Link(link), modified),
+        None => (DirLink::FoundNoLink, modified),
+    }
 }
 
 fn parse_continued_in_tail(buf: &[u8], started_mid_file: bool, old_id: &str) -> Option<String> {
@@ -123,8 +167,60 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Collect the `continued-in` successor chain for `old_id` from transcript files only
+/// (without holding the database mutex).
+pub(crate) fn collect_continued_chain(
+    sessions_dirs: &[PathBuf],
+    old_id: &str,
+    cwd_hint: Option<&str>,
+) -> Vec<String> {
+    if !is_uuid_shaped(old_id) {
+        return Vec::new();
+    }
+    let mut cur = old_id.to_string();
+    let mut visited = HashSet::from([old_id.to_ascii_lowercase()]);
+    let mut chain = Vec::new();
+    for hop in 0..MAX_CONTINUED_HOPS {
+        let hint = if hop == 0 { cwd_hint } else { None };
+        let Some(next) = read_continued_in_link(sessions_dirs, &cur, hint) else {
+            break;
+        };
+        if !visited.insert(next.to_ascii_lowercase()) {
+            break;
+        }
+        chain.push(next.clone());
+        cur = next;
+    }
+    chain
+}
+
+/// Given a pre-read `continued-in` chain, return the last successor ID that has
+/// registered for this node/UID, if any.
+pub(crate) fn select_registered_successor(
+    conn: &Connection,
+    pairs: &[(InstanceClaim, SessionFileEntry)],
+    node_name: &str,
+    chain: &[String],
+    now: i64,
+    ttl_secs: i64,
+) -> Option<String> {
+    let mut last_registered: Option<String> = None;
+    for next in chain {
+        let is_live = resolve_claude_id_in(conn, pairs, node_name, next).is_some();
+        let is_seen = storage::seen_instance(conn, next, now, ttl_secs)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.harness == "claude");
+        if is_live || is_seen {
+            last_registered = Some(next.clone());
+        }
+    }
+    last_registered
+}
+
 /// Follow `continued-in` links from `old_id` (bounded, cycle-checked) and return the
 /// last successor ID that has registered for this node/UID, if any.
+#[cfg(test)]
 pub(crate) fn resolve_continued_claude_id(
     conn: &Connection,
     pairs: &[(InstanceClaim, SessionFileEntry)],
@@ -134,34 +230,12 @@ pub(crate) fn resolve_continued_claude_id(
     now: i64,
     ttl_secs: i64,
 ) -> Option<String> {
-    if !is_uuid_shaped(old_id) {
-        return None;
-    }
-    let mut cur = old_id.to_string();
-    let mut visited = HashSet::from([old_id.to_ascii_lowercase()]);
-    let mut last_registered: Option<String> = None;
-    for _ in 0..MAX_CONTINUED_HOPS {
-        let cwd_hint = pairs
-            .iter()
-            .find(|(c, _)| c.address() == cur)
-            .map(|(_, e)| e.cwd.as_str());
-        let Some(next) = read_continued_in_link(sessions_dirs, &cur, cwd_hint) else {
-            break;
-        };
-        if !visited.insert(next.to_ascii_lowercase()) {
-            break;
-        }
-        let is_live = resolve_claude_id_in(conn, pairs, node_name, &next).is_some();
-        let is_seen = storage::seen_instance(conn, &next, now, ttl_secs)
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.harness == "claude");
-        if is_live || is_seen {
-            last_registered = Some(next.clone());
-        }
-        cur = next;
-    }
-    last_registered
+    let cwd_hint = pairs
+        .iter()
+        .find(|(c, _)| c.address() == old_id)
+        .map(|(_, e)| e.cwd.as_str());
+    let chain = collect_continued_chain(sessions_dirs, old_id, cwd_hint);
+    select_registered_successor(conn, pairs, node_name, &chain, now, ttl_secs)
 }
 
 /// Return true if `old_id` reaches `target_id` via valid `continued-in` links.
@@ -356,6 +430,40 @@ mod tests {
         assert_eq!(
             resolve_continued_claude_id(&conn, &[], &[sessions_dir], "n", OLD, now, 3600),
             Some(NEWER.to_string())
+        );
+    }
+
+    #[test]
+    fn hinted_found_no_link_does_not_fall_back_to_stale_copy_in_other_project() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let active_cwd = "/tmp/active-proj";
+        let stale_cwd = "/tmp/stale-proj";
+        // Active hinted project has continued-in followed by a user turn -> FoundNoLink.
+        write_transcript(
+            &sessions_dir,
+            active_cwd,
+            OLD,
+            &[
+                &format!(
+                    r#"{{"type":"continued-in","sessionId":"{OLD}","continuedInSessionId":"{NEW}"}}"#
+                ),
+                &format!(r#"{{"type":"user","sessionId":"{OLD}","message":"owner-back"}}"#),
+            ],
+        );
+        // Another project directory holds a stale copy with a bare continued-in link.
+        write_transcript(
+            &sessions_dir,
+            stale_cwd,
+            OLD,
+            &[&format!(
+                r#"{{"type":"continued-in","sessionId":"{OLD}","continuedInSessionId":"{NEW}"}}"#
+            )],
+        );
+        assert_eq!(
+            read_continued_in_link(std::slice::from_ref(&sessions_dir), OLD, Some(active_cwd)),
+            None
         );
     }
 }

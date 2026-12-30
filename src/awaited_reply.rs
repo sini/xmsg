@@ -82,13 +82,11 @@ pub(crate) fn complete_registered(
     Ok(())
 }
 
-pub(crate) fn complete_continued_claude(
+pub(crate) fn collect_continued_claude_candidates(
     db: &Connection,
     parent_id: &str,
     replier_session: &str,
-    reply_id: &str,
-    sessions_dirs: &[std::path::PathBuf],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<(String, String)>> {
     let mut statement = db.prepare(
         "WITH RECURSIVE ancestry(id) AS (
             SELECT ?1
@@ -104,24 +102,26 @@ pub(crate) fn complete_continued_claude(
            AND m.session_id <> ?2
            AND (m.return_harness <> 'claude' OR m.return_session_id <> ?2)",
     )?;
-    let candidates = statement
+    let rows = statement
         .query_map(params![parent_id, replier_session], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (root, old_session) in candidates {
-        if crate::claim::continued::is_continued_successor(
-            sessions_dirs,
-            &old_session,
-            replier_session,
-        ) {
-            let changed = db.execute(
-                "UPDATE awaited_replies SET closed = 1 WHERE message_id = ?1 AND closed = 0",
-                params![root],
-            )?;
-            if changed > 0 {
-                crate::awaited_stream::complete(db, &root, reply_id)?;
-            }
+        .collect::<rusqlite::Result<Vec<_>>>();
+    rows
+}
+
+pub(crate) fn close_continued_claude_candidates(
+    db: &Connection,
+    roots: &[String],
+    reply_id: &str,
+) -> rusqlite::Result<()> {
+    for root in roots {
+        let changed = db.execute(
+            "UPDATE awaited_replies SET closed = 1 WHERE message_id = ?1 AND closed = 0",
+            params![root],
+        )?;
+        if changed > 0 {
+            crate::awaited_stream::complete(db, root, reply_id)?;
         }
     }
     Ok(())

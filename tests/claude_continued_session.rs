@@ -786,3 +786,250 @@ async fn continued_federation_authority_enforces_successor_targets() {
 
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn continued_bare_id_federated_send_and_handoff_counts_continued() {
+    let tmp = TempDir::new().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let proc_root = tmp.path().join("proc");
+    let claude_exe = tmp.path().join("claude-bin");
+    fs::write(&claude_exe, b"fake").unwrap();
+    fs::set_permissions(&claude_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    write_fake_proc(&proc_root, 7301, "7301", &claude_exe);
+    write_fake_proc(&proc_root, 7302, "7302", &claude_exe);
+
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let srv_sessions = tmp.path().join("srv-sessions");
+    fs::create_dir_all(&srv_sessions).unwrap();
+    let bob_sessions = tmp.path().join("bob-sessions");
+    fs::create_dir_all(&bob_sessions).unwrap();
+
+    // Create parent `projects` dir under tmp.path() for srv_sessions (same UID).
+    let old_sock = tmp.path().join("old.sock");
+    let new_sock = tmp.path().join("new.sock");
+    let bob_old_sock = tmp.path().join("bob-old.sock");
+    let _old_rx = spawn_inbox_collector(&old_sock);
+    let new_rx = spawn_inbox_collector(&new_sock);
+    let _bob_old_rx = spawn_inbox_collector(&bob_old_sock);
+
+    write_session_file(&srv_sessions, 7301, OLD_ID, &cwd, &old_sock, Some("work"));
+    write_session_file(&srv_sessions, 7302, NEW_ID, &cwd, &new_sock, Some("work"));
+    write_claude_transcript(
+        tmp.path(),
+        &cwd,
+        OLD_ID,
+        &[format!(
+            r#"{{"type":"continued-in","sessionId":"{OLD_ID}","continuedInSessionId":"{NEW_ID}"}}"#
+        )],
+    );
+
+    let (hub_cert, hub_key, hub_pin) = generate_self_signed_ed25519("hub.node").unwrap();
+    let (srv_cert, srv_key, srv_pin) = (hub_cert.clone(), hub_key.clone(), hub_pin.clone());
+    let (bob_cert, bob_key, bob_pin) = (hub_cert.clone(), hub_key.clone(), hub_pin.clone());
+
+    let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap().to_string();
+    let bob_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bob_addr = bob_listener.local_addr().unwrap().to_string();
+
+    let make_fed = |name: &str,
+                    cert: Vec<u8>,
+                    key: Vec<u8>,
+                    peers: HashMap<String, PeerConfig>,
+                    sessions_dirs: Vec<std::path::PathBuf>| {
+        let db = Connection::open_in_memory().unwrap();
+        storage::init_db(&db).unwrap();
+        let (ntx, _) = tokio::sync::broadcast::channel(16);
+        Arc::new(FedState {
+            discovery: Default::default(),
+            node_name: name.into(),
+            peers: Arc::new(PeersMap::new(peers)).into(),
+            cert_der: cert,
+            cert_chain_der: vec![],
+            key_der: key,
+            rate_limiter: Arc::new(RateLimiter::new(60, 20)),
+            db: Arc::new(Mutex::new(db)),
+            sessions_dirs,
+            agy_config: AgyConfig {
+                presence_dir: tmp.path().join("presence"),
+                proc_locks_path: tmp.path().join("locks"),
+                proc_root: proc_root.clone(),
+                agy_bin: "agy".into(),
+                trusted_agy_exes: vec![],
+                brain_dir: tmp.path().join("brain"),
+                ..Default::default()
+            },
+            agy_store: new_agy_store(),
+            pi_store: new_pi_store(),
+            pi_notify_tx: ntx.clone(),
+            svc_store: new_svc_store(),
+            svc_notify_tx: ntx.clone(),
+            notify_tx: ntx,
+            max_body: 65536,
+            max_attachment_bytes: xmsg::attachments::DEFAULT_MAX_ATTACHMENT_BYTES,
+            is_leaf: false,
+            leaf_principal: None,
+            outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: Duration::from_secs(3600),
+            list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
+        })
+    };
+
+    let srv_fed = make_fed(
+        "srv.node",
+        srv_cert,
+        srv_key,
+        HashMap::from([(
+            "hub.node".into(),
+            PeerConfig {
+                name: "hub.node".into(),
+                pin: Some(hub_pin.clone()),
+                allow: vec!["send".into(), "list".into()],
+                ..Default::default()
+            },
+        )]),
+        vec![srv_sessions],
+    );
+    let bob_fed = make_fed(
+        "bob.node",
+        bob_cert,
+        bob_key,
+        HashMap::from([(
+            "hub.node".into(),
+            PeerConfig {
+                name: "hub.node".into(),
+                pin: Some(hub_pin.clone()),
+                allow: vec!["send".into(), "list".into()],
+                ..Default::default()
+            },
+        )]),
+        vec![bob_sessions.clone()],
+    );
+    let hub_fed = make_fed(
+        "hub.node",
+        hub_cert,
+        hub_key,
+        HashMap::from([
+            (
+                "srv.node".into(),
+                PeerConfig {
+                    name: "srv.node".into(),
+                    address: srv_addr,
+                    pin: Some(srv_pin),
+                    allow: vec!["send".into(), "list".into(), "handoff".into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "bob.node".into(),
+                PeerConfig {
+                    name: "bob.node".into(),
+                    address: bob_addr,
+                    pin: Some(bob_pin.clone()),
+                    allow: vec!["send".into(), "list".into(), "handoff".into()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+        vec![],
+    );
+
+    let srv_handle = tokio::spawn(run_fed_listener(srv_listener, Arc::clone(&srv_fed)));
+    let bob_handle = tokio::spawn(run_fed_listener(bob_listener, Arc::clone(&bob_fed)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 1. Bare old ID without `@node` from hub.node routes to srv.node and delivers to NEW_ID.
+    let hub_state = Arc::new(AppState {
+        node_name: "hub.node".into(),
+        db: Arc::clone(&hub_fed.db),
+        sessions_dirs: vec![],
+        agy_config: hub_fed.agy_config.clone(),
+        agy_store: Arc::clone(&hub_fed.agy_store),
+        pi_store: Arc::clone(&hub_fed.pi_store),
+        pi_notify_tx: hub_fed.pi_notify_tx.clone(),
+        svc_store: hub_fed.svc_store.clone(),
+        svc_notify_tx: hub_fed.svc_notify_tx.clone(),
+        notify_tx: hub_fed.notify_tx.clone(),
+        fed_state: Some(Arc::clone(&hub_fed)),
+        max_body: 65536,
+        max_attachment_bytes: xmsg::attachments::DEFAULT_MAX_ATTACHMENT_BYTES,
+        request_counter: AtomicU64::new(1),
+        reply_ttl: Duration::from_secs(3600),
+        idempotency_ttl: Duration::from_secs(3600),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+    });
+    let bare_sent = surface::send(
+        &hub_state,
+        &Sender::Anonymous("hub-caller".into()),
+        OLD_ID,
+        "bare-old-id",
+        Some("mclh-bare-old"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bare_sent.address, format!("{NEW_ID}@srv.node"));
+    wait_for_len(&new_rx, 1).await;
+
+    // 2. Handoff: when bob.node also runs OLD_ID while srv.node holds OLD_ID as `continued`,
+    // hub.node must count `continued` on srv.node as a live holder and refuse with Ambiguous.
+    write_session_file(
+        &bob_sessions,
+        7301,
+        OLD_ID,
+        &cwd,
+        &bob_old_sock,
+        Some("work"),
+    );
+    {
+        let db = hub_fed.db.lock().unwrap();
+        let now = storage::now_epoch_secs();
+        storage::mark_live(&db, OLD_ID, "claude", now).unwrap();
+        storage::insert_queued(
+            &db,
+            &storage::QueuedMessage {
+                id: "mclh-handoff-q".into(),
+                instance_id: OLD_ID.into(),
+                created_at: now,
+                expires_at: now + 3600,
+                from_name: "sender".into(),
+                body: "queued-for-old".into(),
+            },
+        )
+        .unwrap();
+    }
+    let own_u = xmsg::node::own_user(Some(&hub_fed.cert_der));
+    let bob_cert_der = bob_fed.cert_der.clone();
+    let auth_bob = xmsg::fed::AuthenticatedPeer {
+        leaf_authority: xmsg::fed::LeafAuthority::from_certificate(
+            &rustls::pki_types::CertificateDer::from(bob_cert_der),
+            xmsg::fed::AdmissionMode::Pin,
+        )
+        .unwrap(),
+        name: "bob.node".into(),
+        pin: bob_pin,
+        uri: None,
+        certificate_has_uri: false,
+        user: own_u,
+        remote_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let handoff_err = xmsg::handoff::handoff_handler(
+        axum::extract::State(Arc::clone(&hub_fed)),
+        axum::Extension(Arc::new(auth_bob)),
+        axum::Json(xmsg::handoff::HandoffRequest {
+            id: OLD_ID.into(),
+            limit: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(handoff_err, AppError::Ambiguous(_)),
+        "handoff must count continued session on srv.node as live holder, got {handoff_err:?}"
+    );
+
+    srv_handle.abort();
+    bob_handle.abort();
+}

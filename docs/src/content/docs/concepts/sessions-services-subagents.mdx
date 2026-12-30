@@ -87,8 +87,9 @@ record in the old session's transcript naming the new session ID (`continuedInSe
 successor is registered for the same UID and the old transcript has no subsequent `user` or
 `assistant` turn, `xmsg` routes sends, replies to earlier messages, and open `awaits_reply`
 completions from the old ID to the last registered successor in the chain, returning the successor's
-address. `list` shows the old ID as `continued` so it does not compete for the session label. If the
-owner resumes the old session with a new `user` or `assistant` turn, the old ID stays reachable as
+address. `list` shows the old ID as `continued` so it does not compete for the session label (a node
+older than this release sees `continued` as an unknown status and refuses a send by that label with
+`503 unavailable`, as it refuses two sessions with one label today). If the owner resumes the old session with a new `user` or `assistant` turn, the old ID stays reachable as
 before. Sub-addresses (`<old>/<child>`) belong to the old process and do not follow the link.
 `/clear` and `--fork-session` write no `continued-in` record, so nothing changes for them: a fork is
 a separate session on purpose.

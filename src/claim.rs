@@ -1609,20 +1609,16 @@ pub(crate) async fn resolve_claude_session_and_deliver_continued(
     ttl_secs: i64,
 ) -> Result<(String, Session, PathBuf), (String, AppError)> {
     let now = now_epoch_secs();
+    // Read transcripts outside the database mutex.
+    let chain = continued::collect_continued_chain(sessions_dirs, ref_str, None);
     let (target_id, res) = with_claim_snapshot(
         db,
         proc_root,
         sessions_dirs,
         node_name,
         |conn, pairs, entries| {
-            let target_id = continued::resolve_continued_claude_id(
-                conn,
-                pairs,
-                sessions_dirs,
-                node_name,
-                ref_str,
-                now,
-                ttl_secs,
+            let target_id = continued::select_registered_successor(
+                conn, pairs, node_name, &chain, now, ttl_secs,
             )
             .unwrap_or_else(|| ref_str.to_string());
             let res = resolve_claude_in_snapshot(conn, entries, pairs, node_name, &target_id);

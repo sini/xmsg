@@ -1241,6 +1241,13 @@ async fn resolve_target_inner(
     let instance = crate::claim::is_instance_ref(ref_str);
     let is_id = |id: &str| instance && is(id);
 
+    // Read transcripts outside the database mutex.
+    let continued_chain = if follow_continued && instance {
+        crate::claim::continued::collect_continued_chain(sessions_dirs, ref_str, None)
+    } else {
+        Vec::new()
+    };
+
     // One claim scan answers the Claude half of every step.
     let (continued_id, claude_by_id, claude_absence, seen) = crate::claim::with_claim_snapshot(
         db,
@@ -1248,13 +1255,12 @@ async fn resolve_target_inner(
         sessions_dirs,
         node_name,
         |conn, pairs, entries| {
-            let continued = if follow_continued && instance {
-                crate::claim::continued::resolve_continued_claude_id(
+            let continued = if !continued_chain.is_empty() {
+                crate::claim::continued::select_registered_successor(
                     conn,
                     pairs,
-                    sessions_dirs,
                     node_name,
-                    ref_str,
+                    &continued_chain,
                     now,
                     reply_ttl.as_secs() as i64,
                 )
