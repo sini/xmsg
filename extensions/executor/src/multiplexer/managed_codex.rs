@@ -4599,6 +4599,92 @@ else:
             .unwrap();
         assert_eq!(state_after, "not_written");
     }
+
+    #[test]
+    fn managed_codex_forwards_herdr_env_only_with_exit_status_path() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let py = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|p| p.join("python3"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let dump_herdr = dir.path().join("herdr-env.txt");
+        let dump_tmux = dir.path().join("tmux-env.txt");
+        let prog = dir.path().join("fake-codex.sh");
+        std::fs::write(
+            &prog,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"app-server\" ]; then\n  exec {} -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1][7:]); s.listen(1); c,_=s.accept(); time.sleep(2)' \"$3\"\nfi\nprintf '%s\\n%s\\n' \"HERDR_SESSION=${{HERDR_SESSION:-}}\" \"HERDR_SOCKET_PATH=${{HERDR_SOCKET_PATH:-}}\" > \"$DUMP_OUT\"\nexit 0\n",
+                py.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = crate::runtime_config::PinnedExecutable {
+            path: prog.clone(),
+            sha256: hex::encode(Sha256::digest(std::fs::read(&prog).unwrap())),
+        };
+        let make_handoff =
+            |dump: &std::path::Path, exit_status_path: Option<PathBuf>| TerminalExec {
+                program: program.clone(),
+                arguments: Vec::new(),
+                workspace: dir.path().to_path_buf(),
+                environment: vec![
+                    ("DUMP_OUT".into(), dump.to_string_lossy().into_owned()),
+                    (
+                        "XMSG_EXECUTOR_LAUNCH".into(),
+                        "0123456789abcdef0123456789abcdef".into(),
+                    ),
+                ],
+                managed_codex_timeout_ms: Some(2500),
+                managed_codex_supervisor_pid: None,
+                managed_codex_supervisor_start: None,
+                exit_status_path,
+                terminal_nonce: None,
+                go_path: None,
+                go_nonce: None,
+                go_timeout_ms: None,
+            };
+        let dir_h = dir.path().join("h");
+        let dir_t = dir.path().join("t");
+        std::fs::create_dir_all(&dir_h).unwrap();
+        std::fs::create_dir_all(&dir_t).unwrap();
+        std::fs::set_permissions(&dir_h, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&dir_t, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let prev_sess = std::env::var_os("HERDR_SESSION");
+        let prev_sock = std::env::var_os("HERDR_SOCKET_PATH");
+        unsafe {
+            std::env::set_var("HERDR_SESSION", "mc-herdr-sess");
+            std::env::set_var("HERDR_SOCKET_PATH", "/tmp/mc-herdr.sock");
+        }
+        let _ = run(
+            make_handoff(&dump_herdr, Some(dir_h.join("terminal-exit-status"))),
+            &dir_h,
+            2500,
+        );
+        let _ = run(make_handoff(&dump_tmux, None), &dir_t, 2500);
+        match prev_sess {
+            Some(v) => unsafe { std::env::set_var("HERDR_SESSION", v) },
+            None => unsafe { std::env::remove_var("HERDR_SESSION") },
+        }
+        match prev_sock {
+            Some(v) => unsafe { std::env::set_var("HERDR_SOCKET_PATH", v) },
+            None => unsafe { std::env::remove_var("HERDR_SOCKET_PATH") },
+        }
+        let herdr_env = std::fs::read_to_string(&dump_herdr).unwrap();
+        assert!(
+            herdr_env.contains("HERDR_SESSION=mc-herdr-sess"),
+            "{herdr_env}"
+        );
+        assert!(
+            herdr_env.contains("HERDR_SOCKET_PATH=/tmp/mc-herdr.sock"),
+            "{herdr_env}"
+        );
+        let tmux_env = std::fs::read_to_string(&dump_tmux).unwrap();
+        assert!(!tmux_env.contains("mc-herdr"), "{tmux_env}");
+    }
 }
 
 #[cfg(test)]

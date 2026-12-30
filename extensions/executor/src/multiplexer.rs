@@ -677,6 +677,43 @@ fn herdr_worker_pid(directory: &Path, nonce: &str) -> Option<u32> {
     (start == id.start).then_some(id.pid)
 }
 
+fn is_herdr_key_name(key: &str) -> bool {
+    if matches!(
+        key,
+        "Enter"
+            | "Return"
+            | "Escape"
+            | "Esc"
+            | "Tab"
+            | "BTab"
+            | "Space"
+            | "BSpace"
+            | "Backspace"
+            | "Up"
+            | "Down"
+            | "Left"
+            | "Right"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "PPage"
+            | "NPage"
+            | "Insert"
+            | "IC"
+            | "Delete"
+            | "DC"
+    ) {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u8>() {
+            return (1..=12).contains(&n);
+        }
+    }
+    (key.starts_with("C-") || key.starts_with("M-")) && key.len() == 3
+}
+
 fn connect_unix_before(socket: &Path, deadline: Instant) -> Result<UnixStream, ErrorCode> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -695,15 +732,25 @@ fn connect_unix_before(socket: &Path, deadline: Instant) -> Result<UnixStream, E
     if bytes.len() > max_sun {
         return Err(ErrorCode::InvalidConfiguration);
     }
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
-        return Err(ErrorCode::SocketUnavailable);
-    }
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if fd_flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(ErrorCode::SocketUnavailable);
-    }
+    let (fd, stream) = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| {
+        #[cfg(target_os = "linux")]
+        let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let sock_type = libc::SOCK_STREAM;
+        let fd = unsafe { libc::socket(libc::AF_UNIX, sock_type, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags < 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((fd, stream))
+    })
+    .map_err(|_| ErrorCode::SocketUnavailable)?;
     let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if fl_flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
         return Err(ErrorCode::SocketUnavailable);
@@ -1303,15 +1350,40 @@ impl MultiplexerAdapter for Herdr {
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError> {
         let deadline = Instant::now() + COMMAND_BOUND;
         self.verify_pane_pid(attach, deadline)?;
-        self.rpc_before(
-            "pane.send_input",
-            serde_json::json!({
-                "pane_id": attach.pane,
-                "keys": keys,
-            }),
-            deadline,
-        )?;
-        Ok(())
+        let flush = |text: &str, key_list: &[&str]| -> Result<(), SupervisorError> {
+            if text.is_empty() && key_list.is_empty() {
+                return Ok(());
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("pane_id".into(), serde_json::json!(attach.pane));
+            if !text.is_empty() {
+                params.insert("text".into(), serde_json::json!(text));
+            }
+            if !key_list.is_empty() {
+                params.insert("keys".into(), serde_json::json!(key_list));
+            }
+            self.rpc_before(
+                "pane.send_input",
+                serde_json::Value::Object(params),
+                deadline,
+            )?;
+            Ok(())
+        };
+        let mut pending_text = String::new();
+        let mut pending_keys: Vec<&str> = Vec::new();
+        for key in keys {
+            if is_herdr_key_name(key) {
+                pending_keys.push(key.as_str());
+            } else {
+                if !pending_keys.is_empty() || !pending_text.is_empty() {
+                    flush(&pending_text, &pending_keys)?;
+                    pending_text.clear();
+                    pending_keys.clear();
+                }
+                pending_text.push_str(key);
+            }
+        }
+        flush(&pending_text, &pending_keys)
     }
 
     fn composer(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant) -> Composer {
@@ -4985,5 +5057,333 @@ print(json.dumps({
             herdr.status_server(Instant::now() + Duration::from_secs(2)),
             Err(SupervisorError::Protocol)
         ));
+    }
+
+    #[test]
+    fn herdr_send_keys_sends_non_key_entries_as_text() {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let fake = dir.path().join("fake-herdr");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let herdr = Herdr {
+            executable: crate::runtime_config::PinnedExecutable {
+                path: fake.clone(),
+                sha256: hex::encode(Sha256::digest(std::fs::read(&fake).unwrap())),
+            },
+            socket: sock.clone(),
+            session: "s1".to_owned(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        let listener = UnixListener::bind(&sock).unwrap();
+        let my_pid = std::process::id();
+        let srv = std::thread::spawn(move || {
+            let mut calls = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                let resp = if method == "pane.process_info" {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"process_info": {"shell_pid": my_pid}}
+                    })
+                } else {
+                    calls.push(req["params"].clone());
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {}
+                    })
+                };
+                writeln!(stream, "{resp}").unwrap();
+            }
+            calls
+        });
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Herdr,
+            socket: Some(sock),
+            session: "s1".to_owned(),
+            pane: "pane-1".to_owned(),
+            pid: my_pid,
+            command: String::new(),
+        };
+        herdr
+            .send_keys(&attach, &["/exit".to_owned(), "Enter".to_owned()])
+            .unwrap();
+        herdr
+            .send_keys(&attach, &["C-c".to_owned(), "C-c".to_owned()])
+            .unwrap();
+        let calls = srv.join().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            serde_json::json!({"pane_id": "pane-1", "text": "/exit", "keys": ["Enter"]})
+        );
+        assert_eq!(
+            calls[1],
+            serde_json::json!({"pane_id": "pane-1", "keys": ["C-c", "C-c"]})
+        );
+    }
+
+    #[test]
+    fn herdr_exec_rechecks_pin_after_go_file_during_wait() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("harness-started");
+        let harness = dir.path().join("harness.sh");
+        std::fs::write(&harness, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = crate::runtime_config::PinnedExecutable {
+            path: harness.clone(),
+            sha256: hex::encode(Sha256::digest(std::fs::read(&harness).unwrap())),
+        };
+        let go_path = dir.path().join("terminal-go");
+        let manifest = dir.path().join("terminal-exec.json");
+        let handoff = TerminalExec {
+            program,
+            arguments: Vec::new(),
+            workspace: dir.path().to_path_buf(),
+            environment: Vec::new(),
+            managed_codex_timeout_ms: None,
+            managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: Some(go_path.clone()),
+            go_nonce: Some("nonce-during-wait".to_owned()),
+            go_timeout_ms: Some(1500),
+        };
+        write_handoff(&manifest, &handoff).unwrap();
+        let h_clone = harness.clone();
+        let g_clone = go_path.clone();
+        let tamper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            std::fs::write(&h_clone, "#!/bin/sh\necho tampered\n").unwrap();
+            write_private_go_file(&g_clone, "nonce-during-wait").unwrap();
+        });
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let code = exec(&manifest);
+            unsafe {
+                libc::_exit(if matches!(code, ErrorCode::InvalidConfiguration) {
+                    42
+                } else {
+                    1
+                })
+            };
+        }
+        let mut status: libc::c_int = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        tamper.join().unwrap();
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn herdr_attach_socket_used_in_verify_pane_pid_and_cleanup() {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let attach_sock = dir.path().join("attach.sock");
+        let fake = dir.path().join("fake-herdr");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let herdr = Herdr {
+            executable: crate::runtime_config::PinnedExecutable {
+                path: fake.clone(),
+                sha256: hex::encode(Sha256::digest(std::fs::read(&fake).unwrap())),
+            },
+            socket: dir.path().join("dead-configured.sock"),
+            session: "s1".to_owned(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        let listener = UnixListener::bind(&attach_sock).unwrap();
+        use std::os::unix::process::CommandExt;
+        let mut victim = unsafe {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .pre_exec(|| {
+                    libc::setpgid(0, 0);
+                    Ok(())
+                })
+                .spawn()
+                .unwrap()
+        };
+        let victim_pid = victim.id();
+        let reaper = std::thread::spawn(move || victim.wait());
+        let srv = std::thread::spawn(move || {
+            let mut methods = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                methods.push(method.clone());
+                let resp = if method == "pane.process_info" {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"process_info": {"shell_pid": victim_pid}}
+                    })
+                } else {
+                    serde_json::json!({"jsonrpc": "2.0", "id": req["id"], "result": {}})
+                };
+                writeln!(stream, "{resp}").unwrap();
+            }
+            methods
+        });
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Herdr,
+            socket: Some(attach_sock),
+            session: "s1".to_owned(),
+            pane: "pane-attach".to_owned(),
+            pid: victim_pid,
+            command: String::new(),
+        };
+        herdr
+            .verify_pane_pid(&attach, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        herdr.stop(&attach).unwrap();
+        let _ = reaper.join().unwrap();
+        let methods = srv.join().unwrap();
+        assert_eq!(
+            methods,
+            vec!["pane.process_info", "pane.process_info", "pane.close"]
+        );
+    }
+
+    #[test]
+    fn ordinary_pane_strips_herdr_env_without_exit_status_path() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dump = dir.path().join("env.txt");
+        let prog = dir.path().join("dump-env.sh");
+        std::fs::write(
+            &prog,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"HERDR_SESSION=${{HERDR_SESSION:-}}\" > {}\n",
+                dump.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = crate::runtime_config::PinnedExecutable {
+            path: prog.clone(),
+            sha256: hex::encode(Sha256::digest(std::fs::read(&prog).unwrap())),
+        };
+        let manifest = dir.path().join("terminal-exec.json");
+        let handoff = TerminalExec {
+            program,
+            arguments: Vec::new(),
+            workspace: dir.path().to_path_buf(),
+            environment: Vec::new(),
+            managed_codex_timeout_ms: None,
+            managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: None,
+            go_nonce: None,
+            go_timeout_ms: None,
+        };
+        write_handoff(&manifest, &handoff).unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { std::env::set_var("HERDR_SESSION", "ordinary-leak-test") };
+            let _ = exec(&manifest);
+            unsafe { libc::_exit(1) };
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let dumped = std::fs::read_to_string(&dump).unwrap();
+        assert!(
+            !dumped.contains("HERDR_SESSION=ordinary"),
+            "unexpected HERDR_ in {dumped}"
+        );
+    }
+
+    fn np_full_listener(
+        dir: &Path,
+    ) -> (std::os::unix::net::UnixListener, Vec<UnixStream>, PathBuf) {
+        use std::os::fd::AsRawFd;
+        let sock = dir.join("s");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 0) }, 0);
+        let mut held = Vec::new();
+        while let Ok(s) = connect_unix_before(&sock, Instant::now() + Duration::from_millis(50)) {
+            held.push(s);
+            assert!(held.len() < 50);
+        }
+        (l, held, sock)
+    }
+
+    fn np_cpu() -> Duration {
+        let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    #[test]
+    fn np_eagain_bounded_and_idle() {
+        let d = tempfile::tempdir().unwrap();
+        let (_l, held, sock) = np_full_listener(d.path());
+        let (t, c) = (Instant::now(), np_cpu());
+        let r = herdr_rpc(
+            &sock,
+            "ping",
+            serde_json::json!({}),
+            t + Duration::from_millis(600),
+        );
+        println!(
+            "NP eagain held={} r={r:?} wall={:?} cpu={:?}",
+            held.len(),
+            t.elapsed(),
+            np_cpu() - c
+        );
+        assert!(
+            matches!(r, Err(ErrorCode::DeadlineExpired))
+                && t.elapsed() < Duration::from_millis(700)
+        );
+    }
+
+    #[test]
+    fn np_eagain_recovers() {
+        let d = tempfile::tempdir().unwrap();
+        let (l, _held, sock) = np_full_listener(d.path());
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let c = l.accept().unwrap();
+            (l, c)
+        });
+        let t = Instant::now();
+        let r = connect_unix_before(&sock, t + Duration::from_secs(2));
+        println!("NP eagain recover ok={} after {:?}", r.is_ok(), t.elapsed());
+        assert!(r.is_ok());
+        h.join().unwrap();
     }
 }

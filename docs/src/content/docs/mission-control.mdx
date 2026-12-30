@@ -1903,7 +1903,8 @@ Only an owner browser with `transcript`, `observe_full`, and scope over the
 executor can watch. A scoped grant using the owner preset does not enable
 pane viewing. Use the collector's configured local executor with
 observation enabled. On that executor, set `observe_pane: true` on the `tmux` or
-`herdr` multiplexer and use an explicit private socket (or `session` for `herdr`).
+`herdr` multiplexer with an explicit private `socket` (`check-config` refuses
+`observe_pane` with only a `session`).
 This opt-in defaults to off. Start a fresh managed session after enabling it so
 the executor records a pane binding (verified before and after `pane.read` for `herdr`).
 

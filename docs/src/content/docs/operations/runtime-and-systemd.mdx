@@ -319,19 +319,21 @@ Strict typed readers refuse unknown fields, so daemon and local clients are upgr
 
 ## Configuring the `herdr` backend
 
-To run teammates in a dedicated `herdr` session (leaving the owner's everyday UI session separate), configure `multiplexers` with `adapter: "herdr"`, the pinned `herdr` binary, and optional `session` (default `"xmsg"`) and `workspace`:
+To run teammates in a dedicated `herdr` session (leaving the owner's everyday UI session separate), configure `multiplexers` with `adapter: "herdr"`, the pinned `herdr` binary (requires `herdr` protocol `22` or newer), and optional `session` (default `"xmsg"`) and `workspace`:
 
 ```json
 {
   "adapter": "herdr",
-  "executable": { "path": "/run/current-system/sw/bin/herdr", "sha256": "<sha256>" },
+  "executable": { "path": "/nix/store/<hash>-herdr/bin/herdr", "sha256": "<sha256 of that file>" },
   "session": "xmsg",
   "workspace": "xmsg-team",
   "observe_pane": false
 }
 ```
 
-This example omits `socket`, so `launch_environment.account_home` must be set in the executor configuration (the runtime runs under a cleared environment and derives `$account_home/.config/herdr/sessions/<session>/herdr.sock` from it; otherwise set `socket` explicitly).
+`check-config` refuses symlinks: on NixOS, `/run/current-system/sw/bin/herdr` (and `/run/current-system/sw/bin/systemd-run`) are symlinks, so use the target path returned by `readlink -f /run/current-system/sw/bin/herdr` and take that file's `sha256`.
+
+Each launch template using `herdr` must set `"backend": {"multiplexer": {"adapter": "herdr"}}`, and its program entry must define a `terminal` block (see [Multiplexer environments](/reference/executor-contracts/#multiplexer-environments)). This example omits `socket`, so `launch_environment.account_home` must be set to the executor user's real passwd home directory (the runtime runs under a cleared environment and derives `$account_home/.config/herdr/sessions/<session>/herdr.sock` from it; otherwise set `socket` explicitly). Attach to the session with `herdr --session <session> attach` (or `herdr --socket <socket> attach`).
 
 When launching a teammate, the executor opens a `herdr` pane running `terminal-exec`, which blocks on a private `terminal-go` nonce file until the executor's database commit succeeds and writes that file. If the commit fails or times out, `terminal-exec` exits without starting the harness.
 
