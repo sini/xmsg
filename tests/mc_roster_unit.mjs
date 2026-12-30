@@ -2267,10 +2267,18 @@ test("executor last_decision decodes r19 base shape, operator decision, and role
 });
 
 test("existing pane refusal and unavailable messages use plain words for each failure cause", async () => {
-  const { existingPaneUnavailableReason, paneErrorReason } = await import("../web/mc-roster/src/session-panel.ts");
+  const {
+    existingPaneUnavailableReason,
+    mergeExistingPanePolicy,
+    paneErrorReason,
+  } = await import("../web/mc-roster/src/session-panel.ts");
+  assert.equal(
+    existingPaneUnavailableReason({ executorLive: false, hasPaneNode: false, policyEnabled: true, hasToggle: true }),
+    "This host has no executor configured.",
+  );
   assert.equal(
     existingPaneUnavailableReason({ executorLive: false, hasPaneNode: true, policyEnabled: true, hasToggle: true }),
-    "This host has no executor configured.",
+    "Executor on this host is unavailable or unreachable.",
   );
   assert.equal(
     existingPaneUnavailableReason({ executorLive: true, hasPaneNode: false, policyEnabled: true, hasToggle: true }),
@@ -2288,10 +2296,48 @@ test("existing pane refusal and unavailable messages use plain words for each fa
     existingPaneUnavailableReason({ executorLive: true, hasPaneNode: true, policyEnabled: true, hasToggle: true }),
     undefined,
   );
+  assert.equal(paneErrorReason("unavailable", false, "list_socket_unconfigured"), "This host has no daemon list_socket configured.");
+  assert.equal(paneErrorReason("not_found_or_denied", true, "switched_off"), "Pane view is switched off for this session.");
+  assert.equal(paneErrorReason("not_found_or_denied", true, "shared_process"), "Refused: this Codex app-server process is shared across multiple sessions.");
+  assert.equal(paneErrorReason("not_found_or_denied", true, "not_found"), "Session is not running in any herdr pane on this host.");
+  assert.equal(paneErrorReason("unavailable", false, "timed_out"), "Pane search timed out (unavailable).");
+  assert.equal(paneErrorReason("unavailable", false, "daemon_unavailable"), "Daemon session list is unavailable.");
+  assert.equal(paneErrorReason("rate_limited", false, "rate_limited"), "Pane refresh rate limit reached; try again shortly.");
+  assert.equal(paneErrorReason("not_found_or_denied", true, "unsupported"), "Pane view is not supported for this session.");
   assert.equal(paneErrorReason("unavailable", false), "Pane search timed out (unavailable).");
   assert.equal(
     paneErrorReason("not_found_or_denied", true),
     "Not available for this session (switched off or shared codex app-server).",
   );
   assert.equal(paneErrorReason("rate_limited", false), "Pane unavailable.");
+
+  const errMsg = decodeServerMessage(JSON.stringify({
+    v: 1, type: "error", re: 7, code: "not_found_or_denied", reason: "shared_process", fatal: false,
+  }));
+  assert.equal(errMsg.reason, "shared_process");
+  assert.throws(
+    () => decodeServerMessage(JSON.stringify({ v: 1, type: "error", re: 7, code: "unavailable", reason: "bogus", fatal: false })),
+    DecodeError,
+  );
+
+  // All-sessions reply (session_id: null) never overwrites the selected session's Off override.
+  const target = { key: "k1", node: "n1", session_id: "s1" };
+  const initial = {
+    key: "k1", node: "n1", session_id: "s1",
+    enabled: false, all_enabled: false, session_override: "off", unlocked_by: null,
+  };
+  const afterAll = mergeExistingPanePolicy(initial, target, {
+    node: "n1", session_id: null, enabled: true, all_enabled: true, session_override: null, unlocked_by: "all_sessions",
+  });
+  assert.equal(afterAll.refetchSession, true);
+  assert.equal(afterAll.policy?.enabled, false);
+  assert.equal(afterAll.policy?.session_override, "off");
+
+  const afterRefetch = mergeExistingPanePolicy(afterAll.policy, target, {
+    node: "n1", session_id: "s1", enabled: false, all_enabled: true, session_override: "off", unlocked_by: null,
+  });
+  assert.equal(afterRefetch.refetchSession, false);
+  assert.equal(afterRefetch.policy?.enabled, false);
+  assert.equal(afterRefetch.policy?.all_enabled, true);
+  assert.equal(afterRefetch.policy?.session_override, "off");
 });

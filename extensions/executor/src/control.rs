@@ -561,11 +561,10 @@ impl ControlService {
             });
         self.existing_pane_ctx = Some(ExistingPaneContext {
             journal: configuration.paths.journal.clone(),
-            list_socket: configuration.bus.as_ref().map(|bus| {
-                bus.list_socket
-                    .clone()
-                    .unwrap_or_else(|| bus.agent_socket.clone())
-            }),
+            list_socket: configuration
+                .bus
+                .as_ref()
+                .and_then(|bus| bus.list_socket.clone()),
         });
         let policy = crate::runtime_policy::RuntimePolicy::reviewed(configuration)?;
         self.journal

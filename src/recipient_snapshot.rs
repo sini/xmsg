@@ -222,11 +222,22 @@ fn row(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn collect(
     state: &AppState,
     query: &ListQuery,
     liveness: bool,
     include_context: bool,
+) -> Result<Snapshot, AppError> {
+    collect_for_id(state, query, liveness, include_context, None)
+}
+
+pub(crate) fn collect_for_id(
+    state: &AppState,
+    query: &ListQuery,
+    liveness: bool,
+    include_context: bool,
+    target_id: Option<&str>,
 ) -> Result<Snapshot, AppError> {
     if query.host.is_some()
         || query
@@ -257,6 +268,10 @@ pub(crate) fn collect(
             "kind must be service, instance or subagent".into(),
         ));
     }
+    let short_target = target_id.map(|id| {
+        id.strip_suffix(&format!("@{}", state.node_name))
+            .unwrap_or(id)
+    });
     let mut catalog = Catalog {
         node: &state.node_name,
         user: state.fed_state.as_ref().map_or_else(
@@ -273,31 +288,125 @@ pub(crate) fn collect(
             .db
             .lock()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        for sql in [
-            "SELECT substr(id,1,513) || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END, 'instance', 'claude', NULL, CASE WHEN released=0 THEN created_at END, NULL, pid, proc_start FROM instance_claims ORDER BY 1,created_at DESC LIMIT ?1",
-            "SELECT substr(id,1,513), 'instance', substr(harness,1,32), NULL, NULL, last_live, NULL, NULL FROM instance_seen ORDER BY id LIMIT ?1",
-            "SELECT substr(root_id,1,513), 'instance', 'codex', substr(label,1,257), CASE WHEN active=1 AND revoked=0 THEN registered_at END, NULL, owner_pid, owner_starttime FROM codex_roots ORDER BY root_id LIMIT ?1",
-            "SELECT substr(s.address,1,513), 'instance', substr(s.harness,1,32), substr(s.session,1,257), s.registered_at, NULL, p.pid, p.starttime FROM plugin_sessions s LEFT JOIN plugin_procs p ON s.conn=p.conn ORDER BY s.address LIMIT ?1",
-            "SELECT substr(parent||'/'||COALESCE(name,agent_id),1,513), 'subagent', COALESCE((SELECT substr(harness,1,32) FROM instance_seen WHERE id=parent),'unknown'), substr(name,1,257), NULL, NULLIF(MAX(last_active,COALESCE(stopped_at,0)),0), NULL, NULL FROM subagents ORDER BY parent,agent_id LIMIT ?1",
+
+        // Unlimited active-PID pass so shared_pid_count is exact regardless of MAX_ROWS or filters.
+        for live_sql in [
+            "SELECT substr(id,1,513) || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END, pid, proc_start FROM instance_claims WHERE released=0 AND pid IS NOT NULL AND proc_start IS NOT NULL",
+            "SELECT substr(root_id,1,513), owner_pid, owner_starttime FROM codex_roots WHERE active=1 AND revoked=0 AND owner_pid IS NOT NULL AND owner_starttime IS NOT NULL",
+            "SELECT substr(s.address,1,513), p.pid, p.starttime FROM plugin_sessions s JOIN plugin_procs p ON s.conn=p.conn",
         ] {
-            let mut statement = db.prepare(sql).map_err(|e| AppError::Internal(e.to_string()))?;
-            let records = statement.query_map([(MAX_ROWS + 1) as i64], |record| {
-                let row = row(record.get(0)?, &record.get::<_, String>(1)?, record.get(2)?, record.get(3)?, record.get(4)?, record.get(5)?);
-                let pid = record.get::<_, Option<i64>>(6)?.and_then(|pid| u32::try_from(pid).ok());
-                let start: Option<String> = record.get(7)?;
-                let identity = match (row.registered_at, pid, start) {
-                    (Some(_), Some(pid), Some(start)) => Identity::Process { pid, start, claude: row.harness.as_deref() == Some("claude") },
-                    _ => Identity::Missing,
-                };
-                Ok((row, identity))
-            }).map_err(|e| AppError::Internal(e.to_string()))?;
-            let mut count = 0;
-            for record in records {
-                let (row, identity) = record.map_err(|e| AppError::Internal(e.to_string()))?;
-                catalog.add(row, identity);
-                count += 1;
+            let mut stmt = db
+                .prepare(live_sql)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |record| {
+                    let addr: String = record.get(0)?;
+                    let pid = record
+                        .get::<_, Option<i64>>(1)?
+                        .and_then(|p| u32::try_from(p).ok());
+                    let start: Option<String> = record.get(2)?;
+                    Ok((addr, pid, start))
+                })
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            for r in rows {
+                let (addr, pid, start) = r.map_err(|e| AppError::Internal(e.to_string()))?;
+                if !addr.is_empty() && addr.len() <= 512 {
+                    if let (Some(pid), Some(start)) = (pid, start) {
+                        if pid > 0 && !start.is_empty() && start != "0" {
+                            catalog
+                                .all_live_pids
+                                .insert((addr, "instance".to_owned()), pid);
+                        }
+                    }
+                }
             }
-            catalog.truncated |= count > MAX_ROWS;
+        }
+
+        if let Some(tid) = short_target {
+            for sql in [
+                "SELECT substr(id,1,513) || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END, 'instance', 'claude', NULL, CASE WHEN released=0 THEN created_at END, NULL, pid, proc_start FROM instance_claims WHERE id=?1 OR (suffix>1 AND (id||'~'||suffix)=?1) ORDER BY created_at DESC",
+                "SELECT substr(id,1,513), 'instance', substr(harness,1,32), NULL, NULL, last_live, NULL, NULL FROM instance_seen WHERE id=?1",
+                "SELECT substr(root_id,1,513), 'instance', 'codex', substr(label,1,257), CASE WHEN active=1 AND revoked=0 THEN registered_at END, NULL, owner_pid, owner_starttime FROM codex_roots WHERE root_id=?1",
+                "SELECT substr(s.address,1,513), 'instance', substr(s.harness,1,32), substr(s.session,1,257), s.registered_at, NULL, p.pid, p.starttime FROM plugin_sessions s LEFT JOIN plugin_procs p ON s.conn=p.conn WHERE s.address=?1",
+                "SELECT substr(parent||'/'||COALESCE(name,agent_id),1,513), 'subagent', COALESCE((SELECT substr(harness,1,32) FROM instance_seen WHERE id=parent),'unknown'), substr(name,1,257), NULL, NULLIF(MAX(last_active,COALESCE(stopped_at,0)),0), NULL, NULL FROM subagents WHERE (parent||'/'||COALESCE(name,agent_id))=?1",
+            ] {
+                let mut statement = db
+                    .prepare(sql)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let records = statement
+                    .query_map([tid], |record| {
+                        let row = row(
+                            record.get(0)?,
+                            &record.get::<_, String>(1)?,
+                            record.get(2)?,
+                            record.get(3)?,
+                            record.get(4)?,
+                            record.get(5)?,
+                        );
+                        let pid = record
+                            .get::<_, Option<i64>>(6)?
+                            .and_then(|pid| u32::try_from(pid).ok());
+                        let start: Option<String> = record.get(7)?;
+                        let identity = match (row.registered_at, pid, start) {
+                            (Some(_), Some(pid), Some(start)) => Identity::Process {
+                                pid,
+                                start,
+                                claude: row.harness.as_deref() == Some("claude"),
+                            },
+                            _ => Identity::Missing,
+                        };
+                        Ok((row, identity))
+                    })
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                for record in records {
+                    let (row, identity) = record.map_err(|e| AppError::Internal(e.to_string()))?;
+                    catalog.add(row, identity);
+                }
+            }
+        } else {
+            for sql in [
+                "SELECT substr(id,1,513) || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END, 'instance', 'claude', NULL, CASE WHEN released=0 THEN created_at END, NULL, pid, proc_start FROM instance_claims ORDER BY 1,created_at DESC LIMIT ?1",
+                "SELECT substr(id,1,513), 'instance', substr(harness,1,32), NULL, NULL, last_live, NULL, NULL FROM instance_seen ORDER BY id LIMIT ?1",
+                "SELECT substr(root_id,1,513), 'instance', 'codex', substr(label,1,257), CASE WHEN active=1 AND revoked=0 THEN registered_at END, NULL, owner_pid, owner_starttime FROM codex_roots ORDER BY root_id LIMIT ?1",
+                "SELECT substr(s.address,1,513), 'instance', substr(s.harness,1,32), substr(s.session,1,257), s.registered_at, NULL, p.pid, p.starttime FROM plugin_sessions s LEFT JOIN plugin_procs p ON s.conn=p.conn ORDER BY s.address LIMIT ?1",
+                "SELECT substr(parent||'/'||COALESCE(name,agent_id),1,513), 'subagent', COALESCE((SELECT substr(harness,1,32) FROM instance_seen WHERE id=parent),'unknown'), substr(name,1,257), NULL, NULLIF(MAX(last_active,COALESCE(stopped_at,0)),0), NULL, NULL FROM subagents ORDER BY parent,agent_id LIMIT ?1",
+            ] {
+                let mut statement = db
+                    .prepare(sql)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let records = statement
+                    .query_map([(MAX_ROWS + 1) as i64], |record| {
+                        let row = row(
+                            record.get(0)?,
+                            &record.get::<_, String>(1)?,
+                            record.get(2)?,
+                            record.get(3)?,
+                            record.get(4)?,
+                            record.get(5)?,
+                        );
+                        let pid = record
+                            .get::<_, Option<i64>>(6)?
+                            .and_then(|pid| u32::try_from(pid).ok());
+                        let start: Option<String> = record.get(7)?;
+                        let identity = match (row.registered_at, pid, start) {
+                            (Some(_), Some(pid), Some(start)) => Identity::Process {
+                                pid,
+                                start,
+                                claude: row.harness.as_deref() == Some("claude"),
+                            },
+                            _ => Identity::Missing,
+                        };
+                        Ok((row, identity))
+                    })
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let mut count = 0;
+                for record in records {
+                    let (row, identity) = record.map_err(|e| AppError::Internal(e.to_string()))?;
+                    catalog.add(row, identity);
+                    count += 1;
+                }
+                catalog.truncated |= count > MAX_ROWS;
+            }
         }
     }
     {
@@ -311,6 +420,19 @@ pub(crate) fn collect(
             } else {
                 &info.session_key
             };
+            if short_target.is_some_and(|tid| tid != id) {
+                if !id.is_empty()
+                    && id.len() <= 512
+                    && info.pid > 0
+                    && !info.starttime.is_empty()
+                    && info.starttime != "0"
+                {
+                    catalog
+                        .all_live_pids
+                        .insert((id.clone(), "instance".to_owned()), info.pid);
+                }
+                continue;
+            }
             catalog.add(
                 row(
                     id.clone(),
@@ -334,6 +456,19 @@ pub(crate) fn collect(
             .read()
             .map_err(|e| AppError::Internal(e.to_string()))?;
         for info in store.values() {
+            if short_target.is_some_and(|tid| tid != info.session_id) {
+                if !info.session_id.is_empty()
+                    && info.session_id.len() <= 512
+                    && info.pid > 0
+                    && !info.starttime.is_empty()
+                    && info.starttime != "0"
+                {
+                    catalog
+                        .all_live_pids
+                        .insert((info.session_id.clone(), "instance".to_owned()), info.pid);
+                }
+                continue;
+            }
             catalog.add(
                 row(
                     info.session_id.clone(),
@@ -357,6 +492,9 @@ pub(crate) fn collect(
             .read()
             .map_err(|e| AppError::Internal(e.to_string()))?;
         for info in store.values() {
+            if short_target.is_some_and(|tid| tid != info.session_id) {
+                continue;
+            }
             catalog.add(
                 row(
                     info.session_id.clone(),
@@ -532,5 +670,122 @@ mod tests {
         assert_eq!(non_same_uid.pid, None);
         assert_eq!(non_same_uid.start_time, None);
         assert_eq!(non_same_uid.shared_pid_count, None);
+    }
+
+    #[test]
+    fn collect_counts_active_codex_across_1005_ended_rows_and_gates_pid_on_include_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let pid_dir = proc_root.join("4242");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("stat"),
+            "4242 (codex) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0 0 0 0\n",
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let state = AppState {
+            max_attachment_bytes: 8 * 1024 * 1024,
+            sessions_dirs: vec![tmp.path().join("sessions")],
+            agy_config: crate::agy::AgyConfig {
+                proc_root,
+                ..Default::default()
+            },
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(4).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(4).0,
+            node_name: "test-host".to_string(),
+            max_body: 65536,
+            request_counter: std::sync::atomic::AtomicU64::new(1),
+            db: std::sync::Arc::new(std::sync::Mutex::new(conn)),
+            notify_tx: tokio::sync::broadcast::channel(4).0,
+            reply_ttl: std::time::Duration::from_secs(60),
+            idempotency_ttl: std::time::Duration::from_secs(60),
+            long_poll_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            fed_state: None,
+        };
+        let _ = crate::codex::for_state(&state);
+        {
+            let db = state.db.lock().unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            for i in 0..1005 {
+                tx.execute(
+                    "INSERT INTO codex_roots(root_id,codex_home,generation,label,registered_at,active,revoked,owner_pid,owner_starttime) VALUES(?1,'/tmp/c',1,?2,10,0,0,4242,'100')",
+                    rusqlite::params![format!("ended-{i:04}"), format!("ended-{i:04}")],
+                )
+                .unwrap();
+            }
+            for (id, label) in [("a-codex-a", "target"), ("z-codex-b", "other")] {
+                tx.execute(
+                    "INSERT INTO codex_roots(root_id,codex_home,generation,label,registered_at,active,revoked,owner_pid,owner_starttime) VALUES(?1,'/tmp/c',1,?2,20,1,0,4242,'100')",
+                    rusqlite::params![id, label],
+                )
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO instance_claims(id,suffix,created_at,released,pid,proc_start) VALUES('z-claude',1,30,0,4343,'200')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Filtered collect() still counts both active codex_roots before filters and across >1000 ended rows.
+        let filtered = ListQuery {
+            name: Some("target".into()),
+            node: None,
+            kind: Some("instance".into()),
+            status: None,
+            within: None,
+            host: None,
+            tag: None,
+            limit: None,
+            label_details: false,
+        };
+        let snap = collect(&state, &filtered, true, true).unwrap();
+        assert_eq!(snap.recipients.len(), 1);
+        let liveness = snap.recipients[0].process_liveness.as_ref().unwrap();
+        assert_eq!(liveness.pid, Some(4242));
+        assert_eq!(liveness.shared_pid_count, Some(2));
+
+        // Direct ID lookup finds both z-codex-a and z-claude cleanly without truncation.
+        let by_id = ListQuery {
+            name: None,
+            node: None,
+            kind: Some("instance".into()),
+            status: None,
+            within: None,
+            host: None,
+            tag: None,
+            limit: None,
+            label_details: false,
+        };
+        let codex_one = collect_for_id(&state, &by_id, true, true, Some("z-codex-b")).unwrap();
+        assert!(!codex_one.truncated);
+        assert_eq!(codex_one.recipients.len(), 1);
+        assert_eq!(
+            codex_one.recipients[0]
+                .process_liveness
+                .as_ref()
+                .unwrap()
+                .shared_pid_count,
+            Some(2),
+            "recipient={:?}",
+            codex_one.recipients[0]
+        );
+        let claude_one = collect_for_id(&state, &by_id, true, true, Some("z-claude")).unwrap();
+        assert!(!claude_one.truncated);
+        assert_eq!(claude_one.recipients.len(), 1);
+
+        // include_context = false never exposes pid, start_time, or shared_pid_count.
+        let hidden = collect(&state, &filtered, true, false).unwrap();
+        let hidden_live = hidden.recipients[0].process_liveness.as_ref().unwrap();
+        assert_eq!(hidden_live.pid, None);
+        assert_eq!(hidden_live.start_time, None);
+        assert_eq!(hidden_live.shared_pid_count, None);
     }
 }

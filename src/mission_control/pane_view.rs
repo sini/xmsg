@@ -349,12 +349,59 @@ fn owner_configured(
     Ok(exec.lifecycle_socket.clone())
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ExistingCaptureError {
+    pub(super) code: Code,
+    pub(super) reason: &'static str,
+}
+
+impl From<Code> for ExistingCaptureError {
+    fn from(code: Code) -> Self {
+        let reason = match code {
+            Code::RateLimited => "rate_limited",
+            Code::NotFoundOrDenied => "unsupported",
+            _ => "unavailable",
+        };
+        Self { code, reason }
+    }
+}
+
+pub(super) fn existing_complete(
+    issuer: &Issuer,
+    state: &State,
+    record: &Record,
+    node: &str,
+    session_id: &str,
+    bytes: usize,
+) -> bool {
+    let target = Scope::LiveView {
+        node: node.to_owned(),
+        session_id: session_id.to_owned(),
+        generation: 1,
+    };
+    state
+        .command_record(&record.record_id)
+        .is_ok_and(|current| {
+            configured(issuer, &current).is_some_and(|exec| exec.node == node)
+                && !state.node_masked(node)
+                && audit(
+                    state,
+                    &current,
+                    "existing_pane_view_complete",
+                    &target,
+                    &format!("ok:{bytes}"),
+                    None,
+                )
+                .is_ok()
+        })
+}
+
 pub(super) async fn existing_capture(
     issuer: &Arc<Issuer>,
     record: &Record,
     node: &str,
     session_id: &str,
-) -> Result<ExistingSnapshot, Code> {
+) -> Result<ExistingSnapshot, ExistingCaptureError> {
     let target = Scope::LiveView {
         node: node.to_owned(),
         session_id: session_id.to_owned(),
@@ -369,7 +416,7 @@ pub(super) async fn existing_capture(
             .filter(|exec| exec.node == node)
             .ok_or(Code::NotFoundOrDenied)?;
         if state.node_masked(node) {
-            return Err(Code::NotFoundOrDenied);
+            return Err(Code::NotFoundOrDenied.into());
         }
         issuer
             .pane_budget
@@ -394,13 +441,49 @@ pub(super) async fn existing_capture(
         let call = json!({"existing_pane_view": {"session_id": sid}});
         let response =
             super::executor_wire::exchange_bounded::<ExistingSnapshot>(&socket, &call, MAX_FRAME)
-                .map_err(|_| Code::Unavailable)?;
+                .map_err(|_| ExistingCaptureError {
+                code: Code::Unavailable,
+                reason: "unavailable",
+            })?;
         match response {
-            WireReply::Error { code } if code == "grant_denied" => Err(Code::NotFoundOrDenied),
-            WireReply::Error { code } if code == "stale_generation" => Err(Code::NotFoundOrDenied),
-            WireReply::Error { code } if code == "not_supported" => Err(Code::NotFoundOrDenied),
-            WireReply::Error { code } if code == "resource_limit" => Err(Code::RateLimited),
-            WireReply::Error { .. } => Err(Code::Unavailable),
+            WireReply::Error { code } if code == "invalid_configuration" => {
+                Err(ExistingCaptureError {
+                    code: Code::Unavailable,
+                    reason: "list_socket_unconfigured",
+                })
+            }
+            WireReply::Error { code } if code == "grant_denied" => Err(ExistingCaptureError {
+                code: Code::NotFoundOrDenied,
+                reason: "switched_off",
+            }),
+            WireReply::Error { code } if code == "not_supported" => Err(ExistingCaptureError {
+                code: Code::NotFoundOrDenied,
+                reason: "shared_process",
+            }),
+            WireReply::Error { code } if code == "not_found" || code == "stale_generation" => {
+                Err(ExistingCaptureError {
+                    code: Code::NotFoundOrDenied,
+                    reason: "not_found",
+                })
+            }
+            WireReply::Error { code } if code == "deadline_expired" => Err(ExistingCaptureError {
+                code: Code::Unavailable,
+                reason: "timed_out",
+            }),
+            WireReply::Error { code } if code == "socket_unavailable" => {
+                Err(ExistingCaptureError {
+                    code: Code::Unavailable,
+                    reason: "daemon_unavailable",
+                })
+            }
+            WireReply::Error { code } if code == "resource_limit" => Err(ExistingCaptureError {
+                code: Code::RateLimited,
+                reason: "rate_limited",
+            }),
+            WireReply::Error { .. } => Err(ExistingCaptureError {
+                code: Code::Unavailable,
+                reason: "unavailable",
+            }),
             WireReply::Ok { result }
                 if result.text.len() < MAX_FRAME
                     && result.text.lines().count() <= 50
@@ -408,32 +491,37 @@ pub(super) async fn existing_capture(
             {
                 Ok(result)
             }
-            _ => Err(Code::Unavailable),
+            _ => Err(ExistingCaptureError {
+                code: Code::Unavailable,
+                reason: "unavailable",
+            }),
         }
     })
     .await
-    .map_err(|_| Code::Unavailable)?;
+    .map_err(|_| ExistingCaptureError {
+        code: Code::Unavailable,
+        reason: "unavailable",
+    })?;
 
-    let outcome = match &result {
-        Ok(snap) => format!("ok:{}", snap.text.len()),
-        Err(_) => "unavailable".into(),
-    };
-    let audit_record = current;
-    let audit_target = target;
-    let _ = issuer
-        .run_authority(move |authority| {
-            let state = authority.locked()?;
-            audit(
-                &state,
-                &audit_record,
-                "existing_pane_view_complete",
-                &audit_target,
-                &outcome,
-                None,
-            )
-            .map_err(|_| super::authority::AuthorityError::Storage)
-        })
-        .await;
+    if let Err(err) = &result {
+        let outcome = err.reason.to_owned();
+        let audit_record = current;
+        let audit_target = target;
+        let _ = issuer
+            .run_authority(move |authority| {
+                let state = authority.locked()?;
+                audit(
+                    &state,
+                    &audit_record,
+                    "existing_pane_view_complete",
+                    &audit_target,
+                    &outcome,
+                    None,
+                )
+                .map_err(|_| super::authority::AuthorityError::Storage)
+            })
+            .await;
+    }
     result
 }
 

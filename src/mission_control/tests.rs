@@ -6150,6 +6150,9 @@ fn herdr_existing_pane_end_to_end() {
         .output()
         .is_err()
     {
+        if std::env::var_os("XMSG_EXECUTOR_REQUIRE_HERDR").is_some_and(|v| v == "1") {
+            panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but herdr is not installed");
+        }
         return;
     }
 
@@ -6184,10 +6187,15 @@ fn herdr_existing_pane_end_to_end() {
         .unwrap();
     let herdr_sock = sess_dir.join("herdr.sock");
     let wait_sock = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < wait_sock && !herdr_sock.exists() {
+    while std::time::Instant::now() < wait_sock
+        && std::os::unix::net::UnixStream::connect(&herdr_sock).is_err()
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(herdr_sock.exists(), "scratch herdr.sock did not appear");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&herdr_sock).is_ok(),
+        "scratch herdr.sock did not accept connections"
+    );
     let _herdr_guard = ChildGuard(herdr_child);
 
     let herdr_rpc = |method: &str, params: Value| -> Value {
@@ -6204,7 +6212,21 @@ fn herdr_existing_pane_end_to_end() {
         "workspace.create",
         json!({"cwd": dir.path(), "label": "e2e"}),
     );
-    std::thread::sleep(Duration::from_millis(600));
+    let wait_shell = std::time::Instant::now() + Duration::from_secs(5);
+    let mut shell_ready = false;
+    while std::time::Instant::now() < wait_shell {
+        let info = herdr_rpc("pane.process_info", json!({"pane_id": "w1:p1"}));
+        if info["result"]["process_info"]["shell_pid"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+        {
+            shell_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(shell_ready, "w1:p1 shell_pid did not appear");
     let sentinel = "MC_E2E_PANE_SENTINEL_9CFP";
     herdr_rpc(
         "pane.send_input",
@@ -6421,7 +6443,9 @@ fn herdr_existing_pane_end_to_end() {
         .spawn()
         .unwrap();
     let wait_lc = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < wait_lc && !lifecycle_sock.exists() {
+    while std::time::Instant::now() < wait_lc
+        && std::os::unix::net::UnixStream::connect(&lifecycle_sock).is_err()
+    {
         if let Ok(Some(status)) = exec_child.try_wait() {
             let mut err = String::new();
             if let Some(mut s) = exec_child.stderr.take() {
@@ -6433,8 +6457,8 @@ fn herdr_existing_pane_end_to_end() {
     }
     let _exec_guard = ChildGuard(exec_child);
     assert!(
-        lifecycle_sock.exists(),
-        "executor lifecycle.sock did not appear"
+        std::os::unix::net::UnixStream::connect(&lifecycle_sock).is_ok(),
+        "executor lifecycle.sock did not accept connections"
     );
 
     // 4. Connect through real Mission Control WebSocket and exercise all cases.
@@ -6681,4 +6705,224 @@ fn herdr_existing_pane_end_to_end() {
     });
 
     stop_http.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn herdr_existing_pane_ws_security_and_nonblocking() {
+    use super::request::{decode_for_role_with_public, Code};
+    use futures_util::{SinkExt, StreamExt};
+    use hyper::header::{self, HeaderValue};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    // 1. Viewer refusal on all three existing-pane request types.
+    for raw in [
+        r#"{"v":1,"type":"existing_pane_view","id":1,"node":"n1","session_id":"s1"}"#,
+        r#"{"v":1,"type":"existing_pane_policy_get","id":2,"node":"n1"}"#,
+        r#"{"v":1,"type":"existing_pane_policy_set","id":3,"node":"n1","all":true}"#,
+    ] {
+        assert_eq!(
+            decode_for_role_with_public(raw.as_bytes(), 16, 4096, true, false, false)
+                .unwrap_err()
+                .code,
+            Code::Forbidden
+        );
+    }
+
+    // 2. Non-blocking policy JoinSet + node-masked mid-read withholding and audit accuracy.
+    let dir = tempfile::tempdir().unwrap();
+    let sock_dir = dir.path().join("exec");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &sock_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let silent_sock = sock_dir.join("silent.sock");
+    let silent_listener = UnixListener::bind(&silent_sock).unwrap();
+    std::fs::set_permissions(
+        &silent_sock,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let stop_silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_silent_flag = stop_silent.clone();
+    let silent_thread = std::thread::spawn(move || {
+        silent_listener.set_nonblocking(true).unwrap();
+        let mut held = Vec::new();
+        while !stop_silent_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok((s, _)) = silent_listener.accept() {
+                held.push(s);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let mask_sock = sock_dir.join("mask.sock");
+    let mask_listener = UnixListener::bind(&mask_sock).unwrap();
+    std::fs::set_permissions(
+        &mask_sock,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let oidc = crate::enroll_oidc::signed_fixture::Fixture::new_at(
+            crate::storage::now_epoch_secs(),
+        )
+        .await;
+        let mc_dir = tempfile::tempdir().unwrap();
+        let (mut issuer_s, _) = transport_fixture(&oidc, &mc_dir).await;
+        Arc::get_mut(&mut issuer_s).unwrap().config.executor = Some(
+            serde_json::from_value(json!({
+                "lifecycle_socket": silent_sock,
+                "node": "fixture.node",
+                "observe": true,
+            }))
+            .unwrap(),
+        );
+        let collector_s =
+            crate::observe_collector::tests::Fixture::command_fixture(issuer_s.clone()).await;
+        let (browser_s, _, _) = transport_owner_records(&issuer_s, &oidc.issuer());
+        let mut url_s = reqwest::Url::parse(&collector_s.url).unwrap();
+        url_s.set_scheme("ws").unwrap();
+        url_s.set_path("/v1/mission-control/session");
+        let mut req_s = url_s.as_str().into_client_request().unwrap();
+        req_s.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("xmsg.mission-control.v1"),
+        );
+        req_s.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={}", browser_s.handle)).unwrap(),
+        );
+        req_s.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&issuer_s.config.public_origin).unwrap(),
+        );
+        let (mut ws_s, _) = tokio_tungstenite::connect_async(req_s).await.unwrap();
+        ws_s.send(Message::Text(
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["observe","pane_view"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws_s.next().await.unwrap().unwrap();
+
+        // Send policy_get to silent executor, then immediately send an unrelated request.
+        ws_s.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_policy_get","id":2,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws_s.send(Message::Text(
+            json!({"v":1,"type":"unknown_type_test","id":3})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(500), ws_s.next())
+            .await
+            .expect("unrelated subscribe must not be blocked by silent policy_get")
+            .unwrap()
+            .unwrap();
+        let first_val: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(first_val["re"], 3, "unrelated request must answer immediately: {first_val}");
+
+        // Masking the node during existing_pane_view must return not_found_or_denied without closing WS or auditing ok:*.
+        let mc_dir2 = tempfile::tempdir().unwrap();
+        let (mut issuer_m, _) = transport_fixture(&oidc, &mc_dir2).await;
+        Arc::get_mut(&mut issuer_m).unwrap().config.executor = Some(
+            serde_json::from_value(json!({
+                "lifecycle_socket": mask_sock,
+                "node": "fixture.node",
+                "observe": true,
+            }))
+            .unwrap(),
+        );
+        let collector_m =
+            crate::observe_collector::tests::Fixture::command_fixture(issuer_m.clone()).await;
+        let (browser_m, _, _) = transport_owner_records(&issuer_m, &oidc.issuer());
+        let mut url_m = reqwest::Url::parse(&collector_m.url).unwrap();
+        url_m.set_scheme("ws").unwrap();
+        url_m.set_path("/v1/mission-control/session");
+        let mut req_m = url_m.as_str().into_client_request().unwrap();
+        req_m.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("xmsg.mission-control.v1"),
+        );
+        req_m.headers_mut().insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={}", browser_m.handle)).unwrap(),
+        );
+        req_m.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_str(&issuer_m.config.public_origin).unwrap(),
+        );
+        let (mut ws_m, _) = tokio_tungstenite::connect_async(req_m).await.unwrap();
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["observe","pane_view"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws_m.next().await.unwrap().unwrap();
+
+        let issuer_mask_clone = issuer_m.clone();
+        let mask_thread = std::thread::spawn(move || {
+            let (mut s, _) = mask_listener.accept().unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(&s).read_line(&mut line);
+            issuer_mask_clone
+                .authority
+                .set_node_masked("fixture.node", true)
+                .unwrap();
+            let reply = json!({"status":"ok","result":{"text":"secret pane text","truncated":false,"unlocked_by":"this_session"}});
+            let _ = writeln!(s, "{reply}");
+        });
+
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_view","id":2,"node":"fixture.node","session_id":"s1"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let reply = ws_m.next().await.unwrap().unwrap();
+        let reply_val: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply_val["type"], "error");
+        assert_eq!(reply_val["re"], 2);
+        assert_eq!(reply_val["code"], "not_found_or_denied");
+
+        // Verify WS is still open by sending subscribe.
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"subscribe","id":3,"sub":"after_mask","scope":{"kind":"fleet"}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let after = ws_m.next().await.unwrap().unwrap();
+        let after_val: Value = serde_json::from_str(after.to_text().unwrap()).unwrap();
+        assert_eq!(after_val["re"], 3, "ws must remain open after masked frame: {after_val}");
+        mask_thread.join().unwrap();
+    });
+
+    stop_silent.store(true, std::sync::atomic::Ordering::Relaxed);
+    silent_thread.join().unwrap();
 }
