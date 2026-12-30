@@ -12779,7 +12779,8 @@ fn policy_revision_restart_refuses_spawn_intent_and_waiting_pane_without_abortin
     let _ = fake_handle.join();
     let _ = fake_handle2.join();
 
-    // session-1 (`spawn_intent`) must be settled as `unknown` (never `running`, go_file never written).
+    // session-1 (`spawn_intent`) must be settled as `unknown` (never `running`, go_file never written),
+    // and the owner can still stop it.
     let obs1 = reconciled
         .iter()
         .find(|o| o.identity.session_id == s1)
@@ -12789,6 +12790,28 @@ fn policy_revision_restart_refuses_spawn_intent_and_waiting_pane_without_abortin
         !go_file.exists(),
         "waiting pane go file must not be written"
     );
+    let stop1 = service2
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "req-stop-spawn-intent".into(),
+                target: Some(Target::Execution {
+                    session_id: s1.clone(),
+                    generation: 1,
+                }),
+                action: Action::Stop(crate::protocol::EmptyArgs {}),
+                deadline: None,
+            },
+            now + 2,
+        )
+        .unwrap();
+    assert_eq!(
+        stop1.receipt.authorization,
+        crate::protocol::Authorization::Allowed {
+            policy_revision: "2".into()
+        }
+    );
 
     // session-2 (already `running`) must be re-adopted cleanly while keeping its original policy_revision = 1.
     let obs2 = reconciled
@@ -12797,4 +12820,55 @@ fn policy_revision_restart_refuses_spawn_intent_and_waiting_pane_without_abortin
         .unwrap();
     assert_eq!(obs2.state, ExecutionState::Running);
     assert_eq!(obs2.identity.policy_revision, 1);
+
+    // 4. Marked `unknown` after running -> revision raised to 3 -> re-adopted back to `running` and stoppable.
+    {
+        let mut j = service2.journal.lock().unwrap();
+        j.mark_execution(&id2, false).unwrap();
+        assert_eq!(
+            j.execution(&s2, 1).unwrap().unwrap().state,
+            ExecutionState::Unknown
+        );
+    }
+    f.config.revision = 3;
+    f.config.grants.push(crate::auth::Grant {
+        principal: "worker".into(),
+        verb: crate::protocol::Verb::Stop,
+        target: crate::auth::GrantTarget::Session {
+            session_id: s2.clone(),
+            generation: 1,
+        },
+    });
+    let service3 = restarted_serve(&f);
+    {
+        let mut j = service3.journal.lock().unwrap();
+        j.readopt_running(&id2, std::process::id(), 0, now + 3)
+            .unwrap();
+        assert_eq!(
+            j.execution(&s2, 1).unwrap().unwrap().state,
+            ExecutionState::Running
+        );
+    }
+    let stop2 = service3
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "req-stop-after-unknown".into(),
+                target: Some(Target::Execution {
+                    session_id: s2.clone(),
+                    generation: 1,
+                }),
+                action: Action::Stop(crate::protocol::EmptyArgs {}),
+                deadline: None,
+            },
+            now + 4,
+        )
+        .unwrap();
+    assert_eq!(
+        stop2.receipt.authorization,
+        crate::protocol::Authorization::Allowed {
+            policy_revision: "3".into()
+        }
+    );
 }
