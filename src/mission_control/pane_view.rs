@@ -310,6 +310,202 @@ pub(super) async fn capture(
     result
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExistingSnapshot {
+    pub text: String,
+    pub truncated: bool,
+    pub unlocked_by: String,
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExistingPolicy {
+    pub enabled: bool,
+    pub all_enabled: bool,
+    pub session_override: Option<String>,
+    pub unlocked_by: Option<String>,
+}
+
+fn owner_configured(
+    issuer: &Issuer,
+    state: &State,
+    record: &Record,
+    node: &str,
+) -> Result<PathBuf, Code> {
+    let current = state
+        .command_record(&record.record_id)
+        .map_err(|_| Code::NotFoundOrDenied)?;
+    if current.class != Class::Browser || current.grants != Grants::Owner || state.node_masked(node)
+    {
+        return Err(Code::NotFoundOrDenied);
+    }
+    let exec = issuer
+        .config
+        .executor
+        .as_ref()
+        .filter(|exec| exec.observe && exec.node == node)
+        .ok_or(Code::NotFoundOrDenied)?;
+    Ok(exec.lifecycle_socket.clone())
+}
+
+pub(super) async fn existing_capture(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    node: &str,
+    session_id: &str,
+) -> Result<ExistingSnapshot, Code> {
+    let target = Scope::LiveView {
+        node: node.to_owned(),
+        session_id: session_id.to_owned(),
+        generation: 1,
+    };
+    let (socket, current, slot) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let current = state
+            .command_record(&record.record_id)
+            .map_err(|_| Code::NotFoundOrDenied)?;
+        let exec = configured(issuer, &current)
+            .filter(|exec| exec.node == node)
+            .ok_or(Code::NotFoundOrDenied)?;
+        if state.node_masked(node) {
+            return Err(Code::NotFoundOrDenied);
+        }
+        issuer
+            .pane_budget
+            .reserve(&record.record_id, Instant::now())?;
+        let slot = Slot {
+            issuer: issuer.clone(),
+            record: record.record_id.clone(),
+        };
+        audit(
+            &state,
+            &current,
+            "existing_pane_view_intent",
+            &target,
+            "started",
+            None,
+        )?;
+        (exec.lifecycle_socket.clone(), current, slot)
+    };
+    let sid = session_id.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let call = json!({"existing_pane_view": {"session_id": sid}});
+        let response =
+            super::executor_wire::exchange_bounded::<ExistingSnapshot>(&socket, &call, MAX_FRAME)
+                .map_err(|_| Code::Unavailable)?;
+        match response {
+            WireReply::Error { code } if code == "grant_denied" => Err(Code::NotFoundOrDenied),
+            WireReply::Error { code } if code == "stale_generation" => Err(Code::NotFoundOrDenied),
+            WireReply::Error { code } if code == "not_supported" => Err(Code::NotFoundOrDenied),
+            WireReply::Error { code } if code == "resource_limit" => Err(Code::RateLimited),
+            WireReply::Error { .. } => Err(Code::Unavailable),
+            WireReply::Ok { result }
+                if result.text.len() < MAX_FRAME
+                    && result.text.lines().count() <= 50
+                    && result.text.chars().all(|c| c == '\n' || !c.is_control()) =>
+            {
+                Ok(result)
+            }
+            _ => Err(Code::Unavailable),
+        }
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?;
+
+    let outcome = match &result {
+        Ok(snap) => format!("ok:{}", snap.text.len()),
+        Err(_) => "unavailable".into(),
+    };
+    let audit_record = current;
+    let audit_target = target;
+    let _ = issuer
+        .run_authority(move |authority| {
+            let state = authority.locked()?;
+            audit(
+                &state,
+                &audit_record,
+                "existing_pane_view_complete",
+                &audit_target,
+                &outcome,
+                None,
+            )
+            .map_err(|_| super::authority::AuthorityError::Storage)
+        })
+        .await;
+    result
+}
+
+pub(super) async fn existing_policy_get(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    node: &str,
+    session_id: Option<&str>,
+) -> Result<ExistingPolicy, Code> {
+    let socket = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        owner_configured(issuer, &state, record, node)?
+    };
+    let sid = session_id.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let call = json!({"existing_pane_policy": {"session_id": sid}});
+        match super::executor_wire::exchange_bounded::<ExistingPolicy>(&socket, &call, MAX_FRAME) {
+            Ok(WireReply::Ok { result }) => Ok(result),
+            Ok(WireReply::Error { code })
+                if matches!(code.as_str(), "peer_uid" | "grant_denied") =>
+            {
+                Err(Code::NotFoundOrDenied)
+            }
+            _ => Err(Code::Unavailable),
+        }
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?
+}
+
+pub(super) async fn existing_policy_set(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    node: &str,
+    all: Option<bool>,
+    session_id: Option<&str>,
+    mode: Option<&str>,
+) -> Result<ExistingPolicy, Code> {
+    let (socket, principal) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let socket = owner_configured(issuer, &state, record, node)?;
+        (socket, record.principal.clone())
+    };
+    let sid = session_id.map(str::to_owned);
+    let mode = mode.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let call = json!({
+            "existing_pane_set": {
+                "all": all,
+                "session_id": sid,
+                "mode": mode,
+                "actor": principal,
+            }
+        });
+        match super::executor_wire::exchange_bounded::<ExistingPolicy>(&socket, &call, MAX_FRAME) {
+            Ok(WireReply::Ok { result }) => Ok(result),
+            Ok(WireReply::Error { code }) if code == "resource_limit" => Err(Code::RateLimited),
+            Ok(WireReply::Error { code })
+                if matches!(
+                    code.as_str(),
+                    "peer_uid" | "grant_denied" | "malformed_frame"
+                ) =>
+            {
+                Err(Code::NotFoundOrDenied)
+            }
+            _ => Err(Code::Unavailable),
+        }
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RemoteReply {

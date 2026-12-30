@@ -38,6 +38,19 @@ enum Invocation {
         role: String,
         session_address: String,
     },
+    ExistingPaneStatus {
+        config: PathBuf,
+        session_id: Option<String>,
+    },
+    ExistingPaneSetAll {
+        config: PathBuf,
+        enabled: bool,
+    },
+    ExistingPaneSetSession {
+        config: PathBuf,
+        session_id: String,
+        mode: crate::existing_pane::OverrideMode,
+    },
     Version,
 }
 fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, ErrorCode> {
@@ -51,6 +64,56 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
             return Err(ErrorCode::MalformedFrame);
         }
         return Ok(Invocation::Call(file));
+    }
+    if args.len() >= 4 && args[0] == "existing-pane" && args[1] == "--config" {
+        let config = PathBuf::from(&args[2]);
+        if !config.is_absolute() {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
+        match args[3].to_str() {
+            Some("status") if args.len() == 4 => {
+                return Ok(Invocation::ExistingPaneStatus {
+                    config,
+                    session_id: None,
+                });
+            }
+            Some("status") if args.len() == 6 && args[4] == "--session" => {
+                let sid = args[5]
+                    .to_str()
+                    .ok_or(ErrorCode::MalformedFrame)?
+                    .to_owned();
+                return Ok(Invocation::ExistingPaneStatus {
+                    config,
+                    session_id: Some(sid),
+                });
+            }
+            Some("set-all") if args.len() == 5 => {
+                let enabled = match args[4].to_str() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(ErrorCode::MalformedFrame),
+                };
+                return Ok(Invocation::ExistingPaneSetAll { config, enabled });
+            }
+            Some("set-session") if args.len() == 6 => {
+                let session_id = args[4]
+                    .to_str()
+                    .ok_or(ErrorCode::MalformedFrame)?
+                    .to_owned();
+                let mode = match args[5].to_str() {
+                    Some("on") => crate::existing_pane::OverrideMode::On,
+                    Some("off") => crate::existing_pane::OverrideMode::Off,
+                    Some("unset") => crate::existing_pane::OverrideMode::Unset,
+                    _ => return Err(ErrorCode::MalformedFrame),
+                };
+                return Ok(Invocation::ExistingPaneSetSession {
+                    config,
+                    session_id,
+                    mode,
+                });
+            }
+            _ => return Err(ErrorCode::InvalidConfiguration),
+        }
     }
     if args.len() == 5
         && args[0] == "owner-disable"
@@ -163,6 +226,56 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
             Invocation::Check(file)
         });
     }
+    if args.len() >= 4 && args[0] == "existing-pane" && args[1] == "--config" {
+        let config = PathBuf::from(&args[2]);
+        if !config.is_absolute() {
+            return Err(ErrorCode::InvalidConfiguration);
+        }
+        match args[3].to_str() {
+            Some("status") if args.len() == 4 => {
+                return Ok(Invocation::ExistingPaneStatus {
+                    config,
+                    session_id: None,
+                });
+            }
+            Some("status") if args.len() == 6 && args[4] == "--session" => {
+                let sid = args[5]
+                    .to_str()
+                    .ok_or(ErrorCode::MalformedFrame)?
+                    .to_owned();
+                return Ok(Invocation::ExistingPaneStatus {
+                    config,
+                    session_id: Some(sid),
+                });
+            }
+            Some("set-all") if args.len() == 5 => {
+                let enabled = match args[4].to_str() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => return Err(ErrorCode::MalformedFrame),
+                };
+                return Ok(Invocation::ExistingPaneSetAll { config, enabled });
+            }
+            Some("set-session") if args.len() == 6 => {
+                let session_id = args[4]
+                    .to_str()
+                    .ok_or(ErrorCode::MalformedFrame)?
+                    .to_owned();
+                let mode = match args[5].to_str() {
+                    Some("on") => crate::existing_pane::OverrideMode::On,
+                    Some("off") => crate::existing_pane::OverrideMode::Off,
+                    Some("unset") => crate::existing_pane::OverrideMode::Unset,
+                    _ => return Err(ErrorCode::MalformedFrame),
+                };
+                return Ok(Invocation::ExistingPaneSetSession {
+                    config,
+                    session_id,
+                    mode,
+                });
+            }
+            _ => return Err(ErrorCode::InvalidConfiguration),
+        }
+    }
     if args.len() == 5
         && args[0] == "runtime"
         && args[1] == "--manifest-fd"
@@ -228,6 +341,54 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
             )?;
             println!(
                 "runtime disabled at policy revision {changed}; native stopping is not confirmed"
+            );
+            Ok(())
+        }
+        Invocation::ExistingPaneStatus { config, session_id } => {
+            let configuration = RuntimeConfig::read(&config)?;
+            let req = serde_json::json!({ "existing_pane_policy": { "session_id": session_id } });
+            let policy: crate::existing_pane::EffectivePolicy =
+                crate::existing_pane::exchange_lifecycle(
+                    &configuration.paths.lifecycle_socket,
+                    &req,
+                )?;
+            println!(
+                "{}",
+                serde_json::to_string(&policy).map_err(|_| ErrorCode::Storage)?
+            );
+            Ok(())
+        }
+        Invocation::ExistingPaneSetAll { config, enabled } => {
+            let configuration = RuntimeConfig::read(&config)?;
+            let req = serde_json::json!({ "existing_pane_set": { "all": enabled } });
+            let policy: crate::existing_pane::EffectivePolicy =
+                crate::existing_pane::exchange_lifecycle(
+                    &configuration.paths.lifecycle_socket,
+                    &req,
+                )?;
+            println!(
+                "{}",
+                serde_json::to_string(&policy).map_err(|_| ErrorCode::Storage)?
+            );
+            Ok(())
+        }
+        Invocation::ExistingPaneSetSession {
+            config,
+            session_id,
+            mode,
+        } => {
+            let configuration = RuntimeConfig::read(&config)?;
+            let req = serde_json::json!({
+                "existing_pane_set": { "session_id": session_id, "mode": mode }
+            });
+            let policy: crate::existing_pane::EffectivePolicy =
+                crate::existing_pane::exchange_lifecycle(
+                    &configuration.paths.lifecycle_socket,
+                    &req,
+                )?;
+            println!(
+                "{}",
+                serde_json::to_string(&policy).map_err(|_| ErrorCode::Storage)?
             );
             Ok(())
         }
