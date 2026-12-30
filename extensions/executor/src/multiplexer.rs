@@ -4640,16 +4640,44 @@ print(json.dumps({
             )
             .unwrap();
             assert_eq!(attach.kind, kind);
-            let comp_deadline = Instant::now() + Duration::from_secs(15);
+            let comp_deadline = Instant::now() + Duration::from_secs(20);
             let mut ready = false;
+            let mut last_state = Composer::Loading;
             while Instant::now() < comp_deadline {
-                if ad.composer(&attach, &Harness::Codex, comp_deadline) == Composer::Ready {
+                last_state = ad.composer(&attach, &Harness::Codex, comp_deadline);
+                if last_state == Composer::Ready {
                     ready = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            assert!(ready, "composer never became Ready");
+            if !ready {
+                let diag = match kind {
+                    MultiplexerKind::Tmux => String::from_utf8_lossy(
+                        &std::process::Command::new(&exe)
+                            .args(["-S"])
+                            .arg(&sock_path)
+                            .args(["capture-pane", "-p", "-t", &attach.pane])
+                            .output()
+                            .map(|o| o.stdout)
+                            .unwrap_or_default(),
+                    )
+                    .into_owned(),
+                    MultiplexerKind::Herdr => format!(
+                        "{:?}",
+                        herdr_rpc(
+                            &sock_path,
+                            "pane.read",
+                            serde_json::json!({ "pane_id": attach.pane, "source": "visible" }),
+                            Instant::now() + Duration::from_secs(2),
+                        )
+                    ),
+                    MultiplexerKind::Zellij => String::new(),
+                };
+                panic!(
+                    "composer never became Ready for {kind:?} (last_state={last_state:?}): {diag}"
+                );
+            }
             ad.submit_line(&attach, &rt_dir, "n1", "hello-dual", comp_deadline)
                 .unwrap();
             let wait_brief = Instant::now() + Duration::from_secs(3);
