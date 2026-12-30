@@ -5327,6 +5327,7 @@ print(json.dumps({
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn np_full_listener(
         dir: &Path,
     ) -> (std::os::unix::net::UnixListener, Vec<UnixStream>, PathBuf) {
@@ -5342,16 +5343,18 @@ print(json.dumps({
         (l, held, sock)
     }
 
+    #[cfg(target_os = "linux")]
     fn np_cpu() -> Duration {
         let mut t: libc::timespec = unsafe { std::mem::zeroed() };
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
         Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn np_eagain_bounded_and_idle() {
         let d = tempfile::tempdir().unwrap();
-        let (_l, held, sock) = np_full_listener(d.path());
+        let (_l, _held, sock) = np_full_listener(d.path());
         let (t, c) = (Instant::now(), np_cpu());
         let r = herdr_rpc(
             &sock,
@@ -5359,18 +5362,17 @@ print(json.dumps({
             serde_json::json!({}),
             t + Duration::from_millis(600),
         );
-        println!(
-            "NP eagain held={} r={r:?} wall={:?} cpu={:?}",
-            held.len(),
-            t.elapsed(),
-            np_cpu() - c
-        );
+        let wall = t.elapsed();
+        let cpu = np_cpu() - c;
+        assert!(matches!(r, Err(ErrorCode::DeadlineExpired)));
         assert!(
-            matches!(r, Err(ErrorCode::DeadlineExpired))
-                && t.elapsed() < Duration::from_millis(700)
+            wall >= Duration::from_millis(550) && wall < Duration::from_secs(5),
+            "wall={wall:?}"
         );
+        assert!(cpu < Duration::from_millis(100), "busy loop cpu={cpu:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn np_eagain_recovers() {
         let d = tempfile::tempdir().unwrap();
@@ -5380,9 +5382,7 @@ print(json.dumps({
             let c = l.accept().unwrap();
             (l, c)
         });
-        let t = Instant::now();
-        let r = connect_unix_before(&sock, t + Duration::from_secs(2));
-        println!("NP eagain recover ok={} after {:?}", r.is_ok(), t.elapsed());
+        let r = connect_unix_before(&sock, Instant::now() + Duration::from_secs(2));
         assert!(r.is_ok());
         h.join().unwrap();
     }

@@ -4605,6 +4605,23 @@ else:
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::PermissionsExt;
 
+        if std::env::var_os("XMSG_TEST_HERDR_ENV_CHILD").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "multiplexer::managed_codex::tests::managed_codex_forwards_herdr_env_only_with_exit_status_path",
+                ])
+                .env("XMSG_TEST_HERDR_ENV_CHILD", "1")
+                .env("HERDR_SESSION", "mc-herdr-sess")
+                .env("HERDR_SOCKET_PATH", "/tmp/mc-herdr.sock")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let py = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|p| p.join("python3"))
@@ -4653,26 +4670,12 @@ else:
         std::fs::create_dir_all(&dir_t).unwrap();
         std::fs::set_permissions(&dir_h, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&dir_t, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let prev_sess = std::env::var_os("HERDR_SESSION");
-        let prev_sock = std::env::var_os("HERDR_SOCKET_PATH");
-        unsafe {
-            std::env::set_var("HERDR_SESSION", "mc-herdr-sess");
-            std::env::set_var("HERDR_SOCKET_PATH", "/tmp/mc-herdr.sock");
-        }
         let _ = run(
             make_handoff(&dump_herdr, Some(dir_h.join("terminal-exit-status"))),
             &dir_h,
             2500,
         );
         let _ = run(make_handoff(&dump_tmux, None), &dir_t, 2500);
-        match prev_sess {
-            Some(v) => unsafe { std::env::set_var("HERDR_SESSION", v) },
-            None => unsafe { std::env::remove_var("HERDR_SESSION") },
-        }
-        match prev_sock {
-            Some(v) => unsafe { std::env::set_var("HERDR_SOCKET_PATH", v) },
-            None => unsafe { std::env::remove_var("HERDR_SOCKET_PATH") },
-        }
         let herdr_env = std::fs::read_to_string(&dump_herdr).unwrap();
         assert!(
             herdr_env.contains("HERDR_SESSION=mc-herdr-sess"),
