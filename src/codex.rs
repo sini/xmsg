@@ -4363,16 +4363,36 @@ mod readonly_attribution_tests {
             .execute("DELETE FROM instance_seen", [])
             .unwrap();
         OBSERVATION_LOCK_TIMES.with(|times| times.set(Default::default()));
+        // A loaded machine can take the scan's wall-clock budget away, so the scan gets a long
+        // one here and the thread's own processor time is held to the shipped budget.
+        crate::observe_snapshot::TEST_SCAN_BUDGET
+            .with(|budget| budget.set(Some(std::time::Duration::from_secs(60))));
         let start = std::time::Instant::now();
+        let cpu_start = thread_cpu_time();
         let (records, partial) = crate::observe_snapshot::scan_at(state, start);
+        let cpu = thread_cpu_time() - cpu_start;
+        crate::observe_snapshot::TEST_SCAN_BUDGET.with(|budget| budget.set(None));
         let current = records
             .iter()
             .filter(|row| row.state == crate::observe_export::RegistrationState::Registered)
             .count();
         let (lock_total, lock_peak) = OBSERVATION_LOCK_TIMES.with(|times| times.get());
-        eprintln!("200-root observation scan: {current} current in {:?}, runtime lock total {lock_total:?}, max {lock_peak:?}", start.elapsed());
+        eprintln!("200-root observation scan: {current} current in {:?}, processor time {cpu:?}, runtime lock total {lock_total:?}, max {lock_peak:?}", start.elapsed());
         assert!(!partial);
         assert_eq!(current, 200);
+        assert!(
+            cpu < crate::observe_snapshot::CODEX_REGISTRATION_SCAN_BUDGET,
+            "200 roots used {cpu:?} of processor time"
+        );
+    }
+
+    fn thread_cpu_time() -> std::time::Duration {
+        let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
+            0
+        );
+        std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
     }
 
     fn inventory_ids() -> impl Iterator<Item = String> {
