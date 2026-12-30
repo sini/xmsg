@@ -599,6 +599,224 @@ impl MultiplexerAdapter for Tmux {
     }
 }
 
+/// Rough prototype adapter for `herdr` (protocol 22, JSON-RPC over `herdr.sock`).
+#[allow(dead_code)]
+struct Herdr {
+    executable: PinnedExecutable,
+    socket: PathBuf,
+    session: String,
+    workspace_id: Option<String>,
+}
+
+#[allow(dead_code)]
+impl Herdr {
+    fn rpc_before(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, SupervisorError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorCode::DeadlineExpired.into());
+        }
+        let mut stream =
+            UnixStream::connect(&self.socket).map_err(|_| SupervisorError::BackendUnavailable)?;
+        let _ = stream.set_read_timeout(Some(remaining));
+        let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
+        let req = serde_json::json!({
+            "id": "1",
+            "method": method,
+            "params": params,
+        });
+        writeln!(stream, "{req}").map_err(|_| SupervisorError::BackendUnavailable)?;
+        let mut line = String::new();
+        let n = {
+            use std::io::BufRead;
+            std::io::BufReader::new(&stream).read_line(&mut line)
+        }
+        .map_err(|_| SupervisorError::BackendUnavailable)?;
+        if n == 0 {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        let resp: serde_json::Value =
+            serde_json::from_str(&line).map_err(|_| SupervisorError::Protocol)?;
+        if resp.get("error").is_some() {
+            return Err(SupervisorError::BackendUnavailable);
+        }
+        Ok(resp["result"].clone())
+    }
+
+    fn pane_text(&self, pane_id: &str, deadline: Instant) -> Result<String, SupervisorError> {
+        let res = self.rpc_before(
+            "pane.read",
+            serde_json::json!({
+                "pane_id": pane_id,
+                "source": "visible",
+            }),
+            deadline,
+        )?;
+        Ok(res["read"]["text"].as_str().unwrap_or_default().to_owned())
+    }
+}
+
+impl MultiplexerAdapter for Herdr {
+    fn prepare_server(&self, _directory: &Path, deadline: Instant) -> Result<(), SupervisorError> {
+        if self
+            .rpc_before("api.snapshot", serde_json::json!({}), deadline)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let mut command = Command::new(&self.executable.path);
+        command
+            .args(["--session", &self.session, "server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child =
+            xmsg::client::caller_attribution::with_fd_inheritance_gate(|| command.spawn())?;
+        while Instant::now() < deadline {
+            if self
+                .rpc_before("api.snapshot", serde_json::json!({}), deadline)
+                .is_ok()
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(SupervisorError::BackendUnavailable)
+    }
+
+    fn launch_command(&self, name: &str, workspace: &Path, program: &[OsString]) -> Command {
+        // Prototype note: `MultiplexerAdapter::launch_command` returns a `Command` (tmux legacy);
+        // replacing it with `fn launch(&self, ...)` lets Herdr and Zellij call their API directly.
+        let argv: Vec<String> = program
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let layout = serde_json::json!({
+            "workspace_id": self.workspace_id,
+            "focus": false,
+            "tab_label": name,
+            "root": {
+                "type": "pane",
+                "label": name,
+                "cwd": workspace.to_string_lossy(),
+                "command": argv,
+            }
+        });
+        let mut command = Command::new(&self.executable.path);
+        command
+            .args(["--session", &self.session, "api", "snapshot"])
+            .env("XMSG_HERDR_LAYOUT", layout.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    }
+
+    fn launched(&self, name: &str, output: &str) -> Result<TerminalAttach, SupervisorError> {
+        let mut parts = output.split_whitespace();
+        let (Some(pane), Some(pid)) = (parts.next(), parts.next()) else {
+            return Err(SupervisorError::Protocol);
+        };
+        let pid: u32 = pid.parse().map_err(|_| SupervisorError::Protocol)?;
+        if pane.is_empty() || pid == 0 {
+            return Err(SupervisorError::Protocol);
+        }
+        Ok(TerminalAttach {
+            kind: MultiplexerKind::Herdr,
+            session: name.to_owned(),
+            pane: pane.to_owned(),
+            pid,
+            socket: Some(self.socket.clone()),
+            command: format!(
+                "{} --session {} session attach {}",
+                shell_word(&self.executable.path),
+                self.session,
+                self.session
+            ),
+        })
+    }
+
+    fn exit_status(&self, _attach: &TerminalAttach) -> Option<i32> {
+        // herdr closes exited panes immediately and reports no exit code; `terminal-exec` writes it.
+        None
+    }
+
+    fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError> {
+        self.rpc_before(
+            "pane.send_input",
+            serde_json::json!({
+                "pane_id": attach.pane,
+                "keys": keys,
+            }),
+            Instant::now() + COMMAND_BOUND,
+        )?;
+        Ok(())
+    }
+
+    fn composer(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant) -> Composer {
+        let Ok(screen) = self.pane_text(&attach.pane, deadline) else {
+            return Composer::Loading;
+        };
+        starter_composer(harness, &screen)
+    }
+
+    fn submit_line(
+        &self,
+        attach: &TerminalAttach,
+        _directory: &Path,
+        _nonce: &str,
+        brief: &str,
+        deadline: Instant,
+    ) -> Result<(), SupervisorError> {
+        let line: String = brief
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        self.rpc_before(
+            "pane.send_input",
+            serde_json::json!({
+                "pane_id": attach.pane,
+                "text": line,
+                "keys": ["Enter"],
+            }),
+            deadline.min(Instant::now() + TERMINAL_INPUT_BOUND),
+        )?;
+        Ok(())
+    }
+
+    fn stop(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
+        if let Ok(info) = self.rpc_before(
+            "pane.process_info",
+            serde_json::json!({ "pane_id": attach.pane }),
+            Instant::now() + COMMAND_BOUND,
+        ) {
+            let shell_pid = info["process_info"]["shell_pid"].as_u64();
+            if shell_pid == Some(u64::from(attach.pid)) {
+                end_group(attach.pid)?;
+            }
+        }
+        let _ = self.rpc_before(
+            "pane.close",
+            serde_json::json!({ "pane_id": attach.pane }),
+            Instant::now() + COMMAND_BOUND,
+        );
+        if !gone(attach.pid, STOP_BOUND) {
+            return Err(SupervisorError::Unknown);
+        }
+        Ok(())
+    }
+
+    fn stop_failed_startup(&self, attach: &TerminalAttach) -> Result<(), SupervisorError> {
+        self.stop(attach)
+    }
+
+    fn abandon(&self, _name: &str) {}
+}
+
 /// A path as one shell word: bare when it needs no quoting, single-quoted otherwise.
 fn shell_word(path: &Path) -> String {
     let text = path.to_string_lossy();
