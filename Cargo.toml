@@ -127,6 +127,11 @@ path = "tests/ancestor_walk.rs"
 required-features = ["daemon"]
 
 [[test]]
+name = "claude_continued_session"
+path = "tests/claude_continued_session.rs"
+required-features = ["daemon"]
+
+[[test]]
 name = "claude_lstart_macos"
 path = "tests/claude_lstart_macos.rs"
 required-features = ["daemon"]
