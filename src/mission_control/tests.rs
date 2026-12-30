@@ -6442,10 +6442,9 @@ fn herdr_existing_pane_end_to_end() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let wait_lc = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < wait_lc
-        && std::os::unix::net::UnixStream::connect(&lifecycle_sock).is_err()
-    {
+    let wait_lc = std::time::Instant::now() + Duration::from_secs(10);
+    let mut lc_ready = false;
+    while std::time::Instant::now() < wait_lc {
         if let Ok(Some(status)) = exec_child.try_wait() {
             let mut err = String::new();
             if let Some(mut s) = exec_child.stderr.take() {
@@ -6453,12 +6452,31 @@ fn herdr_existing_pane_end_to_end() {
             }
             panic!("xmsg-executor exited early ({status}): {err}");
         }
+        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&lifecycle_sock) {
+            use std::io::{BufRead, BufReader, Write};
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+            if s.write_all(b"{\"existing_pane_policy\":{\"session_id\":null}}\n")
+                .is_ok()
+            {
+                let mut line = String::new();
+                if BufReader::new(s).read_line(&mut line).unwrap_or(0) > 0
+                    && serde_json::from_str::<Value>(&line)
+                        .ok()
+                        .and_then(|v| v["status"].as_str().map(|st| st == "ok"))
+                        == Some(true)
+                {
+                    lc_ready = true;
+                    break;
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     let _exec_guard = ChildGuard(exec_child);
     assert!(
-        std::os::unix::net::UnixStream::connect(&lifecycle_sock).is_ok(),
-        "executor lifecycle.sock did not accept connections"
+        lc_ready,
+        "executor lifecycle.sock did not answer policy probe"
     );
 
     // 4. Connect through real Mission Control WebSocket and exercise all cases.

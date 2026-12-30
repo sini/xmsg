@@ -10,6 +10,7 @@ import {
   executorSelection,
   mergeExistingPanePolicy,
   paneErrorReason,
+  recordExistingPolicyError,
   sessionPanel,
   type ExistingPanePolicyState,
   type TreeSelection,
@@ -731,17 +732,17 @@ class MissionControlClient {
     if (msg.type === "error" && this.existingPolicyInFlight && msg.re === this.existingPolicyInFlight.id) {
       const flight = this.existingPolicyInFlight;
       this.existingPolicyInFlight = null;
-      if (flight.kind === "get") {
-        if (this.existingPolicyRequestKey === flight.key) {
-          this.existingPolicyRequestKey = null;
-          this.existingPolicyRetryAt = performance.now() + 2000;
-        }
-        this.existingPanePolicyError = "Could not load pane setting; retrying.";
-      } else {
-        this.existingPanePolicyError = msg.code === "rate_limited"
-          ? "Could not update pane setting (rate limited or override limit reached)."
-          : "Could not update pane setting.";
+      const next = recordExistingPolicyError(
+        flight,
+        this.existingPolicyRequestKey,
+        msg.code,
+        performance.now(),
+      );
+      this.existingPolicyRequestKey = next.requestKey;
+      if (next.retryAt !== null) {
+        this.existingPolicyRetryAt = next.retryAt;
       }
+      this.existingPanePolicyError = next.error;
       this.renderNow();
       return true;
     }
