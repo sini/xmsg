@@ -310,12 +310,40 @@ version is **version 3**:
 Strict typed readers refuse unknown fields, so daemon and local clients are upgraded in coordinated order rather than keeping long-lived reader opt-in shims. This procedure orders managed readers around the switch and bounds any post-switch incompatibility window; a stale strict reader fails loudly without exposing or losing data.
 
 1. **Gateway first (only where a gateway is deployed):** Deploy the updated gateway image before switching host daemons, and verify a gateway smoke `list` against its current daemon. (In the reference deployment, the gateway pod pins the gateway and xmsg images separately in its deployment manifest; image replacement satisfies old-process replacement by construction.)
-2. **Stop managed units on the host:** Stop agent sessions and any supervisors or terminal managers that relaunch them (in the reference deployment: `systemctl --user`, `launchctl`, and `herdr`, `zellij`, or `tmux` session managers) from a session on another host. Gate: `xmsg list --node <host> --kind instance` reports zero live instances (verified with a planted fixture session started and stopped before the switch).
+2. **Stop managed units on the host:** Stop agent sessions and any supervisors or terminal managers that relaunch them (in the reference deployment: `systemctl --user`, `launchctl`, and `herdr`, `zellij`, or `tmux` session managers) from a session on another host. Note: `herdr` owns teammate PTYs inside its server process, so stopping or restarting that `herdr` server ends its teammates. Gate: `xmsg list --node <host> --kind instance` reports zero live instances (verified with a planted fixture session started and stopped before the switch).
 3. **Switch the host:** Upgrade the daemon and CLI/MCP package together and verify `xmsg doctor` reports matching daemon and client revisions.
    - **Step 3a (old-process check):** Every running `xmsg` process other than the daemon PID (`systemctl --user show -p MainPID --value xmsg.service` on Linux, or `launchctl print` on macOS, plus `cmp` against the macOS stable copy) must match the **mapped file identity** (`device:inode` via `stat -L` on `/proc/<pid>/exe` on Linux, or `lsof -a -p <pid> -d txt -F Din` selecting the `xmsg` / `.xmsg-wrapped` executable record and normalizing hex `D` to decimal before comparing with `stat -L -f '%d %i'` on macOS) of the newly installed executable `N`. Never match by path string alone after same-path rename-replace. Any unresolved, ambiguous, or `(deleted)` process counts as a hit; any exception must be recorded as a waiver named by PID.
    - **Controls:** Before declaring 3a green on Linux or macOS, verify two negative controls in a scratch directory (same-path rename-replace while an old process is running, and a different-path old process) and a positive control after stopping both planted PIDs.
 4. **Restart and re-verify:** Restart the managed units and sessions, verify `list` and `list(tag)` return `coverage`, and **re-run step 3a** against `N` after supervisors and sessions are back (catching any cached old command).
 5. **Rollback (restore gate):** If any gate fails, stop managed units, restore the previous package, verify `xmsg doctor` revision parity and step 3a against the restored `N`, verify a new session's plain `list` succeeds, verify the re-pinned gateway's smoke `list` against this daemon succeeds, and run the restore probe (`xmsg list --json | jq '[paths|last]|index("tags")'`): `list` must exit `0`, emit valid JSON, and `jq` must print `null` (verified against a positive control run before the rollback on a tagged session that prints a non-`null` index). Stop and escalate on any failure — never auto-switch back. Never roll the gateway back while a new daemon is in its view (old strict readers against a newer daemon fail loudly until replaced).
+
+## Configuring the `herdr` backend
+
+To run teammates in a dedicated `herdr` session (leaving the owner's everyday UI session separate), configure `multiplexers` with `adapter: "herdr"`, the pinned `herdr` binary (requires `herdr` protocol `22` or newer), and optional `session` (default `"xmsg"`) and `workspace`:
+
+```json
+{
+  "adapter": "herdr",
+  "executable": { "path": "/nix/store/<hash>-herdr/bin/herdr", "sha256": "<sha256 of that file>" },
+  "session": "xmsg",
+  "workspace": "xmsg-team",
+  "observe_pane": false
+}
+```
+
+`check-config` refuses symlinks: on NixOS, `/run/current-system/sw/bin/herdr` (and `/run/current-system/sw/bin/systemd-run`) are symlinks, so use the target path returned by `readlink -f /run/current-system/sw/bin/herdr` and take that file's `sha256`.
+
+Each launch template using `herdr` must set `"backend": {"multiplexer": {"adapter": "herdr"}}`, and its program entry must define a `terminal` block (see [Multiplexer environments](/reference/executor-contracts/#multiplexer-environments)). This example omits `socket`, so `launch_environment.account_home` must be set to the executor user's real passwd home directory (the runtime runs under a cleared environment and derives `$account_home/.config/herdr/sessions/<session>/herdr.sock` from it; otherwise set `socket` explicitly). Attach to the session with `herdr session attach <session>`.
+
+When launching a teammate, the executor opens a `herdr` pane running `terminal-exec`, which blocks on a private `terminal-go` nonce file until the executor's database commit succeeds and writes that file. If the commit fails or times out, `terminal-exec` exits without starting the harness.
+
+Stopping or restarting that `herdr` server ends all running teammates in that session.
+
+Without `systemd_run`, `herdr server` runs inside the executor service's own systemd cgroup (in its
+own session via `setsid`). Stopping or restarting `xmsg-executor.service` with default `KillMode=control-group`
+will therefore kill the `herdr` server and all running teammates in that session; set `systemd_run`
+on Linux so the `herdr` server runs in its own transient scope unit and survives executor service
+restarts.
 
 ## Building & verification
 

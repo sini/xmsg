@@ -251,6 +251,26 @@ pub(crate) fn record(
     if !config.observe_pane {
         return None;
     }
+    if config.adapter == MultiplexerKind::Herdr {
+        let socket = attach
+            .socket
+            .as_deref()
+            .filter(|s| config.socket.as_deref().is_none_or(|cfg_s| cfg_s == *s))?;
+        let stamp = socket_stamp(socket).ok()?;
+        let pid_start = crate::supervisor::process_start(attach.pid)?;
+        let starts = process_starts(attach.pid, attach.pid).ok()?;
+        return Some(Binding {
+            socket: stamp,
+            session: attach.session.clone(),
+            window: attach.pane.clone(),
+            pane: attach.pane.clone(),
+            server_pid: attach.pid,
+            server_start: pid_start,
+            pane_pid: attach.pid,
+            process_starts: starts,
+            executable_sha256: config.executable.sha256.clone(),
+        });
+    }
     let artifact = config.executable.observe_verified().ok()?;
     let (recorded, _) = inspect(config, attach, &artifact, Instant::now() + COMMAND_BUDGET).ok()?;
     let mut fields = launched.split_ascii_whitespace();
@@ -272,6 +292,9 @@ fn capture(
 ) -> Result<Vec<u8>, ErrorCode> {
     if !config.observe_pane || config.executable.sha256 != live.binding.executable_sha256 {
         return Err(ErrorCode::GrantDenied);
+    }
+    if config.adapter == MultiplexerKind::Herdr {
+        return capture_herdr(config, live, deadline);
     }
     let artifact = config.executable.observe_verified()?;
     let (before, dimensions) = inspect(config, &live.attach, &artifact, deadline)?;
@@ -299,6 +322,90 @@ fn capture(
         return Err(ErrorCode::StaleGeneration);
     }
     encode(project(&raw, rows))
+}
+
+fn inspect_herdr(
+    config: &MultiplexerConfig,
+    attach: &TerminalAttach,
+    socket: &Path,
+    deadline: Instant,
+) -> Result<Binding, ErrorCode> {
+    let info = crate::multiplexer::herdr_rpc(
+        socket,
+        "pane.process_info",
+        serde_json::json!({ "pane_id": attach.pane }),
+        deadline,
+    )?;
+    let shell_pid = info["process_info"]["shell_pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .ok_or(ErrorCode::StaleGeneration)?;
+    if shell_pid != attach.pid {
+        return Err(ErrorCode::StaleGeneration);
+    }
+    let stamp = socket_stamp(socket)?;
+    let pid_start =
+        crate::supervisor::process_start(attach.pid).ok_or(ErrorCode::StaleGeneration)?;
+    let starts = process_starts(attach.pid, attach.pid)?;
+    Ok(Binding {
+        socket: stamp,
+        session: attach.session.clone(),
+        window: attach.pane.clone(),
+        pane: attach.pane.clone(),
+        server_pid: attach.pid,
+        server_start: pid_start,
+        pane_pid: attach.pid,
+        process_starts: starts,
+        executable_sha256: config.executable.sha256.clone(),
+    })
+}
+
+fn capture_herdr(
+    config: &MultiplexerConfig,
+    live: &LiveBinding,
+    deadline: Instant,
+) -> Result<Vec<u8>, ErrorCode> {
+    let bad = ErrorCode::StaleGeneration;
+    if live.attach.kind != MultiplexerKind::Herdr {
+        return Err(bad);
+    }
+    let socket = live
+        .attach
+        .socket
+        .as_deref()
+        .filter(|s| config.socket.as_deref().is_none_or(|cfg_s| cfg_s == *s))
+        .ok_or(bad)?;
+    let _stamp = socket_stamp(socket)?;
+    let before = inspect_herdr(config, &live.attach, socket, deadline)?;
+    if before != live.binding {
+        return Err(bad);
+    }
+    let res = crate::multiplexer::herdr_rpc(
+        socket,
+        "pane.read",
+        serde_json::json!({ "pane_id": live.attach.pane, "source": "visible" }),
+        deadline,
+    )?;
+    let text = res["read"]["text"]
+        .as_str()
+        .ok_or(ErrorCode::MalformedFrame)?;
+    let list = crate::multiplexer::herdr_rpc(socket, "pane.list", serde_json::json!({}), deadline)?;
+    let rows = list["panes"]
+        .as_array()
+        .and_then(|panes| {
+            panes
+                .iter()
+                .find(|p| p["pane_id"].as_str() == Some(live.attach.pane.as_str()))
+        })
+        .and_then(|p| p["scroll"]["viewport_rows"].as_u64())
+        .and_then(|r| usize::try_from(r).ok())
+        .filter(|&r| (1..=MAX_ROWS).contains(&r))
+        .unwrap_or(40);
+    let after = inspect_herdr(config, &live.attach, socket, deadline)?;
+    if after != before {
+        return Err(bad);
+    }
+    encode(project(text.as_bytes(), rows))
 }
 
 fn socket_stamp(socket: &Path) -> Result<(u64, u64), ErrorCode> {
@@ -645,6 +752,8 @@ mod tests {
                     sha256: artifact.sha256.clone(),
                 },
                 socket: None,
+                session: None,
+                workspace: None,
                 session_prefix: "test".into(),
                 systemd_run: None,
             };
@@ -684,5 +793,96 @@ mod tests {
         }
         assert!(matches!(source.reserve(now), Err(ErrorCode::ResourceLimit)));
         assert!(source.reserve(now + Duration::from_secs(60)).is_ok());
+    }
+
+    #[test]
+    fn herdr_capture_verifies_identity_before_and_after_read() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::Builder::new()
+            .prefix("herdr-pv-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sock = root.join("herdr.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let my_pid = std::process::id();
+        let my_start = crate::supervisor::process_start(my_pid).unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut info_calls = 0usize;
+            for conn in listener.incoming().take(4) {
+                let stream = conn.unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_str().unwrap_or("1");
+                let method = req["method"].as_str().unwrap_or("");
+                let resp = match method {
+                    "pane.process_info" => {
+                        info_calls += 1;
+                        let pid = if info_calls == 1 { my_pid } else { my_pid + 1 };
+                        serde_json::json!({
+                            "id": id,
+                            "result": {
+                                "type": "pane_process_info",
+                                "process_info": { "pane_id": "w1:p2", "shell_pid": pid }
+                            }
+                        })
+                    }
+                    "pane.read" => serde_json::json!({
+                        "id": id,
+                        "result": {
+                            "type": "pane_read",
+                            "read": {
+                                "pane_id": "w1:p2",
+                                "text": "hello"
+                            }
+                        }
+                    }),
+                    "pane.list" => serde_json::json!({
+                        "id": id,
+                        "result": {
+                            "type": "pane_list",
+                            "panes": [{
+                                "pane_id": "w1:p2",
+                                "scroll": { "viewport_rows": 40 }
+                            }]
+                        }
+                    }),
+                    _ => unreachable!("unexpected method {method}"),
+                };
+                let mut w = &stream;
+                writeln!(w, "{resp}").unwrap();
+            }
+        });
+        let config = MultiplexerConfig {
+            adapter: MultiplexerKind::Herdr,
+            observe_pane: true,
+            executable: PinnedExecutable {
+                path: PathBuf::from("/bin/true"),
+                sha256: "a".repeat(64),
+            },
+            socket: Some(sock.clone()),
+            session: Some("pv-test".into()),
+            workspace: None,
+            session_prefix: "test".into(),
+            systemd_run: None,
+        };
+        let attach = TerminalAttach {
+            kind: MultiplexerKind::Herdr,
+            session: "pv-test".into(),
+            pane: "w1:p2".into(),
+            pid: my_pid,
+            socket: Some(sock.clone()),
+            command: "herdr session attach pv-test".into(),
+        };
+        let binding = record(&config, &attach, "").unwrap();
+        assert_eq!(binding.server_start, my_start);
+        let live = LiveBinding { attach, binding };
+        let res = capture(&config, &live, Instant::now() + Duration::from_secs(2));
+        assert_eq!(res, Err(ErrorCode::StaleGeneration));
+        srv.join().unwrap();
     }
 }

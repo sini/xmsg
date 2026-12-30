@@ -1,4 +1,4 @@
-use super::{TerminalExec, TERMINAL_ENV};
+use super::{TerminalExec, HERDR_TERMINAL_ENV, TERMINAL_ENV};
 use crate::{control::ErrorCode, supervisor::SupervisorError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -543,6 +543,13 @@ pub(super) fn run(
     for name in TERMINAL_ENV {
         if let Some(value) = std::env::var_os(name) {
             tui.env(name, value);
+        }
+    }
+    if handoff.exit_status_path.is_some() {
+        for name in HERDR_TERMINAL_ENV {
+            if let Some(value) = std::env::var_os(name) {
+                tui.env(name, value);
+            }
         }
     }
     tui.args(["--remote", &listen])
@@ -1671,6 +1678,11 @@ mod tests {
                 managed_codex_timeout_ms: Some(20_000),
                 managed_codex_supervisor_pid: None,
                 managed_codex_supervisor_start: None,
+                exit_status_path: None,
+                terminal_nonce: None,
+                go_path: None,
+                go_nonce: None,
+                go_timeout_ms: None,
             };
             let thread_directory = workspace.clone();
             (
@@ -1904,6 +1916,11 @@ else:
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: None,
+            go_nonce: None,
+            go_timeout_ms: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -1941,6 +1958,11 @@ else:
             managed_codex_timeout_ms: Some(300),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: None,
+            go_nonce: None,
+            go_timeout_ms: None,
         };
         let err = run(handoff, &runtime, 300).unwrap_err();
         assert!(matches!(err, SupervisorError::BackendUnavailable));
@@ -1979,6 +2001,11 @@ else:
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: None,
+            go_nonce: None,
+            go_timeout_ms: None,
         };
         let status = run(handoff, &runtime, 20_000).unwrap();
         assert_eq!(status, 0);
@@ -2018,6 +2045,11 @@ else:
             managed_codex_timeout_ms: Some(20_000),
             managed_codex_supervisor_pid: None,
             managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: None,
+            go_nonce: None,
+            go_timeout_ms: None,
         };
         let err = run(handoff, &runtime, 20_000).unwrap_err();
         match err {
@@ -4425,6 +4457,8 @@ else:
                 sha256: "0".repeat(64),
             },
             socket: None,
+            session: None,
+            workspace: None,
             systemd_run: None,
             observe_pane: false,
         })
@@ -4564,6 +4598,96 @@ else:
             )
             .unwrap();
         assert_eq!(state_after, "not_written");
+    }
+
+    #[test]
+    fn managed_codex_forwards_herdr_env_only_with_exit_status_path() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("XMSG_TEST_HERDR_ENV_CHILD").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+        {
+            // Captured: the census reads this suite's output, and a second result line would not match.
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "multiplexer::managed_codex::tests::managed_codex_forwards_herdr_env_only_with_exit_status_path",
+                ])
+                .env("XMSG_TEST_HERDR_ENV_CHILD", "1")
+                .env("HERDR_SESSION", "mc-herdr-sess")
+                .env("HERDR_SOCKET_PATH", "/tmp/mc-herdr.sock")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let py = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|p| p.join("python3"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let dump_herdr = dir.path().join("herdr-env.txt");
+        let dump_tmux = dir.path().join("tmux-env.txt");
+        let prog = dir.path().join("fake-codex.sh");
+        std::fs::write(
+            &prog,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"app-server\" ]; then\n  exec {} -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1][7:]); s.listen(1); c,_=s.accept(); time.sleep(2)' \"$3\"\nfi\nprintf '%s\\n%s\\n' \"HERDR_SESSION=${{HERDR_SESSION:-}}\" \"HERDR_SOCKET_PATH=${{HERDR_SOCKET_PATH:-}}\" > \"$DUMP_OUT\"\nexit 0\n",
+                py.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = crate::runtime_config::PinnedExecutable {
+            path: prog.clone(),
+            sha256: hex::encode(Sha256::digest(std::fs::read(&prog).unwrap())),
+        };
+        let make_handoff =
+            |dump: &std::path::Path, exit_status_path: Option<PathBuf>| TerminalExec {
+                program: program.clone(),
+                arguments: Vec::new(),
+                workspace: dir.path().to_path_buf(),
+                environment: vec![
+                    ("DUMP_OUT".into(), dump.to_string_lossy().into_owned()),
+                    (
+                        "XMSG_EXECUTOR_LAUNCH".into(),
+                        "0123456789abcdef0123456789abcdef".into(),
+                    ),
+                ],
+                managed_codex_timeout_ms: Some(2500),
+                managed_codex_supervisor_pid: None,
+                managed_codex_supervisor_start: None,
+                exit_status_path,
+                terminal_nonce: None,
+                go_path: None,
+                go_nonce: None,
+                go_timeout_ms: None,
+            };
+        let dir_h = dir.path().join("h");
+        let dir_t = dir.path().join("t");
+        std::fs::create_dir_all(&dir_h).unwrap();
+        std::fs::create_dir_all(&dir_t).unwrap();
+        std::fs::set_permissions(&dir_h, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&dir_t, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = run(
+            make_handoff(&dump_herdr, Some(dir_h.join("terminal-exit-status"))),
+            &dir_h,
+            2500,
+        );
+        let _ = run(make_handoff(&dump_tmux, None), &dir_t, 2500);
+        let herdr_env = std::fs::read_to_string(&dump_herdr).unwrap();
+        assert!(
+            herdr_env.contains("HERDR_SESSION=mc-herdr-sess"),
+            "{herdr_env}"
+        );
+        assert!(
+            herdr_env.contains("HERDR_SOCKET_PATH=/tmp/mc-herdr.sock"),
+            "{herdr_env}"
+        );
+        let tmux_env = std::fs::read_to_string(&dump_tmux).unwrap();
+        assert!(!tmux_env.contains("mc-herdr"), "{tmux_env}");
     }
 }
 

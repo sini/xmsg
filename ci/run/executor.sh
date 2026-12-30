@@ -39,6 +39,7 @@ esac
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$PWD/target"}
 export XMSG_EXECUTOR_REQUIRE_TMUX=1
+export XMSG_EXECUTOR_REQUIRE_HERDR=1
 out=.artifacts/executor
 mkdir -p "$out"
 XMSG_BUILD_REVISION="$head" cargo build --locked --no-default-features --features daemon --bin xmsg

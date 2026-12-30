@@ -8,8 +8,11 @@ import re
 HELPER_ENTRYPOINTS = {"supervisor::tests::fixture_process_entrypoint", "control::tests::bridge_live_peer_fixture"}
 
 # Tests gated with #[cfg(target_os = "linux")] because they exercise Linux /proc
-# process-lineage attestation or /proc start-time/boot_id fencing (fail-closed on darwin).
+# process-lineage attestation, /proc start-time/boot_id fencing (fail-closed on darwin),
+# or Linux full Unix listen-queue EAGAIN behavior (darwin returns ECONNREFUSED).
 LINUX_ONLY_TESTS = {
+    "multiplexer::tests::np_eagain_bounded_and_idle",
+    "multiplexer::tests::np_eagain_recovers",
     "teams_mcp_drives_the_owner_lifecycle_socket",
     "teams_mcp_synthetic_codex_parent",
     "teams_mcp_synthetic_agy_parent",

@@ -317,6 +317,8 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             adapter: MultiplexerKind::Tmux,
             executable: tmux,
             socket: Some(root.join("tmux.sock")),
+            session: None,
+            workspace: None,
             session_prefix: "xmsg".into(),
             systemd_run: None,
         }],
@@ -1198,21 +1200,25 @@ fn check_config_requires_the_pinned_multiplexer_and_names_unimplemented_adapters
     assert!(!ok);
     assert!(stderr.contains("not the pinned sha256"), "{stderr}");
 
-    for kind in [MultiplexerKind::Zellij, MultiplexerKind::Herdr] {
-        let mut other = good.clone();
-        other.multiplexers[0].adapter = kind;
-        other.control.defaults[0].resolved.environment.backend =
-            EnvironmentBackend::Multiplexer { adapter: kind };
-        let (ok, stderr) = check(&write_config(&root, &other));
-        assert!(!ok);
-        assert!(
-            stderr.contains(&format!(
-                "multiplexer adapter {} is not implemented",
-                kind.name()
-            )),
-            "{stderr}"
-        );
-    }
+    let mut zellij = good.clone();
+    zellij.multiplexers[0].adapter = MultiplexerKind::Zellij;
+    zellij.control.defaults[0].resolved.environment.backend = EnvironmentBackend::Multiplexer {
+        adapter: MultiplexerKind::Zellij,
+    };
+    let (ok, stderr) = check(&write_config(&root, &zellij));
+    assert!(!ok);
+    assert!(
+        stderr.contains("multiplexer adapter zellij is not implemented"),
+        "{stderr}"
+    );
+
+    let mut herdr = good.clone();
+    herdr.multiplexers[0].adapter = MultiplexerKind::Herdr;
+    herdr.control.defaults[0].resolved.environment.backend = EnvironmentBackend::Multiplexer {
+        adapter: MultiplexerKind::Herdr,
+    };
+    let (ok, stderr) = check(&write_config(&root, &herdr));
+    assert!(ok, "herdr config should validate cleanly: {stderr}");
 
     let mut unnamed = good.clone();
     unnamed.control.defaults[0].team_id = "team:one".into();
@@ -4884,4 +4890,1003 @@ fn fixture_call_refuses_non_retryable_error() {
         message.contains("invalid_configuration"),
         "unexpected panic: {message}"
     );
+}
+
+fn herdr() -> Option<PathBuf> {
+    match find("herdr") {
+        Some(path) => Some(path.canonicalize().unwrap()),
+        None if std::env::var_os("XMSG_EXECUTOR_REQUIRE_HERDR").as_deref()
+            == Some("1".as_ref()) =>
+        {
+            panic!("herdr is required here (XMSG_EXECUTOR_REQUIRE_HERDR) but is not on PATH")
+        }
+        None => {
+            eprintln!("skipped: herdr is not on PATH");
+            None
+        }
+    }
+}
+
+struct HerdrServerGuard {
+    exe: PathBuf,
+    session: String,
+    env: Vec<(String, PathBuf)>,
+}
+
+impl Drop for HerdrServerGuard {
+    fn drop(&mut self) {
+        let mut cmd = Command::new(&self.exe);
+        for (k, v) in &self.env {
+            if k != "XDG_CONFIG_HOME" {
+                cmd.env(k, v);
+            }
+        }
+        cmd.env_remove("XDG_CONFIG_HOME");
+        let _ = cmd
+            .args(["--session", &self.session, "server", "stop"])
+            .output();
+        if self.exe.file_name().and_then(|n| n.to_str()) == Some("herdr")
+            && !std::thread::panicking()
+        {
+            let mut status = Command::new(&self.exe);
+            for (k, v) in &self.env {
+                if k != "XDG_CONFIG_HOME" {
+                    status.env(k, v);
+                }
+            }
+            status.env_remove("XDG_CONFIG_HOME");
+            let out = status
+                .args(["--session", &self.session, "status", "server", "--json"])
+                .output()
+                .expect("herdr status server");
+            let val: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("herdr status json");
+            assert!(
+                !val["running"].as_bool().unwrap_or(true),
+                "HerdrServerGuard left server running for session {}: {}",
+                self.session,
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+}
+
+fn start_herdr_with(
+    herdr_exe: &Path,
+    prepare: impl FnOnce(&Path, &Path, &str, &[(String, PathBuf)], &mut RuntimeConfig),
+) -> Option<(Fixture, HerdrServerGuard)> {
+    let dir = tempfile::Builder::new()
+        .prefix("xm-h-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("h-home");
+    let xdg_rt = root.join("h-rt");
+    let xdg_cfg = root.join("h-cfg");
+    let xdg_state = root.join("h-state");
+    let xdg_data = root.join("h-data");
+    for p in [&home, &xdg_rt, &xdg_cfg, &xdg_state, &xdg_data] {
+        private_dir(p);
+    }
+    static HERDR_SESS_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = HERDR_SESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let session = format!("e2e-herdr-{}-{seq}", std::process::id());
+    let socket = home
+        .join(".config")
+        .join("herdr")
+        .join("sessions")
+        .join(&session)
+        .join("herdr.sock");
+    let env_vars = vec![
+        ("HOME".to_owned(), home),
+        ("XDG_RUNTIME_DIR".to_owned(), xdg_rt),
+        ("XDG_CONFIG_HOME".to_owned(), xdg_cfg),
+        ("XDG_STATE_HOME".to_owned(), xdg_state),
+        ("XDG_DATA_HOME".to_owned(), xdg_data),
+    ];
+
+    let mut configuration = configuration(&root, pinned(herdr_exe.to_path_buf()), Vec::new());
+    configuration.control.defaults[0]
+        .resolved
+        .environment
+        .backend = EnvironmentBackend::Multiplexer {
+        adapter: MultiplexerKind::Herdr,
+    };
+    configuration.multiplexers = vec![MultiplexerConfig {
+        observe_pane: false,
+        adapter: MultiplexerKind::Herdr,
+        executable: pinned(herdr_exe.to_path_buf()),
+        socket: Some(socket.clone()),
+        session: Some(session.clone()),
+        workspace: Some("e2e-ws".into()),
+        session_prefix: "xmsg".into(),
+        systemd_run: None,
+    }];
+    prepare(&root, &socket, &session, &env_vars, &mut configuration);
+    write_private(&configuration.paths.owner_credential_file, &[b'o'; 40]);
+    write_private(&configuration.paths.approval_credential_file, &[b'h'; 40]);
+    let config = write_config(&root, &configuration);
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).unwrap();
+    let token = format!("tok{}", &hex(&nonce)[..16]);
+
+    let guard = HerdrServerGuard {
+        exe: herdr_exe.to_path_buf(),
+        session,
+        env: env_vars.clone(),
+    };
+    let mut command = Command::new(EXECUTOR);
+    command
+        .args(["serve", "--config"])
+        .arg(&config)
+        .env("FAKE_TUI_TOKEN", &token)
+        .env_remove("XMSG_EXECUTOR_TEST_PANE_BUDGET_MS")
+        .stdin(Stdio::null());
+    for (k, v) in &env_vars {
+        command.env(k, v);
+    }
+    let serve = command.spawn().unwrap();
+    let mut fixture = Fixture {
+        socket,
+        _dir: dir,
+        config,
+        configuration,
+        tmux: herdr_exe.to_path_buf(),
+        token,
+        serve: Some(serve),
+        pane_budget: None,
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while std::os::unix::net::UnixStream::connect(&fixture.configuration.paths.lifecycle_socket)
+        .is_err()
+    {
+        assert!(Instant::now() < until, "serve did not start");
+        assert!(
+            fixture
+                .serve
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "serve exited"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Some((fixture, guard))
+}
+
+struct HerdrScratchDaemon(Child);
+impl Drop for HerdrScratchDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn setup_herdr_scratch_bus(
+    root: &Path,
+    config: &mut RuntimeConfig,
+    lead_id: &str,
+) -> (
+    HerdrScratchDaemon,
+    std::os::unix::net::UnixListener,
+    PathBuf,
+    PathBuf,
+    String,
+    String,
+) {
+    let daemon_bin = PathBuf::from(
+        std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON")
+            .expect("run extensions/executor/scripts/check.sh to provide the candidate daemon"),
+    );
+    assert_eq!(
+        hex(&std::fs::read(&daemon_bin).unwrap()),
+        std::env::var("XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256").unwrap()
+    );
+    let sessions = root.join("sessions");
+    private_dir(&sessions);
+    let register_socket = root.join("register.sock");
+    let agent_socket = root.join("agent.sock");
+    let profile = &mut config.control.profiles[0];
+    profile.revision = "profile-r7".into();
+    config.control.defaults[0].launch_label = Some("public-fixture-worker".into());
+    std::fs::write(root.join("peers.json"), "{}").unwrap();
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(root.join("fed.crt"), identity.cert.pem()).unwrap();
+    let key = root.join("fed.key");
+    std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
+    std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        root.join("public-selection.json"),
+        json!({
+            "rules": ["label"],
+            "label_boundary": {"launch_profiles": [{"id": profile.id, "revision": profile.revision}]},
+            "name_patterns": ["public-fixture-*"],
+            "launch_journal": config.paths.journal,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut d_cmd = Command::new(&daemon_bin);
+    d_cmd
+        .env_clear()
+        .env("HOME", root)
+        .env("XDG_RUNTIME_DIR", root)
+        .args(["serve", "--db-path"])
+        .arg(root.join("bus.db"))
+        .arg("--sessions-dir")
+        .arg(&sessions)
+        .arg("--http-sock")
+        .arg(root.join("http.sock"))
+        .arg("--register-sock")
+        .arg(&register_socket)
+        .arg("--svc-exe")
+        .arg(format!("team_*={}", env!("CARGO_BIN_EXE_xmsg-executor")))
+        .arg("--agent-sock")
+        .arg(&agent_socket)
+        .arg("--peers-file")
+        .arg(root.join("peers.json"))
+        .arg("--fed-cert")
+        .arg(root.join("fed.crt"))
+        .arg("--fed-key")
+        .arg(root.join("fed.key"))
+        .arg("--public-selection-config")
+        .arg(root.join("public-selection.json"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let daemon = HerdrScratchDaemon(d_cmd.spawn().unwrap());
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&agent_socket) {
+            break stream;
+        }
+        assert!(Instant::now() < until, "scratch agent socket never opened");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    writeln!(
+        stream,
+        "{}",
+        json!({
+            "action": "executor_launch_lookup",
+            "schema_version": xmsg::client::SCHEMA_VERSION,
+            "nonce": "00000000000000000000000000000000",
+            "pane_pid": std::process::id()
+        })
+    )
+    .unwrap();
+    let response: Value =
+        serde_json::from_str(&read_line_with_poll(stream, Duration::from_secs(30))).unwrap();
+    assert_eq!(response["status"], "ok", "{response}");
+    let node = response["node"].as_str().unwrap().to_owned();
+    let lead = format!("{lead_id}@{node}");
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let parent_sock = root.join("parent.sock");
+    let _ = std::fs::remove_file(&parent_sock);
+    let parent_inbox = std::os::unix::net::UnixListener::bind(&parent_sock).unwrap();
+    std::fs::write(
+        sessions.join(format!("{pid}.json")),
+        json!({
+            "pid": pid,
+            "sessionId": lead_id,
+            "name": "fixture parent",
+            "cwd": root,
+            "kind": "interactive",
+            "status": "idle",
+            "startedAt": 1000,
+            "updatedAt": 1000,
+            "procStart": start,
+            "messagingSocketPath": parent_sock
+        })
+        .to_string(),
+    )
+    .unwrap();
+    config.control.grants.push(Grant {
+        principal: format!("agent:{lead}"),
+        verb: Verb::Dispatch,
+        target: GrantTarget::Team {
+            team_id: "team".into(),
+        },
+    });
+    config.control.grants.push(Grant {
+        principal: format!("agent:{lead}"),
+        verb: Verb::Compact,
+        target: GrantTarget::Team {
+            team_id: "team".into(),
+        },
+    });
+    for verb in [Verb::Status, Verb::Stop] {
+        config.control.grants.push(Grant {
+            principal: "owner".into(),
+            verb,
+            target: GrantTarget::NodeSessions {},
+        });
+    }
+    config.control.grants.push(Grant {
+        principal: "owner".into(),
+        verb: Verb::Compact,
+        target: GrantTarget::Team {
+            team_id: "team".into(),
+        },
+    });
+    config.bus = Some(xmsg_executor::content::BusConfig {
+        node: node.clone(),
+        register_socket: register_socket.clone(),
+        agent_socket: agent_socket.clone(),
+        auto_input: false,
+        xmsg_executable: None,
+        list_socket: None,
+    });
+    (daemon, parent_inbox, sessions, agent_socket, node, lead)
+}
+
+fn spawn_via_mcp(
+    daemon_bin: &Path,
+    agent_socket: &Path,
+    lifecycle_socket: &Path,
+    request_id: &str,
+    brief: &str,
+) {
+    let mut parent = Command::new(daemon_bin)
+        .env_clear()
+        .args(["mcp", "--agent-sock"])
+        .arg(agent_socket)
+        .arg("--executor-lifecycle-socket")
+        .arg(lifecycle_socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = parent.stdin.take().unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "spawn",
+                "arguments": {
+                    "request_id": request_id,
+                    "team_id": "team",
+                    "brief": brief
+                }
+            }
+        })
+    )
+    .unwrap();
+    drop(input);
+    let output = parent.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let resp: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        resp["result"]["structuredContent"]["status"], "ok",
+        "{resp}"
+    );
+}
+
+#[test]
+fn herdr_e2e_launch_register_brief_exit_and_stop() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(herdr_exe) = herdr() else { return };
+    let daemon_bin = PathBuf::from(
+        std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON")
+            .expect("run extensions/executor/scripts/check.sh to provide the candidate daemon"),
+    );
+    let mut daemon: Option<(HerdrScratchDaemon, std::os::unix::net::UnixListener)> = None;
+    let mut brief_log = PathBuf::new();
+    let mut exit_flag = PathBuf::new();
+    let mut agent_sock_path = PathBuf::new();
+    const LEAD_ID: &str = "0199cecf-7000-7000-8000-000000007002";
+    const SESSION: &str = "0199cecf-7000-7000-8000-000000007000";
+
+    let Some((f, h_guard)) = start_herdr_with(&herdr_exe, |root, _, _, _, config| {
+        brief_log = root.join("brief.log");
+        exit_flag = root.join("exit-now");
+        let (d, p_inbox, sessions, agent_socket, _, _) =
+            setup_herdr_scratch_bus(root, config, LEAD_ID);
+        daemon = Some((d, p_inbox));
+        agent_sock_path = agent_socket.clone();
+
+        let inbox_socket = root.join("claude.sock");
+        let _inbox = std::os::unix::net::UnixListener::bind(&inbox_socket).unwrap();
+        let fake_claude = root.join("claude");
+        let sleep_bin = find("sleep").unwrap();
+        let sh_script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '❯\n? for shortcuts\n'
+IFS= read -r register
+IFS= read -r stat < /proc/$$/stat
+set -- ${{stat##*) }}
+printf '{{"pid":%s,"sessionId":"{SESSION}","name":"herdr-e2e-worker","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{inbox}"}}\n' "$$" "$(pwd -P)" "${{20}}" > '{sessions}/'$$.json
+{daemon_bin:?} mcp --agent-sock {agent_socket:?} </dev/null
+printf '● READY\n❯\n? for shortcuts\n'
+IFS= read -r starter_line
+printf '%s\n' "$starter_line" > {brief_log:?}
+while [ ! -f {exit_flag:?} ]; do
+  {sleep_bin:?} 0.05
+done
+exit 7
+"#,
+            SESSION = SESSION,
+            inbox = inbox_socket.display(),
+            sessions = sessions.display(),
+            daemon_bin = daemon_bin,
+            agent_socket = agent_socket,
+            brief_log = brief_log,
+            exit_flag = exit_flag,
+            sleep_bin = sleep_bin,
+        );
+        std::fs::write(&fake_claude, sh_script).unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        config.programs[0].native = pinned(fake_claude);
+        config.startup_timeout_ms = Some(15_000);
+        config.programs[0].terminal = Some(TerminalProgram {
+            starter: true,
+            agy_xmsg_mcp_allow: false,
+            arguments: vec![],
+            quit_keys: vec![],
+        });
+        let git_dir = on_path("git").parent().unwrap().to_path_buf();
+        config.launch_environment = serde_json::from_value(json!({
+            "search_path": [git_dir],
+            "pass_env": ["FAKE_TUI_TOKEN"],
+        }))
+        .unwrap();
+    }) else {
+        return;
+    };
+
+    spawn_via_mcp(
+        &daemon_bin,
+        &agent_sock_path,
+        &f.configuration.paths.lifecycle_socket,
+        "herdr-e2e-dispatch",
+        "herdr e2e assignment",
+    );
+
+    // Must become ready via bus registration (requires worker_pid == child pid, not terminal-exec pid).
+    let ready = f.status_until("herdr ready", |s| s["ready"] == true);
+    assert_eq!(ready["attach"]["kind"], "herdr", "{ready}");
+    assert_eq!(
+        ready["attach"]["command"],
+        format!("{} session attach {}", herdr_exe.display(), h_guard.session),
+        "{ready}"
+    );
+
+    // Brief delivered once, containing the assigned team-brief message.
+    let wait_brief = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_brief && !brief_log.exists() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(brief_log.exists(), "starter brief was never delivered");
+    let delivered = std::fs::read_to_string(&brief_log).unwrap();
+    assert!(
+        delivered.contains("xmsg message team-brief-") && delivered.contains(" from "),
+        "unexpected brief content: {delivered:?}"
+    );
+
+    // Exit with code 7 -> settles cleanly and records exit_status_path.
+    std::fs::write(&exit_flag, "1").unwrap();
+    let settled = f.status_until("herdr settled", |s| s["state"] == "stopped");
+    assert_eq!(
+        settled["attention"]["stall"]["reason"], "process_exit",
+        "{settled}"
+    );
+    let exit_codes: Vec<String> = walk(&f.configuration.paths.runtime_root)
+        .into_iter()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("terminal-exit-status"))
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    assert!(
+        exit_codes.iter().any(|c| c.trim() == "7"),
+        "expected exit status 7, got {exit_codes:?}"
+    );
+    drop(daemon);
+}
+
+#[test]
+fn herdr_stop_one_teammate_keeps_second_alive() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(herdr_exe) = herdr() else { return };
+    let Some((f, _g)) = start_herdr_with(&herdr_exe, |_, _, _, _, config| {
+        config.control.defaults[0].resolved.budget.worker_slots = 2;
+    }) else {
+        return;
+    };
+    let first = f.dispatch();
+    let r2 = f.call(
+        "dispatch-2",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"second"}),
+    );
+    assert_eq!(r2["receipt"]["authorization"]["state"], "allowed", "{r2}");
+    let sid2 = {
+        let text = r2.to_string();
+        let at = text.find("\"session_id\":\"").expect(&text) + 14;
+        text[at..].split('"').next().unwrap().to_owned()
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut n = 0usize;
+    let second = loop {
+        n += 1;
+        let s = f.call(
+            &format!("status-two-{n}"),
+            "status",
+            json!({"kind":"session","session_id":sid2}),
+            json!({"max_events":1,"max_text_bytes":1024}),
+        )["status"]
+            .clone();
+        if s["attach"].is_object() {
+            break s;
+        }
+        if Instant::now() >= until {
+            let logs: Vec<_> = walk(&f.configuration.paths.runtime_root)
+                .into_iter()
+                .filter(|p| p.ends_with("stderr.log"))
+                .map(|p| (p.clone(), std::fs::read_to_string(&p).ok()))
+                .collect();
+            panic!("second never attached: {s}; logs={logs:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let p1 = first["attach"]["pid"].as_u64().unwrap();
+    let p2 = second["attach"]["pid"].as_u64().unwrap();
+    assert!(alive(p1) && alive(p2));
+    f.stop(json!({}));
+    f.status_until("stopped", |s| s["state"] == "stopped");
+    assert!(wait_gone(p1), "first teammate survived stop");
+    assert!(alive(p2), "stopping first teammate killed second teammate");
+    let s2_after = f.call(
+        "status-two-after",
+        "status",
+        json!({"kind":"session","session_id":sid2}),
+        json!({"max_events":1,"max_text_bytes":1024}),
+    )["status"]
+        .clone();
+    assert_eq!(s2_after["state"], "working", "{s2_after}");
+}
+
+#[test]
+fn herdr_managed_codex_compact_e2e() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(herdr_exe) = herdr() else { return };
+    let Some(python) = find("python3") else {
+        return;
+    };
+    let daemon_bin = PathBuf::from(
+        std::env::var_os("XMSG_EXECUTOR_FIXTURE_DAEMON")
+            .expect("run extensions/executor/scripts/check.sh to provide the candidate daemon"),
+    );
+    let mut daemon: Option<(HerdrScratchDaemon, std::os::unix::net::UnixListener)> = None;
+    let mut compact_seen = PathBuf::new();
+    let mut agent_sock_path = PathBuf::new();
+    let mut node_id = String::new();
+    let mut lead_addr = String::new();
+    const LEAD_ID: &str = "0199cecf-7000-7000-8000-000000007003";
+    const SESSION: &str = "0199cecf-7000-7000-8000-000000007001";
+
+    let Some((f, _h_guard)) = start_herdr_with(&herdr_exe, |root, _, _, _, config| {
+        compact_seen = root.join("compact-seen");
+        let (d, p_inbox, sessions, agent_socket, node, lead) =
+            setup_herdr_scratch_bus(root, config, LEAD_ID);
+        daemon = Some((d, p_inbox));
+        agent_sock_path = agent_socket.clone();
+        node_id = node;
+        lead_addr = lead;
+        let inbox_socket = root.join("codex.sock");
+        let _inbox = std::os::unix::net::UnixListener::bind(&inbox_socket).unwrap();
+        let fake_codex = root.join("codex");
+        let err_log = root.join("codex-err.log");
+        let py_script = format!(
+            r#"#!{python}
+import base64, hashlib, json, os, socket, struct, subprocess, sys, threading, time, traceback
+from pathlib import Path
+
+try:
+    args = sys.argv[1:]
+    if args and args[0] == "app-server":
+        listen = args[args.index("--listen") + 1]
+        assert listen.startswith("unix://")
+        sock_path = listen[len("unix://"):]
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(8)
+
+        def recv_frame(conn):
+            h = conn.recv(2)
+            if len(h) < 2:
+                return None
+            masked = (h[1] & 0x80) != 0
+            ln = h[1] & 0x7f
+            if ln == 126:
+                ln = struct.unpack("!H", conn.recv(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", conn.recv(8))[0]
+            mask = conn.recv(4) if masked else b""
+            data = bytearray()
+            while len(data) < ln:
+                chunk = conn.recv(ln - len(data))
+                if not chunk:
+                    return None
+                data.extend(chunk)
+            if masked:
+                for i in range(len(data)):
+                    data[i] ^= mask[i % 4]
+            return data.decode()
+
+        def send_frame(conn, obj):
+            payload = json.dumps(obj).encode()
+            hdr = bytearray([0x81])
+            if len(payload) < 126:
+                hdr.append(len(payload))
+            else:
+                hdr.append(126)
+                hdr.extend(struct.pack("!H", len(payload)))
+            conn.sendall(bytes(hdr) + payload)
+
+        def handle_conn(conn):
+            req = b""
+            while b"\r\n\r\n" not in req:
+                c = conn.recv(1024)
+                if not c:
+                    break
+                req += c
+            key = ""
+            for line in req.decode(errors="ignore").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {{acc}}\r\n\r\n".encode())
+            while True:
+                txt = recv_frame(conn)
+                if txt is None:
+                    break
+                msg = json.loads(txt)
+                mid = msg.get("id")
+                meth = msg.get("method")
+                if meth == "initialize":
+                    send_frame(conn, {{"id": mid, "result": {{"userAgent": "fake-codex"}}}})
+                elif meth == "thread/list":
+                    send_frame(conn, {{"id": mid, "result": {{"data": [{{"id": "thr-herdr-1"}}]}}}})
+                elif meth == "thread/turns/list":
+                    send_frame(conn, {{"id": mid, "result": {{"data": [{{"id": "turn-0"}}]}}}})
+                elif meth == "thread/resume":
+                    send_frame(conn, {{"id": mid, "result": {{"thread": {{"id": "thr-herdr-1"}}}}}})
+                elif meth == "thread/start":
+                    send_frame(conn, {{"id": mid, "result": {{"thread": {{"id": "thr-herdr-1"}}}}}})
+                elif meth == "turn/start":
+                    send_frame(conn, {{"id": mid, "result": {{"turn": {{"id": "turn-1"}}}}}})
+                    send_frame(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-herdr-1", "turn": {{"id": "turn-1"}}}}}})
+                elif meth == "thread/compact/start":
+                    Path({compact_seen:?}).write_text("1")
+                    send_frame(conn, {{"id": mid, "result": {{}}}})
+                    send_frame(conn, {{"method": "turn/started", "params": {{"threadId": "thr-herdr-1", "turn": {{"id": "cmp-t", "items": [], "status": "inProgress"}}}}}})
+                    send_frame(conn, {{"method": "item/started", "params": {{"threadId": "thr-herdr-1", "turnId": "cmp-t", "item": {{"id": "cmp-1", "type": "contextCompaction", "startedAtMs": 1798605519619, "completedAtMs": None}}}}}})
+                    time.sleep(0.25)
+                    send_frame(conn, {{"method": "item/completed", "params": {{"threadId": "thr-herdr-1", "turnId": "cmp-t", "item": {{"id": "cmp-1", "type": "contextCompaction", "startedAtMs": 1798605519619, "completedAtMs": 1798605519900}}}}}})
+                    time.sleep(0.25)
+                    send_frame(conn, {{"method": "turn/completed", "params": {{"threadId": "thr-herdr-1", "turn": {{"id": "cmp-t", "items": [], "status": "completed"}}}}}})
+                elif mid is not None:
+                    send_frame(conn, {{"id": mid, "result": {{}}}})
+
+        stat = Path(f"/proc/{{os.getpid()}}/stat").read_text().rsplit(")", 1)[1].split()
+        Path({sessions:?}).joinpath(f"{{os.getpid()}}.json").write_text(json.dumps({{
+            "pid": os.getpid(),
+            "sessionId": {SESSION:?},
+            "name": "herdr-codex-worker",
+            "cwd": os.getcwd(),
+            "kind": "interactive",
+            "status": "idle",
+            "startedAt": 1000,
+            "updatedAt": 1000,
+            "procStart": stat[19],
+            "messagingSocketPath": {inbox_socket:?},
+        }}))
+        subprocess.run([{daemon_bin:?}, "mcp", "--agent-sock", {agent_socket:?}], stdin=subprocess.DEVNULL, check=True)
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+    else:
+        print("› Ask Codex to do anything\n? for shortcuts\n", flush=True)
+        sys.stdin.readline()
+        print("• READY\n› Ask Codex to do anything\n? for shortcuts\n", flush=True)
+        while True:
+            time.sleep(0.1)
+except Exception:
+    Path({err_log:?}).write_text(traceback.format_exc())
+    raise
+"#,
+            python = python.display(),
+            compact_seen = compact_seen,
+            err_log = err_log.to_str().unwrap(),
+            sessions = sessions.to_str().unwrap(),
+            SESSION = SESSION,
+            inbox_socket = inbox_socket.to_str().unwrap(),
+            daemon_bin = daemon_bin.to_str().unwrap(),
+            agent_socket = agent_socket.to_str().unwrap(),
+        );
+        std::fs::write(&fake_codex, py_script).unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pin = builtin_pins()
+            .unwrap()
+            .pins
+            .into_iter()
+            .find(|p| p.pin.harness == xmsg_executor::protocol::Harness::Codex)
+            .unwrap()
+            .pin;
+        config.programs[0].pin_id = pin.id.clone();
+        config.programs[0].native = pinned(fake_codex);
+        config.control.profiles[0].harness = xmsg_executor::protocol::Harness::Codex;
+        config.control.defaults[0].resolved.harness = xmsg_executor::protocol::Harness::Codex;
+        let q = &mut config.control.defaults[0].resolved.qualification;
+        q.pin_id = pin.id;
+        q.adapter_version = pin.adapter_version;
+        q.runtime_version = pin.runtime_version;
+        q.protocol_version = pin.protocol_version;
+        config.programs[0].terminal = Some(TerminalProgram {
+            starter: true,
+            agy_xmsg_mcp_allow: false,
+            arguments: vec![],
+            quit_keys: vec![],
+        });
+        config.control.compact_codex_enabled = true;
+        config.control.defaults[0]
+            .lifecycle_verbs
+            .push(Verb::Compact);
+        let python_dir = python.parent().unwrap().to_path_buf();
+        let git_dir = on_path("git").parent().unwrap().to_path_buf();
+        config.launch_environment = serde_json::from_value(json!({
+            "search_path": [git_dir, python_dir],
+            "pass_env": ["FAKE_TUI_TOKEN"],
+        }))
+        .unwrap();
+    }) else {
+        return;
+    };
+
+    spawn_via_mcp(
+        &daemon_bin,
+        &agent_sock_path,
+        &f.configuration.paths.lifecycle_socket,
+        "herdr-codex-dispatch",
+        "codex herdr",
+    );
+    let ready = f.status_until("herdr codex compact supported", |s| {
+        s["context"]["compact"]["supported"] == true
+    });
+    assert_eq!(ready["attach"]["kind"], "herdr", "{ready}");
+
+    let prepared = pane_frame(
+        &f,
+        json!({
+            "session_control": {
+                "prepare": {
+                    "operation_id": "herdr-compact-1",
+                    "action": {
+                        "compact": {
+                            "execution": {
+                                "node": "fixture-host",
+                                "session_id": "session-1",
+                                "generation": 1,
+                                "turn_id": null
+                            },
+                            "expected_context_epoch": ready["context"]["epoch"],
+                            "capability_revision": ready["context"]["compact"]["capability_revision"],
+                            "reason": "e2e"
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let approval = prepared["result"]["prepared"].clone();
+    assert!(approval.is_object(), "{prepared}");
+    let committed = pane_frame(
+        &f,
+        json!({
+            "session_control": { "commit": approval }
+        }),
+    );
+    assert_eq!(committed["status"], "ok", "{committed}");
+    assert_eq!(
+        committed["result"]["compaction"]["effect"], "submitted",
+        "{committed}"
+    );
+    let wait_cmp = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < wait_cmp && !compact_seen.exists() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(compact_seen.exists(), "thread/compact/start was not called");
+    let compacted = f.status_until("herdr codex compacted", |s| {
+        s["context"]["epoch"].as_u64() == Some(2)
+    });
+    assert_eq!(compacted["context"]["epoch"], 2, "{compacted}");
+
+    f.stop(json!({}));
+    let stopped = f.status_until("herdr codex stopped", |s| s["state"] == "stopped");
+    assert_eq!(stopped["state"], "stopped", "{stopped}");
+    drop(daemon);
+}
+
+// A stand-in for herdr: no real herdr runs. It owns the processes it starts and ends them, through
+// their Popen handles, when its stdin closes.
+const RV_FAKE: &str = r#"#!PYTHON
+import json, os, socket, sqlite3, subprocess, sys, threading, time
+root = os.path.dirname(os.path.abspath(__file__))
+if sys.argv[1] != "rvserve":
+    if "status" in sys.argv:
+        print(json.dumps({"running": True, "compatible": True, "endpoint_compatible": True, "protocol": 22}))
+    sys.exit(0)
+sock, journal, mode, HOLD = sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
+s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(64)
+log = open(root + "/rpc.log", "a", buffering=1)
+kids = {}
+def hold():
+    db = sqlite3.connect(journal, isolation_level=None)
+    db.execute("BEGIN"); db.execute("SELECT count(*) FROM executions").fetchall()
+    time.sleep(HOLD); db.execute("ROLLBACK")
+def serve(c):
+    f = c.makefile("rwb"); q = json.loads(f.readline()); m = q["method"]; p = q["params"]; r = {}
+    log.write(m + "\n")
+    if m == "workspace.list": r = {"workspaces": [{"workspace_id": "w1", "label": "e2e-ws"}]}
+    elif m == "layout.apply":
+        if mode == "hang": time.sleep(600)
+        k = subprocess.Popen(p["root"]["command"], cwd=p["root"]["cwd"], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        i = "w1:p%d" % (len(kids) + 1); kids[i] = k
+        if mode == "busy" and len(kids) == 1:
+            threading.Thread(target=hold, daemon=True).start(); time.sleep(0.2)
+        r = {"layout": {"root": {"pane_id": i}}}
+    elif m == "pane.process_info": r = {"process_info": {"shell_pid": kids[p["pane_id"]].pid}}
+    elif m == "pane.close":
+        k = kids.get(p["pane_id"])
+        if k and k.poll() is None: k.terminate()
+    elif m == "tab.list": r = {"tabs": []}
+    f.write((json.dumps({"id": "1", "result": r}) + "\n").encode()); f.flush(); c.close()
+def loop():
+    while True:
+        c, _ = s.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+threading.Thread(target=loop, daemon=True).start()
+def watch():
+    while True:
+        for k in list(kids.values()): k.poll()
+        open(root + "/live", "w").write(str(sum(k.returncode is None for k in kids.values())))
+        time.sleep(0.1)
+threading.Thread(target=watch, daemon=True).start()
+sys.stdin.read()
+for k in kids.values():
+    if k.poll() is None: k.terminate()
+time.sleep(0.5)
+for k in kids.values():
+    if k.poll() is None: k.kill()
+"#;
+
+struct RvServer(Child, tempfile::TempDir);
+impl Drop for RvServer {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+impl RvServer {
+    fn count(&self, method: &str) -> usize {
+        std::fs::read_to_string(self.1.path().join("rpc.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == method)
+            .count()
+    }
+    fn live(&self) -> String {
+        std::fs::read_to_string(self.1.path().join("live")).unwrap_or_default()
+    }
+}
+
+fn rv_start(mode: &str, hold: &str, timeout: u64) -> (Fixture, HerdrServerGuard, RvServer) {
+    let scratch = tempfile::Builder::new()
+        .prefix("rv-f-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let fake = scratch.path().join("fake-herdr");
+    let py = find("python3").unwrap().canonicalize().unwrap();
+    std::fs::write(&fake, RV_FAKE.replace("PYTHON", py.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut server = None;
+    let (f, g) = start_herdr_with(&fake, |_, sock, _, _, c| {
+        c.startup_timeout_ms = Some(timeout);
+        server = Some(
+            Command::new(&fake)
+                .arg("rvserve")
+                .arg(sock)
+                .arg(&c.paths.journal)
+                .args([mode, hold])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .unwrap();
+    let r = f.call(
+        "dispatch",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"x"}),
+    );
+    assert_eq!(r["receipt"]["authorization"]["state"], "allowed", "{r}");
+    (f, g, RvServer(server.unwrap(), scratch))
+}
+
+#[test]
+fn rv_commit_busy_once_launches_once() {
+    let (_f, _g, s) = rv_start("busy", "1.5", 20_000);
+    std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(
+        s.count("layout.apply"),
+        1,
+        "one admitted launch applied the layout more than once"
+    );
+}
+
+#[test]
+fn rv_commit_failure_leaves_no_teammate() {
+    let (_f, _g, s) = rv_start("busy", "12", 6_000);
+    std::thread::sleep(Duration::from_secs(16));
+    assert_eq!(s.live(), "0", "teammate left alive after commit failure");
+}
+
+#[test]
+fn rv_hung_layout_apply_does_not_block_other_calls() {
+    let (f, _g, s) = rv_start("hang", "0", 20_000);
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.count("layout.apply") == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let t = Instant::now();
+    for n in 0.. {
+        let out = f.call_once(&json!({"request":{"version":1,"request_id":format!("rv-w-{n}"),"verb":"dispatch","target":{"kind":"team","team_id":"team"},"args":{"brief":"y"}}}));
+        let so = String::from_utf8_lossy(&out.stdout).into_owned();
+        if out.status.success() && so.contains("receipt") || t.elapsed() > Duration::from_secs(25) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "journal writers blocked {:?}",
+        t.elapsed()
+    );
+}
+
+#[test]
+fn rv_control_quiet_journal_launches_once() {
+    let (f, _g, s) = rv_start("none", "0", 20_000);
+    let st = f.status_until("attach", |s| s["attach"].is_object());
+    assert_eq!(s.count("layout.apply"), 1, "{st}");
 }

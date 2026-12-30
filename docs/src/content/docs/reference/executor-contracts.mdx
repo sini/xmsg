@@ -851,10 +851,10 @@ itself: only the owner's template selects one.
   "multiplexers": [
     {
       "adapter": "tmux",
-      "executable": { "path": "/run/current-system/sw/bin/tmux", "sha256": "<sha256 of that file>" },
+      "executable": { "path": "/nix/store/<hash>-tmux/bin/tmux", "sha256": "<sha256 of that file>" },
       "socket": "/run/user/1000/xmsg-tmux",
       "session_prefix": "xmsg",
-      "systemd_run": { "path": "/run/current-system/sw/bin/systemd-run", "sha256": "<sha256 of that file>" }
+      "systemd_run": { "path": "/nix/store/<hash>-systemd/bin/systemd-run", "sha256": "<sha256 of that file>" }
     }
   ],
   "programs": [
@@ -865,6 +865,8 @@ itself: only the owner's template selects one.
   ]
 }
 ```
+
+`check-config` refuses symlinks: on NixOS, `/run/current-system/sw/bin/tmux` and `/run/current-system/sw/bin/systemd-run` are symlinks, so use the target paths returned by `readlink -f` and take each resolved file's `sha256`.
 
 The lifecycle List reply marks tmux templates and session rows with
 `"backend": "tmux"`. Older and headless rows can omit the field. Mission
@@ -897,9 +899,19 @@ phase. The dispatch brief still waits for the pane's verified registration.
 The template's
 `resolved.environment.backend` names the adapter.
 
-- **Adapters.** tmux is the only adapter. `zellij` and `herdr` are named, and
-  `check-config` refuses a configuration that selects either:
-  `multiplexer adapter zellij is not implemented; only tmux is`.
+- **Adapters.** `tmux` and `herdr` are implemented (`zellij` is named and
+  refused by `check-config`: `multiplexer adapter zellij is not implemented; only tmux and herdr are`).
+  For `herdr`, `MultiplexerConfig` accepts optional `session` (default `"xmsg"`)
+  and `workspace` fields; `prepare_server` checks `herdr --session <session> status server --json`
+  (`compatible`, `endpoint_compatible`, `protocol >= 22`) and starts a headless
+  `herdr --session <session> server` (in `xmsg-herdr-<hash>.scope` when
+  `systemd_run` is configured) only if none is running. Panes launch via
+  `layout.apply` with `terminal-exec` staying as parent to forward signals and
+  write `terminal-exit-status` (since `herdr` closes exited panes immediately).
+  Briefs use `pane.send_input` after `pane.read` (`source: "visible"`) passes
+  our composer check (`pane.report_agent` / `pane.release_agent` keeps herdr's
+  agent display current). Because `herdr` owns PTYs in its server process,
+  stopping or restarting that `herdr` server ends its teammates.
 - **Configuration checks.** `check-config` also checks that the pinned tmux is
   present with its pinned bytes (`multiplexer tmux is unavailable: …`), that the
   selected multiplexer is configured, that the program has a `terminal` command,

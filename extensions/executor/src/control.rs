@@ -516,7 +516,11 @@ impl ControlService {
             .multiplexers
             .iter()
             .find(|config| {
-                config.adapter == crate::protocol::MultiplexerKind::Tmux && config.observe_pane
+                matches!(
+                    config.adapter,
+                    crate::protocol::MultiplexerKind::Tmux
+                        | crate::protocol::MultiplexerKind::Herdr
+                ) && config.observe_pane
             })
             .map(|config| crate::pane_view::Source {
                 config: config.clone(),
