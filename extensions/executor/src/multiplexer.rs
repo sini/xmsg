@@ -695,17 +695,19 @@ fn connect_unix_before(socket: &Path, deadline: Instant) -> Result<UnixStream, E
     if bytes.len() > max_sun {
         return Err(ErrorCode::InvalidConfiguration);
     }
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(ErrorCode::SocketUnavailable);
     }
     let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(ErrorCode::SocketUnavailable);
+    }
+    let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl_flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+        return Err(ErrorCode::SocketUnavailable);
+    }
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     unsafe {
@@ -717,49 +719,64 @@ fn connect_unix_before(socket: &Path, deadline: Instant) -> Result<UnixStream, E
     }
     let addr_len =
         (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len()) as libc::socklen_t;
-    let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(ErrorCode::SocketUnavailable);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ErrorCode::DeadlineExpired);
         }
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(ErrorCode::DeadlineExpired);
-            }
-            let ms = rem.as_millis().min(i32::MAX as u128) as i32;
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            let prc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
-            if prc < 0 {
-                let pe = std::io::Error::last_os_error();
-                if pe.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(ErrorCode::SocketUnavailable);
-            }
-            if prc == 0 {
-                return Err(ErrorCode::DeadlineExpired);
-            }
-            let mut so_err: libc::c_int = 0;
-            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            let grc = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&raw mut so_err).cast::<libc::c_void>(),
-                    &raw mut len,
-                )
-            };
-            if grc != 0 || so_err != 0 {
-                return Err(ErrorCode::SocketUnavailable);
-            }
+        let rc = unsafe { libc::connect(fd, (&raw const addr).cast::<libc::sockaddr>(), addr_len) };
+        if rc == 0 {
             break;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+                continue;
+            }
+            Some(libc::EINPROGRESS) => {
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(ErrorCode::DeadlineExpired);
+                    }
+                    let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+                    if prc < 0 {
+                        let pe = std::io::Error::last_os_error();
+                        if pe.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(ErrorCode::SocketUnavailable);
+                    }
+                    if prc == 0 {
+                        return Err(ErrorCode::DeadlineExpired);
+                    }
+                    let mut so_err: libc::c_int = 0;
+                    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    let grc = unsafe {
+                        libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&raw mut so_err).cast::<libc::c_void>(),
+                            &raw mut len,
+                        )
+                    };
+                    if grc != 0 || so_err != 0 {
+                        return Err(ErrorCode::SocketUnavailable);
+                    }
+                    break;
+                }
+                break;
+            }
+            _ => return Err(ErrorCode::SocketUnavailable),
         }
     }
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -874,6 +891,18 @@ fn session_from_herdr_socket(socket: &Path) -> Option<String> {
     sess_dir.file_name()?.to_str().map(str::to_owned)
 }
 
+fn canonical_socket_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = parent.canonicalize() {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
 impl Herdr {
     fn from_config(config: &MultiplexerConfig) -> Self {
         let session = config
@@ -942,6 +971,18 @@ impl Herdr {
         }
         let val: serde_json::Value =
             serde_json::from_str(&output).map_err(|_| SupervisorError::Protocol)?;
+        if let Some(reported_sess) = val["session"].as_str() {
+            if reported_sess != self.session {
+                return Err(SupervisorError::Protocol);
+            }
+        }
+        if let Some(reported_sock) = val["socket"].as_str() {
+            let rep_canon = canonical_socket_path(Path::new(reported_sock));
+            let cfg_canon = canonical_socket_path(&self.socket);
+            if rep_canon != cfg_canon {
+                return Err(SupervisorError::Protocol);
+            }
+        }
         if !val["running"].as_bool().unwrap_or(false) {
             return Ok(None);
         }
@@ -950,22 +991,6 @@ impl Herdr {
         let protocol = val["protocol"].as_u64().unwrap_or(0);
         if !compatible || protocol < HERDR_MIN_PROTOCOL {
             return Err(SupervisorError::Protocol);
-        }
-        if let Some(reported_sess) = val["session"].as_str() {
-            if reported_sess != self.session {
-                return Err(SupervisorError::Protocol);
-            }
-        }
-        if let Some(reported_sock) = val["socket"].as_str() {
-            let rep = Path::new(reported_sock);
-            let rep_canon = rep.canonicalize().unwrap_or_else(|_| rep.to_path_buf());
-            let cfg_canon = self
-                .socket
-                .canonicalize()
-                .unwrap_or_else(|_| self.socket.clone());
-            if rep_canon != cfg_canon {
-                return Err(SupervisorError::Protocol);
-            }
         }
         Ok(Some(val))
     }
@@ -1003,11 +1028,21 @@ impl Herdr {
         attach: &TerminalAttach,
         deadline: Instant,
     ) -> Result<(), SupervisorError> {
-        let info = self.rpc_before(
+        let socket = attach
+            .socket
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or(&self.socket);
+        let info = herdr_rpc(
+            socket,
             "pane.process_info",
             serde_json::json!({ "pane_id": attach.pane }),
             deadline,
-        )?;
+        )
+        .map_err(|code| match code {
+            ErrorCode::DeadlineExpired => SupervisorError::from(code),
+            _ => SupervisorError::BackendUnavailable,
+        })?;
         let shell_pid = info["process_info"]["shell_pid"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok());
@@ -1360,7 +1395,13 @@ impl MultiplexerAdapter for Herdr {
             .is_ok()
         {
             end_group(attach.pid)?;
-            let _ = self.rpc_before(
+            let socket = attach
+                .socket
+                .as_deref()
+                .map(Path::new)
+                .unwrap_or(&self.socket);
+            let _ = herdr_rpc(
+                socket,
                 "pane.close",
                 serde_json::json!({ "pane_id": attach.pane }),
                 Instant::now() + COMMAND_BOUND,
@@ -2382,7 +2423,7 @@ pub(crate) fn cleanup_failed_startup(
     service: &crate::control::ControlService,
     identity: &ExecutionIdentity,
 ) -> Result<(), SupervisorError> {
-    let (attach, config) = {
+    let (attach, mut config) = {
         let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         let Some(attach) = journal.terminal_attach(identity)? else {
             return Ok(());
@@ -2396,6 +2437,9 @@ pub(crate) fn cleanup_failed_startup(
             .clone();
         (attach, config)
     };
+    if let Some(ref sock) = attach.socket {
+        config.socket = Some(PathBuf::from(sock));
+    }
     config.executable.verify()?;
     adapter(&config)?.stop_failed_startup(&attach)
 }
@@ -3090,6 +3134,9 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
     {
         if let Err(code) = await_go_file(go_path, go_nonce, handoff.go_timeout_ms.unwrap_or(30_000))
         {
+            return code;
+        }
+        if let Err(code) = handoff.program.verify() {
             return code;
         }
     }
@@ -4826,17 +4873,49 @@ print(json.dumps({
 
     #[test]
     fn herdr_exec_waits_for_go_file_and_exits_without_harness_on_timeout() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("harness-started");
+        let harness = dir.path().join("harness.sh");
+        std::fs::write(&harness, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = crate::runtime_config::PinnedExecutable {
+            path: harness.clone(),
+            sha256: hex::encode(Sha256::digest(std::fs::read(&harness).unwrap())),
+        };
         let go_path = dir.path().join("terminal-go");
-        assert!(matches!(
-            await_go_file(&go_path, "nonce-123", 40),
-            Err(ErrorCode::DeadlineExpired)
-        ));
+        let manifest = dir.path().join("terminal-exec.json");
+        let handoff = TerminalExec {
+            program: program.clone(),
+            arguments: Vec::new(),
+            workspace: dir.path().to_path_buf(),
+            environment: Vec::new(),
+            managed_codex_timeout_ms: None,
+            managed_codex_supervisor_pid: None,
+            managed_codex_supervisor_start: None,
+            exit_status_path: None,
+            terminal_nonce: None,
+            go_path: Some(go_path.clone()),
+            go_nonce: Some("nonce-123".to_owned()),
+            go_timeout_ms: Some(40),
+        };
+        write_handoff(&manifest, &handoff).unwrap();
+        assert!(matches!(exec(&manifest), ErrorCode::DeadlineExpired));
+        assert!(!manifest.exists());
         assert!(!marker.exists());
+
+        // Re-verifies the pinned program after the go file arrives.
         write_private_go_file(&go_path, "nonce-123").unwrap();
-        assert!(await_go_file(&go_path, "nonce-123", 200).is_ok());
-        assert!(!go_path.exists());
+        std::fs::write(&harness, "#!/bin/sh\necho tampered\n").unwrap();
+        let handoff_tampered = TerminalExec {
+            go_timeout_ms: Some(200),
+            ..handoff
+        };
+        write_handoff(&manifest, &handoff_tampered).unwrap();
+        assert!(matches!(exec(&manifest), ErrorCode::InvalidConfiguration));
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -4844,5 +4923,40 @@ print(json.dumps({
         assert!(!TERMINAL_ENV.iter().any(|k| k.starts_with("HERDR_")));
         assert!(HERDR_TERMINAL_ENV.contains(&"HERDR_SOCKET_PATH"));
         assert!(HERDR_TERMINAL_ENV.contains(&"HERDR_ENV"));
+    }
+
+    #[test]
+    fn herdr_status_server_rejects_mismatched_socket_when_stopped() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-herdr");
+        let reported_sock = dir.path().join("default.sock");
+        let configured_sock = dir.path().join("elsewhere.sock");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '{{\"running\":false,\"session\":\"s1\",\"socket\":\"{}\"}}\\n'\n",
+                reported_sock.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let herdr = Herdr {
+            executable: crate::runtime_config::PinnedExecutable {
+                path: fake.clone(),
+                sha256: hex::encode(Sha256::digest(std::fs::read(&fake).unwrap())),
+            },
+            socket: configured_sock,
+            session: "s1".to_owned(),
+            workspace: None,
+            systemd_run: None,
+            env: Vec::new(),
+        };
+        assert!(matches!(
+            herdr.status_server(Instant::now() + Duration::from_secs(2)),
+            Err(SupervisorError::Protocol)
+        ));
     }
 }

@@ -1,4 +1,4 @@
-use super::{TerminalExec, TERMINAL_ENV};
+use super::{TerminalExec, HERDR_TERMINAL_ENV, TERMINAL_ENV};
 use crate::{control::ErrorCode, supervisor::SupervisorError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -543,6 +543,13 @@ pub(super) fn run(
     for name in TERMINAL_ENV {
         if let Some(value) = std::env::var_os(name) {
             tui.env(name, value);
+        }
+    }
+    if handoff.exit_status_path.is_some() {
+        for name in HERDR_TERMINAL_ENV {
+            if let Some(value) = std::env::var_os(name) {
+                tui.env(name, value);
+            }
         }
     }
     tui.args(["--remote", &listen])

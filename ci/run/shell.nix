@@ -44,6 +44,7 @@ in
         pkg-config
         protobuf
         tmux
+        herdr
         openssl
         actionlint
       ]

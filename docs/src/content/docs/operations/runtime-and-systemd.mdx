@@ -331,6 +331,10 @@ To run teammates in a dedicated `herdr` session (leaving the owner's everyday UI
 }
 ```
 
+This example omits `socket`, so `launch_environment.account_home` must be set in the executor configuration (the runtime runs under a cleared environment and derives `$account_home/.config/herdr/sessions/<session>/herdr.sock` from it; otherwise set `socket` explicitly).
+
+When launching a teammate, the executor opens a `herdr` pane running `terminal-exec`, which blocks on a private `terminal-go` nonce file until the executor's database commit succeeds and writes that file. If the commit fails or times out, `terminal-exec` exits without starting the harness.
+
 Stopping or restarting that `herdr` server ends all running teammates in that session.
 
 Without `systemd_run`, `herdr server` runs inside the executor service's own systemd cgroup (in its

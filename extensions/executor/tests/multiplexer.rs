@@ -4916,13 +4916,38 @@ struct HerdrServerGuard {
 impl Drop for HerdrServerGuard {
     fn drop(&mut self) {
         let mut cmd = Command::new(&self.exe);
-        cmd.env_remove("XDG_CONFIG_HOME");
         for (k, v) in &self.env {
-            cmd.env(k, v);
+            if k != "XDG_CONFIG_HOME" {
+                cmd.env(k, v);
+            }
         }
+        cmd.env_remove("XDG_CONFIG_HOME");
         let _ = cmd
             .args(["--session", &self.session, "server", "stop"])
             .output();
+        if self.exe.file_name().and_then(|n| n.to_str()) == Some("herdr")
+            && !std::thread::panicking()
+        {
+            let mut status = Command::new(&self.exe);
+            for (k, v) in &self.env {
+                if k != "XDG_CONFIG_HOME" {
+                    status.env(k, v);
+                }
+            }
+            status.env_remove("XDG_CONFIG_HOME");
+            let out = status
+                .args(["--session", &self.session, "status", "server", "--json"])
+                .output()
+                .expect("herdr status server");
+            let val: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("herdr status json");
+            assert!(
+                !val["running"].as_bool().unwrap_or(true),
+                "HerdrServerGuard left server running for session {}: {}",
+                self.session,
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
     }
 }
 
