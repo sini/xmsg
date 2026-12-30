@@ -491,6 +491,7 @@
   "multiplexer::managed_codex::tests::recovery_older_than_page_limit_marks_unknown",
   "multiplexer::managed_codex::tests::recovery_without_stored_baseline_marks_unknown",
   "multiplexer::managed_codex::tests::thread_read_recovery_ignores_unrelated_turns_and_recovers_once_across_restart",
+  "multiplexer::managed_codex::tests::title_thread_neither_binds_nor_ends_the_worker_thread",
   "multiplexer::managed_codex::tests::ws_client_reassembles_fragmented_text_and_ignores_server_request_with_same_id",
   "multiplexer::terminal_trust::tests::claude_beads_settings_passes_single_settings_flag_and_refuses_explicit_settings",
   "multiplexer::terminal_trust::tests::claude_bypass_confirmation_is_scoped_to_approved_full_access",

@@ -5588,6 +5588,7 @@ try:
                     send_frame(conn, {{"id": mid, "result": {{"data": [{{"id": "turn-0"}}]}}}})
                 elif meth == "thread/resume":
                     send_frame(conn, {{"id": mid, "result": {{"thread": {{"id": "thr-herdr-1"}}}}}})
+                    send_frame(conn, {{"method": "thread/started", "params": {{"thread": {{"id": "thr-title", "ephemeral": True, "parentThreadId": None, "threadSource": "thread_title"}}}}}})
                 elif meth == "thread/start":
                     send_frame(conn, {{"id": mid, "result": {{"thread": {{"id": "thr-herdr-1"}}}}}})
                 elif meth == "turn/start":

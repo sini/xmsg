@@ -440,7 +440,9 @@ never resubmitting. For tmux-managed Codex sessions, the kept app-server WS
 runtime exposes `codex-compact.sock` (`0600`) and reports `supported` only while
 connected and attached (`no_commit_path` when down or unattached; attach,
 baseline, or deadline refusal before `thread/compact/start` returns `not_written`
-and leaves the operation `NotWritten`); it accepts only the attested supervising
+and leaves the operation `NotWritten`); starting a new root thread (`/new` or
+`/clear`) ends compaction for that session, whereas Codex's own ephemeral title
+thread (`ephemeral: true`) does not; it accepts only the attested supervising
 executor process (UID, PID, and process starttime) via `sup.sock` and executes
 one `thread/compact/start` command per gated admission. When `approval` is
 configured, `Prepare` returns the review's `expires_unix_ms` and digest, and

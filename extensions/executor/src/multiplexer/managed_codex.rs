@@ -156,6 +156,7 @@ const MAX_SEEN_SAMPLE_KEYS: usize = 1024;
 #[derive(Default)]
 pub(crate) struct TelemetryRecorder {
     seen_keys: std::collections::HashSet<String>,
+    ephemeral_threads: std::collections::HashSet<String>,
     current_turn_id: Option<String>,
     thread_recorded: Option<String>,
     thread_left: bool,
@@ -167,12 +168,22 @@ pub(crate) struct TelemetryRecorder {
     compact_ended: Option<bool>,
 }
 
+fn is_ephemeral_thread(thread: &serde_json::Value) -> bool {
+    thread["ephemeral"].as_bool() == Some(true)
+}
+
 impl TelemetryRecorder {
     fn on_worker_thread(&self, params: &serde_json::Value) -> bool {
-        match (&self.thread_recorded, params["threadId"].as_str()) {
-            (Some(own), Some(seen)) => own == seen,
-            _ => true,
+        if let Some(seen) = params["threadId"].as_str() {
+            if self.ephemeral_threads.contains(seen) {
+                return false;
+            }
+            return self
+                .thread_recorded
+                .as_deref()
+                .is_none_or(|own| own == seen);
         }
+        true
     }
 
     pub(crate) fn set_commit_path_live(
@@ -205,15 +216,15 @@ impl TelemetryRecorder {
         let params = &frame["params"];
         match method {
             "turn/started" => {
-                if let Some(turn_id) = params
-                    .pointer("/turn/id")
-                    .or_else(|| params.get("turnId"))
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.current_turn_id = Some(turn_id.to_owned());
-                }
                 if self.on_worker_thread(params) {
+                    if let Some(turn_id) = params
+                        .pointer("/turn/id")
+                        .or_else(|| params.get("turnId"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.current_turn_id = Some(turn_id.to_owned());
+                    }
                     self.compact_turn = vec![with_emitted_at(frame, observed_at_ms)];
                 }
             }
@@ -224,6 +235,18 @@ impl TelemetryRecorder {
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|s| !s.is_empty())
                 {
+                    return;
+                }
+                // Codex runs helpers such as title generation in ephemeral root threads.
+                if is_ephemeral_thread(&params["thread"]) {
+                    if let Some(id) = params
+                        .pointer("/thread/id")
+                        .or_else(|| params.get("threadId"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.ephemeral_threads.insert(id.to_owned());
+                    }
                     return;
                 }
                 let Some(thread_id) = params
@@ -251,6 +274,9 @@ impl TelemetryRecorder {
                 append_telemetry_line(directory, &line);
             }
             "thread/tokenUsage/updated" => {
+                if !self.on_worker_thread(params) {
+                    return;
+                }
                 let Some(thread_id) = params
                     .get("threadId")
                     .and_then(serde_json::Value::as_str)
@@ -1225,6 +1251,7 @@ fn discover_single_root_thread(
                 .and_then(serde_json::Value::as_str)
                 .is_none_or(str::is_empty)
         })
+        .filter(|t| !is_ephemeral_thread(t))
         .filter_map(|t| t.get("id").and_then(serde_json::Value::as_str))
         .filter(|s| !s.is_empty())
         .collect();
@@ -3374,6 +3401,51 @@ else:
         assert!(rec.thread_left);
         assert_eq!(rec.commit_path_live, Some(false));
         srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn title_thread_neither_binds_nor_ends_the_worker_thread() {
+        // Notification fields as Codex 0.169.1 sends them.
+        let title = serde_json::json!({"method": "thread/started", "params": {"thread": {
+            "id": "thr-title", "ephemeral": true, "parentThreadId": null,
+            "source": "vscode", "threadSource": "thread_title",
+        }}});
+        let user = |id: &str| {
+            serde_json::json!({"method": "thread/started", "params": {"thread": {
+                "id": id, "ephemeral": false, "parentThreadId": null,
+                "source": "vscode", "threadSource": "user",
+            }}})
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut rec = TelemetryRecorder::default();
+
+        rec.observe_frame(dir.path(), &title, 100);
+        assert_eq!(rec.thread_recorded, None);
+        rec.observe_frame(dir.path(), &user("thr-user"), 101);
+        assert_eq!(rec.thread_recorded.as_deref(), Some("thr-user"));
+        rec.set_commit_path_live(dir.path(), true, 102);
+
+        rec.observe_frame(dir.path(), &title, 103);
+        assert!(!rec.thread_left);
+        assert_eq!(rec.commit_path_live, Some(true));
+
+        rec.observe_frame(
+            dir.path(),
+            &serde_json::json!({"method": "turn/started", "params": {"threadId": "thr-title", "turn": {"id": "turn-title"}}}),
+            103,
+        );
+        rec.observe_frame(
+            dir.path(),
+            &serde_json::json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "thr-title", "turnId": "turn-title", "tokenUsage": {"last": {"totalTokens": 999}}}}),
+            103,
+        );
+        assert_ne!(rec.current_turn_id.as_deref(), Some("turn-title"));
+        let raw_tel = std::fs::read_to_string(dir.path().join(TELEMETRY_FILE)).unwrap();
+        assert!(!raw_tel.contains("turn-title"));
+
+        rec.observe_frame(dir.path(), &user("thr-new"), 104);
+        assert!(rec.thread_left);
+        assert_eq!(rec.commit_path_live, Some(false));
     }
 
     #[test]
