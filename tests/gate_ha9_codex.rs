@@ -12783,3 +12783,286 @@ async fn codex_parked_root_reply_unchanged() {
         "{reply_out}"
     );
 }
+
+/// The Codex process exits between target resolution and the push. The message stays queued
+/// and is answered `queued` (never `gone`), then delivered once when the session resumes.
+#[tokio::test]
+async fn rv114_exited_codex_queues_without_gone_and_delivers_on_resume() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000114";
+    let pid = 7114;
+    env.write_fake_proc(pid, 1, "7114", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let start = |source: &'static str| json!({"session_id":root,"source":source});
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &start("startup"),
+    )
+    .await
+    .unwrap();
+    let snap = xmsg::codex::resolve_codex_root(&env.state.db, root).unwrap();
+    let session = xmsg::codex::codex_root_to_session(&snap);
+    let target = xmsg::http::ResolvedTarget::Codex(snap, session);
+
+    fs::remove_dir_all(env.proc_root.join(pid.to_string())).unwrap();
+    let (_, harness, outcome) = xmsg::surface::deliver(
+        &env.state.local(),
+        &target,
+        "gateway@leaf.fixture",
+        "RV114MESSAGE",
+        "RV114_BODY",
+        storage::Origin::service("gateway", "leaf.fixture"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(harness, "codex");
+    assert_eq!(outcome, "queued");
+
+    let next = 7115;
+    env.write_fake_proc(next, 1, "7115", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, next, root, 3);
+    let resumed = handle_codex_hook_frame(
+        &env.state,
+        &env.peer(next),
+        "SessionStart",
+        None,
+        &start("resume"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        resumed.stdout.contains("RV114_BODY"),
+        "not delivered on resume"
+    );
+
+    // Parked/unresumed expiry: an exited Codex session's queued message expires after reply_ttl.
+    let db = env.state.db.lock().unwrap();
+    let queued = storage::PiPendingMessage {
+        id: "RV114_EXPIRE".into(),
+        session_id: root.into(),
+        created_at: 1,
+        from_name: "gateway@leaf.fixture".into(),
+        bytes: 4,
+        envelope: "env".into(),
+        text: "old".into(),
+        delivered_at: None,
+    };
+    assert!(storage::enqueue_codex_root_message(&db, root, 2, &queued).unwrap());
+    let purged = storage::purge_pi_messages(&db, 10).unwrap();
+    assert!(purged >= 1, "queued codex message must expire after ttl");
+}
+
+#[tokio::test]
+async fn rv114_revoke_send_unrevoke_resume_withdraws_only_gone_message() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000115";
+    let pid = 7115;
+    env.write_fake_proc(pid, 1, "7115", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let start = |source: &'static str| json!({"session_id":root,"source":source});
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &start("startup"),
+    )
+    .await
+    .unwrap();
+    let snap = xmsg::codex::resolve_codex_root(&env.state.db, root).unwrap();
+    let session = xmsg::codex::codex_root_to_session(&snap);
+    let target = xmsg::http::ResolvedTarget::Codex(snap.clone(), session);
+
+    // 1. Exit and enqueue msg-1 -> answered `queued`.
+    fs::remove_dir_all(env.proc_root.join(pid.to_string())).unwrap();
+    let (_, _, out1) = xmsg::surface::deliver(
+        &env.state.local(),
+        &target,
+        "gateway@leaf.fixture",
+        "RV114_MSG_1",
+        "KEEP_EARLIER_MSG",
+        storage::Origin::service("gateway", "leaf.fixture"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out1, "queued");
+
+    // 2. Revoke root, then deliver msg-2 -> answered `gone` and only msg-2 is deleted.
+    {
+        let codex_rt = xmsg::codex::for_db(&env.state.db);
+        let mut rt = codex_rt.lock().unwrap();
+        rt.store.revoke_by_operator(root);
+    }
+    let err = xmsg::surface::deliver(
+        &env.state.local(),
+        &target,
+        "gateway@leaf.fixture",
+        "RV114_MSG_2",
+        "WITHDRAWN_GONE_MSG",
+        storage::Origin::service("gateway", "leaf.fixture"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code().1, "gone");
+
+    // 3. Un-revoke and resume -> msg-1 arrives, msg-2 never arrives.
+    {
+        let db = env.state.db.lock().unwrap();
+        storage::unrevoke_codex_root_by_operator(&db, root).unwrap();
+        let codex_rt = xmsg::codex::for_db(&env.state.db);
+        let mut rt = codex_rt.lock().unwrap();
+        rt.store.unrevoke_by_operator(root);
+    }
+    let next = 7116;
+    env.write_fake_proc(next, 1, "7116", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, next, root, 3);
+    let resumed = handle_codex_hook_frame(
+        &env.state,
+        &env.peer(next),
+        "SessionStart",
+        None,
+        &start("resume"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        resumed.stdout.contains("KEEP_EARLIER_MSG"),
+        "earlier queued message must arrive on resume: {}",
+        resumed.stdout
+    );
+    assert!(
+        !resumed.stdout.contains("WITHDRAWN_GONE_MSG"),
+        "withdrawn gone message must never arrive: {}",
+        resumed.stdout
+    );
+}
+
+#[tokio::test]
+async fn rv114_hook_takes_message_before_validation_failure_never_answers_gone() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000116";
+    let pid = 7116;
+    env.write_fake_proc(pid, 1, "7116", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let start = |source: &'static str| json!({"session_id":root,"source":source});
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &start("startup"),
+    )
+    .await
+    .unwrap();
+    let snap = xmsg::codex::resolve_codex_root(&env.state.db, root).unwrap();
+
+    // Enqueue two messages, simulate hook taking msg-a (`accepted`) and msg-b (`unknown`),
+    // then revoke the root and remove /proc so validation fails.
+    {
+        let db = env.state.db.lock().unwrap();
+        for (id, state) in [
+            ("RV114_TAKEN_ACC", "accepted"),
+            ("RV114_TAKEN_UNK", "unknown"),
+        ] {
+            let msg = storage::PiPendingMessage {
+                id: id.into(),
+                session_id: root.into(),
+                created_at: storage::now_epoch_secs(),
+                from_name: "gateway@leaf.fixture".into(),
+                bytes: 4,
+                envelope: "env".into(),
+                text: "body".into(),
+                delivered_at: None,
+            };
+            assert!(storage::enqueue_codex_root_message(&db, root, snap.generation, &msg).unwrap());
+            db.execute(
+                "UPDATE codex_handoff SET state = ?2 WHERE message_id = ?1",
+                rusqlite::params![id, state],
+            )
+            .unwrap();
+        }
+    }
+    fs::remove_dir_all(env.proc_root.join(pid.to_string())).unwrap();
+    {
+        let codex_rt = xmsg::codex::for_db(&env.state.db);
+        let mut rt = codex_rt.lock().unwrap();
+        rt.store.revoke_by_operator(root);
+    }
+
+    let out_acc = xmsg::surface::try_push_codex_queued_message(
+        &env.state.local(),
+        &snap,
+        "RV114_TAKEN_ACC",
+        "env",
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_acc, "delivered");
+
+    let out_unk = xmsg::surface::try_push_codex_queued_message(
+        &env.state.local(),
+        &snap,
+        "RV114_TAKEN_UNK",
+        "env",
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_unk, "delivery_unknown");
+}
+
+#[tokio::test]
+async fn rv114_failing_delete_never_yields_gone() {
+    let env = CodexTestEnv::new();
+    let root = "019a0000-0000-7000-8000-000000000117";
+    let pid = 7117;
+    env.write_fake_proc(pid, 1, "7117", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let start = |source: &'static str| json!({"session_id":root,"source":source});
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &start("startup"),
+    )
+    .await
+    .unwrap();
+    let snap = xmsg::codex::resolve_codex_root(&env.state.db, root).unwrap();
+    let session = xmsg::codex::codex_root_to_session(&snap);
+    let target = xmsg::http::ResolvedTarget::Codex(snap, session);
+
+    {
+        let db = env.state.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse_codex_handoff_delete BEFORE DELETE ON codex_handoff \
+             BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;",
+        )
+        .unwrap();
+    }
+    fs::remove_dir_all(env.proc_root.join(pid.to_string())).unwrap();
+    {
+        let codex_rt = xmsg::codex::for_db(&env.state.db);
+        let mut rt = codex_rt.lock().unwrap();
+        rt.store.revoke_by_operator(root);
+    }
+
+    let err = xmsg::surface::deliver(
+        &env.state.local(),
+        &target,
+        "gateway@leaf.fixture",
+        "RV114_DEL_FAIL",
+        "BODY",
+        storage::Origin::service("gateway", "leaf.fixture"),
+    )
+    .await
+    .unwrap_err();
+    assert_ne!(err.code().1, "gone", "failed delete must never yield gone");
+    assert_eq!(err.code().1, "internal");
+}

@@ -4924,10 +4924,7 @@ pub async fn fed_sessions_call(
     let bytes = limited
         .collect()
         .await
-        .map_err(|_| AppError::PayloadTooLarge {
-            size: max_limit + 1,
-            limit: max_limit,
-        })?
+        .map_err(|e| map_fed_body_read_error(e, max_limit, true))?
         .to_bytes();
     if status.is_success() {
         Ok(bytes.to_vec())
@@ -8494,10 +8491,7 @@ async fn send_federated_message_request(
         let body_bytes = limited
             .collect()
             .await
-            .map_err(|_| AppError::PayloadTooLarge {
-                size: max_limit + 1,
-                limit: max_limit,
-            })?
+            .map_err(|e| map_fed_body_read_error(e, max_limit, false))?
             .to_bytes();
 
         if status.is_success() {
@@ -8521,6 +8515,25 @@ async fn send_federated_message_request(
         Err(_) => Err(AppError::PeerUnreachable(
             "Outbound call timed out after 5s".to_string(),
         )),
+    }
+}
+
+fn map_fed_body_read_error(
+    err: Box<dyn std::error::Error + Send + Sync>,
+    max_limit: usize,
+    allow_payload_too_large: bool,
+) -> AppError {
+    if allow_payload_too_large
+        && err
+            .downcast_ref::<http_body_util::LengthLimitError>()
+            .is_some()
+    {
+        AppError::PayloadTooLarge {
+            size: max_limit + 1,
+            limit: max_limit,
+        }
+    } else {
+        AppError::PeerUnreachable(format!("Failed reading peer response body: {err}"))
     }
 }
 
@@ -8613,10 +8626,7 @@ pub async fn send_federated_reply(
         let body_bytes = limited
             .collect()
             .await
-            .map_err(|_| AppError::PayloadTooLarge {
-                size: max_limit + 1,
-                limit: max_limit,
-            })?
+            .map_err(|e| map_fed_body_read_error(e, max_limit, false))?
             .to_bytes();
 
         if status.is_success() {
@@ -8721,10 +8731,7 @@ pub async fn poll_federated_replies(
         let body_bytes = limited
             .collect()
             .await
-            .map_err(|_| AppError::PayloadTooLarge {
-                size: max_limit + 1,
-                limit: max_limit,
-            })?
+            .map_err(|e| map_fed_body_read_error(e, max_limit, true))?
             .to_bytes();
 
         if status.is_success() {
@@ -9004,10 +9011,7 @@ async fn get_federated_inbox_witnessed_with_strict(
         let body_bytes = limited
             .collect()
             .await
-            .map_err(|_| AppError::PayloadTooLarge {
-                size: max_limit + 1,
-                limit: max_limit,
-            })?
+            .map_err(|e| map_fed_body_read_error(e, max_limit, true))?
             .to_bytes();
 
         if status.is_success() {
@@ -9167,10 +9171,7 @@ pub async fn ack_federated_inbox(
         let body_bytes = limited
             .collect()
             .await
-            .map_err(|_| AppError::PayloadTooLarge {
-                size: max_limit + 1,
-                limit: max_limit,
-            })?
+            .map_err(|e| map_fed_body_read_error(e, max_limit, false))?
             .to_bytes();
 
         if status.is_success() {
