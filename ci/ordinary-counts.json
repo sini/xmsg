@@ -322,6 +322,7 @@
       {"tests": 2, "desc": "Codex subagent admission non-resurrection and Claude tool-hook throttled activity tests"},
       {"tests": 5, "desc": "Codex child delivery, reply, refusal, race, parked-root, and federated fallback between restart and parent return"},
       {"tests": 6, "desc": "service exec first-registration retry, backoff sequence, drop-loop growth and exchange reset, permanent refusal, and SIGTERM wait tests"},
+      {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -386,6 +387,7 @@
     "tests/gate_probe_pi.rs",
     "tests/gate_r1_agy_autoreg.rs",
     "tests/gate_reverse_observe.rs",
+    "tests/gate_subagent_activity_refresh.rs",
     "tests/gate_svc_delivered_acked.rs",
     "tests/gate_svlt_device_cli.rs",
     "tests/gate_tmjs12_doctor.rs",

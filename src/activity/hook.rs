@@ -336,27 +336,99 @@ fn normalize_agy(v: &Value) -> Option<ActivityFrame> {
     })
 }
 
-pub fn normalize_hook_payload(
-    harness: ActivityHarness,
-    bytes: &[u8],
-    correlated: bool,
-    owner: Option<OwnerProof>,
-) -> Option<ActivityFrame> {
+fn parse_hook_json(bytes: &[u8]) -> Option<Value> {
     if bytes.len() > ACTIVITY_HOOK_MAX_STDIN_BYTES {
         return None;
     }
     if !check_json_depth(bytes, ACTIVITY_HOOK_MAX_JSON_DEPTH) {
         return None;
     }
-    let val: Value = serde_json::from_slice(bytes).ok()?;
+    serde_json::from_slice(bytes).ok()
+}
+
+fn normalize_hook_value(
+    harness: ActivityHarness,
+    val: &Value,
+    correlated: bool,
+    owner: Option<OwnerProof>,
+) -> Option<ActivityFrame> {
     let mut frame = match harness {
-        ActivityHarness::Claude => normalize_claude(&val, correlated)?,
-        ActivityHarness::Codex => normalize_codex(&val)?,
-        ActivityHarness::Agy => normalize_agy(&val)?,
+        ActivityHarness::Claude => normalize_claude(val, correlated)?,
+        ActivityHarness::Codex => normalize_codex(val)?,
+        ActivityHarness::Agy => normalize_agy(val)?,
         _ => return None,
     };
     frame.owner = owner;
     Some(frame)
+}
+
+pub fn normalize_hook_payload(
+    harness: ActivityHarness,
+    bytes: &[u8],
+    correlated: bool,
+    owner: Option<OwnerProof>,
+) -> Option<ActivityFrame> {
+    let val = parse_hook_json(bytes)?;
+    normalize_hook_value(harness, &val, correlated, owner)
+}
+
+fn subagent_touch_frame(harness: ActivityHarness, v: &Value) -> Option<Value> {
+    let agent_id = match harness {
+        ActivityHarness::Claude => {
+            let raw_event = non_empty_str(v, "hook_event_name")?;
+            if !matches!(
+                raw_event,
+                "PreToolUse"
+                    | "PostToolUse"
+                    | "PostToolUseFailure"
+                    | "PermissionRequest"
+                    | "PermissionDenied"
+            ) {
+                return None;
+            }
+            let agent_id = opaque_id(v, "agent_id")?;
+            if non_empty_str(v, "session_id") == Some(agent_id.as_str()) {
+                return None;
+            }
+            agent_id
+        }
+        ActivityHarness::Agy => {
+            let (raw_event, session_key) =
+                if v.get("hookEventName").is_some() || v.get("conversationId").is_some() {
+                    (non_empty_str(v, "hookEventName")?, "conversationId")
+                } else {
+                    let key = if v.get("trajectory_id").is_some() {
+                        "trajectory_id"
+                    } else {
+                        "session_id"
+                    };
+                    (non_empty_str(v, "hook_event_name")?, key)
+                };
+            if !matches!(
+                raw_event,
+                "PreToolUse" | "PostToolUse" | "PreInvocation" | "PostInvocation"
+            ) {
+                return None;
+            }
+            let session = opaque_id(v, session_key)?;
+            let is_subagent = match v.get("rootConversationId").and_then(Value::as_str) {
+                Some(root) => root.trim() != session,
+                None => crate::agy::find_agy_subagent_descriptor(&session).is_some(),
+            };
+            if !is_subagent {
+                return None;
+            }
+            session
+        }
+        _ => return None,
+    };
+
+    Some(serde_json::json!({
+        "action": "subagent",
+        "schema_version": crate::surface::MCP_SCHEMA_VERSION,
+        "event": "touch",
+        "agent_id": agent_id,
+    }))
 }
 
 pub fn detect_process_owner(harness: ActivityHarness) -> Option<OwnerProof> {
@@ -369,9 +441,9 @@ pub fn detect_process_owner(harness: ActivityHarness) -> Option<OwnerProof> {
     Some(OwnerProof { pid, started_at })
 }
 
-pub fn send_frame_with_deadline(
+fn send_json_frame_with_deadline<T: serde::Serialize>(
     sock_path: &Path,
-    frame: &ActivityFrame,
+    frame: &T,
     deadline: Instant,
 ) -> bool {
     let mut encoded = match serde_json::to_vec(frame) {
@@ -413,6 +485,14 @@ pub fn send_frame_with_deadline(
     matches!(stream.read(&mut ack_buf), Ok(n) if n > 0)
 }
 
+pub fn send_frame_with_deadline(
+    sock_path: &Path,
+    frame: &ActivityFrame,
+    deadline: Instant,
+) -> bool {
+    send_json_frame_with_deadline(sock_path, frame, deadline)
+}
+
 pub fn run_activity_hook(
     harness_name: &str,
     agent_sock: Option<&Path>,
@@ -441,8 +521,16 @@ pub fn run_activity_hook(
         return (0, stdout_str);
     };
 
+    let Some(val) = parse_hook_json(&stdin_bytes) else {
+        return (0, stdout_str);
+    };
+    if let Some(touch) = subagent_touch_frame(harness, &val) {
+        let _ = send_json_frame_with_deadline(sock, &touch, deadline);
+        return (0, stdout_str);
+    }
+
     let owner = detect_process_owner(harness);
-    if let Some(frame) = normalize_hook_payload(harness, &stdin_bytes, correlated, owner) {
+    if let Some(frame) = normalize_hook_value(harness, &val, correlated, owner) {
         let _ = send_frame_with_deadline(sock, &frame, deadline);
     }
     (0, stdout_str)

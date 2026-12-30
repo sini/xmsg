@@ -174,11 +174,23 @@ sub-address `<P>/<child>@<node>`. `<child>` is the subagent's bound name, or its
 subagent. `list` shows live bound subagents with `kind: "subagent"`.
 
 A subagent stays in the `live` listing while it has not stopped (`SubagentStop`) and has recorded
-activity within the idle TTL (900 seconds). Activity is refreshed by the child's own hooks and
-`xmsg` MCP calls (Claude `PreToolUse`/`PostToolUse` and Antigravity `PreToolUse` hooks refresh at
-most once per minute while running; Codex refreshes on `SubagentStart`, `UserPromptSubmit`,
-`PreModelRequest`, and `xmsg` MCP calls, so a single Codex model turn running over 900 seconds
-without a hook or `xmsg` call leaves the live listing). When a child stops or exceeds the idle TTL
+activity within the idle TTL (900 seconds). Activity is refreshed at most once per minute while
+running (`stopped_at IS NULL`) and never revives a stopped child:
+
+- **With activity hooks on:** `xmsg activity hook claude` and `xmsg activity hook agy` (installed on
+  tool hooks with matcher `*`) send a throttled `subagent` `touch` frame for ordinary tool calls
+  (such as `Bash` or `Read`), keeping active children live past 900 seconds without spawning a
+  second hook process.
+- **With activity hooks off:** only `xmsg` MCP tool calls (`send`, `reply`, `inbox`) and the narrow
+  registration/control hooks (`xmsg register claude --hook` on `PreToolUse` for `xmsg` tools and
+  `PostToolUse` for `Agent`/`SendMessage`; `xmsg register agy --hook` on `PreToolUse` for
+  `call_mcp_tool|mcp_xmsg_.*`) refresh activity. Ordinary non-`xmsg` tool calls do not refresh
+  without activity hooks enabled.
+- **Codex:** refreshes on `SubagentStart`, `UserPromptSubmit`, `PreModelRequest`, and `xmsg` MCP
+  calls, so a single Codex model turn running over 900 seconds without a hook or `xmsg` call
+  leaves the live listing.
+
+When a child stops or exceeds the idle TTL
 under a live parent, it leaves the `live` listing and appears as `status: "parked"` in
 `status: "inactive"` (and full federated listings) until the reply TTL, or until a daemon restart
 clears finished Codex children.
