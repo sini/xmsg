@@ -1506,13 +1506,36 @@ pub(crate) fn reconcile_on_start_with_bus(
         rows.collect::<Result<_, _>>()
             .map_err(crate::journal::metadata_error)?
     };
-    pending
-        .into_iter()
-        .map(|(session, generation)| {
-            let generation = u64::try_from(generation).map_err(|_| ErrorCode::Storage)?;
-            reconcile_after_restart(root, service, &session, generation, now, bus)
-        })
-        .collect()
+    let mut observed = Vec::with_capacity(pending.len());
+    for (session, generation) in pending {
+        let generation = u64::try_from(generation).map_err(|_| ErrorCode::Storage)?;
+        match reconcile_after_restart(root, service, &session, generation, now, bus) {
+            Ok(item) => observed.push(item),
+            Err(SupervisorError::Journal(ErrorCode::Storage)) => {
+                return Err(SupervisorError::Journal(ErrorCode::Storage));
+            }
+            Err(err) => {
+                eprintln!(
+                    "xmsg-executor: reconcile failed for {session} generation {generation}: {err}"
+                );
+                let existing = service
+                    .journal
+                    .lock()
+                    .map_err(|_| ErrorCode::Storage)?
+                    .execution(&session, generation)?;
+                if let Some(old) = existing {
+                    match record_unknown(service, old, &format!("reconcile_failed: {err}"), now) {
+                        Ok(item) => observed.push(item),
+                        Err(SupervisorError::Journal(ErrorCode::Storage)) => {
+                            return Err(SupervisorError::Journal(ErrorCode::Storage));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(observed)
 }
 
 fn reconcile_after_restart(
@@ -1943,25 +1966,28 @@ fn reconcile_why_with_bus(
             }
             Ok(hello) if !hello.running => Unanswered::NotRunning,
             Ok(hello) => {
-                service
+                match service
                     .journal
                     .lock()
                     .map_err(|_| ErrorCode::Storage)?
-                    .readopt_running(
-                        &old.identity,
-                        hello.diagnostic_pid,
-                        hello.event_cursor,
-                        now,
-                    )?;
-                return Ok((
-                    ExecutionObservation {
-                        identity: old.identity,
-                        state: ExecutionState::Running,
-                        cursor: hello.event_cursor,
-                        diagnostic_pid: Some(hello.diagnostic_pid),
-                    },
-                    None,
-                ));
+                    .readopt_running(&old.identity, hello.diagnostic_pid, hello.event_cursor, now)
+                {
+                    Ok(()) => {
+                        return Ok((
+                            ExecutionObservation {
+                                identity: old.identity,
+                                state: ExecutionState::Running,
+                                cursor: hello.event_cursor,
+                                diagnostic_pid: Some(hello.diagnostic_pid),
+                            },
+                            None,
+                        ));
+                    }
+                    Err(ErrorCode::RequestConflict | ErrorCode::GrantDenied) => {
+                        Unanswered::NotRunning
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             Err(_) => Unanswered::Silent,
         }

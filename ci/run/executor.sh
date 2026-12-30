@@ -57,7 +57,7 @@ python3 "$scripts/test_capture.py"
 if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
 test_cmd=(cargo test --manifest-path "$manifest" --locked)
 run_captured "$out/list" "${test_cmd[@]}" -- --list
-run_captured "$out/tests" "${test_cmd[@]}" --lib --bins --test contracts --test control_unavailable --test demo_program -- --test-threads=4
+run_captured "$out/tests" "${test_cmd[@]}" --lib --bins --test contracts --test control_unavailable --test demo_program --test policy_revision_restart -- --test-threads=4
 run_captured --append "$out/tests" "${test_cmd[@]}" --doc
 run_captured --append "$out/tests" "${test_cmd[@]}" --test multiplexer -- --test-threads=4
 python3 "$scripts/control_faults.py" --validate-manifests

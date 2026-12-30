@@ -12647,3 +12647,576 @@ fn configure_unsupported_native_mode_produces_typed_startup_failure() {
         "unsupported_native_mode"
     );
 }
+
+#[test]
+fn policy_revision_restart_refuses_spawn_intent_and_waiting_pane_without_aborting_startup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut f = fixture();
+    let now = 100;
+
+    // 1. Dispatch session-1 and leave it at `spawn_intent` (not yet `running`), plus create a
+    //    waiting pane directory (without writing a go file).
+    let _d1 = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-spawn-intent".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+    let id1 = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(1, now).unwrap();
+        j.commit_spawn_intent(&lease, now).unwrap();
+        lease.identity
+    };
+    let s1 = id1.session_id.clone();
+    let exec_dir1 = f.runtime.root.join(&s1).join("g1");
+    std::fs::create_dir_all(&exec_dir1).unwrap();
+    let go_file = exec_dir1.join("herdr.go");
+    assert!(!go_file.exists());
+
+    // Fake supervisor socket for session-1 answering `running = true` while `executions.state == 'spawn_intent'`.
+    let sock1 = supervisor_socket(&f.runtime.root, &s1, 1);
+    std::fs::create_dir_all(sock1.parent().unwrap()).unwrap();
+    let stop_fake = Arc::new(AtomicBool::new(false));
+    let stop_fake_bg = stop_fake.clone();
+    let id1_bg = id1.clone();
+    let listener = UnixListener::bind(&sock1).unwrap();
+    std::fs::set_permissions(&sock1, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fake_handle = std::thread::spawn(move || {
+        while !stop_fake_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut buf);
+                    let hello = SupervisorHello {
+                        identity: id1_bg.clone(),
+                        event_cursor: 0,
+                        diagnostic_pid: std::process::id(),
+                        stopped: false,
+                        running: true,
+                        events: Vec::new(),
+                        compact_not_written: false,
+                    };
+                    let _ = serde_json::to_writer(&mut stream, &hello);
+                    let _ = stream.write_all(b"\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 2. Also dispatch session-2 and mark it `running` at revision 1.
+    let _d2 = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-running-live".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+    let id2 = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(2, now).unwrap();
+        j.commit_spawn_intent(&lease, now).unwrap();
+        j.readopt_running(&lease.identity, std::process::id(), 0, now)
+            .unwrap();
+        lease.identity
+    };
+    let s2 = id2.session_id.clone();
+    let sock2 = supervisor_socket(&f.runtime.root, &s2, 1);
+    std::fs::create_dir_all(sock2.parent().unwrap()).unwrap();
+    let stop_fake2 = Arc::new(AtomicBool::new(false));
+    let stop_fake2_bg = stop_fake2.clone();
+    let id2_bg = id2.clone();
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    std::fs::set_permissions(&sock2, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    listener2.set_nonblocking(true).unwrap();
+    let fake_handle2 = std::thread::spawn(move || {
+        while !stop_fake2_bg.load(Ordering::Acquire) {
+            match listener2.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut buf);
+                    let hello = SupervisorHello {
+                        identity: id2_bg.clone(),
+                        event_cursor: 0,
+                        diagnostic_pid: std::process::id(),
+                        stopped: false,
+                        running: true,
+                        events: Vec::new(),
+                        compact_not_written: false,
+                    };
+                    let _ = serde_json::to_writer(&mut stream, &hello);
+                    let _ = stream.write_all(b"\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3. Raise policy revision to 2 and remove the dispatch grant, then reopen and reconcile.
+    f.config.revision = 2;
+    f.config
+        .grants
+        .retain(|g| g.verb != crate::protocol::Verb::Dispatch);
+    let service2 = restarted_serve(&f);
+    let reconciled =
+        crate::supervisor::reconcile_on_start_with_bus(&f.runtime.root, &service2, now + 1, None)
+            .expect("one failed spawn_intent re-adoption must not abort executor startup");
+
+    stop_fake.store(true, Ordering::Release);
+    stop_fake2.store(true, Ordering::Release);
+    let _ = fake_handle.join();
+    let _ = fake_handle2.join();
+
+    // session-1 (`spawn_intent`) must be settled as `unknown` (never `running`, go_file never written),
+    // and the owner can still stop it.
+    let obs1 = reconciled
+        .iter()
+        .find(|o| o.identity.session_id == s1)
+        .unwrap();
+    assert_eq!(obs1.state, ExecutionState::Unknown);
+    assert!(
+        !go_file.exists(),
+        "waiting pane go file must not be written"
+    );
+    let stop1 = service2
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "req-stop-spawn-intent".into(),
+                target: Some(Target::Execution {
+                    session_id: s1.clone(),
+                    generation: 1,
+                }),
+                action: Action::Stop(crate::protocol::EmptyArgs {}),
+                deadline: None,
+            },
+            now + 2,
+        )
+        .unwrap();
+    assert_eq!(
+        stop1.receipt.authorization,
+        crate::protocol::Authorization::Allowed {
+            policy_revision: "2".into()
+        }
+    );
+
+    // session-2 (already `running`) must be re-adopted cleanly while keeping its original policy_revision = 1.
+    let obs2 = reconciled
+        .iter()
+        .find(|o| o.identity.session_id == s2)
+        .unwrap();
+    assert_eq!(obs2.state, ExecutionState::Running);
+    assert_eq!(obs2.identity.policy_revision, 1);
+
+    // 4. Marked `unknown` after running -> revision raised to 3 -> re-adopted back to `running` and stoppable.
+    {
+        let mut j = service2.journal.lock().unwrap();
+        j.mark_execution(&id2, false).unwrap();
+        assert_eq!(
+            j.execution(&s2, 1).unwrap().unwrap().state,
+            ExecutionState::Unknown
+        );
+    }
+    f.config.revision = 3;
+    f.config.grants.push(crate::auth::Grant {
+        principal: "worker".into(),
+        verb: crate::protocol::Verb::Stop,
+        target: crate::auth::GrantTarget::Session {
+            session_id: s2.clone(),
+            generation: 1,
+        },
+    });
+    let service3 = restarted_serve(&f);
+    {
+        let mut j = service3.journal.lock().unwrap();
+        j.readopt_running(&id2, std::process::id(), 0, now + 3)
+            .unwrap();
+        assert_eq!(
+            j.execution(&s2, 1).unwrap().unwrap().state,
+            ExecutionState::Running
+        );
+    }
+    let stop2 = service3
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "req-stop-after-unknown".into(),
+                target: Some(Target::Execution {
+                    session_id: s2.clone(),
+                    generation: 1,
+                }),
+                action: Action::Stop(crate::protocol::EmptyArgs {}),
+                deadline: None,
+            },
+            now + 4,
+        )
+        .unwrap();
+    assert_eq!(
+        stop2.receipt.authorization,
+        crate::protocol::Authorization::Allowed {
+            policy_revision: "3".into()
+        }
+    );
+}
+
+#[test]
+fn spawn_intent_with_recorded_pid_never_readopts_without_running_proof() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let mut f = fixture();
+    let now = 100i64;
+
+    let child1 = FixtureDaemon::new(
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid1 = child1.0.id();
+    let child2 = FixtureDaemon::new(
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid2 = child2.0.id();
+
+    f.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-dispatch-s1".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+    f.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-dispatch-s2".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+
+    let (id1, id2) = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease1 = j.reserve_launch(1, now).unwrap();
+        j.commit_spawn_intent(&lease1, now).unwrap();
+        j.db.execute(
+            "UPDATE executions SET diagnostic_pid=?1 WHERE session_id=?2 AND generation=1",
+            rusqlite::params![i64::from(pid1), lease1.identity.session_id],
+        )
+        .unwrap();
+
+        let lease2 = j.reserve_launch(2, now).unwrap();
+        j.commit_spawn_intent(&lease2, now).unwrap();
+        j.mark_running(&lease2.identity, pid2, 0, now).unwrap();
+        j.mark_execution(&lease2.identity, false).unwrap();
+        (lease1.identity, lease2.identity)
+    };
+    let s1 = id1.session_id.clone();
+    let s2 = id2.session_id.clone();
+
+    let spawn_fake = |session_id: &str, id: ExecutionIdentity, pid: u32| {
+        let sock = supervisor_socket(&f.runtime.root, session_id, 1);
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = String::new();
+                        let _ = std::io::BufReader::new(&stream).read_line(&mut buf);
+                        let hello = SupervisorHello {
+                            identity: id.clone(),
+                            event_cursor: 0,
+                            diagnostic_pid: pid,
+                            stopped: false,
+                            running: true,
+                            events: Vec::new(),
+                            compact_not_written: false,
+                        };
+                        let _ = serde_json::to_writer(&mut stream, &hello);
+                        let _ = stream.write_all(b"\n");
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (stop, handle)
+    };
+    let (stop1, handle1) = spawn_fake(&s1, id1.clone(), pid1);
+    let (stop2, handle2) = spawn_fake(&s2, id2.clone(), pid2);
+
+    // Remove the Dispatch grant and bump policy revision to 2, keeping Stop grant for s1.
+    f.config.revision = 2;
+    f.config.grants.clear();
+    f.config.grants.push(crate::auth::Grant {
+        principal: "worker".into(),
+        verb: crate::protocol::Verb::Stop,
+        target: crate::auth::GrantTarget::Session {
+            session_id: s1.clone(),
+            generation: 1,
+        },
+    });
+
+    // Restart 1: spawn_intent with recorded pid -> marked Unknown, never Running.
+    let service1 = restarted_serve(&f);
+    let _ = crate::supervisor::reconcile_on_start(&f.runtime.root, &service1, now + 1).unwrap();
+    assert_eq!(
+        service1
+            .journal
+            .lock()
+            .unwrap()
+            .execution(&s1, 1)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Unknown
+    );
+    drop(service1);
+
+    // Restart 2: stays Unknown, never Running.
+    let service2 = restarted_serve(&f);
+    let _ = crate::supervisor::reconcile_on_start(&f.runtime.root, &service2, now + 2).unwrap();
+    assert_eq!(
+        service2
+            .journal
+            .lock()
+            .unwrap()
+            .execution(&s1, 1)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Unknown
+    );
+
+    // Runtime reconcile on s1: still Unknown, never Running.
+    let obs1 =
+        crate::supervisor::reconcile_at(&f.runtime.root, &service2, &s1, 1, now + 3).unwrap();
+    assert_eq!(obs1.state, ExecutionState::Unknown);
+    assert_eq!(
+        service2
+            .journal
+            .lock()
+            .unwrap()
+            .execution(&s1, 1)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Unknown
+    );
+
+    // Still stoppable.
+    let stop_s1 = service2
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "req-stop-s1-unknown".into(),
+                target: Some(Target::Execution {
+                    session_id: s1.clone(),
+                    generation: 1,
+                }),
+                action: Action::Stop(crate::protocol::EmptyArgs {}),
+                deadline: None,
+            },
+            now + 4,
+        )
+        .unwrap();
+    assert_eq!(
+        stop_s1.receipt.authorization,
+        crate::protocol::Authorization::Allowed {
+            policy_revision: "2".into()
+        }
+    );
+
+    // Beside it, s2 (`running -> unknown -> running`) re-adopts back to Running even without the Dispatch grant.
+    let obs2 =
+        crate::supervisor::reconcile_at(&f.runtime.root, &service2, &s2, 1, now + 5).unwrap();
+    assert_eq!(obs2.state, ExecutionState::Running);
+    assert_eq!(
+        service2
+            .journal
+            .lock()
+            .unwrap()
+            .execution(&s2, 1)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Running
+    );
+
+    stop1.store(true, Ordering::Release);
+    stop2.store(true, Ordering::Release);
+    handle1.join().unwrap();
+    handle2.join().unwrap();
+}
+
+#[test]
+fn running_without_execution_running_row_gains_it_once_and_readopts_after_unknown() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    let mut f = fixture();
+    let now = 100i64;
+    let child = FixtureDaemon::new(
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+
+    f.service
+        .lifecycle(
+            peer(),
+            ControlRequest::dispatch("req-preexisting-running".into(), "fixture".into()),
+            now,
+        )
+        .unwrap();
+    let id = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(1, now).unwrap();
+        j.commit_spawn_intent(&lease, now).unwrap();
+        j.mark_running(&lease.identity, pid, 0, now).unwrap();
+        // Simulate a pre-existing `running` execution from before `execution_running` was recorded.
+        j.db.execute("DELETE FROM audit WHERE event='execution_running'", [])
+            .unwrap();
+        lease.identity
+    };
+    let s = id.session_id.clone();
+
+    let sock = supervisor_socket(&f.runtime.root, &s, 1);
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::set_permissions(&sock, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let id_bg = id.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buf = String::new();
+                    let _ = std::io::BufReader::new(&stream).read_line(&mut buf);
+                    let hello = SupervisorHello {
+                        identity: id_bg.clone(),
+                        event_cursor: 0,
+                        diagnostic_pid: pid,
+                        stopped: false,
+                        running: true,
+                        events: Vec::new(),
+                        compact_not_written: false,
+                    };
+                    let _ = serde_json::to_writer(&mut stream, &hello);
+                    let _ = stream.write_all(b"\n");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Restart 1: re-adoption from `running` writes `execution_running` once.
+    let service1 = restarted_serve(&f);
+    let _ = crate::supervisor::reconcile_on_start(&f.runtime.root, &service1, now + 1).unwrap();
+    let count1: i64 = service1
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE event='execution_running'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count1, 1);
+    drop(service1);
+
+    // Restart 2: still exactly one `execution_running` row.
+    let service2 = restarted_serve(&f);
+    let _ = crate::supervisor::reconcile_on_start(&f.runtime.root, &service2, now + 2).unwrap();
+    let count2: i64 = service2
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE event='execution_running'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count2, 1);
+
+    // Mark `unknown`, raise policy revision and remove Dispatch grant -> reconcile returns `Running`.
+    service2
+        .journal
+        .lock()
+        .unwrap()
+        .mark_execution(&id, false)
+        .unwrap();
+    drop(service2);
+    f.config.revision = 2;
+    f.config.grants.clear();
+    let service3 = restarted_serve(&f);
+    let obs = crate::supervisor::reconcile_at(&f.runtime.root, &service3, &s, 1, now + 3).unwrap();
+    assert_eq!(obs.state, ExecutionState::Running);
+    assert_eq!(
+        service3
+            .journal
+            .lock()
+            .unwrap()
+            .execution(&s, 1)
+            .unwrap()
+            .unwrap()
+            .state,
+        ExecutionState::Running
+    );
+
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+}

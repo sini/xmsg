@@ -337,7 +337,13 @@ pub(crate) fn serve_until(
         crate::runtime_process::unix_now()?,
         configuration.bus.as_ref(),
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(|err| {
+        eprintln!("xmsg-executor: start reconciliation failed: {err}");
+        match err {
+            crate::supervisor::SupervisorError::Journal(code) => code,
+            _ => ErrorCode::Storage,
+        }
+    })?;
     let service = Arc::new(service);
     if let Some(bus) = configuration.bus.clone() {
         let notices = service.clone();
