@@ -1186,10 +1186,10 @@ options; a real team pilot remains separate work. See the
 | `owner-disable --config <absolute-file> --expected-revision <N>` | Persist an emergency fence through the separately authenticated owner channel; stopping remains unconfirmed until observed. |
 | `content-mcp --socket <absolute-path>` | Content-only stdio sidecar, with text `list`, `send` and `reply` for its owned execution. |
 
-For a main session holding a delegated `role` approver, `xmsg approval` exposes
+For a main harness session holding a delegated `role` approver (unreleased), `xmsg approval` exposes
 `review`, `decide` (no `--yes`), `handover`, `withdraw` and `accept` over
-`agent.sock`. Within one UID this is a cooperative rule, not a security
-boundary; if a subagent shares its parent's PID on `agent.sock`, the daemon
+`http.sock`. Within one UID this is a cooperative rule, not a security
+boundary; if a subagent shares its parent's PID on `http.sock`, the daemon
 cannot distinguish them by OS peer credentials.
 
 The caller and adapter registries are empty unless the configuration sets

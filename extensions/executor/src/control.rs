@@ -170,9 +170,11 @@ pub struct OwnerConfig {
     pub compact_claude_enabled: bool,
 }
 impl OwnerConfig {
+    #[cfg(test)]
     pub(crate) fn validate(&self) -> Result<(), ErrorCode> {
         self.validate_with_bridge(false)
     }
+    #[cfg(test)]
     pub(crate) fn validate_with_bridge(&self, bridge_configured: bool) -> Result<(), ErrorCode> {
         self.validate_config(bridge_configured)
             .map_err(|_| ErrorCode::InvalidConfiguration)
@@ -187,6 +189,7 @@ impl OwnerConfig {
             .map_err(|_| ErrorCode::InvalidConfiguration)
     }
 
+    #[cfg(test)]
     pub(crate) fn validate_config(&self, bridge_configured: bool) -> Result<(), String> {
         self.validate_config_with_owner_trust(bridge_configured, false)
     }

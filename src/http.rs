@@ -283,9 +283,16 @@ async fn resolve_main_session_carrier(
     let start_time = crate::process::starttime(&state.agy_config.proc_root, pid)
         .map_err(|_| AppError::Denied("caller process start time unavailable".to_owned()))?;
     let session = surface::trace_caller_peer(state, cred).await?;
-    if matches!(session.kind.as_str(), "subagent" | "service") || session.session_id.contains('/') {
+    let is_main_harness = matches!(session.harness.as_str(), "claude" | "codex" | "agy" | "pi")
+        && matches!(
+            session.kind.as_str(),
+            "interactive" | "headless" | "instance"
+        )
+        && !session.session_id.contains('/')
+        && !session.session_id.is_empty();
+    if !is_main_harness {
         return Err(AppError::Denied(
-            "executor role calls require a main session, not a subagent or service".to_owned(),
+            "executor role calls require a main harness session".to_owned(),
         ));
     }
     Ok(

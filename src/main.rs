@@ -3242,31 +3242,24 @@ async fn run_serve(
         xmsg::public_selection::disable(&db, xmsg::storage::now_epoch_secs())
             .map_err(|e| format!("failed to close public activation intervals: {e}"))?;
     }
-    if let Some(socket) = &args.executor_forward_socket {
-        if !socket.is_absolute() {
+    if let (Some(socket), Some(approval_sock), Some(approval_cred)) = (
+        &args.executor_forward_socket,
+        &args.approval_socket,
+        &args.approval_credential_file,
+    ) {
+        if !socket.is_absolute() || !approval_sock.is_absolute() || !approval_cred.is_absolute() {
             return Err(format!(
-                "--executor-forward-socket must be absolute: {}",
+                "--executor-forward-socket, --approval-socket, and --approval-credential-file must be absolute: {}",
                 socket.display()
             )
             .into());
         }
-        let approval = args
-            .approval_socket
-            .as_ref()
-            .zip(args.approval_credential_file.as_ref())
-            .map(|(socket, credential)| {
-                if !socket.is_absolute() || !credential.is_absolute() {
-                    return Err("approval socket and credential file must be absolute");
-                }
-                Ok(xmsg::executor_forward::ApprovalConfig {
-                    socket: socket.clone(),
-                    credential_file: credential.clone(),
-                })
-            })
-            .transpose()?;
         let config = xmsg::executor_forward::Config {
             socket: socket.clone(),
-            approval,
+            approval: Some(xmsg::executor_forward::ApprovalConfig {
+                socket: approval_sock.clone(),
+                credential_file: approval_cred.clone(),
+            }),
             read_retention_secs: args.executor_forward_read_retention_secs,
             effect_retention_secs: args.executor_forward_effect_retention_secs,
         };

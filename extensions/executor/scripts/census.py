@@ -10,6 +10,15 @@ HELPER_ENTRYPOINTS = {"supervisor::tests::fixture_process_entrypoint", "control:
 # Tests gated with #[cfg(target_os = "linux")] because they exercise Linux /proc
 # process-lineage attestation or /proc start-time/boot_id fencing (fail-closed on darwin).
 LINUX_ONLY_TESTS = {
+    # Approver role tests that read /proc/<pid>/stat and /proc lineage (macOS runs role_refuses_when_lineage_unavailable_on_non_linux).
+    "approver_role_tests::compaction_commit_prepare_refuses_stale_holder_and_epoch",
+    "approver_role_tests::handover_returns_undelivered_role_decision_to_pending_for_successor",
+    "approver_role_tests::native_decision_refuses_parked_lineage_and_stale_pid_start_and_unlisted_policy",
+    "approver_role_tests::role_compaction_and_epoch_staleness_and_lineage_refusal",
+    "approver_role_tests::role_holder_handover_epoch_staleness_and_policy_removal",
+    "approver_role_tests::rv_compaction_role_retry_replays",
+    "approver_role_tests::rv_native_role_decision_leaves_no_operator_record",
+    "approver_role_tests::rv_unknown_execution_pid_is_refused",
     "teams_mcp_drives_the_owner_lifecycle_socket",
     "teams_mcp_synthetic_codex_parent",
     "teams_mcp_synthetic_agy_parent",

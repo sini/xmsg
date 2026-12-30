@@ -941,5 +941,60 @@ pub(crate) fn test_seed_prepared(
 }
 
 #[cfg(test)]
+pub(crate) fn test_reserve(
+    j: &mut Journal,
+    session_id: &str,
+    _generation: u64,
+    clock: &dyn WallClock,
+) -> Result<()> {
+    let tx = immediate(j)?;
+    let raw: String = tx
+        .query_row(
+            "SELECT review FROM compactions WHERE actor='owner' AND op='op-1' AND session_id=?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .map_err(metadata_error)?;
+    let r: Review = serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
+    let now = valid_time(&r, clock)?;
+    let authority_raw: Option<String> = tx
+        .query_row(
+            "SELECT authority FROM compact_decisions WHERE digest=? AND allowed=1 AND consumed=0 AND decided_ms<=?",
+            params![r.digest()?, now],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(metadata_error)?;
+    let Some(authority_raw) = authority_raw else {
+        return Err(ErrorCode::ApprovalChannelRequired);
+    };
+    let authority: DecisionAuthority =
+        serde_json::from_str(&authority_raw).map_err(|_| ErrorCode::Storage)?;
+    let cfg = config(&tx)?;
+    let policy = cfg.approval.unwrap_or_default();
+    match &authority {
+        DecisionAuthority::Role {
+            door: DecisionDoor::ApprovalChannel,
+            role,
+            session,
+            epoch,
+        } => {
+            let listed = policy
+                .approvers
+                .iter()
+                .any(|s| matches!(s, ApproverSelector::Role { name } if name == role));
+            if !listed {
+                return Err(ErrorCode::GrantDenied);
+            }
+            if crate::journal::role_holder_in_tx(&tx, role)? != Some((session.clone(), *epoch)) {
+                return Err(ErrorCode::GrantDenied);
+            }
+            Ok(())
+        }
+        _ => Err(ErrorCode::GrantDenied),
+    }
+}
+
+#[cfg(test)]
 #[path = "compaction_tests.rs"]
 pub(crate) mod tests;

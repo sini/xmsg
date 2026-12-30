@@ -467,11 +467,17 @@ for raw in sys.stdin:
 
     // 2. Start real xmsg daemon wired to the executor's approval channel.
     let http_sock = xdg_rt.join("http.sock");
+    let reg_sock = xdg_rt.join("register.sock");
     let daemon_db = xdg_state.join("xmsg/xmsg.db");
     private_dir(daemon_db.parent().unwrap());
+    let svc_exe_arg = format!("worker={}", python.display());
     let mut daemon_child = spawn::command(XMSG_BIN)
         .args([
             "serve",
+            "--svc-exe",
+            &svc_exe_arg,
+            "--register-sock",
+            reg_sock.to_str().unwrap(),
             "--db-path",
             daemon_db.to_str().unwrap(),
             "--http-sock",
@@ -772,6 +778,26 @@ print(json.loads(bdy)["nodes"][0]["node"])
         "old holder must not decide approval: {st} {body}"
     );
 
+    // Subagent of the current holder (orch-2) must not decide.
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": exec_session_id,
+            "generation": exec_generation,
+            "turn_id": turn_id,
+            "approval_id": approval_id,
+            "operation_digest": op_digest,
+            "option_id": "once"
+        }),
+        Some((&sessions_dir, orch2_id, "subagent")),
+    );
+    assert_eq!(
+        st, 403,
+        "subagent of current holder must not decide approval: {st} {body}"
+    );
+
     // Current holder (orch-2) decides via agent.sock.
     let (st, body) = unix_post_from_child(
         &python,
@@ -827,4 +853,207 @@ print(json.loads(bdy)["nodes"][0]["node"])
         .output()
         .unwrap();
     assert!(!yes_out.status.success(), "--yes must not be accepted");
+
+    // 8. Registered service (daemon/svc) cannot hold or use the role on http.sock.
+    let svc_script = r#"
+import json, socket, sys, urllib.request
+reg_sock, http_sock = sys.argv[1], sys.argv[2]
+rs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+rs.connect(reg_sock)
+rs.sendall(b'{"harness":"svc","name":"worker"}\n')
+buf = b""
+while b"\n" not in buf:
+    buf += rs.recv(4096)
+reg = json.loads(buf.split(b"\n", 1)[0])
+assert reg.get("status") == "ok", reg
+body = b'{"role":"orchestrator"}'
+hs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+hs.connect(http_sock)
+hs.sendall(
+    b"POST /v1/executor/role/accept HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: "
+    + str(len(body)).encode()
+    + b"\r\nConnection: close\r\n\r\n"
+    + body
+)
+chunks = []
+while True:
+    c = hs.recv(4096)
+    if not c: break
+    chunks.append(c)
+raw = b"".join(chunks).decode()
+status = int(raw.split(" ", 2)[1])
+print(json.dumps({"status": status, "body": raw}))
+"#;
+    let svc_out = Command::new(&python)
+        .args(["-c", svc_script])
+        .arg(&reg_sock)
+        .arg(&http_sock)
+        .output()
+        .unwrap();
+    assert!(
+        svc_out.status.success(),
+        "svc probe failed: {}",
+        String::from_utf8_lossy(&svc_out.stderr)
+    );
+    let svc_val: Value = serde_json::from_slice(&svc_out.stdout).unwrap();
+    assert_eq!(
+        svc_val["status"], 403,
+        "registered service must be refused: {svc_val}"
+    );
+
+    // 9. Cleanly stop execution and supervisor.
+    let _ = lifecycle_call(&json!({
+        "request": {
+            "version": 1,
+            "request_id": "req-stop-1",
+            "verb": "stop",
+            "target": { "kind": "execution", "session_id": exec_session_id, "generation": exec_generation },
+            "args": {}
+        }
+    }));
+}
+
+#[test]
+fn approver_role_forward_lost_reply_and_refusal() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let Some(python) = find_on_path("python3") else {
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("xm-role-err-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let xdg_state = root.join("state");
+    let xdg_rt = root.join("rt");
+    let xdg_cfg = root.join("cfg");
+    let sessions_dir = home.join(".claude/sessions");
+    for p in [&home, &xdg_state, &xdg_rt, &xdg_cfg, &sessions_dir] {
+        private_dir(p);
+    }
+    let approval_cred = root.join("approval.cred");
+    write_private(&approval_cred, &[b'a'; 40]);
+    let approval_sock = root.join("approval.sock");
+    let listener = UnixListener::bind(&approval_sock).unwrap();
+    fs::set_permissions(&approval_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=lost reply, 1=grant_denied
+    let mode_srv = mode.clone();
+    std::thread::spawn(move || {
+        let pend = json!({
+            "approval_id": "a1",
+            "binding": { "identity": { "session_id": "s1", "generation": 1 } },
+            "turn_id": "t1",
+            "operation_digest": "d1",
+            "policy_revision": 1,
+            "expires_at": 2_000_000_000_i64,
+            "options": [{ "option_id": "once", "kind": "allow_once" }]
+        });
+        for stream in listener.incoming().flatten() {
+            let mut r = BufReader::new(stream);
+            let mut _proof = String::new();
+            let mut body = String::new();
+            if r.read_line(&mut _proof).is_err() || r.read_line(&mut body).is_err() {
+                continue;
+            }
+            let Ok(q) = serde_json::from_str::<Value>(&body) else {
+                continue;
+            };
+            let mut stream = r.into_inner();
+            if q.get("operation").and_then(|v| v.as_str()) == Some("approval_review") {
+                let _ = writeln!(stream, "{}", json!({"status":"ok","result":pend}));
+            } else if mode_srv.load(Ordering::SeqCst) == 1 {
+                let _ = writeln!(stream, r#"{{"status":"error","code":"grant_denied"}}"#);
+            }
+            // mode 0: close without replying (lost reply after frame sent)
+        }
+    });
+
+    let http_sock = xdg_rt.join("http.sock");
+    let daemon_db = xdg_state.join("xmsg/xmsg.db");
+    private_dir(daemon_db.parent().unwrap());
+    let mut daemon_child = spawn::command(XMSG_BIN)
+        .args([
+            "serve",
+            "--db-path",
+            daemon_db.to_str().unwrap(),
+            "--http-sock",
+            http_sock.to_str().unwrap(),
+            "--sessions-dir",
+            sessions_dir.to_str().unwrap(),
+            "--executor-forward-socket",
+            root.join("lifecycle.sock").to_str().unwrap(),
+            "--approval-socket",
+            approval_sock.to_str().unwrap(),
+            "--approval-credential-file",
+            approval_cred.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_socket(&http_sock, &mut daemon_child, "xmsg serve");
+    let _daemon_guard = ChildGuard(daemon_child);
+
+    let caller_id = "0199cecf-0009-7000-8000-000000000009";
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": "s1",
+            "generation": 1,
+            "turn_id": "t1",
+            "approval_id": "a1",
+            "operation_digest": "d1",
+            "option_id": "once"
+        }),
+        Some((&sessions_dir, caller_id, "interactive")),
+    );
+    assert_eq!(
+        st, 504,
+        "lost reply on decide must be 504 effect_unknown: {body}"
+    );
+    assert_eq!(body["error"], "effect_unknown");
+
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/role/accept",
+        &json!({ "role": "orchestrator" }),
+        Some((&sessions_dir, caller_id, "interactive")),
+    );
+    assert_eq!(
+        st, 504,
+        "lost reply on accept must be 504 effect_unknown: {body}"
+    );
+    assert_eq!(body["error"], "effect_unknown");
+
+    mode.store(1, Ordering::SeqCst);
+    let (st, body) = unix_post_from_child(
+        &python,
+        &http_sock,
+        "/v1/executor/approval/decide",
+        &json!({
+            "session_id": "s1",
+            "generation": 1,
+            "turn_id": "t1",
+            "approval_id": "a1",
+            "operation_digest": "d1",
+            "option_id": "once"
+        }),
+        Some((&sessions_dir, caller_id, "interactive")),
+    );
+    assert_eq!(st, 403, "executor refusal must be 403, not 502: {body}");
+    assert_eq!(body["error"], "grant_denied");
 }

@@ -443,26 +443,40 @@ impl StoredDecisionCall {
                     let crate::protocol::Action::Approve(args) = &call.request.action else {
                         return Err(ErrorCode::ApprovalChannelRequired);
                     };
-                    let decider_raw: Option<String> = tx
+                    let side: Option<(String, String, i64)> = tx
                         .query_row(
-                            "SELECT decider FROM decisions WHERE approval_id=?1",
+                            "SELECT role,session_address,epoch FROM role_decisions WHERE approval_id=?1",
                             [&args.approval_id],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional()
                         .map_err(crate::journal::metadata_error)?;
-                    let Some(decider_raw) = decider_raw else {
-                        return Err(ErrorCode::PendingMismatch);
-                    };
-                    let DecisionAuthority::Role {
-                        role,
-                        session,
-                        epoch,
-                        ..
-                    } = serde_json::from_str::<DecisionAuthority>(&decider_raw)
-                        .map_err(|_| ErrorCode::Storage)?
-                    else {
-                        return Err(ErrorCode::GrantDenied);
+                    let (role, session, epoch) = if let Some((role, session, epoch)) = side {
+                        let epoch = u64::try_from(epoch).map_err(|_| ErrorCode::Storage)?;
+                        (role, session, epoch)
+                    } else {
+                        let decider_raw: Option<String> = tx
+                            .query_row(
+                                "SELECT decider FROM decisions WHERE approval_id=?1",
+                                [&args.approval_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(crate::journal::metadata_error)?;
+                        let Some(decider_raw) = decider_raw else {
+                            return Err(ErrorCode::PendingMismatch);
+                        };
+                        let DecisionAuthority::Role {
+                            role,
+                            session,
+                            epoch,
+                            ..
+                        } = serde_json::from_str::<DecisionAuthority>(&decider_raw)
+                            .map_err(|_| ErrorCode::Storage)?
+                        else {
+                            return Err(ErrorCode::GrantDenied);
+                        };
+                        (role, session, epoch)
                     };
                     if session != *address {
                         return Err(ErrorCode::GrantDenied);
@@ -1207,7 +1221,12 @@ impl crate::journal::Journal {
             if let Err(err) = stored_call.response_authority(&tx, clock, policy.as_deref()) {
                 let actor = match &stored_call {
                     StoredDecisionCall::Agent(call) => Some(call.authorization.principal.as_str()),
-                    StoredDecisionCall::ApprovalChannel(_) => stored_call.remote_actor(),
+                    StoredDecisionCall::ApprovalChannel(call) => match call.carrier.as_ref() {
+                        Some(ApprovalChannelCarrier::Session { address, .. }) => {
+                            Some(address.as_str())
+                        }
+                        _ => stored_call.remote_actor(),
+                    },
                 };
                 if let Some(actor) = actor {
                     let now = clock().unwrap_or(0);

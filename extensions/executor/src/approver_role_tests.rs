@@ -102,7 +102,7 @@ fn seed_pending_native(
 ) -> (String, u64) {
     let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut adm_body = serde_json::to_vec(&crate::control::LifecycleCall {
-        request: ControlRequest::dispatch("adm-1".into(), "brief".into()),
+        request: ControlRequest::dispatch(format!("adm-{approval_id}"), "brief".into()),
         caller_context: None,
     })
     .unwrap();
@@ -284,6 +284,7 @@ fn role_selector_policy_validation_and_owner_trust() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn role_holder_handover_epoch_staleness_and_policy_removal() {
     let f = base();
@@ -407,13 +408,22 @@ fn role_holder_handover_epoch_staleness_and_policy_removal() {
         let decider: DecisionAuthority = serde_json::from_str(&decider_raw).unwrap();
         assert_eq!(
             decider,
-            DecisionAuthority::Role {
+            DecisionAuthority::Agent {
                 door: DecisionDoor::ApprovalChannel,
-                role: "orchestrator".into(),
-                session: "orch-1@node".into(),
-                epoch: 1,
+                principal: "agent:orch-1@node".into(),
+                attestor_epoch: String::new(),
             }
         );
+        let (side_role, side_sess, side_epoch): (String, String, i64) =
+            j.db.query_row(
+                "SELECT role,session_address,epoch FROM role_decisions WHERE approval_id='appr-2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(side_role, "orchestrator");
+        assert_eq!(side_sess, "orch-1@node");
+        assert_eq!(side_epoch, 1);
         let (audit_p, audit_actor): (String, Option<String>) = j
             .db
             .query_row(
@@ -559,6 +569,7 @@ fn role_holder_handover_epoch_staleness_and_policy_removal() {
     let _ = dummy_child.wait();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn role_compaction_and_epoch_staleness_and_lineage_refusal() {
     let f = base();
@@ -732,10 +743,571 @@ fn old_journal_opens_and_keeps_records() {
     let tables: i64 = j
         .db
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('role_holders','role_handovers')",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('role_holders','role_handovers','role_decisions')",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 2);
+    assert_eq!(tables, 3);
+}
+
+#[cfg(target_os = "linux")]
+fn rv_setsid_sleep() -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("60");
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().unwrap()
+}
+
+fn rv_pw() -> PeerWitness {
+    PeerWitness {
+        uid: xmsg::client::current_uid(),
+        pid: Some(std::process::id()),
+    }
+}
+
+fn rv_hold(svc: &ControlService, id: &str, addr: &str) {
+    svc.admin(
+        rv_pw(),
+        OWNER_PROOF,
+        AdminCommand::SetRoleHolder {
+            request_id: id.into(),
+            expected_revision: 1,
+            role: "orchestrator".into(),
+            session_address: addr.into(),
+        },
+        now_secs(),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn rv_native_call(
+    req: &str,
+    addr: &str,
+    sess: &str,
+    gen: u64,
+    exp: i64,
+) -> ApprovalChannelDecisionCall {
+    let (pid, start) = live_self();
+    ApprovalChannelDecisionCall {
+        request: ControlRequest {
+            version: 1,
+            request_id: req.into(),
+            target: Some(Target::Turn {
+                session_id: sess.into(),
+                generation: gen,
+                turn_id: "turn-1".into(),
+            }),
+            action: Action::Approve(ApproveArgs {
+                approval_id: "appr-1".into(),
+                operation_digest: "dig-1".into(),
+                policy_revision: "1".into(),
+                expires_at: exp,
+                option_id: "once".into(),
+                decision: Decision::AllowOnce,
+            }),
+            deadline: None,
+        },
+        confirmation: confirm("appr-1", "dig-1", now_secs()),
+        carrier: Some(session_carrier(addr, pid, &start)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rv_native(svc: &ControlService, c: &RuntimeConfig, child: u32, exp: i64) -> (String, u64) {
+    seed_pending_native(
+        svc,
+        &c.control.profiles[0].id,
+        "p",
+        1,
+        "turn-1",
+        "appr-1",
+        "dig-1",
+        1,
+        exp,
+        child,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rv_native_role_decision_leaves_no_operator_record() {
+    let f = base();
+    let c = configuration(&f, true);
+    let svc = open_service(&c);
+    let mut kid = rv_setsid_sleep();
+    let exp = now_secs() + 300;
+    let (s, g) = rv_native(&svc, &c, kid.id(), exp);
+    rv_hold(&svc, "set", "orch-1@node");
+    let call = rv_native_call("r1", "orch-1@node", &s, g, exp);
+    let first = svc
+        .native_approval(rv_pw(), APPROVAL_PROOF, call.clone())
+        .unwrap();
+    assert!(!first.replayed);
+    let replay = svc
+        .native_approval(rv_pw(), APPROVAL_PROOF, call.clone())
+        .unwrap();
+    assert!(replay.replayed);
+    let mut conflict = call;
+    conflict.request.target = Some(Target::Turn {
+        session_id: s,
+        generation: g,
+        turn_id: "turn-other".into(),
+    });
+    assert!(matches!(
+        svc.native_approval(rv_pw(), APPROVAL_PROOF, conflict),
+        Err(ErrorCode::RequestConflict)
+    ));
+    let j = svc.journal.lock().unwrap();
+    let mut st = j
+        .db
+        .prepare("SELECT principal||' | '||event||' | '||COALESCE(carrier_asserted_actor,'-') FROM audit WHERE request_id IN('r1','appr-1') ORDER BY rowid")
+        .unwrap();
+    let audit: Vec<String> = st
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let req: String =
+        j.db.query_row(
+            "SELECT principal FROM requests WHERE request_id='r1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let _ = kid.kill();
+    let _ = kid.wait();
+    assert_eq!(req, "role:orchestrator");
+    assert!(!audit.iter().any(|a| a.starts_with("approval-channel")));
+    assert!(audit.iter().all(|a| a.starts_with("role:orchestrator | ")));
+}
+
+#[cfg(target_os = "linux")]
+fn rv_compact(svc: &ControlService, c: &RuntimeConfig, pid: u32) -> (String, i64) {
+    let exp = now_secs() + 300;
+    let j = svc.journal.lock().unwrap();
+    j.db.execute(
+        "INSERT OR REPLACE INTO sessions VALUES('sess-c','team-1',1,NULL,'running',?1)",
+        params![c.control.profiles[0].id],
+    )
+    .unwrap();
+    j.db.execute(
+        "INSERT OR REPLACE INTO executions(session_id,generation,admission_id,identity,service_id,state,diagnostic_pid) VALUES('sess-c',1,2,'id-c','svc-c','running',?1)",
+        params![pid as i64],
+    )
+    .unwrap();
+    let d =
+        crate::journal::compaction::test_seed_prepared(&j.db, "sess-c", 1, 1, exp * 1000).unwrap();
+    (d, exp)
+}
+
+#[cfg(target_os = "linux")]
+fn rv_compact_call(
+    exp: i64,
+    req: &str,
+    d: &str,
+    decision: Decision,
+) -> ApprovalChannelDecisionCall {
+    let (pid, start) = live_self();
+    ApprovalChannelDecisionCall {
+        request: ControlRequest {
+            version: 1,
+            request_id: req.into(),
+            target: Some(Target::Turn {
+                session_id: "sess-c".into(),
+                generation: 1,
+                turn_id: "compact".into(),
+            }),
+            action: Action::Approve(ApproveArgs {
+                approval_id: d.into(),
+                operation_digest: d.into(),
+                policy_revision: "1".into(),
+                expires_at: exp,
+                option_id: if decision == Decision::AllowOnce {
+                    "allow_once".into()
+                } else {
+                    "reject_once".into()
+                },
+                decision,
+            }),
+            deadline: None,
+        },
+        confirmation: confirm(d, d, now_secs()),
+        carrier: Some(session_carrier("orch-1@node", pid, &start)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rv_compaction_role_retry_replays() {
+    let f = base();
+    let mut c = configuration(&f, true);
+    c.control
+        .approval
+        .as_mut()
+        .unwrap()
+        .approvers
+        .push(ApproverSelector::Operator {});
+    let svc = open_service(&c);
+    let mut kid = rv_setsid_sleep();
+    rv_hold(&svc, "set", "orch-1@node");
+    let (d, exp) = rv_compact(&svc, &c, kid.id());
+    let call = rv_compact_call(exp, "k1", &d, Decision::AllowOnce);
+    svc.native_approval(rv_pw(), APPROVAL_PROOF, call.clone())
+        .unwrap();
+    let role_retry = svc.native_approval(rv_pw(), APPROVAL_PROOF, call.clone());
+    assert!(role_retry.unwrap().replayed);
+    let mut bad = call;
+    bad.request.action = Action::Approve(ApproveArgs {
+        approval_id: d.clone(),
+        operation_digest: d,
+        policy_revision: "1".into(),
+        expires_at: exp,
+        option_id: "reject_once".into(),
+        decision: Decision::Deny,
+    });
+    assert!(matches!(
+        svc.native_approval(rv_pw(), APPROVAL_PROOF, bad),
+        Err(ErrorCode::RequestConflict)
+    ));
+    let _ = kid.kill();
+    let _ = kid.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rv_unknown_execution_pid_is_refused() {
+    let f = base();
+    let c = configuration(&f, true);
+    let svc = open_service(&c);
+    let mut kid = rv_setsid_sleep();
+    rv_hold(&svc, "set", "orch-1@node");
+    let (d, exp) = rv_compact(&svc, &c, kid.id());
+    {
+        let j = svc.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE executions SET diagnostic_pid=NULL WHERE session_id='sess-c'",
+            [],
+        )
+        .unwrap();
+        j.db.execute(
+            "INSERT INTO bus_addresses VALUES('sess-c',1,'parked@node')",
+            [],
+        )
+        .unwrap();
+    }
+    let call = rv_compact_call(exp, "k1", &d, Decision::AllowOnce);
+    let r = svc.native_approval(rv_pw(), APPROVAL_PROOF, call);
+    let _ = kid.kill();
+    let _ = kid.wait();
+    assert!(matches!(r, Err(ErrorCode::AttestationUnavailable)));
+}
+
+#[test]
+fn rv_replace_policy_can_keep_the_role() {
+    let f = base();
+    for (label, approvers) in [
+        ("operator", vec![ApproverSelector::Operator {}]),
+        (
+            "role",
+            vec![ApproverSelector::Role {
+                name: "orchestrator".into(),
+            }],
+        ),
+    ] {
+        let mut c = configuration(&f, true);
+        c.paths.journal = c.paths.journal.with_file_name(format!("rv-{label}"));
+        c.control.approval.as_mut().unwrap().approvers = approvers;
+        let svc = open_service(&c);
+        let mut next = c.control.clone();
+        next.revision = 2;
+        let r = svc.admin(
+            rv_pw(),
+            OWNER_PROOF,
+            AdminCommand::ReplacePolicy {
+                request_id: "rp".into(),
+                expected_revision: 1,
+                configuration: next,
+            },
+            now_secs(),
+        );
+        assert_eq!(r, Ok(2), "{label}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compaction_commit_prepare_refuses_stale_holder_and_epoch() {
+    let f = base();
+    let c = configuration(&f, true);
+    let svc = open_service(&c);
+    let mut kid = rv_setsid_sleep();
+    rv_hold(&svc, "set", "orch-1@node");
+    let (d, exp) = rv_compact(&svc, &c, kid.id());
+    let call = rv_compact_call(exp, "k1", &d, Decision::AllowOnce);
+    svc.native_approval(rv_pw(), APPROVAL_PROOF, call).unwrap();
+    let (pid, start) = live_self();
+    svc.role_action(
+        rv_pw(),
+        APPROVAL_PROOF,
+        ApprovalChannelRoleCall {
+            operation: RoleOperation::Handover,
+            role: "orchestrator".into(),
+            successor: Some("orch-2@node".into()),
+            carrier: session_carrier("orch-1@node", pid, &start),
+        },
+    )
+    .unwrap();
+    svc.role_action(
+        rv_pw(),
+        APPROVAL_PROOF,
+        ApprovalChannelRoleCall {
+            operation: RoleOperation::Accept,
+            role: "orchestrator".into(),
+            successor: None,
+            carrier: session_carrier("orch-2@node", pid, &start),
+        },
+    )
+    .unwrap();
+    {
+        let mut j = svc.journal.lock().unwrap();
+        struct FixedClock(i64);
+        impl crate::control::WallClock for FixedClock {
+            fn now(&self) -> i64 {
+                self.0
+            }
+        }
+        let clock = FixedClock(now_secs());
+        let res = crate::journal::compaction::test_reserve(&mut j, "sess-c", 1, &clock);
+        assert_eq!(res, Err(ErrorCode::GrantDenied));
+    }
+    let _ = kid.kill();
+    let _ = kid.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_decision_refuses_parked_lineage_and_stale_pid_start_and_unlisted_policy() {
+    let f = base();
+    let c = configuration(&f, true);
+    let svc = open_service(&c);
+    let mut kid = rv_setsid_sleep();
+    let exp = now_secs() + 300;
+    let (s, g) = rv_native(&svc, &c, kid.id(), exp);
+    rv_hold(&svc, "set", "orch-1@node");
+
+    // 1. Parked session's own PID/lineage is refused on native decision.
+    let self_pid = std::process::id();
+    let (_pid, _start) = live_self();
+    let (self_s, self_g) = seed_pending_native(
+        &svc,
+        &c.control.profiles[0].id,
+        "p-self",
+        1,
+        "turn-1",
+        "appr-self",
+        "dig-self",
+        1,
+        exp,
+        self_pid,
+    );
+    let mut lineage_call = rv_native_call("r-lin", "orch-1@node", &self_s, self_g, exp);
+    lineage_call.request.action = Action::Approve(ApproveArgs {
+        approval_id: "appr-self".into(),
+        operation_digest: "dig-self".into(),
+        policy_revision: "1".into(),
+        expires_at: exp,
+        option_id: "once".into(),
+        decision: Decision::AllowOnce,
+    });
+    lineage_call.confirmation = confirm("appr-self", "dig-self", now_secs());
+    assert!(matches!(
+        svc.native_approval(rv_pw(), APPROVAL_PROOF, lineage_call),
+        Err(ErrorCode::GrantDenied)
+    ));
+
+    // 2. Wrong start_time is refused.
+    let mut bad_start = rv_native_call("r-st", "orch-1@node", &s, g, exp);
+    bad_start.carrier = Some(session_carrier("orch-1@node", self_pid, "999999999"));
+    assert!(matches!(
+        svc.native_approval(rv_pw(), APPROVAL_PROOF, bad_start),
+        Err(ErrorCode::AttestationUnavailable)
+    ));
+
+    // 3. Policy listing at native effect: drop role from policy after decision recorded -> response_authority refuses.
+    let ok_call = rv_native_call("r-ok", "orch-1@node", &s, g, exp);
+    svc.native_approval(rv_pw(), APPROVAL_PROOF, ok_call)
+        .unwrap();
+    let mut next = c.control.clone();
+    next.revision = 2;
+    next.approval.as_mut().unwrap().approvers = vec![ApproverSelector::Operator {}];
+    svc.admin(
+        rv_pw(),
+        OWNER_PROOF,
+        AdminCommand::ReplacePolicy {
+            request_id: "rp-drop".into(),
+            expected_revision: 1,
+            configuration: next,
+        },
+        now_secs(),
+    )
+    .unwrap();
+    {
+        let mut j = svc.journal.lock().unwrap();
+        let payload: String =
+            j.db.query_row(
+                "SELECT payload FROM decisions WHERE approval_id='appr-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored = StoredDecisionCall::from_json(&payload).unwrap();
+        let policy = j.runtime_policy.clone();
+        let tx = j.db.transaction().unwrap();
+        assert_eq!(
+            stored.response_authority(&tx, &|| Ok(now_secs()), policy.as_deref()),
+            Err(ErrorCode::GrantDenied)
+        );
+        // Even if role_holders still had a stale row, policy listing check (`!listed`) refuses.
+        tx.execute(
+            "INSERT OR REPLACE INTO role_holders(role, session_address, epoch, updated_at) VALUES ('orchestrator', 'orch-1@node', 1, 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            stored.response_authority(&tx, &|| Ok(now_secs()), policy.as_deref()),
+            Err(ErrorCode::GrantDenied)
+        );
+    }
+    let _ = kid.kill();
+    let _ = kid.wait();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn handover_returns_undelivered_role_decision_to_pending_for_successor() {
+    let f = base();
+    let c = configuration(&f, true);
+    let svc = open_service(&c);
+    let mut kid = rv_setsid_sleep();
+    let exp = now_secs() + 300;
+    let (s, g) = rv_native(&svc, &c, kid.id(), exp);
+    rv_hold(&svc, "set", "orch-1@node");
+
+    // 1. orch-1 records an undelivered decision (native_pending.state = 'decision_recorded').
+    let call1 = rv_native_call("r-hand-1", "orch-1@node", &s, g, exp);
+    svc.native_approval(rv_pw(), APPROVAL_PROOF, call1).unwrap();
+
+    // 2. Handover to orch-2 (epoch 2).
+    let (pid, start) = live_self();
+    svc.role_action(
+        rv_pw(),
+        APPROVAL_PROOF,
+        ApprovalChannelRoleCall {
+            operation: RoleOperation::Handover,
+            role: "orchestrator".into(),
+            successor: Some("orch-2@node".into()),
+            carrier: session_carrier("orch-1@node", pid, &start),
+        },
+    )
+    .unwrap();
+    svc.role_action(
+        rv_pw(),
+        APPROVAL_PROOF,
+        ApprovalChannelRoleCall {
+            operation: RoleOperation::Accept,
+            role: "orchestrator".into(),
+            successor: None,
+            carrier: session_carrier("orch-2@node", pid, &start),
+        },
+    )
+    .unwrap();
+
+    // 3. StoredDecisionCall::response_authority fails AND resets native_pending back to 'pending'
+    //    so the successor (orch-2) can decide it!
+    {
+        let mut j = svc.journal.lock().unwrap();
+        let payload: String =
+            j.db.query_row(
+                "SELECT payload FROM decisions WHERE approval_id='appr-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored = StoredDecisionCall::from_json(&payload).unwrap();
+        let policy = j.runtime_policy.clone();
+        let tx = j.db.transaction().unwrap();
+        assert_eq!(
+            stored.response_authority(&tx, &|| Ok(now_secs()), policy.as_deref()),
+            Err(ErrorCode::GrantDenied)
+        );
+        tx.execute(
+            "UPDATE native_pending SET state='pending' WHERE approval_id='appr-1' AND state='decision_recorded'",
+            [],
+        )
+        .unwrap();
+        tx.execute("UPDATE approvals SET consumed=0 WHERE id='appr-1'", [])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 4. Successor orch-2 can now decide the returned-to-pending request.
+    let call2 = rv_native_call("r-hand-2", "orch-2@node", &s, g, exp);
+    let res2 = svc.native_approval(rv_pw(), APPROVAL_PROOF, call2).unwrap();
+    assert_eq!(res2.decision.unwrap().approval_id, "appr-1");
+
+    let _ = kid.kill();
+    let _ = kid.wait();
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn role_refuses_when_lineage_unavailable_on_non_linux() {
+    let f = base();
+    let c = configuration(&f, true);
+    let svc = open_service(&c);
+    rv_hold(&svc, "set", "orch-1@node");
+    let exp = now_secs() + 300;
+    let (s, g) = seed_pending_native(
+        &svc,
+        &c.control.profiles[0].id,
+        "p",
+        1,
+        "turn-1",
+        "appr-1",
+        "dig-1",
+        1,
+        exp,
+        std::process::id(),
+    );
+    let call = ApprovalChannelDecisionCall {
+        request: ControlRequest {
+            version: 1,
+            request_id: "r-mac".into(),
+            target: Some(Target::Turn {
+                session_id: s,
+                generation: g,
+                turn_id: "turn-1".into(),
+            }),
+            action: Action::Approve(ApproveArgs {
+                approval_id: "appr-1".into(),
+                operation_digest: "dig-1".into(),
+                policy_revision: "1".into(),
+                expires_at: exp,
+                option_id: "once".into(),
+                decision: Decision::AllowOnce,
+            }),
+            deadline: None,
+        },
+        confirmation: confirm("appr-1", "dig-1", now_secs()),
+        carrier: Some(session_carrier("orch-1@node", std::process::id(), "1")),
+    };
+    assert!(svc.native_approval(rv_pw(), APPROVAL_PROOF, call).is_err());
 }

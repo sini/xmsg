@@ -1222,18 +1222,27 @@ pub(crate) fn session_approval_decide(
         ExchangeError::Unreachable | ExchangeError::Unattested => {
             (StatusCode::BAD_GATEWAY, "approval_unreachable".to_owned())
         }
-        ExchangeError::NodeRefused(_) => (StatusCode::FORBIDDEN, "approval_denied".to_owned()),
-        _ => (StatusCode::BAD_REQUEST, "approval_failed".to_owned()),
+        ExchangeError::MalformedRequest => (StatusCode::BAD_REQUEST, "approval_shape".to_owned()),
+        ExchangeError::Ambiguous | ExchangeError::NodeRefused(_) | ExchangeError::Withdrawn => {
+            (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned())
+        }
     })?;
-    let valid = matches!(
-        serde_json::from_slice::<WireReply<ControlReply>>(&line),
-        Ok(WireReply::Ok { result }) if result.request_id == request_id
-    );
-    if !valid {
-        return Err((StatusCode::BAD_GATEWAY, "approval_reply_invalid".to_owned()));
+    let reply: WireReply<ControlReply> = serde_json::from_slice(&line)
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned()))?;
+    match reply {
+        WireReply::Ok { result } if result.request_id == request_id => {
+            serde_json::from_slice(&line)
+                .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned()))
+        }
+        WireReply::Ok { .. } => Err((StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned())),
+        WireReply::Error { code } => Err((
+            StatusCode::FORBIDDEN,
+            serde_json::to_value(code)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "grant_denied".to_owned()),
+        )),
     }
-    serde_json::from_slice(&line)
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "approval_reply_invalid".to_owned()))
 }
 
 pub(crate) fn session_role_action(
@@ -1266,11 +1275,13 @@ pub(crate) fn session_role_action(
         ExchangeError::Unreachable | ExchangeError::Unattested => {
             (StatusCode::BAD_GATEWAY, "approval_unreachable".to_owned())
         }
-        ExchangeError::NodeRefused(code) => (StatusCode::FORBIDDEN, code),
-        _ => (StatusCode::BAD_REQUEST, "role_action_failed".to_owned()),
+        ExchangeError::MalformedRequest => (StatusCode::BAD_REQUEST, "role_shape".to_owned()),
+        ExchangeError::Ambiguous | ExchangeError::NodeRefused(_) | ExchangeError::Withdrawn => {
+            (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned())
+        }
     })?;
     let reply: WireReply<serde_json::Value> = serde_json::from_slice(&line)
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "role_reply_invalid".to_owned()))?;
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "effect_unknown".to_owned()))?;
     match reply {
         WireReply::Ok { result } => Ok(serde_json::json!({ "status": "ok", "result": result })),
         WireReply::Error { code } => Err((StatusCode::FORBIDDEN, code)),

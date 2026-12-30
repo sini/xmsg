@@ -324,6 +324,7 @@
       {"tests": 6, "desc": "service exec first-registration retry, backoff sequence, drop-loop growth and exchange reset, permanent refusal, and SIGTERM wait tests"},
       {"tests": 3, "desc": "managed Codex compaction recovery after a lost socket, an oversized history read and a missed event"},
       {"tests": 2, "desc": "subagent activity refresh from ordinary Bash PreToolUse hooks for Claude and Antigravity"},
+      {"tests": 3, "desc": "owner-authorized delegated approver role e2e, error mapping, and MC decision_decider_v1 tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
@@ -333,6 +334,7 @@
     "tests/agy_proc_locks.rs",
     "tests/agy_spawn_fds.rs",
     "tests/ancestor_walk.rs",
+    "tests/approver_role.rs",
     "tests/claude_adapter.rs",
     "tests/claude_compact_e2e.rs",
     "tests/claude_lstart_macos.rs",
@@ -471,12 +473,12 @@
     "linux": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 141
+      "summaries": 142
     },
     "darwin": {
       "failed": 0,
       "ignored": 16,
-      "summaries": 141
+      "summaries": 142
     }
   }
 }

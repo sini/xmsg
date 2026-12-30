@@ -202,6 +202,12 @@ impl Journal {
                 from_epoch INTEGER NOT NULL,
                 to_session TEXT NOT NULL,
                 initiated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS role_decisions(
+                approval_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                session_address TEXT NOT NULL,
+                epoch INTEGER NOT NULL
              );",
         )
         .map_err(metadata_error)?;
@@ -969,6 +975,10 @@ impl Journal {
                 ..
             } => (request_id.clone(), *expected_revision),
         };
+        let owner_trust = self
+            .runtime_policy
+            .as_deref()
+            .is_some_and(|p| p.configuration.owner_trust);
         if record_command {
             let prior:Option<(String,i64)>=tx.query_row("SELECT input_digest,response_revision FROM owner_record_requests WHERE request_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(metadata_error)?;
             if let Some((digest, revision)) = prior {
@@ -1022,7 +1032,7 @@ impl Journal {
             AdminCommand::ReplacePolicy {
                 configuration: new, ..
             } => {
-                new.validate()?;
+                new.validate_with_bridge_and_owner_trust(false, owner_trust)?;
                 if new.revision != configuration.revision + 1 {
                     return Err(ErrorCode::InvalidConfiguration);
                 }
@@ -1141,17 +1151,37 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(metadata_error)?;
         let now = clock()?;
-        let historical = match replay(&tx, "approval-channel", &request.request_id, &input)? {
-            Some(reply) => Some(reply),
-            None => replay(&tx, "human-channel", &request.request_id, &input)?,
+        let (historical, replay_principal) = if matches!(
+            carrier,
+            Some(crate::approval::ApprovalChannelCarrier::Session { .. })
+        ) {
+            let role_principal: Option<String> = tx
+                .query_row(
+                    "SELECT principal FROM requests WHERE request_id=?1 AND principal LIKE 'role:%' LIMIT 1",
+                    [&request.request_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(metadata_error)?;
+            match role_principal {
+                Some(p) => (replay(&tx, &p, &request.request_id, &input)?, p),
+                None => (None, "approval-channel".to_owned()),
+            }
+        } else {
+            let reply = match replay(&tx, "approval-channel", &request.request_id, &input)? {
+                Some(reply) => Some(reply),
+                None => replay(&tx, "human-channel", &request.request_id, &input)?,
+            };
+            (reply, "approval-channel".to_owned())
         };
         if let Some(reply) = historical {
-            approval_audit(
+            audit_with_actor(
                 &tx,
-                asserted_actor,
+                &replay_principal,
                 &request.request_id,
                 "historical_replay",
                 now,
+                asserted_actor,
             )?;
             tx.commit().map_err(metadata_error)?;
             return Ok(reply);
@@ -1487,18 +1517,19 @@ impl Journal {
             },
         };
         tx.execute(
-            "INSERT INTO requests VALUES('approval-channel',?1,?2,?3,?4)",
+            "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
             params![
+                &actor_owned,
                 request.request_id,
                 input,
-                fingerprint("approval-channel", &input, &args.operation_digest),
+                fingerprint(&actor_owned, &input, &args.operation_digest),
                 serde_json::to_string(&reply).map_err(storage)?
             ],
         )
         .map_err(metadata_error)?;
-        approval_audit(
+        audit_with_actor(
             &tx,
-            asserted_actor,
+            &actor_owned,
             &request.request_id,
             if native {
                 "native_pending_decision_consumed"
@@ -1506,6 +1537,7 @@ impl Journal {
                 "fake_pending_decision_consumed"
             },
             at,
+            asserted_actor_owned.as_deref(),
         )?;
         tx.commit().map_err(metadata_error)?;
         Ok(reply)
@@ -1781,6 +1813,18 @@ fn record_approval_decision(
     } else {
         serde_json::to_string(request).map_err(storage)?
     };
+    let stored_decider = match &decider {
+        crate::approval::DecisionAuthority::Role { session, .. } => {
+            // Store an r19-readable Agent decider in `decisions` (with inert attestor_epoch)
+            // and keep `(role, session, epoch)` in `role_decisions` so r19 rollbacks can read `decisions`.
+            crate::approval::DecisionAuthority::Agent {
+                door: crate::approval::DecisionDoor::ApprovalChannel,
+                principal: format!("agent:{session}"),
+                attestor_epoch: String::new(),
+            }
+        }
+        other => other.clone(),
+    };
     tx.execute(
         "INSERT OR REPLACE INTO decisions VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
@@ -1791,10 +1835,23 @@ fn record_approval_decision(
             turn_id,
             serde_json::to_string(&args.decision).map_err(storage)?,
             payload,
-            serde_json::to_string(&decider).map_err(storage)?
+            serde_json::to_string(&stored_decider).map_err(storage)?
         ],
     )
     .map_err(storage)?;
+    if let crate::approval::DecisionAuthority::Role {
+        role,
+        session,
+        epoch,
+        ..
+    } = &decider
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO role_decisions(approval_id,role,session_address,epoch) VALUES(?1,?2,?3,?4)",
+            params![args.approval_id, role, session, sql_u64(*epoch)?],
+        )
+        .map_err(storage)?;
+    }
     match authority {
         crate::approval::DecisionCallAuthority::ApprovalChannel(_) => audit_with_actor(
             tx,
@@ -2294,6 +2351,7 @@ pub(crate) fn audit(
     .map_err(metadata_error)?;
     Ok(())
 }
+#[allow(dead_code)]
 fn approval_audit(
     tx: &Transaction<'_>,
     carrier_asserted_actor: Option<&str>,
@@ -2473,7 +2531,7 @@ pub(crate) fn verify_session_not_in_parked_lineage(
                 exec_pids.push(pid);
             }
         }
-        if exec_pids.is_empty() && addresses.is_empty() {
+        if exec_pids.is_empty() {
             return Err(ErrorCode::AttestationUnavailable);
         }
         for exec_pid in exec_pids {
