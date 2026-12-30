@@ -234,21 +234,20 @@ pub(crate) fn discover_herdr_sockets() -> Vec<PathBuf> {
     let herdr_dir = cfg_dir.join("herdr");
     let mut out = Vec::new();
     let default_sock = herdr_dir.join("herdr.sock");
-    if default_sock.exists() {
+    if default_sock.exists() && UnixStream::connect(&default_sock).is_ok() {
         out.push(default_sock);
     }
     if let Ok(entries) = std::fs::read_dir(herdr_dir.join("sessions")) {
         for entry in entries.flatten() {
-            if out.len() >= MAX_HERDR_SOCKETS {
+            if out.len() > MAX_HERDR_SOCKETS {
                 break;
             }
             let sock = entry.path().join("herdr.sock");
-            if sock.exists() {
+            if sock.exists() && UnixStream::connect(&sock).is_ok() {
                 out.push(sock);
             }
         }
     }
-    out.truncate(MAX_HERDR_SOCKETS);
     out
 }
 
@@ -294,6 +293,8 @@ pub(crate) struct DaemonSessionInfo {
 #[derive(Deserialize)]
 struct DaemonSnapshot {
     recipients: Vec<DaemonRecipient>,
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Deserialize)]
@@ -341,24 +342,56 @@ pub(crate) fn exchange_lifecycle<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(char::from_digit((b >> 4) as u32, 16).unwrap_or('0'));
+            out.push(char::from_digit((b & 0x0f) as u32, 16).unwrap_or('0'));
+        }
+    }
+    out
+}
+
 pub(crate) fn query_daemon_session(
     list_socket: &Path,
     session_id: &str,
 ) -> Result<DaemonSessionInfo, ErrorCode> {
+    let deadline = Instant::now() + DAEMON_READ_BUDGET;
     let mut stream = UnixStream::connect(list_socket).map_err(|_| ErrorCode::SocketUnavailable)?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(ErrorCode::DeadlineExpired)?;
     stream
-        .set_read_timeout(Some(DAEMON_READ_BUDGET))
+        .set_write_timeout(Some(remaining))
         .map_err(|_| ErrorCode::SocketUnavailable)?;
-    stream
-        .set_write_timeout(Some(DAEMON_READ_BUDGET))
-        .map_err(|_| ErrorCode::SocketUnavailable)?;
-    let req = "GET /v1/recipients?read_only=true&liveness=true HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|_| ErrorCode::SocketUnavailable)?;
+    let encoded_id = percent_encode_query(session_id);
+    let req = format!(
+        "GET /v1/recipients?read_only=true&liveness=true&kind=instance&id={encoded_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| {
+        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+            ErrorCode::DeadlineExpired
+        } else {
+            ErrorCode::SocketUnavailable
+        }
+    })?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(ErrorCode::DeadlineExpired);
+        };
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| ErrorCode::SocketUnavailable)?;
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -368,6 +401,9 @@ pub(crate) fn query_daemon_session(
                 raw.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(ErrorCode::DeadlineExpired);
+            }
             Err(_) => return Err(ErrorCode::SocketUnavailable),
         }
     }
@@ -375,9 +411,19 @@ pub(crate) fn query_daemon_session(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or(ErrorCode::MalformedFrame)?;
+    let status_line = std::str::from_utf8(&raw[..split])
+        .ok()
+        .and_then(|h| h.lines().next())
+        .unwrap_or("");
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return Err(ErrorCode::SocketUnavailable);
+    }
     let body = &raw[split + 4..];
     let snap: DaemonSnapshot =
         serde_json::from_slice(body).map_err(|_| ErrorCode::MalformedFrame)?;
+    if snap.truncated {
+        return Err(ErrorCode::DeadlineExpired);
+    }
     let found = snap
         .recipients
         .into_iter()
@@ -388,7 +434,7 @@ pub(crate) fn query_daemon_session(
                 .map_or(r.address.as_str(), |(id, _)| id);
             short == session_id || r.address == session_id
         })
-        .ok_or(ErrorCode::StaleGeneration)?;
+        .ok_or(ErrorCode::NotFound)?;
     let live = found.process_liveness.ok_or(ErrorCode::NotSupported)?;
     let pid = live.pid.filter(|&p| p > 0).ok_or(ErrorCode::NotSupported)?;
     let start_time = live
@@ -455,25 +501,26 @@ fn scan_socket_for_pane(
     let stamp = herdr_socket_stamp(socket, uid)?;
     let list_deadline = deadline.min(Instant::now() + RPC_BUDGET);
     let list = herdr_rpc(socket, "pane.list", serde_json::json!({}), list_deadline)?;
-    let panes: Vec<String> = list["panes"]
+    let all_panes: Vec<String> = list["panes"]
         .as_array()
         .ok_or(ErrorCode::MalformedFrame)?
         .iter()
         .filter_map(|p| p["pane_id"].as_str().map(str::to_owned))
-        .take(MAX_PANES_PER_SOCKET)
         .collect();
+    let panes_truncated = all_panes.len() > MAX_PANES_PER_SOCKET;
+    let panes: Vec<String> = all_panes.into_iter().take(MAX_PANES_PER_SOCKET).collect();
     if panes.is_empty() {
         return Ok(None);
     }
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let matches = Mutex::new(Vec::new());
-    let timed_out = std::sync::atomic::AtomicBool::new(false);
+    let saw_incomplete = std::sync::atomic::AtomicBool::new(panes_truncated);
     let workers = panes.len().min(DISCOVERY_WORKERS);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
                 if Instant::now() >= deadline {
-                    timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                    saw_incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
                 let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -488,10 +535,9 @@ fn scan_socket_for_pane(
                         }
                     }
                     Ok(false) => {}
-                    Err(ErrorCode::DeadlineExpired) => {
-                        timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(_) => {
+                        saw_incomplete.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    Err(_) => {}
                 }
             });
         }
@@ -510,10 +556,25 @@ fn scan_socket_for_pane(
             panes.len(),
         )));
     }
-    if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+    if saw_incomplete.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(ErrorCode::DeadlineExpired);
     }
     Ok(None)
+}
+
+fn tail_last_lines(text: &str, max_lines: usize) -> (&str, bool) {
+    if max_lines == 0 {
+        return ("", !text.is_empty());
+    }
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let mut seen = 0usize;
+    for (idx, _) in trimmed.rmatch_indices('\n') {
+        seen += 1;
+        if seen == max_lines {
+            return (&text[idx + 1..], true);
+        }
+    }
+    (text, false)
 }
 
 pub(crate) fn read_pane_from_sockets(
@@ -576,10 +637,10 @@ pub(crate) fn read_pane_from_sockets(
     } else {
         let mut seen_stamps = HashSet::new();
         let mut found_matches = Vec::new();
-        let mut saw_timeout = false;
+        let mut saw_incomplete = sockets.len() > MAX_HERDR_SOCKETS;
         for sock in sockets.iter().take(MAX_HERDR_SOCKETS) {
             if Instant::now() >= deadline {
-                saw_timeout = true;
+                saw_incomplete = true;
                 break;
             }
             let Ok(stamp) = herdr_socket_stamp(sock, uid) else {
@@ -591,19 +652,18 @@ pub(crate) fn read_pane_from_sockets(
             match scan_socket_for_pane(sock, uid, info.pid, &info.start_time, deadline) {
                 Ok(Some((pane, _))) => found_matches.push(pane),
                 Ok(None) => {}
-                Err(ErrorCode::DeadlineExpired) => saw_timeout = true,
                 Err(ErrorCode::StaleGeneration) => return Err(ErrorCode::StaleGeneration),
-                Err(_) => {}
+                Err(_) => saw_incomplete = true,
             }
         }
         if found_matches.len() > 1 {
             return Err(ErrorCode::StaleGeneration);
         }
         let Some(chosen) = found_matches.into_iter().next() else {
-            return Err(if saw_timeout {
+            return Err(if saw_incomplete {
                 ErrorCode::DeadlineExpired
             } else {
-                ErrorCode::StaleGeneration
+                ErrorCode::NotFound
             });
         };
         if get_policy(&journal.db, Some(session_id))?.enabled {
@@ -649,8 +709,9 @@ pub(crate) fn read_pane_from_sockets(
             })
             .and_then(|p| p["scroll"]["viewport_rows"].as_u64())
             .and_then(|r| usize::try_from(r).ok())
-            .filter(|&r| (1..=MAX_ROWS).contains(&r))
-            .unwrap_or(40);
+            .filter(|&r| r >= 1)
+            .map(|r| r.min(MAX_ROWS))
+            .unwrap_or(MAX_ROWS);
         let after = verify_pane_process(
             &matched.socket,
             &matched.pane_id,
@@ -658,10 +719,16 @@ pub(crate) fn read_pane_from_sockets(
             &info.start_time,
             deadline.min(Instant::now() + RPC_BUDGET),
         )?;
-        if !after || !get_policy(&journal.db, Some(session_id))?.enabled {
+        if !after {
             return Err(ErrorCode::StaleGeneration);
         }
-        encode(project(text.as_bytes(), rows))
+        if !get_policy(&journal.db, Some(session_id))?.enabled {
+            return Err(ErrorCode::GrantDenied);
+        }
+        let (tail, dropped_head) = tail_last_lines(text, rows);
+        let mut snap = project(tail.as_bytes(), rows);
+        snap.truncated |= dropped_head;
+        encode(snap)
     })();
 
     if read_result.is_err() {
@@ -897,18 +964,29 @@ mod tests {
 
     #[test]
     fn real_herdr_two_servers_discovery_exit_reuse_and_no_pane_text_in_journal() {
+        let require_herdr =
+            std::env::var_os("XMSG_EXECUTOR_REQUIRE_HERDR").is_some_and(|v| v == "1");
         if std::process::Command::new("herdr")
             .arg("--version")
             .output()
             .is_err()
         {
+            if require_herdr {
+                panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but herdr is not installed");
+            }
             return;
         }
         let root = tempfile::tempdir().unwrap();
         let Some(srv_a) = start_scratch_herdr(root.path(), "srv-a") else {
+            if require_herdr {
+                panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but scratch herdr srv-a failed to start");
+            }
             return;
         };
         let Some(srv_b) = start_scratch_herdr(root.path(), "srv-b") else {
+            if require_herdr {
+                panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but scratch herdr srv-b failed to start");
+            }
             return;
         };
         let d = Instant::now() + Duration::from_secs(3);
@@ -1022,5 +1100,372 @@ mod tests {
             &sockets,
         )
         .is_err());
+    }
+
+    #[test]
+    fn query_daemon_session_rejects_absent_count_truncated_and_slow_drip_deadline() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Absent shared_pid_count must be rejected as NotSupported (never treated as 1).
+        let absent_sock = dir.path().join("absent.sock");
+        let l1 = UnixListener::bind(&absent_sock).unwrap();
+        let t1 = std::thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let body = r#"{"recipients":[{"address":"s1@host","process_liveness":{"pid":123,"start_time":"456","shared_pid_count":null}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        assert_eq!(
+            query_daemon_session(&absent_sock, "s1").unwrap_err(),
+            ErrorCode::NotSupported
+        );
+        t1.join().unwrap();
+
+        // 2. truncated: true must return DeadlineExpired (unavailable).
+        let trunc_sock = dir.path().join("trunc.sock");
+        let l2 = UnixListener::bind(&trunc_sock).unwrap();
+        let t2 = std::thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let body = r#"{"truncated":true,"recipients":[{"address":"s1@host","process_liveness":{"pid":123,"start_time":"456","shared_pid_count":1}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        assert_eq!(
+            query_daemon_session(&trunc_sock, "s1").unwrap_err(),
+            ErrorCode::DeadlineExpired
+        );
+        t2.join().unwrap();
+
+        // 3. Slow drip (1 byte per 800ms) hits the single 2s overall deadline, not >4s.
+        let drip_sock = dir.path().join("drip.sock");
+        let l3 = UnixListener::bind(&drip_sock).unwrap();
+        let t3 = std::thread::spawn(move || {
+            let (mut s, _) = l3.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n{");
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(800));
+                if s.write_all(b" ").is_err() {
+                    break;
+                }
+            }
+        });
+        let started = Instant::now();
+        assert_eq!(
+            query_daemon_session(&drip_sock, "s1").unwrap_err(),
+            ErrorCode::DeadlineExpired
+        );
+        assert!(started.elapsed() < Duration::from_millis(3200));
+        t3.join().unwrap();
+    }
+
+    fn spawn_fake_herdr<F>(sock: &Path, handler: F) -> std::thread::JoinHandle<()>
+    where
+        F: Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        let listener = UnixListener::bind(sock).unwrap();
+        std::fs::set_permissions(sock, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let handler = std::sync::Arc::new(handler);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "__stop" {
+                    break;
+                }
+                let id = req["id"].clone();
+                let result = handler(method, &req["params"]);
+                let reply = if result.is_null() {
+                    serde_json::json!({ "id": id, "error": { "code": -1, "message": "boom" } })
+                } else {
+                    serde_json::json!({ "id": id, "result": result })
+                };
+                let _ = writeln!(stream, "{reply}");
+            }
+        })
+    }
+
+    fn stop_fake_herdr(sock: &Path) {
+        if let Ok(mut s) = UnixStream::connect(sock) {
+            let _ = writeln!(s, r#"{{"id":"stop","method":"__stop","params":{{}}}}"#);
+        }
+    }
+
+    #[test]
+    fn fake_herdr_kills_start_time_after_checks_two_servers_tall_tail_incomplete_and_uid() {
+        let root = tempfile::tempdir().unwrap();
+        let sock_dir = root.path().join("herdr").join("sessions").join("fake");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        for d in [
+            root.path(),
+            &root.path().join("herdr"),
+            &root.path().join("herdr").join("sessions"),
+            &sock_dir,
+        ] {
+            std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
+        let dir_path = sock_dir.as_path();
+        let jpath = test_journal(root.path());
+        let mut j = Journal::open_existing(&jpath).unwrap();
+        set_all(&mut j, true, "owner", "r0", 100).unwrap();
+
+        let self_pid = std::process::id();
+        let self_start = process_start(self_pid).unwrap();
+        let info = DaemonSessionInfo {
+            pid: self_pid,
+            start_time: self_start.to_string(),
+            shared_pid_count: 1,
+        };
+        let wrong_start_info = DaemonSessionInfo {
+            pid: self_pid,
+            start_time: (self_start + 1).to_string(),
+            shared_pid_count: 1,
+        };
+
+        // 1. Start time mismatch with same PID must be refused.
+        let sock_start = dir_path.join("start.sock");
+        let h1 = spawn_fake_herdr(&sock_start, move |method, _| match method {
+            "pane.list" => {
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","scroll":{"viewport_rows":25}}]})
+            }
+            "pane.process_info" => serde_json::json!({
+                "process_info": {
+                    "shell_pid": 1,
+                    "foreground_processes": [{"pid": self_pid}]
+                }
+            }),
+            _ => serde_json::json!({}),
+        });
+        assert_eq!(
+            read_pane_from_sockets(
+                &jpath,
+                "sess-start",
+                &wrong_start_info,
+                "owner",
+                "r1",
+                101,
+                &[sock_start.clone()]
+            )
+            .unwrap_err(),
+            ErrorCode::NotFound
+        );
+        // Wrong UID check on socket stamp.
+        assert_eq!(
+            herdr_socket_stamp(&sock_start, xmsg::client::current_uid() + 1).unwrap_err(),
+            ErrorCode::InvalidConfiguration
+        );
+        stop_fake_herdr(&sock_start);
+        h1.join().unwrap();
+
+        // 2. Process disappears after pane.read -> post-read check refuses (StaleGeneration).
+        let sock_after_proc = dir_path.join("after_proc.sock");
+        let read_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rd_flag = read_done.clone();
+        let h2 = spawn_fake_herdr(&sock_after_proc, move |method, _| match method {
+            "pane.list" => {
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","scroll":{"viewport_rows":25}}]})
+            }
+            "pane.process_info" => {
+                let pid = if rd_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    self_pid + 999_999
+                } else {
+                    self_pid
+                };
+                serde_json::json!({
+                    "process_info": {
+                        "shell_pid": 1,
+                        "foreground_processes": [{"pid": pid}]
+                    }
+                })
+            }
+            "pane.read" => {
+                rd_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"read":{"text":"secret"}})
+            }
+            _ => serde_json::json!({}),
+        });
+        assert_eq!(
+            read_pane_from_sockets(
+                &jpath,
+                "sess-after-proc",
+                &info,
+                "owner",
+                "r2",
+                102,
+                &[sock_after_proc.clone()]
+            )
+            .unwrap_err(),
+            ErrorCode::StaleGeneration
+        );
+        stop_fake_herdr(&sock_after_proc);
+        h2.join().unwrap();
+
+        // 3. Setting flipped off during pane.read -> post-read setting check refuses (GrantDenied).
+        let sock_after_set = dir_path.join("after_set.sock");
+        let jpath_clone = jpath.clone();
+        let h3 = spawn_fake_herdr(&sock_after_set, move |method, _| match method {
+            "pane.list" => {
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","scroll":{"viewport_rows":25}}]})
+            }
+            "pane.process_info" => serde_json::json!({
+                "process_info": {
+                    "shell_pid": 1,
+                    "foreground_processes": [{"pid": self_pid}]
+                }
+            }),
+            "pane.read" => {
+                let mut jj = Journal::open_existing(&jpath_clone).unwrap();
+                set_session(
+                    &mut jj,
+                    "sess-after-set",
+                    OverrideMode::Off,
+                    "owner",
+                    "r-flip",
+                    103,
+                )
+                .unwrap();
+                serde_json::json!({"read":{"text":"secret"}})
+            }
+            _ => serde_json::json!({}),
+        });
+        assert_eq!(
+            read_pane_from_sockets(
+                &jpath,
+                "sess-after-set",
+                &info,
+                "owner",
+                "r3",
+                103,
+                &[sock_after_set.clone()]
+            )
+            .unwrap_err(),
+            ErrorCode::GrantDenied
+        );
+        stop_fake_herdr(&sock_after_set);
+        h3.join().unwrap();
+
+        // 4. Two matching servers -> refused (StaleGeneration), never first-wins.
+        let sock_two_a = dir_path.join("two_a.sock");
+        let sock_two_b = dir_path.join("two_b.sock");
+        let ha = spawn_fake_herdr(&sock_two_a, move |method, _| match method {
+            "pane.list" => {
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","scroll":{"viewport_rows":25}}]})
+            }
+            "pane.process_info" => {
+                serde_json::json!({"process_info":{"shell_pid":1,"foreground_processes":[{"pid":self_pid}]}})
+            }
+            _ => serde_json::json!({}),
+        });
+        let hb = spawn_fake_herdr(&sock_two_b, move |method, _| match method {
+            "pane.list" => {
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","scroll":{"viewport_rows":25}}]})
+            }
+            "pane.process_info" => {
+                serde_json::json!({"process_info":{"shell_pid":1,"foreground_processes":[{"pid":self_pid}]}})
+            }
+            _ => serde_json::json!({}),
+        });
+        assert_eq!(
+            read_pane_from_sockets(
+                &jpath,
+                "sess-two",
+                &info,
+                "owner",
+                "r4",
+                104,
+                &[sock_two_a.clone(), sock_two_b.clone()]
+            )
+            .unwrap_err(),
+            ErrorCode::StaleGeneration
+        );
+        stop_fake_herdr(&sock_two_a);
+        stop_fake_herdr(&sock_two_b);
+        ha.join().unwrap();
+        hb.join().unwrap();
+
+        // 5. Tall pane (60 lines, viewport_rows=60) keeps last 50 rows (L11..L60) with truncated=true.
+        let sock_tall = dir_path.join("tall.sock");
+        let ht = spawn_fake_herdr(&sock_tall, move |method, _| match method {
+            "pane.list" => {
+                serde_json::json!({"panes":[{"pane_id":"w1:p1","scroll":{"viewport_rows":60}}]})
+            }
+            "pane.process_info" => {
+                serde_json::json!({"process_info":{"shell_pid":1,"foreground_processes":[{"pid":self_pid}]}})
+            }
+            "pane.read" => {
+                let text = (1..=60)
+                    .map(|i| format!("L{i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                serde_json::json!({"read":{"text": text}})
+            }
+            _ => serde_json::json!({}),
+        });
+        let (bytes, _) = read_pane_from_sockets(
+            &jpath,
+            "sess-tall",
+            &info,
+            "owner",
+            "r5",
+            105,
+            &[sock_tall.clone()],
+        )
+        .unwrap();
+        let WireReply::Ok { result } =
+            serde_json::from_slice::<WireReply<crate::pane_view::Snapshot>>(&bytes).unwrap()
+        else {
+            panic!("expected ok");
+        };
+        assert!(result.truncated);
+        assert!(!result.text.contains("L10\n"));
+        assert!(result.text.contains("L11\n"));
+        assert!(result.text.contains("L60"));
+        stop_fake_herdr(&sock_tall);
+        ht.join().unwrap();
+
+        // 6. RPC error during scan returns DeadlineExpired (unavailable), never NotFound.
+        let sock_err = dir_path.join("err.sock");
+        let he = spawn_fake_herdr(&sock_err, |method, _| match method {
+            "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
+            _ => serde_json::Value::Null,
+        });
+        assert_eq!(
+            read_pane_from_sockets(
+                &jpath,
+                "sess-err",
+                &info,
+                "owner",
+                "r6",
+                106,
+                &[sock_err.clone()]
+            )
+            .unwrap_err(),
+            ErrorCode::DeadlineExpired
+        );
+        stop_fake_herdr(&sock_err);
+        he.join().unwrap();
     }
 }

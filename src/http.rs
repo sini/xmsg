@@ -1694,6 +1694,7 @@ struct RecipientListQuery {
     limit: Option<usize>,
     #[serde(default)]
     label_details: bool,
+    id: Option<String>,
 }
 
 async fn list_recipients_handler(
@@ -1749,9 +1750,19 @@ async fn list_recipients_handler(
             .and_then(|p| p.0 .0.peer.as_ref())
             .is_some_and(|cred| cred.uid == crate::agent::current_uid());
     if request.read_only {
-        let entries =
-            crate::recipient_snapshot::collect(&state, &query, request.liveness, include_context)?;
+        let entries = crate::recipient_snapshot::collect_for_id(
+            &state,
+            &query,
+            request.liveness,
+            include_context,
+            request.id.as_deref(),
+        )?;
         return Ok((StatusCode::OK, Json(entries)).into_response());
+    }
+    if request.id.is_some() {
+        return Err(AppError::BadRequest(
+            "id filter requires read_only=true".into(),
+        ));
     }
     let mut entries = surface::list(&state, &query).await?;
     if !include_context {
