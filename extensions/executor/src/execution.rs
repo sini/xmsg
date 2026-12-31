@@ -1588,13 +1588,29 @@ impl Journal {
             )
             .map_err(journal::metadata_error)?;
         }
-        record_public_launch(
+        let gap = record_public_launch(
             &tx,
             id,
             attach.pid,
             proc_start,
             crate::supervisor::launch_boot_id(),
         )?;
+        if let Some(reason) = gap {
+            let (principal, request): (String, String) = tx
+                .query_row(
+                    "SELECT a.principal,a.request_id FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2",
+                    params![id.session_id, integer(id.generation)?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(journal::metadata_error)?;
+            journal::audit(
+                &tx,
+                &principal,
+                &request,
+                reason.event(),
+                crate::runtime_process::unix_now()?,
+            )?;
+        }
         let is_codex_terminal: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2 AND json_extract(a.resolved,'$.harness')='codex')",

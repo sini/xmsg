@@ -2518,7 +2518,17 @@ done
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .unwrap();
+        .unwrap_or_else(|error| {
+            let mut audit = journal
+                .prepare("SELECT event FROM audit ORDER BY id")
+                .unwrap();
+            let events: Vec<String> = audit
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            panic!("no launch record: {error}; audit {events:?}")
+        });
     let profile = &f.configuration.control.profiles[0];
     assert_eq!(
         (&profile_id, &profile_revision),
@@ -5777,7 +5787,8 @@ threading.Thread(target=loop, daemon=True).start()
 def watch():
     while True:
         for k in list(kids.values()): k.poll()
-        open(root + "/live", "w").write(str(sum(k.returncode is None for k in kids.values())))
+        with open(root + "/live.new", "w") as f: f.write(str(sum(k.returncode is None for k in kids.values())))
+        os.replace(root + "/live.new", root + "/live")
         time.sleep(0.1)
 threading.Thread(target=watch, daemon=True).start()
 sys.stdin.read()
@@ -5861,6 +5872,10 @@ fn rv_commit_busy_once_launches_once() {
 fn rv_commit_failure_leaves_no_teammate() {
     let (_f, _g, s) = rv_start("busy", "12", 6_000);
     std::thread::sleep(Duration::from_secs(16));
+    let until = Instant::now() + Duration::from_secs(20);
+    while s.live() != "0" && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert_eq!(s.live(), "0", "teammate left alive after commit failure");
 }
 

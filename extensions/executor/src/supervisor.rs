@@ -1637,11 +1637,38 @@ fn settle_stopped(
     })
 }
 
+/// Reads a `/proc/<pid>` file. Under `hidepid=invisible` the entry of a live process vanishes for
+/// a moment while the process runs `execve`, so a missing entry is final only once `ours` is false.
+#[cfg(not(target_os = "macos"))]
+fn read_through_exec(
+    mut read: impl FnMut() -> std::io::Result<String>,
+    ours: impl Fn() -> bool,
+) -> std::io::Result<String> {
+    let until = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match read() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && ours()
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// When a process started, in the kernel's clock ticks since boot; with the pid it names one
 /// process within that boot. `None` where it cannot be read.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn process_start(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = read_through_exec(
+        || fs::read_to_string(format!("/proc/{pid}/stat")),
+        // Signal 0 succeeds only for a live process this user owns.
+        || i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0),
+    )
+    .ok()?;
     // Field 22; the command name before it is parenthesised and may hold spaces.
     stat.rsplit_once(')')?
         .1

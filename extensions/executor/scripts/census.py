@@ -11,6 +11,7 @@ HELPER_ENTRYPOINTS = {"supervisor::tests::fixture_process_entrypoint", "control:
 # process-lineage attestation, /proc start-time/boot_id fencing (fail-closed on darwin),
 # or Linux full Unix listen-queue EAGAIN behavior (darwin returns ECONNREFUSED).
 LINUX_ONLY_TESTS = {
+    "supervisor::tests::a_process_entry_hidden_during_exec_is_read_again_and_a_dead_one_is_not",
     "multiplexer::tests::np_eagain_bounded_and_idle",
     "multiplexer::tests::np_eagain_recovers",
     "teams_mcp_drives_the_owner_lifecycle_socket",

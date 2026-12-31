@@ -9470,6 +9470,60 @@ fn headless_launch_attribution_preserves_the_first_record_and_audits_missing_ide
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_process_entry_hidden_during_exec_is_read_again_and_a_dead_one_is_not() {
+    let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let reads = std::cell::Cell::new(0);
+    let hidden_twice = || {
+        reads.set(reads.get() + 1);
+        if reads.get() < 3 {
+            Err(missing())
+        } else {
+            Ok("stat".to_owned())
+        }
+    };
+    assert_eq!(read_through_exec(hidden_twice, || true).unwrap(), "stat");
+    assert_eq!(reads.get(), 3);
+
+    reads.set(0);
+    let gone = || {
+        reads.set(reads.get() + 1);
+        Err(missing())
+    };
+    assert!(read_through_exec(gone, || false).is_err());
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn terminal_launch_attribution_audits_a_missing_start() {
+    let f = fixture();
+    let admission = admit(&f);
+    let mut journal = f.service.journal.lock().unwrap();
+    let lease = journal.reserve_launch(admission, 100).unwrap();
+    journal.commit_spawn_intent(&lease, 100).unwrap();
+    let attach = crate::protocol::TerminalAttach {
+        kind: crate::protocol::MultiplexerKind::Tmux,
+        session: "fixture".into(),
+        pane: "%1".into(),
+        pid: std::process::id(),
+        socket: None,
+        command: "fixture".into(),
+    };
+    journal
+        .record_terminal(&lease.identity, &attach, None, None)
+        .unwrap();
+    let events: Vec<String> = journal
+        .db
+        .prepare("SELECT event FROM audit WHERE request_id='dispatch' AND event LIKE 'launch_attribution:%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(events, ["launch_attribution:missing_start"]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn terminal_profile_record_uses_profile_revision_and_rejects_policy_replacement() {
