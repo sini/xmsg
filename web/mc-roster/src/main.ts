@@ -25,6 +25,8 @@ import { TextReadRetry } from "./text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, readScopeAllows, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, utf8ByteLength } from "./protocol.ts";
 import type { ExecutorSessionRow, HarnessPage, ReadContinuity, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
+import type { ExistingPaneServerMessage } from "./existing-pane-protocol.ts";
+import "./existing-pane-protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
@@ -834,7 +836,8 @@ class MissionControlClient {
     this.existingStopTimers.set(key, timer);
   }
 
-  private receivePane(msg: ServerMessage): boolean {
+  private receivePane(rawMsg: ServerMessage | ExistingPaneServerMessage): boolean {
+    const msg = rawMsg as ExistingPaneServerMessage | ServerMessage;
     if (msg.type === "existing_pane_stop_result") {
       this.existingStopInFlight.delete(msg.re);
       for (const [key, cur] of this.existingStops) {

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -2830,10 +2831,10 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
         confirm: () => { confirmedFromBtn++; },
       },
     });
-    const confirmBtn = findByAttr(domRoot, "data-existing-stop-confirm");
-    assert.ok(confirmBtn !== null);
-    confirmBtn.click();
-    assert.equal(confirmedFromBtn, 1);
+  const confirmBtn = findByAttr(domRoot, "data-existing-stop-confirm");
+  assert.ok(confirmBtn !== null);
+  confirmBtn.click();
+  assert.equal(confirmedFromBtn, 1);
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDoc;
@@ -2843,4 +2844,27 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
     globalThis.HTMLElement = prevHtmlEl;
     globalThis.Element = prevEl;
   }
+});
+
+test("protocol.ts without existing-pane-protocol rejects existing_pane_* frames as unknown types (mc-next isolation)", () => {
+  const out = execFileSync(
+    process.execPath,
+    [
+      "--experimental-strip-types",
+      "--input-type=module",
+      "-e",
+      `import assert from "node:assert/strict";
+       import { DecodeError, decodeServerMessage } from "./web/mc-roster/src/protocol.ts";
+       for (const msg of [
+         { v: 1, type: "existing_pane_view", re: 1, node: "n1", session_id: "s1", text: "", truncated: false, unlocked_by: "this_session" },
+         { v: 1, type: "existing_pane_policy", re: 2, node: "n1", session_id: null, enabled: false, all_enabled: false, session_override: null, unlocked_by: null },
+         { v: 1, type: "existing_pane_stop_result", re: 3, node: "n1", status: "stopped", request_id: "r1", session_id: "s1", reason: null, pane_closed: false, confirm: null },
+       ]) {
+         assert.throws(() => decodeServerMessage(JSON.stringify(msg)), DecodeError);
+       }
+       console.log("ok");`,
+    ],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  assert.equal(out.trim(), "ok");
 });
