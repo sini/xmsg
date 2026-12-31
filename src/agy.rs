@@ -968,7 +968,7 @@ pub fn list_agy_sessions(
         };
         for (id, info) in entries {
             if !is_agy_session_alive(&config.proc_root, &info) {
-                dead.push(id);
+                dead.push((id, info.pid, info.starttime, info.reg));
                 continue;
             }
             if !seen_keys.insert(info.session_key.clone()) {
@@ -1009,21 +1009,7 @@ pub fn list_agy_sessions(
             sessions.push(session);
         }
     }
-    if !dead.is_empty() {
-        let mut store_lock = store.write().unwrap();
-        for d in dead {
-            if let Some(removed) = store_lock.remove(&d) {
-                record_evicted_agy_parent(store, &removed.session_key);
-                if !removed.conversation_id.is_empty()
-                    && removed.conversation_id != removed.session_key
-                {
-                    record_evicted_agy_parent(store, &removed.conversation_id);
-                }
-            } else {
-                record_evicted_agy_parent(store, &d);
-            }
-        }
-    }
+    evict_dead_agy_sessions(store, dead);
 
     // 2. Unregistered sessions in presence_dir (where presence locks can be checked)
     if locks_supported(&config.proc_locks_path) {
@@ -1478,6 +1464,28 @@ pub fn record_evicted_agy_parent(store: &AgyStore, parent_id: &str) {
     }
 }
 
+fn evict_dead_agy_sessions(store: &AgyStore, dead: Vec<(String, u32, String, String)>) {
+    if dead.is_empty() {
+        return;
+    }
+    let mut store_lock = store.write().unwrap();
+    for (id, pid, starttime, reg) in dead {
+        if store_lock
+            .get(&id)
+            .is_some_and(|cur| cur.pid == pid && cur.starttime == starttime && cur.reg == reg)
+        {
+            if let Some(removed) = store_lock.remove(&id) {
+                record_evicted_agy_parent(store, &removed.session_key);
+                if !removed.conversation_id.is_empty()
+                    && removed.conversation_id != removed.session_key
+                {
+                    record_evicted_agy_parent(store, &removed.conversation_id);
+                }
+            }
+        }
+    }
+}
+
 /// Purges `subagents` rows (sparing `instance_queue` rows per D9, E1) for any agy parent
 /// that `list_agy_sessions` or `deliver_agy_envelope` evicted from `store`, or whose entry in
 /// `store` is no longer live.
@@ -1497,25 +1505,11 @@ pub fn purge_evicted_agy_subagents(
         };
         for (id, info) in entries {
             if !is_agy_session_alive(proc_root, &info) {
-                newly_dead.push(id);
+                newly_dead.push((id, info.pid, info.starttime, info.reg));
             }
         }
     }
-    if !newly_dead.is_empty() {
-        let mut store_lock = store.write().unwrap();
-        for d in newly_dead {
-            if let Some(removed) = store_lock.remove(&d) {
-                record_evicted_agy_parent(store, &removed.session_key);
-                if !removed.conversation_id.is_empty()
-                    && removed.conversation_id != removed.session_key
-                {
-                    record_evicted_agy_parent(store, &removed.conversation_id);
-                }
-            } else {
-                record_evicted_agy_parent(store, &d);
-            }
-        }
-    }
+    evict_dead_agy_sessions(store, newly_dead);
     let drained: Vec<String> = match store.evicted_parents.lock() {
         Ok(mut guard) => std::mem::take(&mut *guard),
         Err(_) => Vec::new(),

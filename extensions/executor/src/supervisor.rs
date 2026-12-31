@@ -1660,9 +1660,6 @@ fn settle_stopped(
     })
 }
 
-/// Reads a `/proc/<pid>` file. Under `hidepid=invisible` the entry of a live process vanishes for
-/// a moment while the process runs `execve`, so a missing entry is final only once `ours` is false.
-#[cfg(not(target_os = "macos"))]
 /// When a process started, in the kernel's clock ticks since boot; with the pid it names one
 /// process within that boot. `None` where it cannot be read.
 #[cfg(not(target_os = "macos"))]

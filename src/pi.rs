@@ -106,6 +106,15 @@ pub fn is_pi_session_alive(proc_root: &Path, info: &PiSessionInfo) -> bool {
 }
 
 pub fn list_pi_sessions(proc_root: &Path, store: &PiStore, query: &SessionsQuery) -> Vec<Session> {
+    list_pi_sessions_with(proc_root, store, query, || {})
+}
+
+fn list_pi_sessions_with(
+    proc_root: &Path,
+    store: &PiStore,
+    query: &SessionsQuery,
+    before_evict: impl FnOnce(),
+) -> Vec<Session> {
     let entries: Vec<(String, PiSessionInfo)> = {
         let store_lock = store.read().unwrap();
         store_lock
@@ -118,7 +127,7 @@ pub fn list_pi_sessions(proc_root: &Path, store: &PiStore, query: &SessionsQuery
 
     for (id, info) in entries {
         if !is_pi_session_alive(proc_root, &info) {
-            dead.push(id);
+            dead.push((id, info.pid, info.starttime.clone(), info.reg.clone()));
             continue;
         }
         let session = info.session();
@@ -132,9 +141,15 @@ pub fn list_pi_sessions(proc_root: &Path, store: &PiStore, query: &SessionsQuery
     }
 
     if !dead.is_empty() {
+        before_evict();
         let mut store_lock = store.write().unwrap();
-        for d in dead {
-            store_lock.remove(&d);
+        for (id, pid, starttime, reg) in dead {
+            if store_lock
+                .get(&id)
+                .is_some_and(|cur| cur.pid == pid && cur.starttime == starttime && cur.reg == reg)
+            {
+                store_lock.remove(&id);
+            }
         }
     }
 
@@ -662,4 +677,48 @@ pub async fn handle_pi_connection_peer<
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn list_pi_sessions_does_not_evict_reregistered_entry_with_same_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: PiStore = Arc::new(RwLock::new(HashMap::new()));
+        let dead_info = PiSessionInfo {
+            session_id: "s1".into(),
+            name: None,
+            pid: 9_999_999,
+            starttime: "100".into(),
+            cwd: "/".into(),
+            reg: "pi:1".into(),
+            registered_at: 100,
+        };
+        let live_info = PiSessionInfo {
+            session_id: "s1".into(),
+            name: None,
+            pid: 9_999_998,
+            starttime: "200".into(),
+            cwd: "/".into(),
+            reg: "pi:2".into(),
+            registered_at: 200,
+        };
+        store.write().unwrap().insert("s1".into(), dead_info);
+
+        let store_hook = Arc::clone(&store);
+        let replacement = live_info.clone();
+        let _ = list_pi_sessions_with(tmp.path(), &store, &SessionsQuery::default(), move || {
+            store_hook.write().unwrap().insert("s1".into(), replacement);
+        });
+
+        let guard = store.read().unwrap();
+        let surviving = guard.get("s1").expect("re-registered entry must survive");
+        assert_eq!(surviving.pid, live_info.pid);
+        assert_eq!(surviving.starttime, live_info.starttime);
+        assert_eq!(surviving.reg, live_info.reg);
+    }
 }
