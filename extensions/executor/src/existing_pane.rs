@@ -1602,7 +1602,7 @@ fn stop_existing_pane_inner(
             &StopReplyMeta {
                 actor,
                 request_id,
-                input_digest: &input_digest,
+                input_digest,
                 pid,
                 start_time: start,
                 audit_event: Some(&event),
@@ -1754,7 +1754,7 @@ fn stop_existing_pane_inner(
             &mut journal,
             actor,
             request_id,
-            &input_digest,
+            input_digest,
             &ChallengeTarget {
                 session_id,
                 pid: info.pid,
@@ -1788,7 +1788,7 @@ fn stop_existing_pane_inner(
                         &mut journal,
                         actor,
                         request_id,
-                        &input_digest,
+                        input_digest,
                         &ChallengeTarget {
                             session_id,
                             pid: info.pid,
@@ -1934,7 +1934,7 @@ fn stop_existing_pane_inner(
             &StopReplyMeta {
                 actor,
                 request_id,
-                input_digest: &input_digest,
+                input_digest,
                 pid: Some(info.pid),
                 start_time: Some(&info.start_time),
                 audit_event: Some(audit_event),
