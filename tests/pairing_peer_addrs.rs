@@ -77,7 +77,7 @@ impl Node {
         };
         let svc_exe = format!("{svc_name}={}", std::env::current_exe().unwrap().display());
 
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir)
             .env("HOME", &run_dir)
@@ -178,7 +178,7 @@ impl Node {
 
     async fn cli(&self, args: &[&str]) -> std::process::Output {
         let run_dir = self.tmp.path().join("run");
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir)
             .env("HOME", &run_dir)
@@ -285,7 +285,7 @@ async fn oracle1_t3_pair_with_address_send_reply_restart_and_repeat() {
     let id_a_clone = id_a.clone();
     let addr_a_clone = addr_a.clone();
     let accept_task = tokio::spawn(async move {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir_b)
             .env("HOME", &run_dir_b)
@@ -403,7 +403,7 @@ async fn oracle2_t2_accept_without_address_prints_notice_no_inbound_row_and_set_
 
     // B accepts without --address and with no discovery source active.
     let run_dir_b = b.tmp.path().join("run");
-    let mut accept_cmd = spawn::tokio_command(BIN);
+    let mut accept_cmd = spawn::isolated_tokio_command(BIN);
     accept_cmd
         .scrub_agy_env()
         .env("XDG_RUNTIME_DIR", &run_dir_b)
@@ -545,7 +545,7 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
         async move {
             let prof_r = prof_c.clone();
             let acc = tokio::spawn(async move {
-                let mut cmd = spawn::tokio_command(BIN);
+                let mut cmd = spawn::isolated_tokio_command(BIN);
                 cmd.scrub_agy_env()
                     .env("XDG_RUNTIME_DIR", &run_r)
                     .env("HOME", &run_r)
@@ -566,7 +566,7 @@ async fn oracle3_t8_block_remove_and_expiry_win_over_stored_addr() {
                 assert!(cmd.output().await.unwrap().status.success());
             });
             pair_ready::wait_for_responder_intent(&ready_sock, &ready_id).await;
-            let mut cmd = spawn::tokio_command(BIN);
+            let mut cmd = spawn::isolated_tokio_command(BIN);
             cmd.scrub_agy_env()
                 .env("XDG_RUNTIME_DIR", &run_a)
                 .env("HOME", &run_a)
@@ -847,7 +847,7 @@ async fn oracle4_address_validation_lifecycle_and_multi_address() {
     let id_a_c = id_a.clone();
     let addr_a_c = addr_a.clone();
     let acc = tokio::spawn(async move {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_b)
             .env("HOME", &run_b)
@@ -931,7 +931,7 @@ async fn oracle4_address_validation_lifecycle_and_multi_address() {
     let run_a = a.tmp.path().join("run");
     let id_b_c = id_b.clone();
     let acc2 = tokio::spawn(async move {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_a)
             .env("HOME", &run_a)

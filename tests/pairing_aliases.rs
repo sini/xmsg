@@ -81,7 +81,7 @@ impl Node {
         };
         let svc_exe = format!("{svc_name}={}", std::env::current_exe().unwrap().display());
 
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir)
             .env("XDG_STATE_HOME", tmp.path().join("state"))
@@ -215,7 +215,7 @@ impl Node {
 
     async fn cli(&self, args: &[&str]) -> std::process::Output {
         let run_dir = self.tmp.path().join("run");
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir)
             .env("XDG_STATE_HOME", self.tmp.path().join("state"))
@@ -323,7 +323,7 @@ async fn pair_named(
     let resp_name_c = init_name_on_resp.to_string();
     let exp_r = expires.map(str::to_string);
     let acc = tokio::spawn(async move {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_r)
             .env("HOME", &run_r)
@@ -771,7 +771,7 @@ async fn oracle3_command_time_refusals_case_sensitivity_and_concurrent_race() {
     let run_a = a.tmp.path().join("run");
     let id_d_c = id_d.clone();
     let race_winner = tokio::spawn(async move {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_a)
             .env("HOME", &run_a)
@@ -1056,7 +1056,7 @@ async fn oracle5_name_fixes_a_through_f() {
     let m_agent = m_run.join("agent.sock");
     let m_db = m_tmp.path().join("node.db");
     let start_managed = |tmp: &tempfile::TempDir| {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", tmp.path().join("run"))
             .env("HOME", tmp.path().join("run"))
@@ -1092,7 +1092,7 @@ async fn oracle5_name_fixes_a_through_f() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let m_cli = |args: &[&str]| {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &m_run)
             .env("HOME", &m_run)
@@ -1109,7 +1109,7 @@ async fn oracle5_name_fixes_a_through_f() {
         let b_run = b.tmp.path().join("run");
         let id_m_c = id_m.clone();
         async move {
-            let mut cmd = spawn::tokio_command(BIN);
+            let mut cmd = spawn::isolated_tokio_command(BIN);
             cmd.scrub_agy_env()
                 .env("XDG_RUNTIME_DIR", &b_run)
                 .env("HOME", &b_run)
@@ -1166,7 +1166,7 @@ async fn oracle5_name_fixes_a_through_f() {
         let c_run = c.tmp.path().join("run");
         let id_m2 = id_m2.clone();
         async move {
-            let mut cmd = spawn::tokio_command(BIN);
+            let mut cmd = spawn::isolated_tokio_command(BIN);
             cmd.scrub_agy_env()
                 .env("XDG_RUNTIME_DIR", &c_run)
                 .env("HOME", &c_run)

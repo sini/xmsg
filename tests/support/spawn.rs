@@ -108,3 +108,23 @@ pub fn tokio_command<S: AsRef<OsStr>>(program: S) -> tokio::process::Command {
     scrub_xmsg_tokio_env(&mut cmd);
     cmd
 }
+
+/// [`tokio_command`] for a child that may outlive others: it keeps none of this process's
+/// descriptors above stderr. macOS opens a pipe and marks it close-on-exec in two steps, so a
+/// child started in between would hold another command's output pipe open until it exits, and
+/// that command's `output()` would wait for it.
+#[allow(dead_code)]
+pub fn isolated_tokio_command<S: AsRef<OsStr>>(program: S) -> tokio::process::Command {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut cmd = tokio_command(program);
+    #[cfg(target_os = "macos")]
+    unsafe {
+        cmd.pre_exec(|| {
+            for fd in 3..libc::getdtablesize().min(10_240) {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    cmd
+}

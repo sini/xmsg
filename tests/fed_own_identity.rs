@@ -63,7 +63,7 @@ impl Node {
         let _ = fs::remove_file(&register_sock);
 
         let svc_exe = format!("{svc_name}={}", std::env::current_exe().unwrap().display());
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir)
             .env("HOME", &run_dir)
@@ -140,7 +140,7 @@ impl Node {
 
     async fn cli(&self, args: &[&str]) -> std::process::Output {
         let run_dir = self.tmp.path().join("run");
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir)
             .env("HOME", &run_dir)
@@ -199,7 +199,7 @@ async fn pair_nodes(a: &Node, b: &Node) -> (String, String) {
     let cfg_b = b.tmp.path().join("config");
     let st_b = b.tmp.path().join("state");
     let acc = tokio::spawn(async move {
-        let mut cmd = spawn::tokio_command(BIN);
+        let mut cmd = spawn::isolated_tokio_command(BIN);
         cmd.scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run_dir_b)
             .env("HOME", &run_dir_b)
@@ -614,7 +614,7 @@ async fn oracle7_pair_reset_cli_older_db_without_id_or_key_and_fed_flags_local_o
     assert!(n.fed_port.is_none());
 
     // Run `xmsg pair reset` interactively with "RESET\n" on stdin.
-    let mut cmd = spawn::tokio_command(BIN);
+    let mut cmd = spawn::isolated_tokio_command(BIN);
     cmd.scrub_agy_env()
         .env("HOME", n.tmp.path().join("home"))
         .env("XDG_CONFIG_HOME", n.tmp.path().join("cfg"))
