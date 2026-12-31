@@ -327,7 +327,6 @@
       {"tests": 6, "desc": "federated response body-read classification and Codex recovery non-gone withdrawal tests"},
       {"tests": 3, "desc": "owner-authorized delegated approver role forwarding and MC decision_decider_v1 tests"},
       {"tests": 3, "desc": "owner-authorized delegated approver role Linux e2e, lost-reply refusal and executable fixture writer tests", "platforms": ["linux"]},
-      {"tests": 2, "desc": "owner-authorized delegated approver role Linux e2e and lost-reply refusal tests", "platforms": ["linux"]},
       {"tests": 1, "desc": "recipient snapshot shared_pid_count and same-UID limit test"},
       {"tests": 4, "desc": "herdr existing-pane allowlist, WS security/non-blocking, e2e, and >1,000-row recipient_snapshot tests"},
       {"tests": 0, "desc": "append above this sentinel"}
