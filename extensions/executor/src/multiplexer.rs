@@ -849,23 +849,25 @@ pub(crate) fn herdr_rpc(
         return Err(ErrorCode::DeadlineExpired);
     }
     let mut stream = connect_unix_before(socket, deadline)?;
-    let _ = stream.set_write_timeout(Some(remaining.min(Duration::from_secs(1))));
+    let mut io = crate::supervisor::DeadlineIo::new(&mut stream, deadline)
+        .map_err(|_| ErrorCode::SocketUnavailable)?;
     let req = serde_json::json!({
         "id": "1",
         "method": method,
         "params": params,
     });
-    writeln!(stream, "{req}").map_err(|_| ErrorCode::SocketUnavailable)?;
+    writeln!(io, "{req}").map_err(|e| {
+        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+            ErrorCode::DeadlineExpired
+        } else {
+            ErrorCode::SocketUnavailable
+        }
+    })?;
 
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(ErrorCode::DeadlineExpired);
-        }
-        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(50))));
-        match stream.read(&mut chunk) {
+        match io.read(&mut chunk) {
             Ok(0) => {
                 if buf.is_empty() {
                     return Err(ErrorCode::SocketUnavailable);
@@ -886,15 +888,9 @@ pub(crate) fn herdr_rpc(
                 }
                 buf.extend_from_slice(slice);
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(ErrorCode::DeadlineExpired);
-                }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err(ErrorCode::DeadlineExpired);
             }
             Err(_) => return Err(ErrorCode::SocketUnavailable),
         }
