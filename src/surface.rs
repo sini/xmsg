@@ -4335,28 +4335,36 @@ pub(crate) async fn reply_with_completion(
         caller.harness == msg.recipient_harness && caller.session_id == msg.session_id;
     let caller_is_sender = is_message_sender(state, &msg, caller);
 
+    let mut earlier_chain_ids: Vec<String> = Vec::new();
+    let mut prechecked_msg_successor = false;
     if !caller_is_recipient && !caller_is_sender {
-        let is_continued_recipient =
-            if msg.recipient_harness == "claude" && caller.harness == "claude" {
-                crate::claim::continued_registered_successor(
-                    &state.db,
-                    &state.local().agy_config.proc_root,
-                    state.local().sessions_dirs,
-                    &state.node_name,
-                    &msg.session_id,
-                    state.reply_ttl.as_secs() as i64,
-                )
-                .await?
-                .as_deref()
-                    == Some(caller.session_id.as_str())
-            } else {
-                false
-            };
-        if !is_continued_recipient {
+        let matched = if msg.recipient_harness == "claude" && caller.harness == "claude" {
+            crate::claim::continued_registered_successor_with_chain(
+                &state.db,
+                &state.local().agy_config.proc_root,
+                state.local().sessions_dirs,
+                &state.node_name,
+                &msg.session_id,
+                state.reply_ttl.as_secs() as i64,
+            )
+            .await?
+        } else {
+            None
+        };
+        let Some((successor, chain)) = matched.filter(|(s, _)| s == &caller.session_id) else {
             return Err(AppError::NotRecipient(format!(
                 "'{}' is not the recipient of message '{message_id}'",
                 caller.session_id
             )));
+        };
+        let _ = successor;
+        prechecked_msg_successor = true;
+        earlier_chain_ids.push(msg.session_id.clone());
+        for id in chain {
+            if id == caller.session_id {
+                break;
+            }
+            earlier_chain_ids.push(id);
         }
         let remote_origin = msg
             .return_host
@@ -4376,6 +4384,39 @@ pub(crate) async fn reply_with_completion(
             )));
         }
     }
+
+    let continued_close_roots = if completes && caller.harness == "claude" {
+        let candidates = {
+            let db = state.db.lock().map_err(db_err)?;
+            crate::awaited_reply::collect_continued_claude_candidates(
+                &db,
+                message_id,
+                &caller.session_id,
+            )
+            .map_err(db_err)?
+        };
+        let mut roots = Vec::new();
+        for (root, old_session) in candidates {
+            if (old_session == msg.session_id && prechecked_msg_successor)
+                || crate::claim::continued_registered_successor(
+                    &state.db,
+                    &state.local().agy_config.proc_root,
+                    state.local().sessions_dirs,
+                    &state.node_name,
+                    &old_session,
+                    state.reply_ttl.as_secs() as i64,
+                )
+                .await?
+                .as_deref()
+                    == Some(caller.session_id.as_str())
+            {
+                roots.push(root);
+            }
+        }
+        roots
+    } else {
+        Vec::new()
+    };
 
     let principal = Sender::Session(caller.clone()).idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
@@ -4397,6 +4438,16 @@ pub(crate) async fn reply_with_completion(
             let held = reserve_or_wait(
                 || {
                     let db = state.db.lock().map_err(db_err)?;
+                    for earlier in &earlier_chain_ids {
+                        if let Some(prev) =
+                            storage::get_reply_idempotency_record(&db, earlier, key, ttl)
+                                .map_err(db_err)?
+                        {
+                            if prev.state != storage::KEY_FAILED {
+                                return Ok(storage::Reservation::Held(prev));
+                            }
+                        }
+                    }
                     storage::reserve_reply_key_with_refs(
                         &db,
                         &principal,
@@ -4477,6 +4528,7 @@ pub(crate) async fn reply_with_completion(
                     reply_id,
                     attachments: refs,
                     completes,
+                    continued_close_roots,
                 },
             )
             .await;
@@ -4564,6 +4616,7 @@ struct ReplyDelivery<'a> {
     reply_id: String,
     attachments: Vec<AttachmentRef>,
     completes: bool,
+    continued_close_roots: Vec<String>,
 }
 
 /// Resolve a Codex reply target for `stage_codex_reply`: returns `Some((root_id, subagent_header))`
@@ -4922,6 +4975,7 @@ async fn deliver_reply(
         reply_id,
         attachments: refs,
         completes,
+        continued_close_roots,
     } = delivery;
     let watch_registration = if completes
         && !caller_is_sender
@@ -5317,7 +5371,7 @@ async fn deliver_reply(
         }
     };
 
-    let (mut record, continued_candidates) = {
+    let mut record = {
         let db = state.db.lock().map_err(db_err)?;
         let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
         let record = if let Some(mut record) = early_reply {
@@ -5339,16 +5393,6 @@ async fn deliver_reply(
             )
             .map_err(db_err)?
         };
-        let continued_candidates = if completes && caller.harness == "claude" {
-            crate::awaited_reply::collect_continued_claude_candidates(
-                &tx,
-                message_id,
-                &caller.session_id,
-            )
-            .map_err(db_err)?
-        } else {
-            Vec::new()
-        };
         if completes {
             let registration = watch_registration.filter(|reg| {
                 crate::awaited_reply::watch_registration(&state.local(), &tx, caller).as_ref()
@@ -5363,44 +5407,21 @@ async fn deliver_reply(
                 registration.as_deref(),
             )
             .map_err(db_err)?;
+            if !continued_close_roots.is_empty() {
+                crate::awaited_reply::close_continued_claude_candidates(
+                    &tx,
+                    &continued_close_roots,
+                    &reply_id,
+                )
+                .map_err(db_err)?;
+            }
         }
         tx.commit().map_err(db_err)?;
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_messages(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_mail_acceptance(&db, state.reply_ttl.as_secs());
-        let record = reply_attachments(&db, record)?;
-        (record, continued_candidates)
+        reply_attachments(&db, record)?
     };
-    if !continued_candidates.is_empty() {
-        let mut matched_roots = Vec::new();
-        for (root, old_session) in continued_candidates {
-            if crate::claim::continued_registered_successor(
-                &state.db,
-                &state.local().agy_config.proc_root,
-                state.local().sessions_dirs,
-                &state.node_name,
-                &old_session,
-                state.reply_ttl.as_secs() as i64,
-            )
-            .await?
-            .as_deref()
-                == Some(caller.session_id.as_str())
-            {
-                matched_roots.push(root);
-            }
-        }
-        if !matched_roots.is_empty() {
-            let db = state.db.lock().map_err(db_err)?;
-            let tx2 = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
-            crate::awaited_reply::close_continued_claude_candidates(
-                &tx2,
-                &matched_roots,
-                &reply_id,
-            )
-            .map_err(db_err)?;
-            tx2.commit().map_err(db_err)?;
-        }
-    }
     record.push_error = push_error;
     let _ = state.notify_tx.send(message_id.to_string());
     Ok(record)

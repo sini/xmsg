@@ -394,8 +394,16 @@ impl Notice {
         let Ok(target) = crate::http::resolve_target_session(state, &self.session).await else {
             return Ok(());
         };
-        if target.session().session_id != self.session
-            || target.recipient_harness() != self.harness
+        if !crate::claim::matches_session_or_continued_successor(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+            (&self.harness, &self.session),
+            (target.recipient_harness(), &target.session().session_id),
+            state.reply_ttl.as_secs() as i64,
+        )
+        .await
             || !self.permitted(state)
         {
             return Ok(());
@@ -796,5 +804,154 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0, "{table} retained expired state");
         }
+    }
+
+    #[tokio::test]
+    async fn moved_claude_sender_receives_release_and_idle_notice_target() {
+        use std::sync::{Arc, Mutex};
+        const OLD: &str = "11111111-1111-4111-8111-111111111111";
+        const NEW: &str = "22222222-2222-4222-8222-222222222222";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sessions_dir = root.join("sessions");
+        let cwd = root.join("work");
+        let projects_dir = root.join("projects").join(
+            cwd.to_str()
+                .unwrap()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>(),
+        );
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&projects_dir).unwrap();
+
+        let (_fix_dir, mut state) = crate::locator::tests::fixture();
+        let db = Connection::open(root.join("sender.db")).unwrap();
+        storage::init_db(&db).unwrap();
+        init(&db).unwrap();
+        let now = storage::now_epoch_secs();
+        storage::mark_live(&db, NEW, "claude", now).unwrap();
+        storage::insert_message(
+            &db,
+            &storage::MessageRecord {
+                id: "ask-moved".into(),
+                created_at: now,
+                session_id: "worker".into(),
+                from_name: "old".into(),
+                bytes: 2,
+                outcome: "delivered".into(),
+                recipient_harness: "codex".into(),
+                return_harness: Some("claude".into()),
+                return_session_id: Some(OLD.into()),
+                thread_id: "ask-moved".into(),
+                return_host: None,
+            },
+        )
+        .unwrap();
+        let principal = format!("i:{OLD}");
+        reserve(&db, "ask-moved", "worker", &principal, "claude", OLD).unwrap();
+        db.execute(
+            "UPDATE awaited_sender_records SET state='open',recipient='worker',registration='reg-1' WHERE message_id='ask-moved'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO local_notice_outbox(notice_message_id,message_id,body)
+             VALUES('awaited-notice-ask-moved-7','ask-moved','idle notice')",
+            [],
+        )
+        .unwrap();
+        let peers = serde_json::json!({
+            "worker": {
+                "address": "127.0.0.1:1", "pin": format!("sha256:{}", "a".repeat(64)),
+                "allow": ["send", "reply"], "targets": [OLD]
+            }
+        });
+        let peers = Arc::new(crate::fed::PeersMap::load_from_json(&peers.to_string()).unwrap());
+        let mut fed = crate::executor_forward::tests::state(peers);
+        state.db = Arc::new(Mutex::new(db));
+        Arc::get_mut(&mut fed).unwrap().db = state.db.clone();
+        state.fed_state = Some(fed);
+        let pid = std::process::id();
+        let sock_path = root.join("new.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let inbox = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(s);
+            let mut line = String::new();
+            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                .await
+                .unwrap();
+            line
+        });
+        state.agy_config.proc_root = root.join("proc");
+        let proc_dir = state.agy_config.proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let start =
+            crate::process::starttime(std::path::Path::new(crate::process::LIVE_PROC_ROOT), pid)
+                .unwrap();
+        let mut fields = vec!["0".to_string(); 52];
+        fields[1] = "(claude)".to_string();
+        fields[2] = "S".to_string();
+        fields[21] = start.clone();
+        std::fs::write(proc_dir.join("stat"), fields.join(" ")).unwrap();
+        let _ = std::os::unix::fs::symlink(std::env::current_exe().unwrap(), proc_dir.join("exe"));
+        std::fs::write(
+            sessions_dir.join(format!("{pid}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "pid": pid,
+                "sessionId": NEW,
+                "cwd": cwd.to_string_lossy(),
+                "status": "idle",
+                "startedAt": 1700000000000i64,
+                "updatedAt": 1700000000000i64,
+                "procStart": start,
+                "messagingSocketPath": sock_path.to_string_lossy(),
+                "kind": "interactive",
+                "entrypoint": "cli",
+                "harness": "claude"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        state.sessions_dirs = vec![sessions_dir];
+
+        std::fs::write(
+            projects_dir.join(format!("{OLD}.jsonl")),
+            format!(
+                r#"{{"type":"continued-in","sessionId":"{OLD}","continuedInSessionId":"{NEW}"}}"#
+            ) + "\n",
+        )
+        .unwrap();
+
+        // Notice target matching accepts the proven last registered successor.
+        assert!(
+            crate::claim::matches_session_or_continued_successor(
+                &state.db,
+                &state.agy_config.proc_root,
+                &state.sessions_dirs,
+                &state.node_name,
+                ("claude", OLD),
+                ("claude", NEW),
+                state.reply_ttl.as_secs() as i64,
+            )
+            .await
+        );
+        if let Err(e) = crate::http::resolve_target_session(&state, OLD).await {
+            panic!("resolve_target_session failed: {e:?}");
+        }
+        let p = pending(&state.db.lock().unwrap()).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(p[0].permitted(&state), "notice not permitted by fed config");
+        // Deliver routes the notice to NEW's live socket.
+        deliver(&state).await;
+        let received = tokio::time::timeout(Duration::from_secs(5), inbox)
+            .await
+            .expect("moved sender inbox timed out")
+            .unwrap();
+        assert!(received.contains("idle notice"), "{received}");
+        let db = state.db.lock().unwrap();
+        assert!(pending(&db).unwrap().is_empty());
     }
 }

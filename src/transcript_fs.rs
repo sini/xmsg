@@ -9,6 +9,29 @@ use crate::transcript::ReadError;
 
 pub(crate) const PROJECT_PATH_BYTES: usize = 4096;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_UID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn effective_uid() -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = TEST_UID_OVERRIDE.with(|c| c.get()) {
+        return uid;
+    }
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(test)]
+pub(crate) fn with_simulated_uid<T>(uid: u32, f: impl FnOnce() -> T) -> T {
+    TEST_UID_OVERRIDE.with(|c| {
+        let prev = c.replace(Some(uid));
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
 pub(crate) fn open_component(
     parent: &File,
     name: &std::ffi::OsStr,
@@ -43,7 +66,7 @@ pub(crate) fn open_owned_directory(project_dir: &Path) -> Result<File, ReadError
         };
         directory = open_component(&directory, name, libc::O_DIRECTORY)?;
     }
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     let dir = directory.metadata().map_err(|_| ReadError::Unavailable)?;
     if dir.uid() != uid {
         return Err(ReadError::Unavailable);
@@ -55,7 +78,7 @@ pub(crate) fn open_owned_directory(project_dir: &Path) -> Result<File, ReadError
 pub(crate) fn open_owned_file(directory: &File, name: &std::ffi::OsStr) -> Result<File, ReadError> {
     let file = open_component(directory, name, 0)?;
     let meta = file.metadata().map_err(|_| ReadError::Unavailable)?;
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() == 0 {
+    if !meta.is_file() || meta.uid() != effective_uid() || meta.nlink() == 0 {
         return Err(ReadError::Unavailable);
     }
     Ok(file)

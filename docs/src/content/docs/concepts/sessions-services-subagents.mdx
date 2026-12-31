@@ -85,10 +85,15 @@ An instance is a live or [parked](/glossary/#parked) conversation in an agent
 When a Claude Code session is moved into the background (`/bg`), Claude Code writes a `continued-in`
 record in the old session's transcript naming the new session ID (`continuedInSessionId`). If the
 successor is registered for the same UID and the old transcript has no subsequent `user` or
-`assistant` turn, `xmsg` routes sends, replies to earlier messages, and same-node answers to
-earlier messages (including closing open `awaits_reply` completions) between the old ID and the
-last registered successor in the chain, returning the successor's address. Mail already queued for
-the old ID still goes to the old process at the next observation. A successor cannot reply to a
+`assistant` turn, `xmsg` routes sends, replies to earlier messages, idle and release notices to a
+moved waiting sender, and same-node answers to earlier messages (including closing open
+`awaits_reply` completions) between the old ID and the last registered successor in the chain,
+returning the successor's address. Unknown transcript state (an unreadable or malformed record on
+any link, a record older than the 64 KiB tail, a chain past the hop limit, or disagreeing copies)
+is refused. One idempotency key produces one reply across a verified chain: if an earlier ID in the
+chain already answered the message with the same key and content, that reply is returned without
+delivering another copy (same key with different content is refused). Mail already queued for the
+old ID still goes to the old process at the next observation. A successor cannot reply to a
 federated message whose sender is on another node (the local node refuses it before storing or
 pushing; send a new message to the sender's address instead). `list` shows the old ID as
 `continued` so it does not compete for the session label (a node older than this release sees

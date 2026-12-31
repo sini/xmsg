@@ -1183,6 +1183,15 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
             },
         )
         .unwrap();
+        storage::insert_reply(
+            &db,
+            &m1_id,
+            OLD_ID,
+            "follow-up-link",
+            Some("pushed"),
+            Some("mclh-rr-m2"),
+        )
+        .unwrap();
     }
 
     // Chain: OLD_ID -> MID_ID -> NEW_ID.
@@ -1369,12 +1378,12 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
         assert_eq!(reply_count, 0, "no reply stored on federated refusal");
         let idem_count: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM idempotency_keys WHERE key='k-fed-unused'",
+                "SELECT COUNT(*) FROM reply_idempotency_keys WHERE key='k-fed-unused'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(idem_count, 0, "idempotency key must stay unused");
+        assert_eq!(idem_count, 0, "reply idempotency key must stay unused");
     }
 
     // 6. Owner uses OLD_ID again -> NEW_ID loses reply rights, OLD_ID keeps its rights.
@@ -1436,4 +1445,328 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
         matches!(err_other_uid, AppError::NotRecipient(_)),
         "{err_other_uid:?}"
     );
+}
+
+struct Rig {
+    _tmp_guard: TempDir,
+    tmp: PathBuf,
+    state: Arc<AppState>,
+    cwd: PathBuf,
+    sender_rx: Arc<Mutex<Vec<String>>>,
+    _rx: Vec<Arc<Mutex<Vec<String>>>>,
+}
+
+fn pid_id(n: u32) -> String {
+    format!("{n:08x}-1111-4111-8111-111111111111")
+}
+
+async fn rig(n: u32) -> Rig {
+    let (_tmp_guard, tmp) = canonical_tempdir();
+    let exe = std::env::current_exe().unwrap();
+    let cwd = tmp.join("work");
+    fs::create_dir_all(&cwd).unwrap();
+    let sessions = tmp.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let mut rx = Vec::new();
+    for i in 1..=n {
+        let pid = 7400 + i;
+        write_fake_proc(&tmp.join("proc"), pid, &pid.to_string(), &exe);
+        let sock = tmp.join(format!("{i}.sock"));
+        rx.push(spawn_inbox_collector(&sock));
+        write_session_file(&sessions, pid, &pid_id(i), &cwd, &sock, None);
+    }
+    write_fake_proc(&tmp.join("proc"), 7499, "7499", &exe);
+    let sock = tmp.join("s.sock");
+    let sender_rx = spawn_inbox_collector(&sock);
+    write_session_file(&sessions, 7499, SENDER_ID, &cwd, &sock, None);
+    let state = open_app_state(&tmp, &tmp.join("x.db"), "local.node");
+    Rig {
+        _tmp_guard,
+        tmp,
+        state,
+        cwd,
+        sender_rx,
+        _rx: rx,
+    }
+}
+
+impl Rig {
+    fn s(&self, i: u32) -> Session {
+        make_claude_session(&pid_id(i), 7400 + i, &self.cwd, None)
+    }
+    fn link(&self, from: u32, to: u32, extra: &[String]) {
+        let mut lines = vec![format!(
+            r#"{{"type":"continued-in","sessionId":"{}","continuedInSessionId":"{}"}}"#,
+            pid_id(from),
+            pid_id(to)
+        )];
+        lines.extend_from_slice(extra);
+        write_claude_transcript(&self.tmp, &self.cwd, &pid_id(from), &lines);
+    }
+    fn file(&self, i: u32) -> PathBuf {
+        let enc: String = self
+            .cwd
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        self.tmp
+            .join("projects")
+            .join(enc)
+            .join(format!("{}.jsonl", pid_id(i)))
+    }
+    async fn awaited(&self, to: u32) -> String {
+        let peer = xmsg::process::PeerCred::unpinned(unsafe { libc::geteuid() }, 7499);
+        let v = xmsg::agent::handle_agent_frame(
+            &self.state,
+            &peer,
+            xmsg::agent::AgentFrame::Send {
+                awaits_reply: true,
+                attachments: vec![],
+                schema_version: None,
+                to: pid_id(to),
+                text: "q".into(),
+                idempotency_key: None,
+                as_agent: None,
+                codex_session: None,
+                codex_thread: None,
+                codex_turn: None,
+            },
+        )
+        .await
+        .unwrap();
+        v["message_id"].as_str().unwrap().into()
+    }
+    async fn answer(&self, i: u32, id: &str, key: &str) -> Result<serde_json::Value, AppError> {
+        self.answer_text(i, id, key, "a").await
+    }
+    async fn answer_text(
+        &self,
+        i: u32,
+        id: &str,
+        key: &str,
+        text: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let peer = xmsg::process::PeerCred::unpinned(unsafe { libc::geteuid() }, 7400 + i);
+        xmsg::agent::handle_agent_frame(
+            &self.state,
+            &peer,
+            xmsg::agent::AgentFrame::Reply {
+                completes: true,
+                attachments: vec![],
+                schema_version: None,
+                message_id: id.into(),
+                text: text.into(),
+                idempotency_key: Some(key.into()),
+                as_agent: None,
+                codex_session: None,
+                codex_thread: None,
+                codex_turn: None,
+            },
+        )
+        .await
+    }
+    fn closed(&self, id: &str) -> i64 {
+        self.state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT closed FROM awaited_replies WHERE message_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+async fn middle_after(break_mid: impl FnOnce(&Rig)) {
+    let r = rig(3).await;
+    let id = r.awaited(1).await;
+    r.link(1, 2, &[]);
+    r.link(2, 3, &[]);
+    let control = surface::reply(&r.state, &r.s(2), &id, "no", None).await;
+    assert!(
+        matches!(control, Err(AppError::NotRecipient(_))),
+        "control: {control:?}"
+    );
+    break_mid(&r);
+    let mid = surface::reply(&r.state, &r.s(2), &id, "mid", None).await;
+    let tail = surface::reply(&r.state, &r.s(3), &id, "tail", None).await;
+    fs::set_permissions(r.file(2), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(mid, Err(AppError::NotRecipient(_))),
+        "middle link accepted: {mid:?}"
+    );
+    assert!(
+        matches!(tail, Err(AppError::NotRecipient(_))),
+        "tail accepted after broken middle link: {tail:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_middle_with_unreadable_record() {
+    middle_after(|r| fs::set_permissions(r.file(2), fs::Permissions::from_mode(0o0)).unwrap())
+        .await;
+}
+
+#[tokio::test]
+async fn probe_middle_with_malformed_line() {
+    middle_after(|r| r.link(2, 3, &["{broken".into()])).await;
+}
+
+#[tokio::test]
+async fn probe_middle_with_record_beyond_tail() {
+    middle_after(|r| {
+        let pad = format!(r#"{{"type":"cost-state","pad":"{}"}}"#, "x".repeat(700));
+        r.link(2, 3, &vec![pad; 100]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn probe_chain_longer_than_hop_limit() {
+    let r = rig(11).await;
+    let id = r.awaited(1).await;
+    for i in 1..=10 {
+        r.link(i, i + 1, &[]);
+    }
+    let mid = surface::reply(&r.state, &r.s(9), &id, "mid", None).await;
+    let last = surface::reply(&r.state, &r.s(11), &id, "last", None).await;
+    assert!(
+        matches!(mid, Err(AppError::NotRecipient(_))),
+        "hop-8 middle link accepted: {mid:?}; true last: {last:?}"
+    );
+    assert!(matches!(last, Err(AppError::NotRecipient(_))), "{last:?}");
+}
+
+async fn stale_copy(hide_real: bool) {
+    let r = rig(2).await;
+    let id = r.awaited(1).await;
+    r.link(1, 2, &[]);
+    let copy = r.tmp.join("projects").join("-other");
+    fs::create_dir_all(&copy).unwrap();
+    let bytes = fs::read(r.file(1)).unwrap();
+    r.link(1, 2, &[r#"{"type":"user","message":"back"}"#.into()]);
+    let control = surface::reply(&r.state, &r.s(2), &id, "no", None).await;
+    assert!(
+        matches!(control, Err(AppError::NotRecipient(_))),
+        "control: {control:?}"
+    );
+    if hide_real {
+        fs::write(copy.join(format!("{}.jsonl", pid_id(1))), &bytes).unwrap();
+        let now = std::time::SystemTime::now() - Duration::from_secs(600);
+        fs::File::options()
+            .write(true)
+            .open(copy.join(format!("{}.jsonl", pid_id(1))))
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        let old = surface::reply(&r.state, &r.s(2), &id, "no", None).await;
+        assert!(
+            matches!(old, Err(AppError::NotRecipient(_))),
+            "control 2: {old:?}"
+        );
+        fs::set_permissions(r.file(1), fs::Permissions::from_mode(0o0)).unwrap();
+    } else {
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(copy.join(format!("{}.jsonl", pid_id(1))), &bytes).unwrap();
+    }
+    let got = surface::reply(&r.state, &r.s(2), &id, "x", None).await;
+    fs::set_permissions(r.file(1), fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(got, Err(AppError::NotRecipient(_))),
+        "stale copy accepted: {got:?}"
+    );
+}
+
+#[tokio::test]
+async fn probe_stale_copy_newer_than_used_again() {
+    stale_copy(false).await;
+}
+
+#[tokio::test]
+async fn probe_stale_copy_when_real_record_unreadable() {
+    stale_copy(true).await;
+}
+
+#[tokio::test]
+async fn probe_same_key_across_the_move() {
+    let r = rig(2).await;
+    let id = r.awaited(1).await;
+    let a = r.answer(1, &id, "k").await.unwrap();
+    wait_for_len(&r.sender_rx, 1).await;
+    r.link(1, 2, &[]);
+    let b = r.answer(2, &id, "k").await.unwrap();
+    assert_eq!(b["reply"]["seq"], a["reply"]["seq"]);
+    assert_eq!(b["reply"]["pushedMessageId"], a["reply"]["pushedMessageId"]);
+    let diff = r.answer_text(2, &id, "k", "different").await.unwrap_err();
+    assert!(matches!(diff, AppError::Conflict(_)), "{diff:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let n = r.sender_rx.lock().unwrap().len();
+    assert_eq!(n, 1, "one key gave {n} replies: {a} / {b}");
+}
+
+#[tokio::test]
+async fn probe_old_and_new_both_answer_closes_once() {
+    let r = rig(2).await;
+    let id = r.awaited(1).await;
+    r.link(1, 2, &[]);
+    let (a, b) = tokio::join!(r.answer(1, &id, "k1"), r.answer(2, &id, "k2"));
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(r.closed(&id), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_scan_failure_after_push_keeps_one_reply() {
+    churn_after_push(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_scan_control_recipient_answers() {
+    churn_after_push(1).await;
+}
+
+async fn churn_after_push(who: u32) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = rig(2).await;
+    let id = r.awaited(1).await;
+    r.link(1, 2, &[]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = {
+        let (rx, stop, dir) = (r.sender_rx.clone(), stop.clone(), r.tmp.join("sessions"));
+        std::thread::spawn(move || {
+            while rx.lock().unwrap().is_empty() && !stop.load(Ordering::Relaxed) {}
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                n += 1;
+                let mut v: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("7401.json")).unwrap()).unwrap();
+                v["updatedAt"] = serde_json::json!(1_000_000 + n);
+                fs::write(dir.join("t"), serde_json::to_vec(&v).unwrap()).unwrap();
+                fs::rename(dir.join("t"), dir.join("7401.json")).unwrap();
+            }
+        })
+    };
+    let first = r.answer(who, &id, "k").await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    churn.join().unwrap();
+    let retry = r.answer(who, &id, "k").await.unwrap();
+    assert_eq!(retry["reply"]["seq"], first["reply"]["seq"]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let n = r.sender_rx.lock().unwrap().len();
+    let rows: i64 = r
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM replies WHERE message_id=?1",
+            [&id],
+            |x| x.get(0),
+        )
+        .unwrap();
+    assert_eq!((n, rows, r.closed(&id)), (1, 1, 1));
 }

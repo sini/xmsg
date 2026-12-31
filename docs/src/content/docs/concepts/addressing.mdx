@@ -116,9 +116,12 @@ node:
      `409 ambiguous` and lists each fork as `X~n@<node>`. xmsg never treats it as parked.
    - When a bare Claude Code session ID `X` has a `continued-in` record in its transcript for the
      same UID (with no later `user` or `assistant` turn) and a registered successor, `xmsg`
-     resolves `X` to the last registered successor and answers with the successor's address. Mail
+     resolves `X` to the last registered successor and answers with the successor's address. Unknown
+     transcript state (an unreadable or malformed record on any link, a record older than the 64 KiB
+     tail, a chain past the hop limit, or disagreeing copies) is refused rather than guessing. Mail
      already queued for `X` still goes to the old process at the next observation. The last
-     registered successor may answer same-node messages sent to `X`, whereas replies to federated
+     registered successor may answer same-node messages sent to `X` (sharing idempotency keys
+     across the verified chain so one key produces one reply), whereas replies to federated
      messages from another node are refused locally (send a new message to the sender's address
      instead). `<X>/<child>` sub-addresses stay on `X`, and `/clear` and `--fork-session` (a
      separate session on purpose) leave no `continued-in` record. An older node that does not

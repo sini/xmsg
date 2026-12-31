@@ -329,6 +329,7 @@
       {"tests": 3, "desc": "owner-authorized delegated approver role Linux e2e, lost-reply refusal and executable fixture writer tests", "platforms": ["linux"]},
       {"tests": 8, "desc": "Claude continued-in session routing, reply, awaited-reply, listing, handoff, and federation authority tests"},
       {"tests": 1, "desc": "Claude continued-in session reply-rights chain, resumption, idempotency, and federation refusal test"},
+      {"tests": 11, "desc": "Claude continued-in unknown-refusal, atomic close, cross-move key, UID seam, and notice delivery tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

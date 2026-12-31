@@ -1600,18 +1600,18 @@ pub async fn resolve_claude_session_and_deliver(
     .map_err(|error| error.unwrap_or_else(|| claude_absence_from_files(sessions_dirs, ref_str)))
 }
 
-/// Resolve the last registered `continued-in` successor of `old_id` for this node/UID.
+/// Resolve the last registered `continued-in` successor of `old_id` and its verified chain.
 ///
 /// Transcript files are read before acquiring the database mutex; if the owner uses
 /// `old_id` again in that window, that accepted TOCTOU race resolves on the next call.
-pub(crate) async fn continued_registered_successor(
+pub(crate) async fn continued_registered_successor_with_chain(
     db: &Arc<Mutex<Connection>>,
     proc_root: &Path,
     sessions_dirs: &[PathBuf],
     node_name: &str,
     old_id: &str,
     ttl_secs: i64,
-) -> Result<Option<String>, AppError> {
+) -> Result<Option<(String, Vec<String>)>, AppError> {
     if !is_uuid_shaped(old_id) {
         return Ok(None);
     }
@@ -1620,10 +1620,65 @@ pub(crate) async fn continued_registered_successor(
     if chain.is_empty() {
         return Ok(None);
     }
-    with_claim_snapshot(db, proc_root, sessions_dirs, node_name, |conn, pairs, _| {
-        continued::select_registered_successor(conn, pairs, node_name, &chain, now, ttl_secs)
-    })
-    .await
+    let successor =
+        with_claim_snapshot(db, proc_root, sessions_dirs, node_name, |conn, pairs, _| {
+            continued::select_registered_successor(conn, pairs, node_name, &chain, now, ttl_secs)
+        })
+        .await?;
+    Ok(successor.map(|s| (s, chain)))
+}
+
+pub(crate) async fn continued_registered_successor(
+    db: &Arc<Mutex<Connection>>,
+    proc_root: &Path,
+    sessions_dirs: &[PathBuf],
+    node_name: &str,
+    old_id: &str,
+    ttl_secs: i64,
+) -> Result<Option<String>, AppError> {
+    Ok(continued_registered_successor_with_chain(
+        db,
+        proc_root,
+        sessions_dirs,
+        node_name,
+        old_id,
+        ttl_secs,
+    )
+    .await?
+    .map(|(s, _)| s))
+}
+
+pub(crate) async fn matches_session_or_continued_successor(
+    db: &Arc<Mutex<Connection>>,
+    proc_root: &Path,
+    sessions_dirs: &[PathBuf],
+    node_name: &str,
+    expected: (&str, &str),
+    target: (&str, &str),
+    ttl_secs: i64,
+) -> bool {
+    let (expected_harness, expected_session) = expected;
+    let (target_harness, target_session) = target;
+    if target_harness != expected_harness {
+        return false;
+    }
+    if target_session == expected_session {
+        return true;
+    }
+    expected_harness == "claude"
+        && continued_registered_successor(
+            db,
+            proc_root,
+            sessions_dirs,
+            node_name,
+            expected_session,
+            ttl_secs,
+        )
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+            == Some(target_session)
 }
 
 pub(crate) async fn resolve_claude_session_and_deliver_continued(

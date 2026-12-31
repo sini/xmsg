@@ -1030,8 +1030,16 @@ async fn run_worker(state: Arc<AppState>, grace: Duration, before_release: impl 
                     continue;
                 }
                 if let Some(target) = target {
-                    if target.session().session_id == assignment.sender_id
-                        && target.recipient_harness() == assignment.sender_harness
+                    if crate::claim::matches_session_or_continued_successor(
+                        &state.db,
+                        &state.agy_config.proc_root,
+                        &state.sessions_dirs,
+                        &state.node_name,
+                        (&assignment.sender_harness, &assignment.sender_id),
+                        (target.recipient_harness(), &target.session().session_id),
+                        state.reply_ttl.as_secs() as i64,
+                    )
+                    .await
                     {
                         deliver(&state, &assignment, idle, target).await;
                         continue;

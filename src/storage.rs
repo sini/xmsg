@@ -1977,6 +1977,35 @@ pub fn reserve_reply_key(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn get_reply_idempotency_record(
+    conn: &Connection,
+    principal: &str,
+    key: &str,
+    ttl_secs: u64,
+) -> Result<Option<ReplyKeyRecord>> {
+    let cutoff = now_epoch_secs().saturating_sub(ttl_secs as i64);
+    let mut stmt = conn.prepare(
+        "SELECT in_reply_to, body, reply_id, state, seq, created_at, refs_digest
+         FROM reply_idempotency_keys
+         WHERE principal = ?1 AND key = ?2 AND created_at >= ?3",
+    )?;
+    let mut rows = stmt.query(params![principal, key, cutoff])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(ReplyKeyRecord {
+            in_reply_to: row.get(0)?,
+            body: row.get(1)?,
+            reply_id: row.get(2)?,
+            state: row.get(3)?,
+            seq: row.get(4)?,
+            created_at: row.get(5)?,
+            refs_digest: row.get(6)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn reserve_reply_key_with_refs(
     conn: &Connection,
     principal: &str,
