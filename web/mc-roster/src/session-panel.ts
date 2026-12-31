@@ -65,7 +65,12 @@ export function existingPaneUnavailableReason(opts: {
   return undefined;
 }
 
-export function paneErrorReason(code: string, denied: boolean, reason?: string): string {
+export function paneErrorReason(
+  code: string,
+  denied: boolean,
+  reason?: string,
+  kind: "managed" | "existing" = "existing",
+): string {
   switch (reason) {
     case "list_socket_unconfigured":
       return "This host has no daemon list_socket configured.";
@@ -89,6 +94,9 @@ export function paneErrorReason(code: string, denied: boolean, reason?: string):
       return "Pane view is not supported for this session.";
     case "unavailable":
       return "Pane unavailable.";
+  }
+  if (kind === "managed") {
+    return "Pane unavailable.";
   }
   if (code === "unavailable") {
     return "Pane search timed out (unavailable).";

@@ -2315,6 +2315,12 @@ test("existing pane refusal and unavailable messages use plain words for each fa
     paneErrorReason("not_found_or_denied", true),
     "Not available for this session (switched off or shared process).",
   );
+  assert.equal(
+    paneErrorReason("not_found_or_denied", true, undefined, "existing"),
+    "Not available for this session (switched off or shared process).",
+  );
+  assert.equal(paneErrorReason("not_found_or_denied", true, undefined, "managed"), "Pane unavailable.");
+  assert.equal(paneErrorReason("unavailable", false, undefined, "managed"), "Pane unavailable.");
   assert.equal(paneErrorReason("rate_limited", false), "Pane unavailable.");
 
   const errMsg = decodeServerMessage(JSON.stringify({

@@ -939,7 +939,7 @@ class MissionControlClient {
       if (msg.type === "error") {
         pane.snapshot = undefined;
         pane.unavailable = true;
-        pane.unavailableReason = paneErrorReason(msg.code, denied, msg.reason);
+        pane.unavailableReason = paneErrorReason(msg.code, denied, msg.reason, target.kind);
         if (denied) pane.nextAt = Infinity;
       } else if (msg.type === "existing_pane_view" && target.kind === "existing" &&
           msg.node === target.node && msg.session_id === target.session_id) {
