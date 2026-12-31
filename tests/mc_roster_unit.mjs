@@ -11,7 +11,7 @@ import { endpointStatus, formatPendingAction, STALE_WORKING_SECS } from "../web/
 import { isTransientClientError, isTransientLiveGap } from "../web/mc-roster/src/socket-retry.ts";
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
 import { ConversationsView, endpointHasFallbackShortId, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
-import { applyExistingStopError, applyExistingStopResult } from "../web/mc-roster/src/session-panel.ts";
+import { applyExistingStopError, applyExistingStopResult, endpointSelection } from "../web/mc-roster/src/session-panel.ts";
 import "../web/mc-roster/src/main.ts";
 const MissionControlClient = globalThis.__mcClientClass;
 
@@ -2429,12 +2429,14 @@ test("existing_pane_stop_result decodes confirm_required and stopped cleanly", (
   assert.equal(rateLimitedStop.message, "Rate limited: nothing was signalled.");
 });
 
-test("existing_pane_stop client flow: confirm token, check result, auto-lookup backoff, reconnect, and error handling", () => {
+test("existing_pane_stop client flow: confirm token, check result, auto-lookup backoff, reconnect, and error handling", async () => {
   const prevWindow = globalThis.window;
   const prevDoc = globalThis.document;
   const prevLocation = globalThis.location;
   const prevHistory = globalThis.history;
   const prevWs = globalThis.WebSocket;
+  const prevHtmlEl = globalThis.HTMLElement;
+  const prevEl = globalThis.Element;
   const timers = new Map();
   let nextTimerId = 1;
   const sent = [];
@@ -2466,22 +2468,49 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
   FakeSocket.OPEN = 1;
   FakeSocket.CLOSED = 3;
 
-  const stubEl = () => ({
-    dataset: { viewer: "false" },
-    hidden: false,
-    className: "",
-    textContent: "",
-    style: {},
-    classList: { toggle() {}, add() {}, remove() {} },
-    setAttribute() {},
-    removeAttribute() {},
-    addEventListener() {},
-    querySelector() { return null; },
-    querySelectorAll() { return []; },
-    replaceChildren() {},
-    append() {},
-    appendChild() {},
-  });
+  const stubEl = () => {
+    const node = {
+      dataset: { viewer: "false" },
+      hidden: false,
+      className: "",
+      textContent: "",
+      style: {},
+      attributes: new Map(),
+      listeners: new Map(),
+      children: [],
+      get childNodes() { return node.children; },
+      remove() {},
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute(k, v) { node.attributes.set(k, v); },
+      removeAttribute(k) { node.attributes.delete(k); },
+      addEventListener(type, fn) {
+        const list = node.listeners.get(type) ?? [];
+        list.push(fn);
+        node.listeners.set(type, list);
+      },
+      click() {
+        for (const fn of node.listeners.get("click") ?? []) fn({});
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      contains() { return false; },
+      focus() {},
+      replaceChildren(...items) { node.children = items; },
+      append(...items) { node.children.push(...items); },
+      appendChild(item) { node.children.push(item); return item; },
+      insertBefore(item) { node.children.push(item); return item; },
+    };
+    return node;
+  };
+  const findByAttr = (root, attr) => {
+    if (!root || typeof root !== "object") return null;
+    if (root.attributes?.has(attr)) return root;
+    for (const child of root.children ?? []) {
+      const hit = findByAttr(child, attr);
+      if (hit) return hit;
+    }
+    return null;
+  };
 
   try {
     globalThis.window = {
@@ -2496,12 +2525,15 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
       setInterval() { return 9999; },
       clearInterval() {},
       addEventListener() {},
+      matchMedia() { return { matches: false, addEventListener() {}, removeEventListener() {} }; },
     };
     globalThis.document = {
       hidden: false,
       visibilityState: "visible",
       createElement() { return stubEl(); },
       createTextNode() { return stubEl(); },
+      createDocumentFragment() { return stubEl(); },
+      getSelection() { return null; },
       querySelector() { return null; },
       querySelectorAll() { return []; },
       getElementById() { return null; },
@@ -2512,6 +2544,8 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
     globalThis.window.location = globalThis.location;
     globalThis.window.history = globalThis.history;
     globalThis.WebSocket = FakeSocket;
+    globalThis.HTMLElement = class {};
+    globalThis.Element = globalThis.HTMLElement;
 
     const client = new MissionControlClient(stubEl(), null);
     let lastRenderProps = null;
@@ -2519,13 +2553,16 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
       render(_store, _now, callbacks) {
         lastRenderProps = callbacks;
       },
+      clearDrafts() {},
     };
-    client.paneTarget = () => ({
+    const targetObj = {
       kind: "existing",
       key: "existing:n1:s1",
       node: "n1",
       session_id: "s1",
-    });
+    };
+    let currentTarget = targetObj;
+    client.paneTarget = () => currentTarget;
     client.connect();
     const sock = FakeSocket.last;
     sock.emit("open");
@@ -2585,7 +2622,8 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
     assert.equal(stop2.confirmation?.token, "tok-confirm-1");
     assert.equal(stop2.confirmation?.pid, 42);
 
-    // 2. Pending ("still_stopping") schedules capped backoff lookup even while connected
+    // 2. Pending ("still_stopping") schedules capped backoff lookup even while connected;
+    //    if target disappears on timer firing, reschedule without sending, then send when target returns.
     deliver({
       type: "existing_pane_stop_result",
       re: stop2.id,
@@ -2602,11 +2640,46 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
     assert.ok(pollTimerId !== undefined);
     const pollTimer = timers.get(pollTimerId);
     assert.ok(pollTimer.delay >= 500);
+    const beforeMissingCount = stopFrames().length;
+    currentTarget = null;
     timers.delete(pollTimerId);
     pollTimer.fn();
+    assert.equal(stopFrames().length, beforeMissingCount);
+    const reschedTimerId = client.existingStopTimers.get("existing:n1:s1");
+    assert.ok(reschedTimerId !== undefined);
+    const reschedTimer = timers.get(reschedTimerId);
+    currentTarget = targetObj;
+    timers.delete(reschedTimerId);
+    reschedTimer.fn();
     const autoLookup = stopFrames().at(-1);
+    assert.equal(stopFrames().length, beforeMissingCount + 1);
     assert.equal(autoLookup.type, "existing_pane_stop_lookup");
     assert.equal(autoLookup.request_id, stop2.request_id);
+
+    // 2b. Switching pane policy off during a pending stop must not stop lookups.
+    deliver({
+      type: "existing_pane_stop_result",
+      re: autoLookup.id,
+      node: "n1",
+      request_id: stop2.request_id,
+      session_id: "s1",
+      status: "pending",
+      reason: "still_stopping",
+      pane_closed: null,
+      confirm: null,
+    });
+    assert.ok(client.existingStopTimers.has("existing:n1:s1"));
+    deliver({
+      type: "existing_pane_policy",
+      re: 1,
+      node: "n1",
+      session_id: "s1",
+      enabled: false,
+      all_enabled: false,
+      session_override: "off",
+      unlocked_by: null,
+    });
+    assert.ok(client.existingStopTimers.has("existing:n1:s1"));
 
     // 3. Check result button sends lookup (not stop)
     lastRenderProps.onExistingStop.check();
@@ -2614,8 +2687,10 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
     assert.equal(checkLookup.type, "existing_pane_stop_lookup");
     assert.equal(checkLookup.request_id, stop2.request_id);
 
-    // 4. Reconnect while pending sends lookup on hello
+    // 4. Reconnect while pending sends a NEW lookup on hello
+    const beforeReconnCount = stopFrames().length;
     deliver(helloMsg);
+    assert.equal(stopFrames().length, beforeReconnCount + 1);
     const reconnLookup = stopFrames().at(-1);
     assert.equal(reconnLookup.type, "existing_pane_stop_lookup");
     assert.equal(reconnLookup.request_id, stop2.request_id);
@@ -2672,11 +2747,100 @@ test("existing_pane_stop client flow: confirm token, check result, auto-lookup b
     assert.equal(lastRenderProps.existingStop.stage, "pending");
     assert.equal(lastRenderProps.existingStop.message, "Could not read stop result; access denied or unavailable.");
     assert.equal(client.existingStopTimers.size, 0);
+
+    // 7. Stop states are dropped when another person signs in.
+    assert.equal(client.existingStops.size, 1);
+    deliver({
+      ...helloMsg,
+      actor: { principal: "other-owner", display: "other", class: "browser" },
+    });
+    assert.equal(client.existingStops.size, 0);
+    assert.equal(lastRenderProps.existingStop, null);
+
+    // 8. Rendered Confirm button is connected to onExistingStop.confirm.
+    const { RosterRenderer } = await import("../web/mc-roster/src/render.ts");
+    const domRoot = stubEl();
+    const realRenderer = new RosterRenderer(domRoot, null);
+    realRenderer.view = "roster";
+    let confirmedFromBtn = 0;
+    client.store.wsOpen = true;
+    client.store.selectedNode = "n1";
+    client.store.nodes.set("n1", { node: "n1", host: "h1", status: "healthy", executor_live: true, capabilities: ["pane_view"] });
+    client.store.subs.set("fleet", { synced: true, active: true });
+    const renderStore = new RosterStore();
+    renderStore.wsOpen = true;
+    renderStore.read_scope = { kind: "owner" };
+    renderStore.capabilities = ["observe", "commands", "pane_view", "executor"];
+    renderStore.selectedNode = "n1";
+    renderStore.subs.set("fleet", { synced: true, active: true });
+    renderStore.subs.set("executor:n1", { synced: true, active: true });
+    renderStore.selectedExecutorSub = "executor:n1";
+    renderStore.executors.set("n1", { available: { state: "ok" }, sessions: [] });
+    renderStore.nodes.set("n1", {
+      node: "n1",
+      host: "h1",
+      status: "healthy",
+      executor_live: true,
+      capabilities: ["pane_view"],
+      exchanges: [],
+      endpoints: [{
+        descriptor: {
+          id: "s1@n1",
+          node: "n1",
+          address: "s1@n1",
+          kind: "instance",
+          status: "registered",
+          harness: "claude",
+          activity: { kind: "working", observed_at: 1000 },
+          process_liveness: { state: "live", pid: 42, start_time: "100", shared_pid_count: 1, activity_state: "working" },
+        },
+      }],
+    });
+    realRenderer.render(renderStore, 1000, {
+      ...lastRenderProps,
+      view: "roster",
+      onTogglePane: () => {},
+      treeSelection: endpointSelection("n1", "s1@n1"),
+      paneNodes: new Set(["n1"]),
+      pane: { snapshot: undefined, unavailable: false },
+      existingPanePolicy: {
+        key: "existing:n1:s1",
+        node: "n1",
+        session_id: "s1",
+        enabled: true,
+        all_enabled: true,
+        session_override: null,
+        unlocked_by: null,
+      },
+      existingStop: {
+        stage: "confirm",
+        message: "Confirm stopping agent?",
+        confirm: {
+          session_id: "s1",
+          pid: 42,
+          start_time: "100",
+          expires_at: 999999,
+          token: "tok-btn",
+          reason: "work_in_progress",
+          pane_will_close: false,
+        },
+      },
+      onExistingStop: {
+        ...lastRenderProps.onExistingStop,
+        confirm: () => { confirmedFromBtn++; },
+      },
+    });
+    const confirmBtn = findByAttr(domRoot, "data-existing-stop-confirm");
+    assert.ok(confirmBtn !== null);
+    confirmBtn.click();
+    assert.equal(confirmedFromBtn, 1);
   } finally {
     globalThis.window = prevWindow;
     globalThis.document = prevDoc;
     globalThis.location = prevLocation;
     globalThis.history = prevHistory;
     globalThis.WebSocket = prevWs;
+    globalThis.HTMLElement = prevHtmlEl;
+    globalThis.Element = prevEl;
   }
 });

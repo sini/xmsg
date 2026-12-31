@@ -2889,7 +2889,12 @@ mod tests {
     }
 
     fn spawn_signal_test_child(script: &str, ready_file: &Path) -> std::process::Child {
-        let cmd = format!("touch '{}'; {script}", ready_file.display());
+        let ready = ready_file.display().to_string();
+        let cmd = if script.contains("__READY__") {
+            script.replace("__READY__", &ready)
+        } else {
+            format!("touch '{ready}'; {script}")
+        };
         let child = std::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
@@ -3025,7 +3030,7 @@ mod tests {
 
         // A. Agent ignores SIGINT, exits on SIGTERM -> stopped
         let mut c_term = spawn_signal_test_child(
-            "trap '' INT; trap 'exit 0' TERM; while :; do sleep 1; done",
+            "trap '' INT; trap 'exit 0' TERM; touch '__READY__'; while :; do sleep 1; done",
             &root.path().join("r_term"),
         );
         let pid_t = c_term.id();
@@ -3063,7 +3068,7 @@ mod tests {
 
         // B. Agent ignores both SIGINT and SIGTERM -> uncertain, never SIGKILL; lookup turns into stopped once exited
         let mut c_ign = spawn_signal_test_child(
-            "trap '' INT TERM; while :; do sleep 1; done",
+            "trap '' INT TERM; touch '__READY__'; while :; do sleep 1; done",
             &root.path().join("r_ign"),
         );
         let pid_i = c_ign.id();

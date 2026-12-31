@@ -825,6 +825,7 @@ class MissionControlClient {
         return;
       }
       if (this.paneTarget()?.key !== key) {
+        this.scheduleExistingStopLookup(key);
         return;
       }
       this.sendExistingStopLookup(key, cur);
@@ -889,11 +890,8 @@ class MissionControlClient {
       if (target?.kind === "existing" && target.node === msg.node && msg.session_id === target.session_id) {
         this.existingPanePolicyError = null;
         this.existingPolicyRetryAt = 0;
-        if (!msg.enabled) {
-          this.clearExistingStopRetry(target.key);
-          if (this.pane?.key === target.key) {
-            this.pane = null;
-          }
+        if (!msg.enabled && this.pane?.key === target.key) {
+          this.pane = null;
         }
         this.renderNow();
       }
