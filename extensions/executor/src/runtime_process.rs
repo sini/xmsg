@@ -1526,9 +1526,13 @@ fn owned_descendants_in_root(
     root_pid: u32,
     cap: usize,
 ) -> Result<Vec<(u32, Option<u64>)>, ()> {
-    owned_descendants_in_root_with(proc_root, root_pid, cap, |pid| {
-        xmsg::process_identity::is_live_owned_pid(proc_root, pid)
-    })
+    owned_descendants_in_root_with(
+        proc_root,
+        root_pid,
+        cap,
+        |pid| xmsg::process_identity::is_live_owned_pid(proc_root, pid),
+        |pid, tid| xmsg::process_identity::is_live_owned_tid(proc_root, pid, tid),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1536,7 +1540,8 @@ fn owned_descendants_in_root_with(
     proc_root: &std::path::Path,
     root_pid: u32,
     cap: usize,
-    ours: impl Fn(u32) -> bool,
+    ours_pid: impl Fn(u32) -> bool,
+    ours_tid: impl Fn(u32, u32) -> bool,
 ) -> Result<Vec<(u32, Option<u64>)>, ()> {
     let mut queue = std::collections::VecDeque::from([root_pid]);
     let mut seen = std::collections::HashSet::from([root_pid]);
@@ -1550,7 +1555,7 @@ fn owned_descendants_in_root_with(
         let tasks = match xmsg::process_identity::read_through_exec(
             std::time::Duration::from_millis(500),
             || std::fs::read_dir(&task_dir),
-            || ours(pid),
+            || ours_pid(pid),
         ) {
             Ok(tasks) => tasks,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1560,11 +1565,15 @@ fn owned_descendants_in_root_with(
             let Ok(entry) = entry else {
                 return Err(());
             };
+            let tid = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok());
             let children_path = entry.path().join("children");
             let raw = match xmsg::process_identity::read_through_exec(
                 std::time::Duration::from_millis(500),
                 || std::fs::read_to_string(&children_path),
-                || ours(pid),
+                || tid.is_some_and(|t| ours_tid(pid, t)),
             ) {
                 Ok(raw) => raw,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -6274,7 +6283,14 @@ mod tests {
             std::fs::create_dir_all(&task_dir).unwrap();
             std::fs::write(task_dir.join("children"), format!("{child_pid}\n")).unwrap();
         });
-        let found = owned_descendants_in_root_with(dir.path(), pid, 16, |p| p == pid).unwrap();
+        let found = owned_descendants_in_root_with(
+            dir.path(),
+            pid,
+            16,
+            |p| p == pid,
+            |p, t| p == pid && t == 1,
+        )
+        .unwrap();
         writer.join().unwrap();
         let pids: Vec<u32> = found.into_iter().map(|(p, _)| p).collect();
         assert_eq!(pids, vec![pid, child_pid]);
@@ -6289,6 +6305,21 @@ mod tests {
         let dead_found =
             owned_descendants_in_root(std::path::Path::new("/proc"), dead_pid, 16).unwrap();
         assert_eq!(dead_found, vec![(dead_pid, None)]);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_descendants_returns_immediately_when_thread_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let task_dir = dir.path().join(format!("{pid}/task/999999"));
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let t0 = Instant::now();
+        let found =
+            owned_descendants_in_root_with(dir.path(), pid, 16, |_| true, |_, _| false).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, pid);
         assert!(t0.elapsed() < Duration::from_millis(50));
     }
 }
