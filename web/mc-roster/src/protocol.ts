@@ -2206,7 +2206,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         "existing_pane_stop_result",
         new Set(["v", "type", "re", "node", "status", "request_id", "session_id", "reason", "pane_closed", "confirm"]),
       );
-      const status = asEnum(
+      const status = asEnum<"stopped" | "confirm_required" | "refused" | "uncertain">(
         o.status,
         new Set(["stopped", "confirm_required", "refused", "uncertain"] as const),
         "existing_pane_stop_result.status",
