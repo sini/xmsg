@@ -1046,13 +1046,14 @@ struct StopCoordinator {
     active_sessions: HashSet<String>,
 }
 
-static STOP_COORDINATOR: OnceLock<Mutex<StopCoordinator>> = OnceLock::new();
+static STOP_COORDINATOR: OnceLock<Mutex<HashMap<PathBuf, StopCoordinator>>> = OnceLock::new();
 
-fn stop_coordinator() -> &'static Mutex<StopCoordinator> {
-    STOP_COORDINATOR.get_or_init(|| Mutex::new(StopCoordinator::default()))
+fn stop_coordinator() -> &'static Mutex<HashMap<PathBuf, StopCoordinator>> {
+    STOP_COORDINATOR.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct StopExecutionGuard {
+    journal_path: PathBuf,
     actor: String,
     request_id: String,
     session_id: String,
@@ -1066,11 +1067,13 @@ impl StopExecutionGuard {
             *slot = Some(res.clone());
             self.entry.cv.notify_all();
         }
-        if let Ok(mut coord) = stop_coordinator().lock() {
-            coord
-                .in_flight
-                .remove(&(self.actor.clone(), self.request_id.clone()));
-            coord.active_sessions.remove(&self.session_id);
+        if let Ok(mut map) = stop_coordinator().lock() {
+            if let Some(coord) = map.get_mut(&self.journal_path) {
+                coord
+                    .in_flight
+                    .remove(&(self.actor.clone(), self.request_id.clone()));
+                coord.active_sessions.remove(&self.session_id);
+            }
         }
         self.finished = true;
     }
@@ -1085,11 +1088,13 @@ impl Drop for StopExecutionGuard {
                     self.entry.cv.notify_all();
                 }
             }
-            if let Ok(mut coord) = stop_coordinator().lock() {
-                coord
-                    .in_flight
-                    .remove(&(self.actor.clone(), self.request_id.clone()));
-                coord.active_sessions.remove(&self.session_id);
+            if let Ok(mut map) = stop_coordinator().lock() {
+                if let Some(coord) = map.get_mut(&self.journal_path) {
+                    coord
+                        .in_flight
+                        .remove(&(self.actor.clone(), self.request_id.clone()));
+                    coord.active_sessions.remove(&self.session_id);
+                }
             }
         }
     }
@@ -1221,10 +1226,10 @@ pub(crate) fn lookup_existing_pane_stop(
     request_id: &str,
     now: i64,
 ) -> Result<ExistingPaneStopReply, ErrorCode> {
-    if let Ok(coord) = stop_coordinator().lock() {
-        if let Some(entry) = coord
-            .in_flight
-            .get(&(actor.to_owned(), request_id.to_owned()))
+    if let Ok(map) = stop_coordinator().lock() {
+        if let Some(entry) = map
+            .get(journal_path)
+            .and_then(|c| c.in_flight.get(&(actor.to_owned(), request_id.to_owned())))
         {
             return Ok(ExistingPaneStopReply {
                 status: "pending".into(),
@@ -1455,7 +1460,8 @@ pub(crate) fn stop_existing_pane(
     }
 
     let acquire = {
-        let mut coord = stop_coordinator().lock().map_err(|_| ErrorCode::Storage)?;
+        let mut map = stop_coordinator().lock().map_err(|_| ErrorCode::Storage)?;
+        let coord = map.entry(journal_path.to_path_buf()).or_default();
         if let Some(existing) = coord
             .in_flight
             .get(&(actor.to_owned(), request_id.to_owned()))
@@ -1480,6 +1486,7 @@ pub(crate) fn stop_existing_pane(
                 .insert((actor.to_owned(), request_id.to_owned()), entry.clone());
             coord.active_sessions.insert(session_id.to_owned());
             CoordAcquire::Owner(StopExecutionGuard {
+                journal_path: journal_path.to_path_buf(),
                 actor: actor.to_owned(),
                 request_id: request_id.to_owned(),
                 session_id: session_id.to_owned(),
@@ -3829,13 +3836,24 @@ mod tests {
         // Wait until both stops are in-flight in STOP_COORDINATOR.
         let wait_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < wait_deadline {
-            let count = stop_coordinator().lock().unwrap().active_sessions.len();
+            let count = stop_coordinator()
+                .lock()
+                .unwrap()
+                .get(&jpath)
+                .map_or(0, |c| c.active_sessions.len());
             if count == 2 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(stop_coordinator().lock().unwrap().active_sessions.len(), 2);
+        assert_eq!(
+            stop_coordinator()
+                .lock()
+                .unwrap()
+                .get(&jpath)
+                .map_or(0, |c| c.active_sessions.len()),
+            2
+        );
 
         // 1. Third stop refused as busy; unrelated get_policy stays fast (< 500ms).
         let t_pol = Instant::now();
