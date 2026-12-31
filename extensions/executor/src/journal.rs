@@ -1914,11 +1914,29 @@ pub(crate) enum ProcStatError {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
+    let proc_root = std::path::Path::new("/proc");
+    read_proc_stat_with(proc_root, pid, || {
+        xmsg::process_identity::is_live_owned_pid(proc_root, pid)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_proc_stat_with(
+    proc_root: &Path,
+    pid: u32,
+    ours: impl Fn() -> bool,
+) -> Result<ProcStat, ProcStatError> {
     if pid == 0 {
         return Err(ProcStatError::NotFound);
     }
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+    let path = proc_root.join(pid.to_string()).join("stat");
+    let raw = xmsg::process_identity::read_through_exec(
+        std::time::Duration::from_millis(500),
+        || std::fs::read_to_string(&path),
+        &ours,
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound && !ours() {
             ProcStatError::NotFound
         } else {
             ProcStatError::Unreadable
@@ -3080,4 +3098,60 @@ pub(crate) fn admit_new(
         }
     }
     Ok((target, resolved))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod proc_reader_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn read_proc_stat_retries_exec_refuses_when_still_hidden_and_reports_exited_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = 4321u32;
+        let pid_dir = dir.path().join(pid.to_string());
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let stat_path = pid_dir.join("stat");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::fs::write(
+                &stat_path,
+                format!("{pid} (cmd) S 10 20 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555 0 0\n"),
+            )
+            .unwrap();
+        });
+        let stat = read_proc_stat_with(dir.path(), pid, || true).unwrap();
+        assert_eq!(stat.ppid, 10);
+        assert_eq!(stat.pgrp, 20);
+        writer.join().unwrap();
+
+        // Entry stays hidden past budget while PID still exists: refuse (AttestationUnavailable), never Ok(false).
+        let missing_dir = tempfile::tempdir().unwrap();
+        let exec_pid = 100u32;
+        let caller_pid = 200u32;
+        std::fs::create_dir_all(missing_dir.path().join(exec_pid.to_string())).unwrap();
+        std::fs::write(
+            missing_dir.path().join(exec_pid.to_string()).join("stat"),
+            "100 (exec) S 1 100 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 111 0 0\n",
+        )
+        .unwrap();
+        let lineage_res = pid_in_execution_lineage_with(caller_pid, exec_pid, |p| {
+            read_proc_stat_with(missing_dir.path(), p, || p == caller_pid)
+        });
+        assert_eq!(lineage_res, Err(ErrorCode::AttestationUnavailable));
+
+        // Really exited process is still reported gone immediately.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let t0 = Instant::now();
+        assert!(matches!(
+            read_proc_stat(dead_pid),
+            Err(ProcStatError::NotFound)
+        ));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
 }

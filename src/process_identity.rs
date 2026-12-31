@@ -27,6 +27,34 @@ pub fn boot_id_for_proc_root(proc_root: &std::path::Path) -> Option<String> {
     Some(value.trim().to_owned()).filter(|value| !value.is_empty())
 }
 
+/// Retries `read` up to `budget` when `hidepid=invisible` temporarily hides a live owned
+/// `/proc/<pid>` entry during `execve`, returning `NotFound` immediately once `ours()` is false.
+pub fn read_through_exec<T>(
+    budget: std::time::Duration,
+    mut read: impl FnMut() -> std::io::Result<T>,
+    ours: impl Fn() -> bool,
+) -> std::io::Result<T> {
+    let until = std::time::Instant::now() + budget;
+    loop {
+        match read() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && ours()
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether `pid` is a live process owned by this user on live `/proc`.
+pub fn is_live_owned_pid(proc_root: &std::path::Path, pid: u32) -> bool {
+    proc_root == std::path::Path::new("/proc")
+        && i32::try_from(pid).is_ok_and(|p| unsafe { libc::kill(p, 0) } == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

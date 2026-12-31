@@ -539,30 +539,34 @@ pub(crate) fn check(
             }
             claim.reg()
         }
-        ResolvedTarget::Agy(_) => local
-            .agy_store
-            .read()
-            .map_err(db_err)?
-            .get(id)
-            .filter(|i| {
-                i.pid == s.pid
-                    && i.label.as_deref() == Some(label)
-                    && crate::agy::is_agy_session_alive(root, i)
-            })
-            .map(|i| i.reg.clone())
-            .ok_or_else(stale)?,
-        ResolvedTarget::Pi(_) if harness == "pi" => local
-            .pi_store
-            .read()
-            .map_err(db_err)?
-            .get(id)
-            .filter(|i| {
-                i.pid == s.pid
-                    && i.name.as_deref() == Some(label)
-                    && crate::pi::is_pi_session_alive(root, i)
-            })
-            .map(|i| i.reg.clone())
-            .ok_or_else(stale)?,
+        ResolvedTarget::Agy(_) => {
+            let info = local
+                .agy_store
+                .read()
+                .map_err(db_err)?
+                .get(id)
+                .cloned()
+                .filter(|i| i.pid == s.pid && i.label.as_deref() == Some(label))
+                .ok_or_else(stale)?;
+            if !crate::agy::is_agy_session_alive(root, &info) {
+                return Err(stale());
+            }
+            info.reg
+        }
+        ResolvedTarget::Pi(_) if harness == "pi" => {
+            let info = local
+                .pi_store
+                .read()
+                .map_err(db_err)?
+                .get(id)
+                .cloned()
+                .filter(|i| i.pid == s.pid && i.name.as_deref() == Some(label))
+                .ok_or_else(stale)?;
+            if !crate::pi::is_pi_session_alive(root, &info) {
+                return Err(stale());
+            }
+            info.reg
+        }
         ResolvedTarget::Pi(_) => crate::plugin::session_reg(db, id)
             .map_err(db_err)?
             .ok_or_else(stale)?,

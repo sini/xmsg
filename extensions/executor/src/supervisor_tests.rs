@@ -9478,20 +9478,29 @@ fn a_process_entry_hidden_during_exec_is_read_again_and_a_dead_one_is_not() {
     let hidden_twice = || {
         reads.set(reads.get() + 1);
         if reads.get() < 3 {
-            Err(missing())
+            Err::<String, _>(missing())
         } else {
             Ok("stat".to_owned())
         }
     };
-    assert_eq!(read_through_exec(hidden_twice, || true).unwrap(), "stat");
+    assert_eq!(
+        xmsg::process_identity::read_through_exec(Duration::from_millis(500), hidden_twice, || {
+            true
+        })
+        .unwrap(),
+        "stat"
+    );
     assert_eq!(reads.get(), 3);
 
     reads.set(0);
     let gone = || {
         reads.set(reads.get() + 1);
-        Err(missing())
+        Err::<String, _>(missing())
     };
-    assert!(read_through_exec(gone, || false).is_err());
+    assert!(
+        xmsg::process_identity::read_through_exec(Duration::from_millis(500), gone, || false)
+            .is_err()
+    );
     assert_eq!(reads.get(), 1);
 }
 

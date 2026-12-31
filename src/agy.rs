@@ -959,10 +959,16 @@ pub fn list_agy_sessions(
 
     // 1. Registered sessions in store
     {
-        let store_lock = store.read().unwrap();
-        for (id, info) in store_lock.iter() {
-            if !is_agy_session_alive(&config.proc_root, info) {
-                dead.push(id.clone());
+        let entries: Vec<(String, AgySessionInfo)> = {
+            let store_lock = store.read().unwrap();
+            store_lock
+                .iter()
+                .map(|(id, info)| (id.clone(), info.clone()))
+                .collect()
+        };
+        for (id, info) in entries {
+            if !is_agy_session_alive(&config.proc_root, &info) {
+                dead.push(id);
                 continue;
             }
             if !seen_keys.insert(info.session_key.clone()) {
@@ -1482,10 +1488,16 @@ pub fn purge_evicted_agy_subagents(
 ) {
     let mut newly_dead = Vec::new();
     {
-        let store_lock = store.read().unwrap();
-        for (id, info) in store_lock.iter() {
-            if !is_agy_session_alive(proc_root, info) {
-                newly_dead.push(id.clone());
+        let entries: Vec<(String, AgySessionInfo)> = {
+            let store_lock = store.read().unwrap();
+            store_lock
+                .iter()
+                .map(|(id, info)| (id.clone(), info.clone()))
+                .collect()
+        };
+        for (id, info) in entries {
+            if !is_agy_session_alive(proc_root, &info) {
+                newly_dead.push(id);
             }
         }
     }
@@ -1511,9 +1523,12 @@ pub fn purge_evicted_agy_subagents(
     if drained.is_empty() {
         return;
     }
-    let store_lock = store.read().unwrap();
+    let entries: Vec<AgySessionInfo> = {
+        let store_lock = store.read().unwrap();
+        store_lock.values().cloned().collect()
+    };
     for parent_id in drained {
-        let still_live = store_lock.values().any(|info| {
+        let still_live = entries.iter().any(|info| {
             (info.session_key == parent_id || info.conversation_id == parent_id)
                 && is_agy_session_alive(proc_root, info)
         });
@@ -1795,10 +1810,13 @@ pub fn sweep_agy_subagent_queues(
         return Ok(());
     }
     let live_parents: HashSet<String> = {
-        let store_lock = store.read().unwrap();
+        let entries: Vec<AgySessionInfo> = {
+            let store_lock = store.read().unwrap();
+            store_lock.values().cloned().collect()
+        };
         let mut set = HashSet::new();
-        for info in store_lock.values() {
-            if is_agy_session_alive(proc_root, info) {
+        for info in entries {
+            if is_agy_session_alive(proc_root, &info) {
                 if !info.session_key.is_empty() {
                     set.insert(info.session_key.clone());
                 }
@@ -2140,16 +2158,18 @@ async fn deliver_agy_envelope_inner(
 ) -> Result<(), AppError> {
     // 1. Liveness check via pid + starttime (no per-message lock check)
     let (is_alive, conv_target, creds, holder_pid) = {
-        let store_lock = store.read().unwrap();
-        let maybe_info = store_lock.get(&session.session_id).cloned().or_else(|| {
-            store_lock
-                .values()
-                .find(|info| {
-                    info.conversation_id == session.session_id
-                        || session.name.as_deref() == Some(&info.conversation_id)
-                })
-                .cloned()
-        });
+        let maybe_info = {
+            let store_lock = store.read().unwrap();
+            store_lock.get(&session.session_id).cloned().or_else(|| {
+                store_lock
+                    .values()
+                    .find(|info| {
+                        info.conversation_id == session.session_id
+                            || session.name.as_deref() == Some(&info.conversation_id)
+                    })
+                    .cloned()
+            })
+        };
         match maybe_info {
             Some(info) => {
                 let alive = is_agy_session_alive(&config.proc_root, &info);
