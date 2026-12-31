@@ -183,6 +183,18 @@ fn serve(stream: UnixStream, script: ClaudeScript) -> usize {
                                     "sessionUpdate": "tool_call_update",
                                     "toolCallId": "compact-uuid-1",
                                     "status": "completed",
+                                    "_meta": {"claudeCode": {"toolName": "compact"}}
+                                }
+                            },
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "thread",
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "compact-uuid-1",
                                     "rawOutput": {
                                         "trigger": "manual",
                                         "preTokens": 12000,

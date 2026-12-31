@@ -831,12 +831,56 @@ fn acp_update_params(frame: &serde_json::Value) -> Option<&serde_json::Value> {
     }
 }
 
-/// Extracts `(tool_call_id, at_ms, post_tokens)` from a `claude-agent-acp` 0.108.0 `tool_call` or
-/// `tool_call_update` frame only when it is a completed manual compaction in `session_id`.
+/// Joins one `claude-agent-acp` 0.108.0 `compact` tool call across its updates and returns
+/// `(tool_call_id, at_ms, post_tokens)` once it is both completed and manually triggered.
+/// The adapter sends `status` and `rawOutput` in separate updates that share a `toolCallId`.
 pub(crate) fn claude_acp_compact_boundary(
-    frame: &serde_json::Value,
+    frames: &[serde_json::Value],
     session_id: &str,
 ) -> Option<(String, Option<i64>, Option<u64>)> {
+    #[derive(Default)]
+    struct Call {
+        completed: bool,
+        manual: bool,
+        at_ms: Option<i64>,
+        post_tokens: Option<u64>,
+    }
+    let mut calls: std::collections::HashMap<&str, Call> = std::collections::HashMap::new();
+    for frame in frames {
+        let Some(update) = claude_acp_compact_update(frame, session_id) else {
+            continue;
+        };
+        let Some(id) = update
+            .get("toolCallId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let call = calls.entry(id).or_default();
+        if let Some(status) = update.get("status").and_then(serde_json::Value::as_str) {
+            call.completed = status == "completed";
+        }
+        if let Some(raw) = update.get("rawOutput").filter(|v| !v.is_null()) {
+            call.manual = raw.get("trigger").and_then(serde_json::Value::as_str) == Some("manual");
+            call.post_tokens = raw.get("postTokens").and_then(serde_json::Value::as_u64);
+        }
+        call.at_ms = frame
+            .get("emittedAtMs")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|t| *t > 0)
+            .or(call.at_ms);
+        if call.completed && call.manual {
+            return Some((id.to_owned(), call.at_ms, call.post_tokens));
+        }
+    }
+    None
+}
+
+fn claude_acp_compact_update<'a>(
+    frame: &'a serde_json::Value,
+    session_id: &str,
+) -> Option<&'a serde_json::Value> {
     let params = acp_update_params(frame)?;
     if params.get("sessionId").and_then(serde_json::Value::as_str) != Some(session_id) {
         return None;
@@ -845,53 +889,28 @@ pub(crate) fn claude_acp_compact_boundary(
     let kind = update
         .get("sessionUpdate")
         .and_then(serde_json::Value::as_str)?;
-    if !matches!(kind, "tool_call" | "tool_call_update") {
-        return None;
-    }
-    if update
-        .pointer("/_meta/claudeCode/toolName")
-        .and_then(serde_json::Value::as_str)
-        != Some(CLAUDE_ACP_TOOL_NAME)
-    {
-        return None;
-    }
-    if update.get("status").and_then(serde_json::Value::as_str) != Some("completed") {
-        return None;
-    }
-    let raw_output = update.get("rawOutput")?;
-    if raw_output
-        .get("trigger")
-        .and_then(serde_json::Value::as_str)
-        != Some("manual")
-    {
-        return None;
-    }
-    let tool_call_id = update
-        .get("toolCallId")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
-    let at_ms = frame
-        .get("emittedAtMs")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|t| *t > 0);
-    let post_tokens = raw_output
-        .get("postTokens")
-        .and_then(serde_json::Value::as_u64);
-    Some((tool_call_id, at_ms, post_tokens))
+    (matches!(kind, "tool_call" | "tool_call_update")
+        && update
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(serde_json::Value::as_str)
+            == Some(CLAUDE_ACP_TOOL_NAME))
+    .then_some(update)
 }
 
 /// Provider-reported `rawOutput.postTokens` from a completed manual `claude-acp` compaction
 /// boundary, for `ContextOccupancy` consumers. Returns `None` for no-op or non-manual updates.
-pub(crate) fn claude_acp_post_tokens(frame: &serde_json::Value, session_id: &str) -> Option<u64> {
-    claude_acp_compact_boundary(frame, session_id).and_then(|(_, _, post_tokens)| post_tokens)
+pub(crate) fn claude_acp_post_tokens(
+    frames: &[serde_json::Value],
+    session_id: &str,
+) -> Option<u64> {
+    claude_acp_compact_boundary(frames, session_id).and_then(|(_, _, post_tokens)| post_tokens)
 }
 
 /// Observes `claude-agent-acp` 0.108.0 frames for a fenced `session/prompt` (`"/compact"`).
 /// ACP emits no user echo for `/compact`, so `SUBMITTED` is recorded on prompt acceptance.
-/// `COMPLETED` is credited only when a `tool_call`/`tool_call_update` with
+/// `COMPLETED` is credited only when one `tool_call` and its updates, joined by `toolCallId`, show
 /// `_meta.claudeCode.toolName == "compact"`, `status == "completed"`, `rawOutput.trigger == "manual"`,
-/// and matching `sessionId` is observed after our prompt and before `stopReason == "end_turn"` of
+/// and matching `sessionId` after our prompt and before `stopReason == "end_turn"` of
 /// that same prompt. A no-op `"success"` without `rawOutput`, `automatic`/`idle` triggers, another
 /// session's update, or a lost/non-`end_turn` response leaves completion unresolved (`Ok(None)`).
 pub(crate) fn observe_claude(
@@ -903,9 +922,9 @@ pub(crate) fn observe_claude(
     frames: &[serde_json::Value],
 ) -> Result<Option<ContextCompacted>> {
     let sid = &native.native_session_id;
-    let mut boundary_seen: Option<(String, i64)> = None;
     let mut prompt_end_turn = false;
-    for frame in frames {
+    let mut before_reply = frames.len();
+    for (index, frame) in frames.iter().enumerate() {
         if frame.get("method").and_then(serde_json::Value::as_str) == Some("session/prompt") {
             // Another prompt turn began before this prompt completed.
             break;
@@ -918,22 +937,18 @@ pub(crate) fn observe_claude(
             .and_then(serde_json::Value::as_str)
         {
             prompt_end_turn = stop_reason == "end_turn";
+            before_reply = index;
             break;
-        }
-        if boundary_seen.is_none() {
-            if let Some((tool_call_id, at_ms, _post_tokens)) =
-                claude_acp_compact_boundary(frame, sid)
-            {
-                boundary_seen = Some((tool_call_id, at_ms.unwrap_or(fallback_at_ms)));
-            }
         }
     }
     if !prompt_end_turn {
         return Ok(None);
     }
-    let Some((boundary_id, at_ms)) = boundary_seen else {
+    let Some((boundary_id, at_ms, _)) = claude_acp_compact_boundary(&frames[..before_reply], sid)
+    else {
         return Ok(None);
     };
+    let at_ms = at_ms.unwrap_or(fallback_at_ms);
     {
         let tx = immediate(j)?;
         tx.execute(

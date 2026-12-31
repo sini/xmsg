@@ -435,7 +435,7 @@ pub(crate) fn pending_for_approval(
             "expected_context_epoch": review.command.epoch,
             "reason": review.command.reason,
             "summary": format!(
-                "Compact Codex session {}@{} context in place (epoch {} -> {})",
+                "Compact session {}@{} context in place (epoch {} -> {})",
                 session_id,
                 generation,
                 review.command.epoch,

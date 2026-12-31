@@ -329,6 +329,7 @@
   "initial_brief_reports_unknown_after_lost_permit_receipt",
   "initial_brief_retries_transport_loss_before_permit",
   "initial_brief_waits_for_the_original_receipt_without_blocking_supervision",
+  "journal::compaction::tests::claude_acp_compact_boundary_joins_split_updates_of_one_tool_call",
   "journal::compaction::tests::claude_admit_new_narrows_verbs_during_and_after_compact",
   "journal::compaction::tests::claude_observe_retry_safe_when_journal_busy_between_two_observe_calls",
   "journal::compaction::tests::codex_thread_token_usage_recorded_and_invalidated_across_compaction_epoch",
@@ -950,5 +951,8 @@
   "workspace::tests::workspace_tracked_modification_refuses_with_its_change_count",
   "workspace::tests::workspace_untracked_source_entries_do_not_refuse_and_stay_out_of_the_worktree",
   "workspace::tests::workspace_wrong_requested_digest_has_no_creation_effect",
-  "workspace_and_budget_are_typed_without_preparing_or_resolving_them"
+  "workspace_and_budget_are_typed_without_preparing_or_resolving_them",
+  "existing_pane::tests::herdr_rpc_respects_deadline_when_peer_stays_open",
+  "existing_pane::tests::query_daemon_session_reads_reply_after_peer_closes",
+  "existing_pane::tests::zombie_child_is_reported_gone_before_wait"
 ]

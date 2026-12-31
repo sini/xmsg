@@ -1418,9 +1418,7 @@ fn compact_claude_acp_mock_requires_manual_boundary_and_advertised_command() {
         assert_eq!(marker.is_some(), should_complete, "{script:?}");
         if let Some(marker) = marker {
             assert_eq!(
-                frames
-                    .iter()
-                    .find_map(|f| history::claude_acp_post_tokens(f, "thread")),
+                history::claude_acp_post_tokens(&frames, "thread"),
                 Some(4200)
             );
             assert_eq!(
@@ -1435,12 +1433,7 @@ fn compact_claude_acp_mock_requires_manual_boundary_and_advertised_command() {
                 1
             );
         } else {
-            assert_eq!(
-                frames
-                    .iter()
-                    .find_map(|f| history::claude_acp_post_tokens(f, "thread")),
-                None
-            );
+            assert_eq!(history::claude_acp_post_tokens(&frames, "thread"), None);
             assert_eq!(
                 lookup(&mut j, &actor(), "op-claude"),
                 Ok(Receipt::Submitted {
@@ -1451,6 +1444,71 @@ fn compact_claude_acp_mock_requires_manual_boundary_and_advertised_command() {
             assert_eq!(epoch(&j), 1);
         }
     }
+}
+
+#[test]
+fn claude_acp_compact_boundary_joins_split_updates_of_one_tool_call() {
+    let update = |id: &str, body: serde_json::Value| {
+        let mut update = serde_json::json!({
+            "_meta": {"claudeCode": {"toolName": "compact"}},
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+        });
+        update
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "thread", "update": update},
+        })
+    };
+    let output = |trigger: &str| {
+        serde_json::json!({"rawOutput": {
+            "durationMs": 7197, "postTokens": 10924, "preTokens": 37143, "trigger": trigger,
+        }})
+    };
+    let status = |status: &str| serde_json::json!({ "status": status });
+    let boundary =
+        |frames: &[serde_json::Value]| history::claude_acp_compact_boundary(frames, "thread");
+
+    // The order and shape claude-agent-acp 0.108.0 sends for a manual /compact.
+    let live = [
+        update("c1", status("in_progress")),
+        update("c1", status("completed")),
+        update("c1", output("manual")),
+    ];
+    assert_eq!(boundary(&live), Some(("c1".into(), None, Some(10924))));
+    assert_eq!(boundary(&live[..2]), None, "no output yet");
+    assert_eq!(
+        boundary(&[
+            update("c1", output("manual")),
+            update("c1", status("completed"))
+        ]),
+        Some(("c1".into(), None, Some(10924)))
+    );
+    for refused in [
+        [
+            update("c1", status("completed")),
+            update("c2", output("manual")),
+        ],
+        [
+            update("c1", status("completed")),
+            update("c1", output("auto")),
+        ],
+        [
+            update("c1", status("failed")),
+            update("c1", output("manual")),
+        ],
+        [
+            update("c1", status("in_progress")),
+            update("c1", output("manual")),
+        ],
+    ] {
+        assert_eq!(boundary(&refused), None, "{refused:?}");
+    }
+    assert_eq!(history::claude_acp_compact_boundary(&live, "other"), None);
 }
 
 #[test]
