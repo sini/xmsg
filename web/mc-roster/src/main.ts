@@ -816,7 +816,7 @@ class MissionControlClient {
       }
       return true;
     }
-    if (msg.type === "error" && this.existingStop?.msgId === msg.re) {
+    if (msg.type === "error" && this.existingStop && this.existingStop.msgId === msg.re) {
       this.existingStop = {
         ...this.existingStop,
         stage: "uncertain",
