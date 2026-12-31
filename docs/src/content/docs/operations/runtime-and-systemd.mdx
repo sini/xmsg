@@ -342,6 +342,8 @@ To run teammates in a dedicated `herdr` session (leaving the owner's everyday UI
 
 `check-config` refuses symlinks: on NixOS, `/run/current-system/sw/bin/herdr` (and `/run/current-system/sw/bin/systemd-run`) are symlinks, so use the target path returned by `readlink -f /run/current-system/sw/bin/herdr` and take that file's `sha256`.
 
+`observe_pane: true` needs an explicit `socket`; without one, `check-config` refuses the entry with `observe_pane needs an explicit private socket`.
+
 Each launch template using `herdr` must set `"backend": {"multiplexer": {"adapter": "herdr"}}`, and its program entry must define a `terminal` block (see [Multiplexer environments](/reference/executor-contracts/#multiplexer-environments)). This example omits `socket`, so `launch_environment.account_home` must be set to the executor user's real passwd home directory (the runtime runs under a cleared environment and derives `$account_home/.config/herdr/sessions/<session>/herdr.sock` from it; otherwise set `socket` explicitly). Attach to the session with `herdr session attach <session>`.
 
 When launching a teammate, the executor opens a `herdr` pane running `terminal-exec`, which blocks on a private `terminal-go` nonce file until the executor's database commit succeeds and writes that file. If the commit fails or times out, `terminal-exec` exits without starting the harness.
