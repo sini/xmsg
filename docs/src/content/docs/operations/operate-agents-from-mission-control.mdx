@@ -319,6 +319,9 @@ is on.
 - **Switch on for all sessions on this host:** Click **All sessions: Off** -> **On**, or run:
   `xmsg-executor existing-pane --config <runtime.json> set-all on|off`.
 - **Host requirement:** The host's executor config must set `bus.list_socket`.
+- **Same host only:** The Mission Control buttons work only when Mission Control runs on the same host as
+  that executor (`mission_control.executor`). A Mission Control that reaches its hosts through
+  `remote_executors` can't view, stop or switch on these panes yet. Use the host CLI there.
 
 Unmanaged panes show **Not managed: no restart, exit status, compaction, or approvals**, name which
 setting unlocked them, and never store or log pane text. Shared-server Codex sessions (where
