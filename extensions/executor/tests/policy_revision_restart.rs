@@ -90,11 +90,12 @@ fn call_lifecycle(sock: &Path, payload: &Value) -> Value {
 
 #[test]
 fn headless_live_execution_readopts_across_raised_revision_and_restart_during_adoption() {
+    // /tmp keeps every socket path inside sun_path.
     let tmp = tempfile::Builder::new()
-        .prefix("xm-polrev-e2e-")
-        .tempdir()
+        .prefix("xm-pr-")
+        .tempdir_in("/tmp")
         .unwrap();
-    let dir = tmp.path();
+    let dir = &tmp.path().canonicalize().unwrap();
     pdir(dir);
     let ws = dir.join("ws");
     let wt = dir.join("wt");
