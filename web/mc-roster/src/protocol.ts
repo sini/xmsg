@@ -8,7 +8,7 @@ export const DEFAULT_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 export const MAX_JSON_DEPTH = 16;
 export const MAX_STRING_BYTES = 4096;
 const MAX_MESSAGE_TEXT_BYTES = 16 * 1024;
-const MAX_PANE_FRAME_BYTES = 32 * 1024;
+export const MAX_PANE_FRAME_BYTES = 32 * 1024;
 export const SUB_RE = /^[a-z0-9_-]{1,32}$/;
 
 const textEncoder = new TextEncoder();
@@ -317,7 +317,7 @@ const CAPABILITIES = new Set(["label_manage_v2", ...ATTENTION_CAPABILITIES, "obs
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
-function asObject(v: unknown, ctx: string, allowed: Set<string>): Record<string, unknown> {
+export function asObject(v: unknown, ctx: string, allowed: Set<string>): Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) {
     throw new DecodeError(`${ctx}: expected object`);
   }
@@ -328,17 +328,17 @@ function asObject(v: unknown, ctx: string, allowed: Set<string>): Record<string,
   return obj;
 }
 
-function asString(v: unknown, ctx: string): string {
+export function asString(v: unknown, ctx: string): string {
   if (typeof v !== "string") throw new DecodeError(`${ctx}: expected string`);
   return v;
 }
 
-function asBool(v: unknown, ctx: string): boolean {
+export function asBool(v: unknown, ctx: string): boolean {
   if (typeof v !== "boolean") throw new DecodeError(`${ctx}: expected boolean`);
   return v;
 }
 
-function asInt(v: unknown, ctx: string, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER): number {
+export function asInt(v: unknown, ctx: string, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER): number {
   if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min || v > max) {
     throw new DecodeError(`${ctx}: invalid integer`);
   }
@@ -377,7 +377,7 @@ function decodeBody(raw: unknown, ctx: string): MessageBodyText {
   };
 }
 
-function asEnum<T extends string>(v: unknown, set: Set<string>, ctx: string): T {
+export function asEnum<T extends string>(v: unknown, set: Set<string>, ctx: string): T {
   const s = asString(v, ctx);
   if (!set.has(s)) throw new DecodeError(`${ctx}: invalid enum '${s}'`);
   return s as T;
@@ -1080,16 +1080,6 @@ function decodeOutgoing(value: unknown): OutgoingAttribution | undefined {
   return outgoing;
 }
 
-export interface ExistingStopChallenge {
-  session_id: string;
-  pid: number;
-  start_time: string;
-  expires_at: number;
-  token: string;
-  reason: string;
-  pane_will_close: boolean;
-}
-
 export type ServerMessage =
   | LabelResult
   | {
@@ -1138,20 +1128,6 @@ export type ServerMessage =
   | { v: 1; type: "harness_live"; re: number; sub: string; frame: HarnessLiveFrame }
   | { v: 1; type: "harness_live_end"; sub: string }
   | { v: 1; type: "pane_view"; re: number; node: string; session_id: string; generation: number; text: string; truncated: boolean }
-  | { v: 1; type: "existing_pane_view"; re: number; node: string; session_id: string; text: string; truncated: boolean; unlocked_by: string }
-  | { v: 1; type: "existing_pane_policy"; re: number; node: string; session_id: string | null; enabled: boolean; all_enabled: boolean; session_override: string | null; unlocked_by: string | null }
-  | {
-      v: 1;
-      type: "existing_pane_stop_result";
-      re: number;
-      node: string;
-      status: "stopped" | "confirm_required" | "refused" | "uncertain" | "pending" | "not_recorded";
-      request_id: string;
-      session_id: string;
-      reason: string | null;
-      pane_closed: boolean | null;
-      confirm: ExistingStopChallenge | null;
-    }
   | {
       v: 1;
       type: "choice_view";
@@ -1200,19 +1176,22 @@ export type ServerMessage =
   | { v: 1; type: "decision_history_page"; re: number; sources: unknown[] }
   | { v: 1; type: "error"; re?: number; code: string; reason?: string; fatal: boolean; resolution_failure?: LabelFailure };
 
-export const EXISTING_PANE_REASONS = new Set([
-  "list_socket_unconfigured",
-  "switched_off",
-  "no_live_process",
-  "shared_process",
-  "not_found",
-  "search_incomplete",
-  "timed_out",
-  "daemon_unavailable",
-  "rate_limited",
-  "unsupported",
-  "unavailable",
-] as const);
+export type ServerMessageExtensionDecoder = (
+  type: string,
+  o: Record<string, unknown>,
+  frameBytes: number,
+) => unknown;
+
+const EXTRA_DECODERS: ServerMessageExtensionDecoder[] = [];
+const EXTRA_ERROR_REASONS: Set<string>[] = [];
+
+export function registerServerMessageDecoder(decoder: ServerMessageExtensionDecoder): void {
+  if (!EXTRA_DECODERS.includes(decoder)) EXTRA_DECODERS.push(decoder);
+}
+
+export function registerErrorReasonSet(reasons: Set<string>): void {
+  if (!EXTRA_ERROR_REASONS.includes(reasons)) EXTRA_ERROR_REASONS.push(reasons);
+}
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
 const ACTIVITY_KEYS = new Set(["state", "block", "reason", "state_epoch", "incarnation", "revision", "changed_at", "fresh_at"]);
@@ -2171,76 +2150,6 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return frameBytes <= MAX_PANE_FRAME_BYTES ? pane
         : { v: 1, type: "error", re: pane.re, code: "pane_too_large", fatal: false };
     }
-    case "existing_pane_view": {
-      asObject(o, "existing_pane_view", new Set(["v", "type", "re", "node", "session_id", "text", "truncated", "unlocked_by"]));
-      const pane = {
-        v: 1 as const,
-        type: "existing_pane_view" as const,
-        re: asInt(o.re, "existing_pane_view.re", 1),
-        node: asString(o.node, "existing_pane_view.node"),
-        session_id: asString(o.session_id, "existing_pane_view.session_id"),
-        text: asString(o.text, "existing_pane_view.text"),
-        truncated: asBool(o.truncated, "existing_pane_view.truncated"),
-        unlocked_by: asString(o.unlocked_by, "existing_pane_view.unlocked_by"),
-      };
-      return frameBytes <= MAX_PANE_FRAME_BYTES ? pane
-        : { v: 1, type: "error", re: pane.re, code: "pane_too_large", fatal: false };
-    }
-    case "existing_pane_policy": {
-      asObject(o, "existing_pane_policy", new Set(["v", "type", "re", "node", "session_id", "enabled", "all_enabled", "session_override", "unlocked_by"]));
-      return {
-        v: 1 as const,
-        type: "existing_pane_policy" as const,
-        re: asInt(o.re, "existing_pane_policy.re", 1),
-        node: asString(o.node, "existing_pane_policy.node"),
-        session_id: o.session_id === null ? null : asString(o.session_id, "existing_pane_policy.session_id"),
-        enabled: asBool(o.enabled, "existing_pane_policy.enabled"),
-        all_enabled: asBool(o.all_enabled, "existing_pane_policy.all_enabled"),
-        session_override: o.session_override === null ? null : asString(o.session_override, "existing_pane_policy.session_override"),
-        unlocked_by: o.unlocked_by === null ? null : asString(o.unlocked_by, "existing_pane_policy.unlocked_by"),
-      };
-    }
-    case "existing_pane_stop_result": {
-      asObject(
-        o,
-        "existing_pane_stop_result",
-        new Set(["v", "type", "re", "node", "status", "request_id", "session_id", "reason", "pane_closed", "confirm"]),
-      );
-      const status = asEnum<"stopped" | "confirm_required" | "refused" | "uncertain" | "pending" | "not_recorded">(
-        o.status,
-        new Set(["stopped", "confirm_required", "refused", "uncertain", "pending", "not_recorded"] as const),
-        "existing_pane_stop_result.status",
-      );
-      let confirm: ExistingStopChallenge | null = null;
-      if (o.confirm !== null && o.confirm !== undefined) {
-        const c = asObject(
-          o.confirm,
-          "existing_pane_stop_result.confirm",
-          new Set(["session_id", "pid", "start_time", "expires_at", "token", "reason", "pane_will_close"]),
-        );
-        confirm = {
-          session_id: asString(c.session_id, "existing_pane_stop_result.confirm.session_id"),
-          pid: asInt(c.pid, "existing_pane_stop_result.confirm.pid", 1),
-          start_time: asString(c.start_time, "existing_pane_stop_result.confirm.start_time"),
-          expires_at: asInt(c.expires_at, "existing_pane_stop_result.confirm.expires_at", 0),
-          token: asString(c.token, "existing_pane_stop_result.confirm.token"),
-          reason: asString(c.reason, "existing_pane_stop_result.confirm.reason"),
-          pane_will_close: asBool(c.pane_will_close, "existing_pane_stop_result.confirm.pane_will_close"),
-        };
-      }
-      return {
-        v: 1 as const,
-        type: "existing_pane_stop_result" as const,
-        re: asInt(o.re, "existing_pane_stop_result.re", 1),
-        node: asString(o.node, "existing_pane_stop_result.node"),
-        status,
-        request_id: asString(o.request_id, "existing_pane_stop_result.request_id"),
-        session_id: asString(o.session_id, "existing_pane_stop_result.session_id"),
-        reason: o.reason === null || o.reason === undefined ? null : asString(o.reason, "existing_pane_stop_result.reason"),
-        pane_closed: o.pane_closed === null || o.pane_closed === undefined ? null : asBool(o.pane_closed, "existing_pane_stop_result.pane_closed"),
-        confirm,
-      };
-    }
     case "live_rows": {
       asObject(o, "live_rows", new Set(["v", "type", "sub", "generation", "cursor", "available", "rows"]));
       const sub = asString(o.sub, "live_rows.sub");
@@ -2369,10 +2278,20 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         fatal: asBool(o.fatal, "error.fatal"),
       };
       if (o.re !== undefined) out.re = asInt(o.re, "error.re", 1);
-      if (o.reason !== undefined) out.reason = asEnum(o.reason, EXISTING_PANE_REASONS, "error.reason");
+      if (o.reason !== undefined) {
+        const r = asString(o.reason, "error.reason");
+        if (EXTRA_ERROR_REASONS.length > 0 && !EXTRA_ERROR_REASONS.some((s) => s.has(r))) {
+          throw new DecodeError(`error.reason: unexpected value ${JSON.stringify(r)}`);
+        }
+        out.reason = r;
+      }
       return out;
     }
     default:
+      for (const decodeExtra of EXTRA_DECODERS) {
+        const parsed = decodeExtra(type, o, frameBytes);
+        if (parsed !== undefined) return parsed as ServerMessage;
+      }
       throw new DecodeError(`unsupported or unsolicited message type: ${type}`);
   }
 }
