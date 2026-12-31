@@ -375,11 +375,17 @@ impl ControlService {
             .existing_pane_ctx
             .as_ref()
             .ok_or(ErrorCode::NotSupported)?;
-        let list_socket = ctx
-            .list_socket
-            .as_deref()
-            .ok_or(ErrorCode::InvalidConfiguration)?;
         let ask = frame.existing_pane_stop;
+        let Some(list_socket) = ctx.list_socket.as_deref() else {
+            return Ok(crate::existing_pane::ExistingPaneStopReply {
+                status: "refused".into(),
+                request_id: ask.request_id,
+                session_id: ask.session_id,
+                reason: Some("list_socket_unconfigured".into()),
+                pane_closed: None,
+                confirm: None,
+            });
+        };
         let actor = match ask.actor {
             Some(a) if !a.is_empty() && a.len() <= 256 && !a.chars().any(char::is_control) => a,
             Some(_) => return Err(ErrorCode::MalformedFrame),

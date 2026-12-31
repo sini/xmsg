@@ -330,9 +330,13 @@ view and Stop are not available.
   signals only the agent process (`SIGINT`, 2s wait, then `SIGTERM`, up to 10s wait; never `SIGKILL`),
   leaving your shell, pane, tab, and `herdr` server running.
 - **Confirmation:** If work is in progress (including running subagents or background work), if the
-  activity state is unknown, or if the agent is the pane's own `shell_pid` (which will close the pane
+  activity state is unknown (including Claude `StopFailure` and standalone Codex idle without
+  background info), or if the agent is the pane's own `shell_pid` (which will close the pane
   when stopped), Mission Control asks you to confirm first.
-- **Uncertain result:** If the agent does not exit within the wait window or its exit state cannot be
-  read, Stop reports **Uncertain**; clicking **Check result** (or reconnecting) checks the same
-  `request_id` without sending another signal.
+- **Pending, stopped, and uncertain results:** When a stop is settled by lookup and whether the pane
+  closed is unknown, Mission Control says **Stopped.** If the agent does not exit within the wait
+  window or its exit state cannot be read, Stop reports **Uncertain**; clicking **Check result**
+  (or reconnecting) checks the same `request_id` without sending another signal (**Still stopping…**
+  while running, or **No stop was recorded; nothing was signalled.** if no request reached the
+  executor). If the executor cannot be reached, Stop stays pending for lookup.
 

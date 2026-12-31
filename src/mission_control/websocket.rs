@@ -635,7 +635,13 @@ async fn session(
                             "pane_closed": reply.pane_closed,
                             "confirm": reply.confirm,
                         }).to_string();
-                        if socket.send(Message::Text(payload.into())).await.is_err() { break; }
+                        match send(&mut socket, &writer, &[&node], None, payload).await {
+                            Ok(()) => {}
+                            Err(WriteFailure::ScopeBeforeHandoff) => {
+                                if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                            }
+                            Err(WriteFailure::Ended) => break,
+                        }
                     }
                     Err(code) => {
                         if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }

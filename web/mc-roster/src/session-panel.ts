@@ -123,6 +123,16 @@ export function existingStopRefusalReason(reason?: string | null): string {
       return "Refused: confirmation was already used.";
     case "identity_changed":
       return "Refused: process identity changed before signaling.";
+    case "busy":
+      return "Refused: two other stops are already running; try again shortly.";
+    case "stop_in_progress":
+      return "Refused: a stop is already running for this session.";
+    case "daemon_unavailable":
+      return "Refused: xmsg daemon is unavailable.";
+    case "list_socket_unconfigured":
+      return "Refused: this host has no daemon list_socket configured.";
+    case "not_recorded":
+      return "No stop was recorded; nothing was signalled.";
     default:
       return "Refused: stop could not be completed.";
   }
@@ -136,6 +146,108 @@ export function existingStopConfirmReason(reason?: string | null, paneWillClose?
     return "Work is in progress in this session. Confirm to stop the agent.";
   }
   return "Activity state is unknown. Treat as work in progress and confirm to stop.";
+}
+
+export interface ExistingStopViewState {
+  key: string;
+  node: string;
+  sessionId: string;
+  requestId: string;
+  stage: "pending" | "confirm" | "stopped" | "refused" | "uncertain";
+  message: string;
+  confirm?: {
+    session_id: string;
+    pid: number;
+    start_time: string;
+    expires_at: number;
+    token: string;
+    reason: string;
+    pane_will_close: boolean;
+  };
+}
+
+export function applyExistingStopResult(
+  prev: ExistingStopViewState,
+  msg: {
+    status: "stopped" | "confirm_required" | "refused" | "uncertain" | "pending" | "not_recorded";
+    reason: string | null;
+    pane_closed: boolean | null;
+    confirm: ExistingStopViewState["confirm"] | null;
+  },
+): ExistingStopViewState {
+  if (msg.status === "confirm_required" && msg.confirm) {
+    return {
+      ...prev,
+      stage: "confirm",
+      message: existingStopConfirmReason(msg.reason, msg.confirm.pane_will_close),
+      confirm: msg.confirm,
+    };
+  }
+  if (msg.status === "stopped") {
+    const message =
+      msg.pane_closed === true
+        ? "Stopped. The pane closed."
+        : msg.pane_closed === false
+          ? "Stopped. The pane remains open."
+          : "Stopped.";
+    return { ...prev, stage: "stopped", message, confirm: undefined };
+  }
+  if (msg.status === "refused" || msg.status === "not_recorded") {
+    return {
+      ...prev,
+      stage: "refused",
+      message:
+        msg.status === "not_recorded"
+          ? "No stop was recorded; nothing was signalled."
+          : existingStopRefusalReason(msg.reason),
+      confirm: undefined,
+    };
+  }
+  if (msg.status === "pending") {
+    return {
+      ...prev,
+      stage: "pending",
+      message: "Still stopping…",
+      confirm: undefined,
+    };
+  }
+  return {
+    ...prev,
+    stage: "uncertain",
+    message: "Uncertain: the process may still be running.",
+    confirm: undefined,
+  };
+}
+
+export function applyExistingStopError(
+  prev: ExistingStopViewState,
+  opKind: "stop" | "lookup",
+  code: string,
+): ExistingStopViewState {
+  if (code === "unavailable") {
+    return {
+      ...prev,
+      stage: "pending",
+      message:
+        opKind === "stop"
+          ? "Could not reach executor; click Check result to look up this stop."
+          : "Could not reach executor; click Check result to try again.",
+    };
+  }
+  if (opKind === "lookup" && code === "not_found_or_denied") {
+    return {
+      ...prev,
+      stage: "refused",
+      message: "No stop was recorded; nothing was signalled.",
+      confirm: undefined,
+    };
+  }
+  return {
+    ...prev,
+    stage: "refused",
+    message: "Refused: nothing was signalled.",
+    confirm: undefined,
+  };
 }
 
 export interface ExistingPanePolicyState {
