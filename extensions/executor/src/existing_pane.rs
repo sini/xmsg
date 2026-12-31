@@ -1031,23 +1031,44 @@ fn prune_stop_records(tx: &Connection, now: i64) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+struct StopReplyMeta<'a> {
+    actor: &'a str,
+    request_id: &'a str,
+    input_digest: &'a str,
+    pid: Option<u32>,
+    start_time: Option<&'a str>,
+    audit_event: Option<&'a str>,
+    now: i64,
+}
+
+struct StoredStopRow {
+    input_digest: String,
+    session_id: String,
+    pid: Option<u32>,
+    start_time: Option<String>,
+    state: String,
+    reply_json: String,
+}
+
+struct ChallengeTarget<'a> {
+    session_id: &'a str,
+    pid: u32,
+    start_time: &'a str,
+    reason: &'a str,
+    pane_will_close: bool,
+}
+
 fn store_terminal_stop_reply(
     journal: &mut Journal,
-    actor: &str,
-    request_id: &str,
-    input_digest: &str,
-    pid: Option<u32>,
-    start_time: Option<&str>,
+    meta: &StopReplyMeta<'_>,
     reply: &ExistingPaneStopReply,
-    audit_event: Option<&str>,
-    now: i64,
 ) -> Result<(), ErrorCode> {
     let reply_json = serde_json::to_string(reply).map_err(|_| ErrorCode::Storage)?;
     let tx = journal
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(metadata_error)?;
-    prune_stop_records(&tx, now)?;
+    prune_stop_records(&tx, meta.now)?;
     tx.execute(
         "INSERT INTO existing_pane_stop_requests(actor,request_id,input_digest,session_id,pid,start_time,state,reply_json,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -1056,20 +1077,20 @@ fn store_terminal_stop_reply(
            reply_json=excluded.reply_json,
            updated_at=excluded.updated_at",
         params![
-            actor,
-            request_id,
-            input_digest,
+            meta.actor,
+            meta.request_id,
+            meta.input_digest,
             reply.session_id,
-            pid.map(i64::from),
-            start_time,
+            meta.pid.map(i64::from),
+            meta.start_time,
             reply.status,
             reply_json,
-            now
+            meta.now
         ],
     )
     .map_err(metadata_error)?;
-    if let Some(event) = audit_event {
-        journal::audit(&tx, actor, request_id, event, now)?;
+    if let Some(event) = meta.audit_event {
+        journal::audit(&tx, meta.actor, meta.request_id, event, meta.now)?;
     }
     tx.commit().map_err(metadata_error)?;
     Ok(())
@@ -1079,22 +1100,17 @@ fn resolve_inflight_or_uncertain(
     journal: &mut Journal,
     actor: &str,
     request_id: &str,
-    input_digest: &str,
-    session_id: &str,
-    pid: Option<u32>,
-    start_time: Option<&str>,
-    state: &str,
-    stored_reply: &str,
+    row: &StoredStopRow,
     now: i64,
 ) -> Result<ExistingPaneStopReply, ErrorCode> {
-    let (Some(pid), Some(start)) = (pid, start_time) else {
-        if !stored_reply.is_empty() {
-            return serde_json::from_str(stored_reply).map_err(|_| ErrorCode::Storage);
+    let (Some(pid), Some(start)) = (row.pid, row.start_time.as_deref()) else {
+        if !row.reply_json.is_empty() {
+            return serde_json::from_str(&row.reply_json).map_err(|_| ErrorCode::Storage);
         }
         return Ok(ExistingPaneStopReply {
             status: "uncertain".into(),
             request_id: request_id.to_owned(),
-            session_id: session_id.to_owned(),
+            session_id: row.session_id.clone(),
             reason: Some("unknown_liveness".into()),
             pane_closed: None,
             confirm: None,
@@ -1105,32 +1121,34 @@ fn resolve_inflight_or_uncertain(
         ProcessExitState::Alive | ProcessExitState::Unknown => (
             "uncertain",
             Some("unknown_liveness".to_string()),
-            (state == "signalling").then_some("existing_pane_stop_uncertain"),
+            (row.state == "signalling").then_some("existing_pane_stop_uncertain"),
         ),
     };
-    if next_status == "stopped" || state == "signalling" {
+    if next_status == "stopped" || row.state == "signalling" {
         let reply = ExistingPaneStopReply {
             status: next_status.into(),
             request_id: request_id.to_owned(),
-            session_id: session_id.to_owned(),
+            session_id: row.session_id.clone(),
             reason: next_reason,
             pane_closed: None,
             confirm: None,
         };
         store_terminal_stop_reply(
             journal,
-            actor,
-            request_id,
-            input_digest,
-            Some(pid),
-            Some(start),
+            &StopReplyMeta {
+                actor,
+                request_id,
+                input_digest: &row.input_digest,
+                pid: Some(pid),
+                start_time: Some(start),
+                audit_event,
+                now,
+            },
             &reply,
-            audit_event,
-            now,
         )?;
         return Ok(reply);
     }
-    serde_json::from_str(stored_reply).map_err(|_| ErrorCode::Storage)
+    serde_json::from_str(&row.reply_json).map_err(|_| ErrorCode::Storage)
 }
 
 pub(crate) fn lookup_existing_pane_stop(
@@ -1140,44 +1158,33 @@ pub(crate) fn lookup_existing_pane_stop(
     now: i64,
 ) -> Result<ExistingPaneStopReply, ErrorCode> {
     let mut journal = Journal::open_existing(journal_path)?;
-    let row: Option<(String, String, Option<i64>, Option<String>, String, String)> = journal
+    let row: Option<StoredStopRow> = journal
         .db
         .query_row(
             "SELECT input_digest, session_id, pid, start_time, state, reply_json
              FROM existing_pane_stop_requests WHERE actor=?1 AND request_id=?2",
             params![actor, request_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
+                let pid_i64: Option<i64> = r.get(2)?;
+                Ok(StoredStopRow {
+                    input_digest: r.get(0)?,
+                    session_id: r.get(1)?,
+                    pid: pid_i64.and_then(|p| u32::try_from(p).ok()),
+                    start_time: r.get(3)?,
+                    state: r.get(4)?,
+                    reply_json: r.get(5)?,
+                })
             },
         )
         .optional()
         .map_err(metadata_error)?;
-    let Some((input_digest, session_id, pid_i64, start_time, state, reply_json)) = row else {
+    let Some(row) = row else {
         return Err(ErrorCode::NotFound);
     };
-    let pid = pid_i64.and_then(|p| u32::try_from(p).ok());
-    if state == "signalling" || state == "uncertain" {
-        return resolve_inflight_or_uncertain(
-            &mut journal,
-            actor,
-            request_id,
-            &input_digest,
-            &session_id,
-            pid,
-            start_time.as_deref(),
-            &state,
-            &reply_json,
-            now,
-        );
+    if row.state == "signalling" || row.state == "uncertain" {
+        return resolve_inflight_or_uncertain(&mut journal, actor, request_id, &row, now);
     }
-    serde_json::from_str(&reply_json).map_err(|_| ErrorCode::Storage)
+    serde_json::from_str(&row.reply_json).map_err(|_| ErrorCode::Storage)
 }
 
 fn find_pane_with_shell_pid(
@@ -1270,11 +1277,7 @@ fn issue_stop_challenge(
     actor: &str,
     request_id: &str,
     input_digest: &str,
-    session_id: &str,
-    pid: u32,
-    start_time: &str,
-    reason: &str,
-    pane_will_close: bool,
+    target: &ChallengeTarget<'_>,
     now: i64,
 ) -> Result<ExistingPaneStopReply, ErrorCode> {
     let mut nonce = [0u8; 16];
@@ -1284,17 +1287,17 @@ fn issue_stop_challenge(
     let reply = ExistingPaneStopReply {
         status: "confirm_required".into(),
         request_id: request_id.to_owned(),
-        session_id: session_id.to_owned(),
-        reason: Some(reason.to_owned()),
+        session_id: target.session_id.to_owned(),
+        reason: Some(target.reason.to_owned()),
         pane_closed: None,
         confirm: Some(StopChallenge {
-            session_id: session_id.to_owned(),
-            pid,
-            start_time: start_time.to_owned(),
+            session_id: target.session_id.to_owned(),
+            pid: target.pid,
+            start_time: target.start_time.to_owned(),
             expires_at,
             token: token.clone(),
-            reason: reason.to_owned(),
-            pane_will_close,
+            reason: target.reason.to_owned(),
+            pane_will_close: target.pane_will_close,
         }),
     };
     let reply_json = serde_json::to_string(&reply).map_err(|_| ErrorCode::Storage)?;
@@ -1306,13 +1309,30 @@ fn issue_stop_challenge(
     tx.execute(
         "INSERT INTO existing_pane_stop_confirmations(token,actor,session_id,pid,start_time,reason,expires_at,consumed)
          VALUES(?1,?2,?3,?4,?5,?6,?7,0)",
-        params![token, actor, session_id, i64::from(pid), start_time, reason, expires_at],
+        params![
+            token,
+            actor,
+            target.session_id,
+            i64::from(target.pid),
+            target.start_time,
+            target.reason,
+            expires_at
+        ],
     )
     .map_err(metadata_error)?;
     tx.execute(
         "INSERT INTO existing_pane_stop_requests(actor,request_id,input_digest,session_id,pid,start_time,state,reply_json,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,'confirm_required',?7,?8)",
-        params![actor, request_id, input_digest, session_id, i64::from(pid), start_time, reply_json, now],
+        params![
+            actor,
+            request_id,
+            input_digest,
+            target.session_id,
+            i64::from(target.pid),
+            target.start_time,
+            reply_json,
+            now
+        ],
     )
     .map_err(metadata_error)?;
     journal::audit(
@@ -1326,6 +1346,7 @@ fn issue_stop_challenge(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stop_existing_pane(
     journal_path: &Path,
     list_socket: &Path,
@@ -1366,18 +1387,15 @@ pub(crate) fn stop_existing_pane(
         }
         let pid = pid_i64.and_then(|p| u32::try_from(p).ok());
         if state == "signalling" || state == "uncertain" {
-            return resolve_inflight_or_uncertain(
-                &mut journal,
-                actor,
-                request_id,
-                &stored_digest,
-                session_id,
+            let row = StoredStopRow {
+                input_digest: stored_digest,
+                session_id: session_id.to_owned(),
                 pid,
-                start_time.as_deref(),
-                &state,
-                &reply_json,
-                now,
-            );
+                start_time,
+                state,
+                reply_json,
+            };
+            return resolve_inflight_or_uncertain(&mut journal, actor, request_id, &row, now);
         }
         return serde_json::from_str(&reply_json).map_err(|_| ErrorCode::Storage);
     }
@@ -1395,16 +1413,19 @@ pub(crate) fn stop_existing_pane(
             pane_closed: None,
             confirm: None,
         };
+        let event = format!("existing_pane_stop_refused:{reason}");
         store_terminal_stop_reply(
             journal,
-            actor,
-            request_id,
-            &input_digest,
-            pid,
-            start,
+            &StopReplyMeta {
+                actor,
+                request_id,
+                input_digest: &input_digest,
+                pid,
+                start_time: start,
+                audit_event: Some(&event),
+                now,
+            },
             &reply,
-            Some(&format!("existing_pane_stop_refused:{reason}")),
-            now,
         )?;
         Ok(reply)
     };
@@ -1545,11 +1566,13 @@ pub(crate) fn stop_existing_pane(
             actor,
             request_id,
             &input_digest,
-            session_id,
-            info.pid,
-            &info.start_time,
-            reason,
-            pane_will_close,
+            &ChallengeTarget {
+                session_id,
+                pid: info.pid,
+                start_time: &info.start_time,
+                reason,
+                pane_will_close,
+            },
             now,
         );
     }
@@ -1577,11 +1600,13 @@ pub(crate) fn stop_existing_pane(
                         actor,
                         request_id,
                         &input_digest,
-                        session_id,
-                        info.pid,
-                        &info.start_time,
-                        reason,
-                        pane_will_close,
+                        &ChallengeTarget {
+                            session_id,
+                            pid: info.pid,
+                            start_time: &info.start_time,
+                            reason,
+                            pane_will_close,
+                        },
                         now,
                     );
                 }
@@ -1698,14 +1723,16 @@ pub(crate) fn stop_existing_pane(
         };
         store_terminal_stop_reply(
             journal,
-            actor,
-            request_id,
-            &input_digest,
-            Some(info.pid),
-            Some(&info.start_time),
+            &StopReplyMeta {
+                actor,
+                request_id,
+                input_digest: &input_digest,
+                pid: Some(info.pid),
+                start_time: Some(&info.start_time),
+                audit_event: Some(audit_event),
+                now,
+            },
             &reply,
-            Some(audit_event),
-            now,
         )?;
         Ok(reply)
     };
