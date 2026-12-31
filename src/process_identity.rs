@@ -55,6 +55,24 @@ pub fn is_live_owned_pid(proc_root: &std::path::Path, pid: u32) -> bool {
         && i32::try_from(pid).is_ok_and(|p| unsafe { libc::kill(p, 0) } == 0)
 }
 
+/// Whether thread `tid` of `pid` is alive and owned by this user on live `/proc`.
+pub fn is_live_owned_tid(proc_root: &std::path::Path, pid: u32, tid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        proc_root == std::path::Path::new("/proc")
+            && i32::try_from(pid).is_ok_and(|p| {
+                i32::try_from(tid).is_ok_and(|t| {
+                    t > 0 && unsafe { libc::syscall(libc::SYS_tgkill, p, t, 0) } == 0
+                })
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (proc_root, pid, tid);
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
