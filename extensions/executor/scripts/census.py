@@ -39,6 +39,9 @@ LINUX_ONLY_TESTS = {
     "runtime_process::tests::c3_harness_address_report_carries_the_attestation_only_when_resolved_and_current",
     "runtime_process::tests::owned_descendants_fails_closed_on_non_notfound_walk_error",
     "runtime_process::tests::owned_descendants_tracks_fork_tree_excludes_siblings_and_fails_on_cap",
+    "runtime_process::tests::owned_descendants_retries_task_dir_during_exec_and_reports_exited_immediately",
+    "runtime_process::tests::owned_descendants_returns_immediately_when_thread_exited",
+    "journal::proc_reader_tests::read_proc_stat_retries_exec_refuses_when_still_hidden_and_reports_exited_gone",
     "runtime_process::tests::refresh_harness_address_ignores_partial_lookup_errors_and_fires_ready_by_timeout",
     # verify_handoff lineage admission is Linux-only (attestation_unavailable elsewhere).
     "handoff::tests::a11_a12_a13_a14_a15_after_exit_identity_multiplexer_and_harness_address",

@@ -6395,17 +6395,17 @@ fn herdr_existing_pane_end_to_end() {
         }
         return;
     };
-    let lifecycle_sock = dir.path().join("lifecycle.sock");
-    let owner_cred = dir.path().join("owner.proof");
-    let approval_cred = dir.path().join("approval.proof");
+    let lifecycle_sock = dir_path.join("lifecycle.sock");
+    let owner_cred = dir_path.join("owner.proof");
+    let approval_cred = dir_path.join("approval.proof");
     std::fs::write(&owner_cred, "0123456789abcdef0123456789abcdef").unwrap();
     std::fs::write(&approval_cred, "fedcba9876543210fedcba9876543210").unwrap();
     std::fs::set_permissions(&owner_cred, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::set_permissions(&approval_cred, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let runtime_root = dir.path().join("rt");
+    let runtime_root = dir_path.join("rt");
     std::fs::create_dir_all(&runtime_root).unwrap();
     std::fs::set_permissions(&runtime_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let runtime_cfg = dir.path().join("runtime.json");
+    let runtime_cfg = dir_path.join("runtime.json");
     std::fs::write(
         &runtime_cfg,
         serde_json::json!({
@@ -6419,11 +6419,11 @@ fn herdr_existing_pane_end_to_end() {
                 "defaults": []
             },
             "paths": {
-                "journal": dir.path().join("executor.db"),
+                "journal": dir_path.join("executor.db"),
                 "lifecycle_socket": lifecycle_sock,
-                "owner_socket": dir.path().join("owner.sock"),
-                "approval_socket": dir.path().join("approval.sock"),
-                "attribution_socket": dir.path().join("attr.sock"),
+                "owner_socket": dir_path.join("owner.sock"),
+                "approval_socket": dir_path.join("approval.sock"),
+                "attribution_socket": dir_path.join("attr.sock"),
                 "runtime_root": runtime_root,
                 "owner_credential_file": owner_cred,
                 "approval_credential_file": approval_cred
@@ -6432,8 +6432,8 @@ fn herdr_existing_pane_end_to_end() {
             "workspaces": [],
             "bus": {
                 "node": "fixture.node",
-                "register_socket": dir.path().join("reg.sock"),
-                "agent_socket": dir.path().join("agent.sock"),
+                "register_socket": dir_path.join("reg.sock"),
+                "agent_socket": dir_path.join("agent.sock"),
                 "list_socket": list_sock
             }
         })
