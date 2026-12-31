@@ -1024,11 +1024,75 @@ fn prune_stop_records(tx: &Connection, now: i64) -> Result<(), ErrorCode> {
     )
     .map_err(metadata_error)?;
     tx.execute(
-        "DELETE FROM existing_pane_stop_requests WHERE state <> 'signalling' AND updated_at < ?1",
+        "DELETE FROM existing_pane_stop_requests WHERE updated_at < ?1",
         params![cutoff],
     )
     .map_err(metadata_error)?;
     Ok(())
+}
+
+const MAX_CONCURRENT_STOPS: usize = 2;
+
+struct InFlightStop {
+    session_id: String,
+    input_digest: String,
+    result: Mutex<Option<Result<ExistingPaneStopReply, ErrorCode>>>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct StopCoordinator {
+    in_flight: HashMap<(String, String), std::sync::Arc<InFlightStop>>,
+    active_sessions: HashSet<String>,
+}
+
+static STOP_COORDINATOR: OnceLock<Mutex<StopCoordinator>> = OnceLock::new();
+
+fn stop_coordinator() -> &'static Mutex<StopCoordinator> {
+    STOP_COORDINATOR.get_or_init(|| Mutex::new(StopCoordinator::default()))
+}
+
+struct StopExecutionGuard {
+    actor: String,
+    request_id: String,
+    session_id: String,
+    entry: std::sync::Arc<InFlightStop>,
+    finished: bool,
+}
+
+impl StopExecutionGuard {
+    fn complete(mut self, res: &Result<ExistingPaneStopReply, ErrorCode>) {
+        if let Ok(mut slot) = self.entry.result.lock() {
+            *slot = Some(res.clone());
+            self.entry.cv.notify_all();
+        }
+        if let Ok(mut coord) = stop_coordinator().lock() {
+            coord
+                .in_flight
+                .remove(&(self.actor.clone(), self.request_id.clone()));
+            coord.active_sessions.remove(&self.session_id);
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for StopExecutionGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut slot) = self.entry.result.lock() {
+                if slot.is_none() {
+                    *slot = Some(Err(ErrorCode::Storage));
+                    self.entry.cv.notify_all();
+                }
+            }
+            if let Ok(mut coord) = stop_coordinator().lock() {
+                coord
+                    .in_flight
+                    .remove(&(self.actor.clone(), self.request_id.clone()));
+                coord.active_sessions.remove(&self.session_id);
+            }
+        }
+    }
 }
 
 struct StopReplyMeta<'a> {
@@ -1157,6 +1221,21 @@ pub(crate) fn lookup_existing_pane_stop(
     request_id: &str,
     now: i64,
 ) -> Result<ExistingPaneStopReply, ErrorCode> {
+    if let Ok(coord) = stop_coordinator().lock() {
+        if let Some(entry) = coord
+            .in_flight
+            .get(&(actor.to_owned(), request_id.to_owned()))
+        {
+            return Ok(ExistingPaneStopReply {
+                status: "pending".into(),
+                request_id: request_id.to_owned(),
+                session_id: entry.session_id.clone(),
+                reason: Some("still_stopping".into()),
+                pane_closed: None,
+                confirm: None,
+            });
+        }
+    }
     let mut journal = Journal::open_existing(journal_path)?;
     let row: Option<StoredStopRow> = journal
         .db
@@ -1179,7 +1258,14 @@ pub(crate) fn lookup_existing_pane_stop(
         .optional()
         .map_err(metadata_error)?;
     let Some(row) = row else {
-        return Err(ErrorCode::NotFound);
+        return Ok(ExistingPaneStopReply {
+            status: "not_recorded".into(),
+            request_id: request_id.to_owned(),
+            session_id: String::new(),
+            reason: Some("not_recorded".into()),
+            pane_closed: None,
+            confirm: None,
+        });
     };
     if row.state == "signalling" || row.state == "uncertain" {
         return resolve_inflight_or_uncertain(&mut journal, actor, request_id, &row, now);
@@ -1361,6 +1447,96 @@ pub(crate) fn stop_existing_pane(
         return Err(ErrorCode::MalformedFrame);
     }
     let input_digest = stop_input_digest(session_id, confirmation);
+
+    enum CoordAcquire {
+        Owner(StopExecutionGuard),
+        Wait(std::sync::Arc<InFlightStop>),
+        Refuse(&'static str),
+    }
+
+    let acquire = {
+        let mut coord = stop_coordinator().lock().map_err(|_| ErrorCode::Storage)?;
+        if let Some(existing) = coord
+            .in_flight
+            .get(&(actor.to_owned(), request_id.to_owned()))
+        {
+            if existing.input_digest != input_digest {
+                return Err(ErrorCode::RequestConflict);
+            }
+            CoordAcquire::Wait(existing.clone())
+        } else if coord.active_sessions.contains(session_id) {
+            CoordAcquire::Refuse("stop_in_progress")
+        } else if coord.active_sessions.len() >= MAX_CONCURRENT_STOPS {
+            CoordAcquire::Refuse("busy")
+        } else {
+            let entry = std::sync::Arc::new(InFlightStop {
+                session_id: session_id.to_owned(),
+                input_digest: input_digest.clone(),
+                result: Mutex::new(None),
+                cv: std::sync::Condvar::new(),
+            });
+            coord
+                .in_flight
+                .insert((actor.to_owned(), request_id.to_owned()), entry.clone());
+            coord.active_sessions.insert(session_id.to_owned());
+            CoordAcquire::Owner(StopExecutionGuard {
+                actor: actor.to_owned(),
+                request_id: request_id.to_owned(),
+                session_id: session_id.to_owned(),
+                entry,
+                finished: false,
+            })
+        }
+    };
+
+    let guard = match acquire {
+        CoordAcquire::Owner(g) => g,
+        CoordAcquire::Wait(entry) => {
+            let mut slot = entry.result.lock().map_err(|_| ErrorCode::Storage)?;
+            while slot.is_none() {
+                slot = entry.cv.wait(slot).map_err(|_| ErrorCode::Storage)?;
+            }
+            return slot.as_ref().cloned().unwrap_or(Err(ErrorCode::Storage));
+        }
+        CoordAcquire::Refuse(reason) => {
+            return Ok(ExistingPaneStopReply {
+                status: "refused".into(),
+                request_id: request_id.to_owned(),
+                session_id: session_id.to_owned(),
+                reason: Some(reason.into()),
+                pane_closed: None,
+                confirm: None,
+            });
+        }
+    };
+
+    let res = stop_existing_pane_inner(
+        journal_path,
+        list_socket,
+        session_id,
+        actor,
+        request_id,
+        &input_digest,
+        confirmation,
+        now,
+        sockets,
+    );
+    guard.complete(&res);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stop_existing_pane_inner(
+    journal_path: &Path,
+    list_socket: &Path,
+    session_id: &str,
+    actor: &str,
+    request_id: &str,
+    input_digest: &str,
+    confirmation: Option<&StopConfirmationInput>,
+    now: i64,
+    sockets: &[PathBuf],
+) -> Result<ExistingPaneStopReply, ErrorCode> {
     let mut journal = Journal::open_existing(journal_path)?;
 
     if let Some((stored_digest, pid_i64, start_time, state, reply_json)) = journal
@@ -1442,6 +1618,12 @@ pub(crate) fn stop_existing_pane(
         }
         Err(ErrorCode::DeadlineExpired) => {
             return refuse(&mut journal, "search_timeout", None, None)
+        }
+        Err(ErrorCode::SocketUnavailable | ErrorCode::MalformedFrame) => {
+            return refuse(&mut journal, "daemon_unavailable", None, None)
+        }
+        Err(ErrorCode::InvalidConfiguration) => {
+            return refuse(&mut journal, "list_socket_unconfigured", None, None)
         }
         Err(other) => return Err(other),
     };
@@ -1635,6 +1817,14 @@ pub(crate) fn stop_existing_pane(
                     Some(&info.start_time),
                 );
             }
+            Err(ErrorCode::SocketUnavailable | ErrorCode::MalformedFrame) => {
+                return refuse(
+                    &mut journal,
+                    "daemon_unavailable",
+                    Some(info.pid),
+                    Some(&info.start_time),
+                );
+            }
             Err(other) => return Err(other),
         }
     }
@@ -1648,13 +1838,24 @@ pub(crate) fn stop_existing_pane(
             Some(&info.start_time),
         );
     }
-    let pane_ok = verify_pane_process(
+    let pane_ok = match verify_pane_process(
         &matched.socket,
         &matched.pane_id,
         info.pid,
         &info.start_time,
         Instant::now() + RPC_BUDGET,
-    )?;
+    ) {
+        Ok(ok) => ok,
+        Err(ErrorCode::DeadlineExpired) => {
+            return refuse(
+                &mut journal,
+                "search_timeout",
+                Some(info.pid),
+                Some(&info.start_time),
+            );
+        }
+        Err(_) => false,
+    };
     if !pane_ok {
         return refuse(
             &mut journal,
@@ -3183,5 +3384,579 @@ mod tests {
         unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGTERM) };
         stop_fake_daemon(&lsock);
         hd.join().unwrap();
+    }
+
+    #[test]
+    fn stop_table_b_signal_count_actor_session_bounds_recheck_and_group() {
+        let root = tempfile::tempdir().unwrap();
+        let jpath = test_journal(root.path());
+        let mut j = Journal::open_existing(&jpath).unwrap();
+        set_all(&mut j, true, "owner", "r-on", 100).unwrap();
+
+        // 1. Signal-counting fake agent + group-signal child (child keeps SIGINT=SIG_DFL).
+        // If killpg were used, the child would die; signalling agent_pid only keeps child alive.
+        let sig_log = root.path().join("sig.log");
+        let child_pid_file = root.path().join("grp_child.pid");
+        let ready = root.path().join("py.ready");
+        let py_script = [
+            "import signal, subprocess, sys, time, pathlib",
+            &format!(
+                "pathlib.Path({:?}).write_text(str(subprocess.Popen(['sleep', '30']).pid))",
+                child_pid_file.to_string_lossy()
+            ),
+            "def h(signum, _):",
+            &format!(
+                "    open({:?}, 'a').write(f'{{signum}}\\n')",
+                sig_log.to_string_lossy()
+            ),
+            "    if signum == signal.SIGTERM:",
+            "        sys.exit(0)",
+            "signal.signal(signal.SIGINT, h)",
+            "signal.signal(signal.SIGTERM, h)",
+            &format!(
+                "pathlib.Path({:?}).write_text('1')",
+                ready.to_string_lossy()
+            ),
+            "while True:",
+            "    time.sleep(0.1)",
+        ]
+        .join("\n");
+        let mut py = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(&py_script)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let d = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < d {
+            if let Ok(Some(st)) = py.try_wait() {
+                let mut err = String::new();
+                if let Some(mut s) = py.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                panic!("python fake agent exited early ({st}): {err}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "python fake agent did not start");
+        let py_pid = py.id();
+        let py_start = process_start(py_pid).unwrap().to_string();
+        let grp_child_pid: u32 = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let lsock = root.path().join("l.sock");
+        let hsock = fake_herdr_sock(root.path(), "hb");
+        let py_start_c = py_start.clone();
+        let hd = spawn_fake_daemon(&lsock, move |_| {
+            daemon_payload("s1", py_pid, &py_start_c, 1, "working")
+        });
+        let hh = spawn_fake_herdr(&hsock, move |method, _| match method {
+            "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
+            "pane.process_info" => serde_json::json!({
+                "process_info": { "shell_pid": 1, "foreground_processes": [{"pid": py_pid}] }
+            }),
+            _ => serde_json::json!({}),
+        });
+
+        // Token bound to actor="owner" and session="s1"
+        let chal = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-c",
+            None,
+            101,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap();
+        assert_eq!(chal.status, "confirm_required");
+        let c = chal.confirm.unwrap();
+        let conf = StopConfirmationInput {
+            pid: c.pid,
+            start_time: c.start_time.clone(),
+            expires_at: c.expires_at,
+            token: c.token.clone(),
+        };
+
+        // Other actor refused
+        let other_actor = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "other-owner",
+            "req-oa",
+            Some(&conf),
+            102,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap();
+        assert_eq!(other_actor.status, "refused");
+        assert_eq!(other_actor.reason.as_deref(), Some("confirmation_mismatch"));
+
+        // Other session refused
+        let lsock_s2 = root.path().join("l_s2.sock");
+        let py_start_c2 = py_start.clone();
+        let hd_s2 = spawn_fake_daemon(&lsock_s2, move |_| {
+            daemon_payload("s2", py_pid, &py_start_c2, 1, "working")
+        });
+        let other_sess = stop_existing_pane(
+            &jpath,
+            &lsock_s2,
+            "s2",
+            "owner",
+            "req-os",
+            Some(&conf),
+            103,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap();
+        assert_eq!(other_sess.status, "refused");
+        assert_eq!(other_sess.reason.as_deref(), Some("confirmation_mismatch"));
+        stop_fake_daemon(&lsock_s2);
+        hd_s2.join().unwrap();
+
+        // Missing activity_state field in daemon JSON -> confirm_required(activity_unknown)
+        let lsock_nofield = root.path().join("l_nf.sock");
+        let py_start_c3 = py_start.clone();
+        let hd_nf = spawn_fake_daemon(&lsock_nofield, move |_| {
+            serde_json::json!({
+                "recipients": [{
+                    "address": "s1@test-host",
+                    "process_liveness": {
+                        "state": "live",
+                        "reason": "identity_match",
+                        "pid": py_pid,
+                        "start_time": py_start_c3,
+                        "shared_pid_count": 1
+                    }
+                }],
+                "truncated": false
+            })
+        });
+        let nf_res = stop_existing_pane(
+            &jpath,
+            &lsock_nofield,
+            "s1",
+            "owner",
+            "req-nf",
+            None,
+            104,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap();
+        assert_eq!(nf_res.status, "confirm_required");
+        assert_eq!(nf_res.reason.as_deref(), Some("activity_unknown"));
+        stop_fake_daemon(&lsock_nofield);
+        hd_nf.join().unwrap();
+
+        // Crash after committing signalling -> lookup & replay send 0 signals!
+        CRASH_AFTER_SIGNALLING_COMMIT.with(|f| f.set(true));
+        let _ = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-crash0",
+            Some(&conf),
+            105,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap_err();
+        CRASH_AFTER_SIGNALLING_COMMIT.with(|f| f.set(false));
+        let lk = lookup_existing_pane_stop(&jpath, "owner", "req-crash0", 106).unwrap();
+        assert_eq!(lk.status, "uncertain");
+        let rp = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-crash0",
+            Some(&conf),
+            107,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap();
+        assert_eq!(rp.status, "uncertain");
+        assert!(
+            !sig_log.exists(),
+            "lookup/replay of crashed stop must send 0 signals"
+        );
+
+        // Pane drops right before SIGINT -> refused(not_in_pane), 0 signals
+        let hsock_pre_int = fake_herdr_sock(root.path(), "h_pre_int");
+        let calls_int = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_int_c = calls_int.clone();
+        let hh_pre_int = spawn_fake_herdr(&hsock_pre_int, move |method, _| match method {
+            "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
+            "pane.process_info" => {
+                let n = calls_int_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let fg = if n < 2 {
+                    serde_json::json!([{"pid": py_pid}])
+                } else {
+                    serde_json::json!([])
+                };
+                serde_json::json!({"process_info": { "shell_pid": 1, "foreground_processes": fg }})
+            }
+            _ => serde_json::json!({}),
+        });
+        let chal2 = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-c2",
+            None,
+            108,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap()
+        .confirm
+        .unwrap();
+        let conf2 = StopConfirmationInput {
+            pid: chal2.pid,
+            start_time: chal2.start_time,
+            expires_at: chal2.expires_at,
+            token: chal2.token,
+        };
+        clear_cache_session("s1");
+        let pre_int_res = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-pre-int",
+            Some(&conf2),
+            109,
+            std::slice::from_ref(&hsock_pre_int),
+        )
+        .unwrap();
+        assert_eq!(pre_int_res.status, "refused");
+        assert_eq!(pre_int_res.reason.as_deref(), Some("not_in_pane"));
+        assert!(
+            !sig_log.exists(),
+            "pane change before SIGINT must send 0 signals"
+        );
+        stop_fake_herdr(&hsock_pre_int);
+        hh_pre_int.join().unwrap();
+
+        // Pane drops right before SIGTERM (after SIGINT) -> uncertain(not_in_pane), only 1 SIGINT, 0 SIGTERM
+        let hsock_pre_term = fake_herdr_sock(root.path(), "h_pre_term");
+        let calls_term = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_term_c = calls_term.clone();
+        let hh_pre_term = spawn_fake_herdr(&hsock_pre_term, move |method, _| match method {
+            "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
+            "pane.process_info" => {
+                let n = calls_term_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let fg = if n < 3 {
+                    serde_json::json!([{"pid": py_pid}])
+                } else {
+                    serde_json::json!([])
+                };
+                serde_json::json!({"process_info": { "shell_pid": 1, "foreground_processes": fg }})
+            }
+            _ => serde_json::json!({}),
+        });
+        let chal3 = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-c3",
+            None,
+            110,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap()
+        .confirm
+        .unwrap();
+        let conf3 = StopConfirmationInput {
+            pid: chal3.pid,
+            start_time: chal3.start_time,
+            expires_at: chal3.expires_at,
+            token: chal3.token,
+        };
+        clear_cache_session("s1");
+        let pre_term_res = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-pre-term",
+            Some(&conf3),
+            111,
+            std::slice::from_ref(&hsock_pre_term),
+        )
+        .unwrap();
+        assert_eq!(pre_term_res.status, "uncertain");
+        assert_eq!(pre_term_res.reason.as_deref(), Some("not_in_pane"));
+        let sigs_after_pre_term = std::fs::read_to_string(&sig_log).unwrap_or_default();
+        assert_eq!(
+            sigs_after_pre_term.lines().count(),
+            1,
+            "must receive only SIGINT, not SIGTERM: {sigs_after_pre_term}"
+        );
+        stop_fake_herdr(&hsock_pre_term);
+        hh_pre_term.join().unwrap();
+
+        // Full stop: SIGINT ignored -> SIGTERM exits python agent, and group child (SIGINT=SIG_DFL) SURVIVES!
+        let chal4 = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-c4",
+            None,
+            112,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap()
+        .confirm
+        .unwrap();
+        let conf4 = StopConfirmationInput {
+            pid: chal4.pid,
+            start_time: chal4.start_time,
+            expires_at: chal4.expires_at,
+            token: chal4.token,
+        };
+        clear_cache_session("s1");
+        let final_res = stop_existing_pane(
+            &jpath,
+            &lsock,
+            "s1",
+            "owner",
+            "req-final",
+            Some(&conf4),
+            113,
+            std::slice::from_ref(&hsock),
+        )
+        .unwrap();
+        assert_eq!(final_res.status, "stopped");
+        assert!(
+            process_start(grp_child_pid).is_some(),
+            "child with SIGINT=SIG_DFL in agent group must survive"
+        );
+
+        unsafe { libc::kill(grp_child_pid as libc::pid_t, libc::SIGTERM) };
+        let _ = py.wait();
+        stop_fake_daemon(&lsock);
+        hd.join().unwrap();
+        stop_fake_herdr(&hsock);
+        hh.join().unwrap();
+    }
+
+    #[test]
+    fn stop_concurrency_limit_same_session_same_id_and_pending_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let jpath = test_journal(root.path());
+        let mut j = Journal::open_existing(&jpath).unwrap();
+        set_all(&mut j, true, "owner", "r-on", 100).unwrap();
+
+        // Two slow agents that ignore SIGINT (take >=2s) and exit on SIGTERM.
+        let mut c1 = spawn_signal_test_child(
+            "trap '' INT; trap 'exit 0' TERM; while :; do sleep 1; done",
+            &root.path().join("r1"),
+        );
+        let mut c2 = spawn_signal_test_child(
+            "trap '' INT; trap 'exit 0' TERM; while :; do sleep 1; done",
+            &root.path().join("r2"),
+        );
+        let (p1, p2) = (c1.id(), c2.id());
+        let (s1, s2) = (
+            process_start(p1).unwrap().to_string(),
+            process_start(p2).unwrap().to_string(),
+        );
+
+        let ls1 = root.path().join("l1.sock");
+        let ls2 = root.path().join("l2.sock");
+        let hs1 = fake_herdr_sock(root.path(), "h1");
+        let hs2 = fake_herdr_sock(root.path(), "h2");
+        let hd1 = spawn_fake_daemon(&ls1, move |_| daemon_payload("sess-1", p1, &s1, 1, "idle"));
+        let hd2 = spawn_fake_daemon(&ls2, move |_| daemon_payload("sess-2", p2, &s2, 1, "idle"));
+        let hh1 = spawn_fake_herdr(&hs1, move |m, _| match m {
+            "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
+            "pane.process_info" => {
+                serde_json::json!({"process_info": {"shell_pid": 1, "foreground_processes": [{"pid": p1}]}})
+            }
+            _ => serde_json::json!({}),
+        });
+        let hh2 = spawn_fake_herdr(&hs2, move |m, _| match m {
+            "pane.list" => serde_json::json!({"panes":[{"pane_id":"w1:p1"}]}),
+            "pane.process_info" => {
+                serde_json::json!({"process_info": {"shell_pid": 1, "foreground_processes": [{"pid": p2}]}})
+            }
+            _ => serde_json::json!({}),
+        });
+
+        let jpath_c1 = jpath.clone();
+        let ls1_c = ls1.clone();
+        let hs1_c = hs1.clone();
+        let t1 = std::thread::spawn(move || {
+            stop_existing_pane(
+                &jpath_c1,
+                &ls1_c,
+                "sess-1",
+                "owner",
+                "req-c1",
+                None,
+                200,
+                std::slice::from_ref(&hs1_c),
+            )
+            .unwrap()
+        });
+        let jpath_c2 = jpath.clone();
+        let ls2_c = ls2.clone();
+        let hs2_c = hs2.clone();
+        let t2 = std::thread::spawn(move || {
+            stop_existing_pane(
+                &jpath_c2,
+                &ls2_c,
+                "sess-2",
+                "owner",
+                "req-c2",
+                None,
+                200,
+                std::slice::from_ref(&hs2_c),
+            )
+            .unwrap()
+        });
+
+        // Wait until both stops are in-flight in STOP_COORDINATOR.
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_deadline {
+            let count = stop_coordinator().lock().unwrap().active_sessions.len();
+            if count == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(stop_coordinator().lock().unwrap().active_sessions.len(), 2);
+
+        // 1. Third stop refused as busy; unrelated get_policy stays fast (< 500ms).
+        let t_pol = Instant::now();
+        let _ = get_policy(&j.db, Some("sess-1")).unwrap();
+        assert!(t_pol.elapsed() < Duration::from_millis(500));
+        let busy_res = stop_existing_pane(
+            &jpath,
+            &ls1,
+            "sess-3",
+            "owner",
+            "req-c3",
+            None,
+            201,
+            std::slice::from_ref(&hs1),
+        )
+        .unwrap();
+        assert_eq!(busy_res.status, "refused");
+        assert_eq!(busy_res.reason.as_deref(), Some("busy"));
+
+        // 2. Different request_id on sess-1 refused as stop_in_progress.
+        let dup_sess = stop_existing_pane(
+            &jpath,
+            &ls1,
+            "sess-1",
+            "owner",
+            "req-c1-other",
+            None,
+            201,
+            std::slice::from_ref(&hs1),
+        )
+        .unwrap();
+        assert_eq!(dup_sess.status, "refused");
+        assert_eq!(dup_sess.reason.as_deref(), Some("stop_in_progress"));
+
+        // 3. Lookup while running returns pending(still_stopping) and writes 0 uncertain audit rows.
+        let pending_lk = lookup_existing_pane_stop(&jpath, "owner", "req-c1", 201).unwrap();
+        assert_eq!(pending_lk.status, "pending");
+        assert_eq!(pending_lk.reason.as_deref(), Some("still_stopping"));
+        let uncertain_audits: i64 =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM audit WHERE event='existing_pane_stop_uncertain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(uncertain_audits, 0);
+
+        // 4. Same (actor, request_id) sent concurrently waits for first caller and returns same stopped result.
+        let jpath_dup = jpath.clone();
+        let ls1_dup = ls1.clone();
+        let hs1_dup = hs1.clone();
+        let t1_dup = std::thread::spawn(move || {
+            stop_existing_pane(
+                &jpath_dup,
+                &ls1_dup,
+                "sess-1",
+                "owner",
+                "req-c1",
+                None,
+                201,
+                std::slice::from_ref(&hs1_dup),
+            )
+            .unwrap()
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let r1_dup = t1_dup.join().unwrap();
+        assert_eq!(r1.status, "stopped");
+        assert_eq!(r2.status, "stopped");
+        assert_eq!(r1_dup, r1);
+
+        // 5. Unrecorded lookup returns not_recorded; daemon unavailable returns refused(daemon_unavailable).
+        let unrec = lookup_existing_pane_stop(&jpath, "owner", "never-sent", 205).unwrap();
+        assert_eq!(unrec.status, "not_recorded");
+        let missing_lsock = root.path().join("missing-daemon.sock");
+        let daem_err = stop_existing_pane(
+            &jpath,
+            &missing_lsock,
+            "sess-1",
+            "owner",
+            "req-daem",
+            None,
+            206,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(daem_err.status, "refused");
+        assert_eq!(daem_err.reason.as_deref(), Some("daemon_unavailable"));
+
+        // 6. Nit: stale crashed 'signalling' row older than 7 days is pruned.
+        {
+            let tx =
+                j.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+            tx.execute(
+                "INSERT INTO existing_pane_stop_requests(actor,request_id,input_digest,session_id,pid,start_time,state,reply_json,updated_at)
+                 VALUES('owner','stale-sig','d','s1',1,'1','signalling','',10)",
+                [],
+            ).unwrap();
+            prune_stop_records(&tx, 10 + STOP_RETENTION_SECS + 1).unwrap();
+            tx.commit().unwrap();
+            let left: i64 =
+                j.db.query_row(
+                    "SELECT COUNT(*) FROM existing_pane_stop_requests WHERE request_id='stale-sig'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0);
+        }
+
+        let _ = c1.wait();
+        let _ = c2.wait();
+        stop_fake_daemon(&ls1);
+        stop_fake_daemon(&ls2);
+        hd1.join().unwrap();
+        hd2.join().unwrap();
+        stop_fake_herdr(&hs1);
+        stop_fake_herdr(&hs2);
+        hh1.join().unwrap();
+        hh2.join().unwrap();
     }
 }

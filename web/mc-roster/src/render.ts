@@ -2295,7 +2295,7 @@ export class RosterRenderer {
           cancelBtn.addEventListener("click", cb.onExistingStop.cancel);
           confirmRow.append(confirmBtn, cancelBtn);
           stopBox.appendChild(confirmRow);
-        } else if (cb.existingStop.stage === "uncertain" && cb.onExistingStop) {
+        } else if ((cb.existingStop.stage === "uncertain" || cb.existingStop.stage === "pending") && cb.onExistingStop) {
           const checkBtn = el("button", "mc-btn mc-btn-small", "Check result");
           checkBtn.type = "button";
           checkBtn.addEventListener("click", cb.onExistingStop.check);
