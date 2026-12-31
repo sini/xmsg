@@ -5759,9 +5759,11 @@ os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
 s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(64)
 log = open(root + "/rpc.log", "a", buffering=1)
 kids = {}
+held = threading.Event()
 def hold():
-    db = sqlite3.connect(journal, isolation_level=None)
+    db = sqlite3.connect(journal, isolation_level=None, timeout=60)
     db.execute("BEGIN"); db.execute("SELECT count(*) FROM executions").fetchall()
+    log.write("journal held\n"); held.set()
     time.sleep(HOLD); db.execute("ROLLBACK")
 def serve(c):
     f = c.makefile("rwb"); q = json.loads(f.readline()); m = q["method"]; p = q["params"]; r = {}
@@ -5772,7 +5774,7 @@ def serve(c):
         k = subprocess.Popen(p["root"]["command"], cwd=p["root"]["cwd"], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         i = "w1:p%d" % (len(kids) + 1); kids[i] = k
         if mode == "busy" and len(kids) == 1:
-            threading.Thread(target=hold, daemon=True).start(); time.sleep(0.2)
+            threading.Thread(target=hold, daemon=True).start(); held.wait()
         r = {"layout": {"root": {"pane_id": i}}}
     elif m == "pane.process_info": r = {"process_info": {"shell_pid": kids[p["pane_id"]].pid}}
     elif m == "pane.close":
@@ -5861,6 +5863,7 @@ fn rv_start(mode: &str, hold: &str, timeout: u64) -> (Fixture, HerdrServerGuard,
 fn rv_commit_busy_once_launches_once() {
     let (_f, _g, s) = rv_start("busy", "1.5", 20_000);
     std::thread::sleep(Duration::from_secs(8));
+    assert_eq!(s.count("journal held"), 1, "the commit was never blocked");
     assert_eq!(
         s.count("layout.apply"),
         1,
@@ -5876,6 +5879,7 @@ fn rv_commit_failure_leaves_no_teammate() {
     while s.live() != "0" && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert_eq!(s.count("journal held"), 1, "the commit was never blocked");
     assert_eq!(s.live(), "0", "teammate left alive after commit failure");
 }
 
