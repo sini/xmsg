@@ -1080,6 +1080,16 @@ function decodeOutgoing(value: unknown): OutgoingAttribution | undefined {
   return outgoing;
 }
 
+export interface ExistingStopChallenge {
+  session_id: string;
+  pid: number;
+  start_time: string;
+  expires_at: number;
+  token: string;
+  reason: string;
+  pane_will_close: boolean;
+}
+
 export type ServerMessage =
   | LabelResult
   | {
@@ -1130,6 +1140,18 @@ export type ServerMessage =
   | { v: 1; type: "pane_view"; re: number; node: string; session_id: string; generation: number; text: string; truncated: boolean }
   | { v: 1; type: "existing_pane_view"; re: number; node: string; session_id: string; text: string; truncated: boolean; unlocked_by: string }
   | { v: 1; type: "existing_pane_policy"; re: number; node: string; session_id: string | null; enabled: boolean; all_enabled: boolean; session_override: string | null; unlocked_by: string | null }
+  | {
+      v: 1;
+      type: "existing_pane_stop_result";
+      re: number;
+      node: string;
+      status: "stopped" | "confirm_required" | "refused" | "uncertain";
+      request_id: string;
+      session_id: string;
+      reason: string | null;
+      pane_closed: boolean | null;
+      confirm: ExistingStopChallenge | null;
+    }
   | {
       v: 1;
       type: "choice_view";
@@ -2176,6 +2198,47 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         all_enabled: asBool(o.all_enabled, "existing_pane_policy.all_enabled"),
         session_override: o.session_override === null ? null : asString(o.session_override, "existing_pane_policy.session_override"),
         unlocked_by: o.unlocked_by === null ? null : asString(o.unlocked_by, "existing_pane_policy.unlocked_by"),
+      };
+    }
+    case "existing_pane_stop_result": {
+      asObject(
+        o,
+        "existing_pane_stop_result",
+        new Set(["v", "type", "re", "node", "status", "request_id", "session_id", "reason", "pane_closed", "confirm"]),
+      );
+      const status = asEnum(
+        o.status,
+        new Set(["stopped", "confirm_required", "refused", "uncertain"] as const),
+        "existing_pane_stop_result.status",
+      );
+      let confirm: ExistingStopChallenge | null = null;
+      if (o.confirm !== null && o.confirm !== undefined) {
+        const c = asObject(
+          o.confirm,
+          "existing_pane_stop_result.confirm",
+          new Set(["session_id", "pid", "start_time", "expires_at", "token", "reason", "pane_will_close"]),
+        );
+        confirm = {
+          session_id: asString(c.session_id, "existing_pane_stop_result.confirm.session_id"),
+          pid: asInt(c.pid, "existing_pane_stop_result.confirm.pid", 1),
+          start_time: asString(c.start_time, "existing_pane_stop_result.confirm.start_time"),
+          expires_at: asInt(c.expires_at, "existing_pane_stop_result.confirm.expires_at", 0),
+          token: asString(c.token, "existing_pane_stop_result.confirm.token"),
+          reason: asString(c.reason, "existing_pane_stop_result.confirm.reason"),
+          pane_will_close: asBool(c.pane_will_close, "existing_pane_stop_result.confirm.pane_will_close"),
+        };
+      }
+      return {
+        v: 1 as const,
+        type: "existing_pane_stop_result" as const,
+        re: asInt(o.re, "existing_pane_stop_result.re", 1),
+        node: asString(o.node, "existing_pane_stop_result.node"),
+        status,
+        request_id: asString(o.request_id, "existing_pane_stop_result.request_id"),
+        session_id: asString(o.session_id, "existing_pane_stop_result.session_id"),
+        reason: o.reason === null || o.reason === undefined ? null : asString(o.reason, "existing_pane_stop_result.reason"),
+        pane_closed: o.pane_closed === null || o.pane_closed === undefined ? null : asBool(o.pane_closed, "existing_pane_stop_result.pane_closed"),
+        confirm,
       };
     }
     case "live_rows": {

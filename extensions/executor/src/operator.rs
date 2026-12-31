@@ -51,6 +51,16 @@ enum Invocation {
         session_id: String,
         mode: crate::existing_pane::OverrideMode,
     },
+    ExistingPaneStop {
+        config: PathBuf,
+        session_id: String,
+        request_id: String,
+        confirmation: Option<crate::existing_pane::StopConfirmationInput>,
+    },
+    ExistingPaneStopLookup {
+        config: PathBuf,
+        request_id: String,
+    },
     Version,
 }
 fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, ErrorCode> {
@@ -111,6 +121,70 @@ fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, Er
                     session_id,
                     mode,
                 });
+            }
+            Some("stop") if args.len() >= 5 => {
+                let mut session_id: Option<String> = None;
+                let mut request_id: Option<String> = None;
+                let mut token: Option<String> = None;
+                let mut pid: Option<u32> = None;
+                let mut start_time: Option<String> = None;
+                let mut expires_at: Option<i64> = None;
+                let mut i = 4usize;
+                while i < args.len() {
+                    let key = args[i].to_str().ok_or(ErrorCode::MalformedFrame)?;
+                    let val = args
+                        .get(i + 1)
+                        .and_then(|v| v.to_str())
+                        .ok_or(ErrorCode::MalformedFrame)?;
+                    match key {
+                        "--session" => session_id = Some(val.to_owned()),
+                        "--request-id" => request_id = Some(val.to_owned()),
+                        "--confirm-token" => token = Some(val.to_owned()),
+                        "--confirm-pid" => {
+                            pid = Some(val.parse().map_err(|_| ErrorCode::MalformedFrame)?)
+                        }
+                        "--confirm-start" => start_time = Some(val.to_owned()),
+                        "--confirm-expires" => {
+                            expires_at = Some(val.parse().map_err(|_| ErrorCode::MalformedFrame)?)
+                        }
+                        _ => return Err(ErrorCode::MalformedFrame),
+                    }
+                    i += 2;
+                }
+                let session_id = session_id.ok_or(ErrorCode::MalformedFrame)?;
+                let request_id = match request_id {
+                    Some(id) => id,
+                    None => {
+                        let mut nonce = [0u8; 16];
+                        getrandom::fill(&mut nonce).map_err(|_| ErrorCode::Storage)?;
+                        hex::encode(nonce)
+                    }
+                };
+                let confirmation = match (token, pid, start_time, expires_at) {
+                    (None, None, None, None) => None,
+                    (Some(token), Some(pid), Some(start_time), Some(expires_at)) => {
+                        Some(crate::existing_pane::StopConfirmationInput {
+                            pid,
+                            start_time,
+                            expires_at,
+                            token,
+                        })
+                    }
+                    _ => return Err(ErrorCode::MalformedFrame),
+                };
+                return Ok(Invocation::ExistingPaneStop {
+                    config,
+                    session_id,
+                    request_id,
+                    confirmation,
+                });
+            }
+            Some("stop-status") if args.len() == 6 && args[4] == "--request-id" => {
+                let request_id = args[5]
+                    .to_str()
+                    .ok_or(ErrorCode::MalformedFrame)?
+                    .to_owned();
+                return Ok(Invocation::ExistingPaneStopLookup { config, request_id });
             }
             _ => return Err(ErrorCode::InvalidConfiguration),
         }
@@ -339,6 +413,48 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), ErrorCod
             println!(
                 "{}",
                 serde_json::to_string(&policy).map_err(|_| ErrorCode::Storage)?
+            );
+            Ok(())
+        }
+        Invocation::ExistingPaneStop {
+            config,
+            session_id,
+            request_id,
+            confirmation,
+        } => {
+            let configuration = RuntimeConfig::read(&config)?;
+            let req = serde_json::json!({
+                "existing_pane_stop": {
+                    "session_id": session_id,
+                    "request_id": request_id,
+                    "confirmation": confirmation,
+                }
+            });
+            let reply: crate::existing_pane::ExistingPaneStopReply =
+                crate::existing_pane::exchange_lifecycle_with_timeout(
+                    &configuration.paths.lifecycle_socket,
+                    &req,
+                    std::time::Duration::from_secs(15),
+                )?;
+            println!(
+                "{}",
+                serde_json::to_string(&reply).map_err(|_| ErrorCode::Storage)?
+            );
+            Ok(())
+        }
+        Invocation::ExistingPaneStopLookup { config, request_id } => {
+            let configuration = RuntimeConfig::read(&config)?;
+            let req = serde_json::json!({
+                "existing_pane_stop_lookup": { "request_id": request_id }
+            });
+            let reply: crate::existing_pane::ExistingPaneStopReply =
+                crate::existing_pane::exchange_lifecycle(
+                    &configuration.paths.lifecycle_socket,
+                    &req,
+                )?;
+            println!(
+                "{}",
+                serde_json::to_string(&reply).map_err(|_| ErrorCode::Storage)?
             );
             Ok(())
         }

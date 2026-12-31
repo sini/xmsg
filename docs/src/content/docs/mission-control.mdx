@@ -1913,6 +1913,26 @@ the TUI. Pane reads are audited with metadata. The collector retains no pane
 text and prunes local and remote pane audit rows older than seven days during
 hourly maintenance. This view is local to the collector's configured executor.
 
+### Watch and stop an unmanaged herdr session
+
+Owner-started `claude`, `agy`, and standalone `codex` sessions in local `herdr` panes
+can be opted into read-only **Watch pane** and **Stop** from the session panel
+(`Herdr pane (unmanaged)`), both off by default.
+
+- **What Stop does:** Signals only the agent process (`SIGINT`, wait `2s`, then
+  `SIGTERM` and wait up to `10s`; never `SIGKILL`), leaving the shell, pane, tab,
+  and `herdr` server running.
+- **When confirmation is required:** If work is in progress (including running
+  subagents or background work), if the activity state is unknown, or if the agent
+  process is the pane's own `shell_pid` (in which case stopping it closes the
+  pane), Mission Control asks you to confirm before signaling.
+- **Codex limit:** Shared `codex app-server` sessions (where multiple sessions share
+  one process) refuse both pane view and Stop.
+- **Uncertain result:** If the process has not exited within the signal windows or
+  its exit state cannot be verified, Stop reports **Uncertain**; reconnecting or
+  clicking **Check result** looks up the recorded `request_id` without sending a
+  second stop.
+
 ## Views
 
 - **Roster**: live node reachability, endpoint descriptors, coarse activity, and per-node detail.

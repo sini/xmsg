@@ -22,6 +22,8 @@ import {
   endpointSelection,
   executorSelection,
   existingPaneUnavailableReason,
+  existingStopConfirmReason,
+  existingStopRefusalReason,
   sessionPanel,
 } from "./session-panel.ts";
 import type { TreeSelection } from "./session-panel.ts";
@@ -197,6 +199,25 @@ export interface RenderCallbacks {
   onExistingPaneSet?: {
     setAll: (enabled: boolean) => void;
     setSession: (mode: "on" | "off" | "unset") => void;
+  };
+  existingStop?: {
+    stage: "pending" | "confirm" | "stopped" | "refused" | "uncertain";
+    message: string;
+    confirm?: {
+      session_id: string;
+      pid: number;
+      start_time: string;
+      expires_at: number;
+      token: string;
+      reason: string;
+      pane_will_close: boolean;
+    };
+  } | null;
+  onExistingStop?: {
+    request: () => void;
+    confirm: () => void;
+    cancel: () => void;
+    check: () => void;
   };
   onTogglePane?: () => void;
   harness?: HarnessControls;
@@ -2243,13 +2264,45 @@ export class RosterRenderer {
       pane.appendChild(el("p", "mc-muted", cb.existingPanePolicyError));
     }
     if (cb.onTogglePane && !paneUnavailable) {
+      const actions = el("div", "mc-actions");
       const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");
       button.dataset.keep = "pane-btn";
       button.type = "button";
       button.setAttribute("data-pane-toggle", "");
       button.setAttribute("aria-expanded", String(Boolean(cb.pane)));
       button.addEventListener("click", cb.onTogglePane);
-      pane.appendChild(button);
+      actions.appendChild(button);
+      if (isExisting && cb.onExistingStop) {
+        const stopBtn = el("button", "mc-btn", "Stop");
+        stopBtn.type = "button";
+        stopBtn.setAttribute("data-existing-stop", "");
+        stopBtn.disabled = cb.existingStop?.stage === "pending";
+        stopBtn.addEventListener("click", cb.onExistingStop.request);
+        actions.appendChild(stopBtn);
+      }
+      pane.appendChild(actions);
+      if (isExisting && cb.existingStop) {
+        const stopBox = el("div", "mc-note");
+        stopBox.appendChild(el("p", "mc-muted", cb.existingStop.message));
+        if (cb.existingStop.stage === "confirm" && cb.existingStop.confirm && cb.onExistingStop) {
+          const confirmRow = el("div", "mc-actions");
+          const confirmBtn = el("button", "mc-btn mc-btn-danger", "Confirm stop");
+          confirmBtn.type = "button";
+          confirmBtn.setAttribute("data-existing-stop-confirm", "");
+          confirmBtn.addEventListener("click", cb.onExistingStop.confirm);
+          const cancelBtn = el("button", "mc-btn", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", cb.onExistingStop.cancel);
+          confirmRow.append(confirmBtn, cancelBtn);
+          stopBox.appendChild(confirmRow);
+        } else if (cb.existingStop.stage === "uncertain" && cb.onExistingStop) {
+          const checkBtn = el("button", "mc-btn mc-btn-small", "Check result");
+          checkBtn.type = "button";
+          checkBtn.addEventListener("click", cb.onExistingStop.check);
+          stopBox.appendChild(checkBtn);
+        }
+        pane.appendChild(stopBox);
+      }
       if (cb.pane && !cb.pane.unavailable) {
         const note = el("p", "mc-muted", "Refreshes about every 5 seconds while open.");
         note.dataset.keep = "pane-note";

@@ -760,6 +760,20 @@ entries; at the bound, new overrides are refused (`resource_limit`) rather than
 silently dropping an existing `off` entry. Every settings change and read
 attempt is audited in `audit` without pane text.
 
+For `existing_pane_stop`, the executor enforces the same owner check and settings,
+refuses shared processes (`shared_pid_count > 1`) and processes not in the matched
+pane, and checks `(pid, start_time)` and `pane.process_info` before each signal
+(holding a Linux `pidfd` when available). If work is in progress, the activity state
+is unknown, or the agent PID equals the pane's `shell_pid` (which closes the pane),
+the executor returns `confirm_required` with a single-use, 60s-TTL confirmation
+bound to `(actor, session_id, pid, start_time)`; the token is never written to logs
+or `audit`. Otherwise it commits `signalling` in `existing_pane_stop_requests`, sends
+`SIGINT` to `agent_pid` only (2s wait), escalates to `SIGTERM` if still alive in
+the pane (up to 10s wait), and never sends `SIGKILL`. It returns `stopped` when the
+process is gone (`pidfd` exit, `ESRCH`, or changed start time), or `uncertain` if
+still alive or unreadable. Replays and `existing_pane_stop_lookup` never signal
+again; finished requests and expired confirmations are pruned after 7 days.
+
 ### Runtime startup
 
 After the spawn, `serve` waits for the runtime to report ready. In that time the

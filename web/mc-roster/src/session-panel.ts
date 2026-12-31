@@ -99,6 +99,45 @@ export function paneErrorReason(code: string, denied: boolean, reason?: string):
   return "Pane unavailable.";
 }
 
+export function existingStopRefusalReason(reason?: string | null): string {
+  switch (reason) {
+    case "switched_off":
+      return "Refused: existing-pane control is switched off for this session.";
+    case "shared_process":
+      return "Refused: this process is shared across multiple sessions (not available for shared Codex).";
+    case "no_live_process":
+      return "Refused: session has no live process recorded.";
+    case "not_in_pane":
+      return "Refused: agent process is not running in the matched herdr pane.";
+    case "ambiguous_pane":
+      return "Refused: agent process matched more than one herdr pane.";
+    case "search_timeout":
+      return "Refused: herdr pane search timed out.";
+    case "search_incomplete":
+      return "Refused: could not search every herdr pane.";
+    case "confirmation_expired":
+      return "Refused: confirmation expired; request Stop again.";
+    case "confirmation_mismatch":
+      return "Refused: confirmation did not match the live process.";
+    case "confirmation_reused":
+      return "Refused: confirmation was already used.";
+    case "identity_changed":
+      return "Refused: process identity changed before signaling.";
+    default:
+      return "Refused: stop could not be completed.";
+  }
+}
+
+export function existingStopConfirmReason(reason?: string | null, paneWillClose?: boolean): string {
+  if (paneWillClose || reason === "pane_will_close") {
+    return "Stopping this process will close the herdr pane.";
+  }
+  if (reason === "work_in_progress") {
+    return "Work is in progress in this session. Confirm to stop the agent.";
+  }
+  return "Activity state is unknown. Treat as work in progress and confirm to stop.";
+}
+
 export interface ExistingPanePolicyState {
   key: string;
   node: string;
