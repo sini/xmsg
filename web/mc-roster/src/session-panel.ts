@@ -224,28 +224,40 @@ export function applyExistingStopError(
   opKind: "stop" | "lookup",
   code: string,
 ): ExistingStopViewState {
+  if (opKind === "stop" && code === "rate_limited") {
+    return {
+      ...prev,
+      stage: "refused",
+      message: "Rate limited: nothing was signalled.",
+      confirm: undefined,
+    };
+  }
+  if (opKind === "lookup" && code === "not_found_or_denied") {
+    return {
+      ...prev,
+      stage: "pending",
+      message: "Could not read stop result; access denied or unavailable.",
+      confirm: undefined,
+    };
+  }
   if (code === "unavailable") {
     return {
       ...prev,
       stage: "pending",
       message:
         opKind === "stop"
-          ? "Could not reach executor; click Check result to look up this stop."
-          : "Could not reach executor; click Check result to try again.",
-    };
-  }
-  if (opKind === "lookup" && code === "not_found_or_denied") {
-    return {
-      ...prev,
-      stage: "refused",
-      message: "No stop was recorded; nothing was signalled.",
+          ? "Could not reach executor; checking stop result…"
+          : "Could not reach executor; retrying…",
       confirm: undefined,
     };
   }
   return {
     ...prev,
-    stage: "refused",
-    message: "Refused: nothing was signalled.",
+    stage: "pending",
+    message:
+      opKind === "stop"
+        ? "Stop outcome unknown; checking stop result…"
+        : "Could not read stop result; retrying…",
     confirm: undefined,
   };
 }

@@ -6927,15 +6927,58 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
             let _ = writeln!(s, "{reply}");
 
             // Unmasked flow: confirm_required -> confirmed stop -> not_recorded lookup -> masked stop.
+            let mut seen_actor: Option<String> = None;
             for expected in 0..4 {
                 let (mut s2, _) = mask_listener.accept().unwrap();
                 let mut l2 = String::new();
                 let _ = BufReader::new(&s2).read_line(&mut l2);
+                let req: Value = serde_json::from_str(l2.trim()).unwrap();
+                let (body, is_lookup) = if let Some(inner) = req.get("existing_pane_stop_lookup") {
+                    (inner, true)
+                } else {
+                    (
+                        req.get("existing_pane_stop")
+                            .expect("expected existing_pane_stop or existing_pane_stop_lookup"),
+                        false,
+                    )
+                };
+                let actor = body["actor"]
+                    .as_str()
+                    .expect("actor must be present on existing-pane stop/lookup frames")
+                    .to_owned();
+                assert!(!actor.is_empty());
+                if let Some(prev) = &seen_actor {
+                    assert_eq!(&actor, prev);
+                } else {
+                    seen_actor = Some(actor);
+                }
                 let out = match expected {
-                    0 => json!({"status":"ok","result":{"status":"confirm_required","request_id":"r-stop-1","session_id":"s1","reason":"work_in_progress","confirm":{"session_id":"s1","pid":42,"start_time":"100","expires_at":999999,"token":"secret-tok","reason":"work_in_progress","pane_will_close":false}}}),
-                    1 => json!({"status":"ok","result":{"status":"stopped","request_id":"r-stop-2","session_id":"s1","pane_closed":false}}),
-                    2 => json!({"status":"ok","result":{"status":"not_recorded","request_id":"r-missing","session_id":"","reason":"not_recorded"}}),
+                    0 => {
+                        assert!(!is_lookup);
+                        assert_eq!(body["session_id"], "s1");
+                        assert_eq!(body["request_id"], "r-stop-1");
+                        assert!(body["confirmation"].is_null());
+                        json!({"status":"ok","result":{"status":"confirm_required","request_id":"r-stop-1","session_id":"s1","reason":"work_in_progress","confirm":{"session_id":"s1","pid":42,"start_time":"100","expires_at":999999,"token":"secret-tok","reason":"work_in_progress","pane_will_close":false}}})
+                    }
+                    1 => {
+                        assert!(!is_lookup);
+                        assert_eq!(body["session_id"], "s1");
+                        assert_eq!(body["request_id"], "r-stop-2");
+                        assert_eq!(body["confirmation"]["token"], "secret-tok");
+                        assert_eq!(body["confirmation"]["pid"], 42);
+                        assert_eq!(body["confirmation"]["start_time"], "100");
+                        assert_eq!(body["confirmation"]["expires_at"], 999999);
+                        json!({"status":"ok","result":{"status":"stopped","request_id":"r-stop-2","session_id":"s1","pane_closed":false}})
+                    }
+                    2 => {
+                        assert!(is_lookup);
+                        assert_eq!(body["request_id"], "r-missing");
+                        json!({"status":"ok","result":{"status":"not_recorded","request_id":"r-missing","session_id":"","reason":"not_recorded"}})
+                    }
                     _ => {
+                        assert!(!is_lookup);
+                        assert_eq!(body["session_id"], "s1");
+                        assert_eq!(body["request_id"], "r-stop-mask");
                         issuer_mask_clone
                             .authority
                             .set_node_masked("fixture.node", true)

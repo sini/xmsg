@@ -1036,13 +1036,11 @@ const MAX_CONCURRENT_STOPS: usize = 2;
 struct InFlightStop {
     session_id: String,
     input_digest: String,
-    result: Mutex<Option<Result<ExistingPaneStopReply, ErrorCode>>>,
-    cv: std::sync::Condvar,
 }
 
 #[derive(Default)]
 struct StopCoordinator {
-    in_flight: HashMap<(String, String), std::sync::Arc<InFlightStop>>,
+    in_flight: HashMap<(String, String), InFlightStop>,
     active_sessions: HashSet<String>,
 }
 
@@ -1057,16 +1055,11 @@ struct StopExecutionGuard {
     actor: String,
     request_id: String,
     session_id: String,
-    entry: std::sync::Arc<InFlightStop>,
     finished: bool,
 }
 
 impl StopExecutionGuard {
-    fn complete(mut self, res: &Result<ExistingPaneStopReply, ErrorCode>) {
-        if let Ok(mut slot) = self.entry.result.lock() {
-            *slot = Some(res.clone());
-            self.entry.cv.notify_all();
-        }
+    fn complete(mut self) {
         if let Ok(mut map) = stop_coordinator().lock() {
             if let Some(coord) = map.get_mut(&self.journal_path) {
                 coord
@@ -1082,12 +1075,6 @@ impl StopExecutionGuard {
 impl Drop for StopExecutionGuard {
     fn drop(&mut self) {
         if !self.finished {
-            if let Ok(mut slot) = self.entry.result.lock() {
-                if slot.is_none() {
-                    *slot = Some(Err(ErrorCode::Storage));
-                    self.entry.cv.notify_all();
-                }
-            }
             if let Ok(mut map) = stop_coordinator().lock() {
                 if let Some(coord) = map.get_mut(&self.journal_path) {
                     coord
@@ -1242,8 +1229,12 @@ pub(crate) fn lookup_existing_pane_stop(
         }
     }
     let mut journal = Journal::open_existing(journal_path)?;
-    let row: Option<StoredStopRow> = journal
+    let tx = journal
         .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(metadata_error)?;
+    prune_stop_records(&tx, now)?;
+    let row: Option<StoredStopRow> = tx
         .query_row(
             "SELECT input_digest, session_id, pid, start_time, state, reply_json
              FROM existing_pane_stop_requests WHERE actor=?1 AND request_id=?2",
@@ -1263,15 +1254,25 @@ pub(crate) fn lookup_existing_pane_stop(
         .optional()
         .map_err(metadata_error)?;
     let Some(row) = row else {
-        return Ok(ExistingPaneStopReply {
+        let reply = ExistingPaneStopReply {
             status: "not_recorded".into(),
             request_id: request_id.to_owned(),
             session_id: String::new(),
             reason: Some("not_recorded".into()),
             pane_closed: None,
             confirm: None,
-        });
+        };
+        let reply_json = serde_json::to_string(&reply).map_err(|_| ErrorCode::Storage)?;
+        tx.execute(
+            "INSERT INTO existing_pane_stop_requests(actor,request_id,input_digest,session_id,pid,start_time,state,reply_json,updated_at)
+             VALUES(?1,?2,'','',NULL,NULL,'not_recorded',?3,?4)",
+            params![actor, request_id, reply_json, now],
+        )
+        .map_err(metadata_error)?;
+        tx.commit().map_err(metadata_error)?;
+        return Ok(reply);
     };
+    tx.commit().map_err(metadata_error)?;
     if row.state == "signalling" || row.state == "uncertain" {
         return resolve_inflight_or_uncertain(&mut journal, actor, request_id, &row, now);
     }
@@ -1437,6 +1438,65 @@ fn issue_stop_challenge(
     Ok(reply)
 }
 
+fn lookup_recorded_stop_for_replay(
+    journal: &mut Journal,
+    session_id: &str,
+    actor: &str,
+    request_id: &str,
+    input_digest: &str,
+    now: i64,
+) -> Result<Option<ExistingPaneStopReply>, ErrorCode> {
+    let Some((stored_digest, pid_i64, start_time, state, reply_json)) = journal
+        .db
+        .query_row(
+            "SELECT input_digest, pid, start_time, state, reply_json
+             FROM existing_pane_stop_requests WHERE actor=?1 AND request_id=?2",
+            params![actor, request_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(metadata_error)?
+    else {
+        return Ok(None);
+    };
+    if state == "not_recorded" {
+        return Ok(Some(ExistingPaneStopReply {
+            status: "refused".into(),
+            request_id: request_id.to_owned(),
+            session_id: session_id.to_owned(),
+            reason: Some("not_recorded".into()),
+            pane_closed: None,
+            confirm: None,
+        }));
+    }
+    if stored_digest != input_digest {
+        return Err(ErrorCode::RequestConflict);
+    }
+    let pid = pid_i64.and_then(|p| u32::try_from(p).ok());
+    if state == "signalling" || state == "uncertain" {
+        let row = StoredStopRow {
+            input_digest: stored_digest,
+            session_id: session_id.to_owned(),
+            pid,
+            start_time,
+            state,
+            reply_json,
+        };
+        return resolve_inflight_or_uncertain(journal, actor, request_id, &row, now).map(Some);
+    }
+    serde_json::from_str(&reply_json)
+        .map(Some)
+        .map_err(|_| ErrorCode::Storage)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stop_existing_pane(
     journal_path: &Path,
@@ -1453,9 +1513,43 @@ pub(crate) fn stop_existing_pane(
     }
     let input_digest = stop_input_digest(session_id, confirmation);
 
+    {
+        let map = stop_coordinator().lock().map_err(|_| ErrorCode::Storage)?;
+        if let Some(existing) = map
+            .get(journal_path)
+            .and_then(|c| c.in_flight.get(&(actor.to_owned(), request_id.to_owned())))
+        {
+            if existing.input_digest != input_digest {
+                return Err(ErrorCode::RequestConflict);
+            }
+            return Ok(ExistingPaneStopReply {
+                status: "pending".into(),
+                request_id: request_id.to_owned(),
+                session_id: existing.session_id.clone(),
+                reason: Some("still_stopping".into()),
+                pane_closed: None,
+                confirm: None,
+            });
+        }
+    }
+
+    {
+        let mut journal = Journal::open_existing(journal_path)?;
+        if let Some(reply) = lookup_recorded_stop_for_replay(
+            &mut journal,
+            session_id,
+            actor,
+            request_id,
+            &input_digest,
+            now,
+        )? {
+            return Ok(reply);
+        }
+    }
+
     enum CoordAcquire {
         Owner(StopExecutionGuard),
-        Wait(std::sync::Arc<InFlightStop>),
+        Pending(String),
         Refuse(&'static str),
     }
 
@@ -1469,28 +1563,25 @@ pub(crate) fn stop_existing_pane(
             if existing.input_digest != input_digest {
                 return Err(ErrorCode::RequestConflict);
             }
-            CoordAcquire::Wait(existing.clone())
+            CoordAcquire::Pending(existing.session_id.clone())
         } else if coord.active_sessions.contains(session_id) {
             CoordAcquire::Refuse("stop_in_progress")
         } else if coord.active_sessions.len() >= MAX_CONCURRENT_STOPS {
             CoordAcquire::Refuse("busy")
         } else {
-            let entry = std::sync::Arc::new(InFlightStop {
-                session_id: session_id.to_owned(),
-                input_digest: input_digest.clone(),
-                result: Mutex::new(None),
-                cv: std::sync::Condvar::new(),
-            });
-            coord
-                .in_flight
-                .insert((actor.to_owned(), request_id.to_owned()), entry.clone());
+            coord.in_flight.insert(
+                (actor.to_owned(), request_id.to_owned()),
+                InFlightStop {
+                    session_id: session_id.to_owned(),
+                    input_digest: input_digest.clone(),
+                },
+            );
             coord.active_sessions.insert(session_id.to_owned());
             CoordAcquire::Owner(StopExecutionGuard {
                 journal_path: journal_path.to_path_buf(),
                 actor: actor.to_owned(),
                 request_id: request_id.to_owned(),
                 session_id: session_id.to_owned(),
-                entry,
                 finished: false,
             })
         }
@@ -1498,12 +1589,15 @@ pub(crate) fn stop_existing_pane(
 
     let guard = match acquire {
         CoordAcquire::Owner(g) => g,
-        CoordAcquire::Wait(entry) => {
-            let mut slot = entry.result.lock().map_err(|_| ErrorCode::Storage)?;
-            while slot.is_none() {
-                slot = entry.cv.wait(slot).map_err(|_| ErrorCode::Storage)?;
-            }
-            return slot.as_ref().cloned().unwrap_or(Err(ErrorCode::Storage));
+        CoordAcquire::Pending(running_session) => {
+            return Ok(ExistingPaneStopReply {
+                status: "pending".into(),
+                request_id: request_id.to_owned(),
+                session_id: running_session,
+                reason: Some("still_stopping".into()),
+                pane_closed: None,
+                confirm: None,
+            });
         }
         CoordAcquire::Refuse(reason) => {
             return Ok(ExistingPaneStopReply {
@@ -1528,7 +1622,7 @@ pub(crate) fn stop_existing_pane(
         now,
         sockets,
     );
-    guard.complete(&res);
+    guard.complete();
     res
 }
 
@@ -1546,41 +1640,15 @@ fn stop_existing_pane_inner(
 ) -> Result<ExistingPaneStopReply, ErrorCode> {
     let mut journal = Journal::open_existing(journal_path)?;
 
-    if let Some((stored_digest, pid_i64, start_time, state, reply_json)) = journal
-        .db
-        .query_row(
-            "SELECT input_digest, pid, start_time, state, reply_json
-             FROM existing_pane_stop_requests WHERE actor=?1 AND request_id=?2",
-            params![actor, request_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(metadata_error)?
-    {
-        if stored_digest != input_digest {
-            return Err(ErrorCode::RequestConflict);
-        }
-        let pid = pid_i64.and_then(|p| u32::try_from(p).ok());
-        if state == "signalling" || state == "uncertain" {
-            let row = StoredStopRow {
-                input_digest: stored_digest,
-                session_id: session_id.to_owned(),
-                pid,
-                start_time,
-                state,
-                reply_json,
-            };
-            return resolve_inflight_or_uncertain(&mut journal, actor, request_id, &row, now);
-        }
-        return serde_json::from_str(&reply_json).map_err(|_| ErrorCode::Storage);
+    if let Some(reply) = lookup_recorded_stop_for_replay(
+        &mut journal,
+        session_id,
+        actor,
+        request_id,
+        input_digest,
+        now,
+    )? {
+        return Ok(reply);
     }
 
     let refuse = |journal: &mut Journal,
@@ -3779,6 +3847,30 @@ mod tests {
             process_start(p2).unwrap().to_string(),
         );
 
+        // Record a finished stop for sess-1 first so we can verify replay during an active stop (item 6).
+        let finished_reply = ExistingPaneStopReply {
+            status: "stopped".into(),
+            request_id: "req-c1-prev".into(),
+            session_id: "sess-1".into(),
+            reason: None,
+            pane_closed: Some(false),
+            confirm: None,
+        };
+        store_terminal_stop_reply(
+            &mut j,
+            &StopReplyMeta {
+                actor: "owner",
+                request_id: "req-c1-prev",
+                input_digest: &stop_input_digest("sess-1", None),
+                pid: Some(p1),
+                start_time: Some(&s1),
+                audit_event: None,
+                now: 199,
+            },
+            &finished_reply,
+        )
+        .unwrap();
+
         let ls1 = root.path().join("l1.sock");
         let ls2 = root.path().join("l2.sock");
         let hs1 = fake_herdr_sock(root.path(), "h1");
@@ -3901,34 +3993,73 @@ mod tests {
             .unwrap();
         assert_eq!(uncertain_audits, 0);
 
-        // 4. Same (actor, request_id) sent concurrently waits for first caller and returns same stopped result.
-        let jpath_dup = jpath.clone();
-        let ls1_dup = ls1.clone();
-        let hs1_dup = hs1.clone();
-        let t1_dup = std::thread::spawn(move || {
-            stop_existing_pane(
-                &jpath_dup,
-                &ls1_dup,
-                "sess-1",
-                "owner",
-                "req-c1",
-                None,
-                201,
-                std::slice::from_ref(&hs1_dup),
-            )
-            .unwrap()
-        });
+        // 4. Same (actor, request_id) sent while running returns pending(still_stopping) at once without waiting,
+        //    and an unrelated call stays quick with two stops and both ids repeated (item 5).
+        let t_dup = Instant::now();
+        let r1_dup = stop_existing_pane(
+            &jpath,
+            &ls1,
+            "sess-1",
+            "owner",
+            "req-c1",
+            None,
+            201,
+            std::slice::from_ref(&hs1),
+        )
+        .unwrap();
+        let r2_dup = stop_existing_pane(
+            &jpath,
+            &ls2,
+            "sess-2",
+            "owner",
+            "req-c2",
+            None,
+            201,
+            std::slice::from_ref(&hs2),
+        )
+        .unwrap();
+        let _ = get_policy(&j.db, Some("sess-1")).unwrap();
+        assert!(t_dup.elapsed() < Duration::from_millis(500));
+        assert_eq!(r1_dup.status, "pending");
+        assert_eq!(r1_dup.reason.as_deref(), Some("still_stopping"));
+        assert_eq!(r2_dup.status, "pending");
+        assert_eq!(r2_dup.reason.as_deref(), Some("still_stopping"));
+
+        // 4b. Replay of a finished id on sess-1 while req-c1 runs returns its recorded result, not stop_in_progress (item 6).
+        let replay_prev = stop_existing_pane(
+            &jpath,
+            &ls1,
+            "sess-1",
+            "owner",
+            "req-c1-prev",
+            None,
+            201,
+            std::slice::from_ref(&hs1),
+        )
+        .unwrap();
+        assert_eq!(replay_prev, finished_reply);
 
         let r1 = t1.join().unwrap();
         let r2 = t2.join().unwrap();
-        let r1_dup = t1_dup.join().unwrap();
         assert_eq!(r1.status, "stopped");
         assert_eq!(r2.status, "stopped");
-        assert_eq!(r1_dup, r1);
 
-        // 5. Unrecorded lookup returns not_recorded; daemon unavailable returns refused(daemon_unavailable).
+        // 5. Unrecorded lookup records not_recorded in one tx; later stop with that id is refused with nothing signalled (item 1).
         let unrec = lookup_existing_pane_stop(&jpath, "owner", "never-sent", 205).unwrap();
         assert_eq!(unrec.status, "not_recorded");
+        let later_stop = stop_existing_pane(
+            &jpath,
+            &ls1,
+            "sess-1",
+            "owner",
+            "never-sent",
+            None,
+            206,
+            std::slice::from_ref(&hs1),
+        )
+        .unwrap();
+        assert_eq!(later_stop.status, "refused");
+        assert_eq!(later_stop.reason.as_deref(), Some("not_recorded"));
         let missing_lsock = root.path().join("missing-daemon.sock");
         let daem_err = stop_existing_pane(
             &jpath,
@@ -3944,7 +4075,52 @@ mod tests {
         assert_eq!(daem_err.status, "refused");
         assert_eq!(daem_err.reason.as_deref(), Some("daemon_unavailable"));
 
-        // 6. Nit: stale crashed 'signalling' row older than 7 days is pruned.
+        // 6. Panic while holding StopExecutionGuard releases both active_sessions and in_flight (item 8).
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            {
+                let mut map = stop_coordinator().lock().unwrap();
+                let coord = map.entry(jpath.clone()).or_default();
+                coord.in_flight.insert(
+                    ("owner".into(), "req-panic".into()),
+                    InFlightStop {
+                        session_id: "sess-panic".into(),
+                        input_digest: "d".into(),
+                    },
+                );
+                coord.active_sessions.insert("sess-panic".into());
+            }
+            let _guard = StopExecutionGuard {
+                journal_path: jpath.clone(),
+                actor: "owner".into(),
+                request_id: "req-panic".into(),
+                session_id: "sess-panic".into(),
+                finished: false,
+            };
+            panic!("simulated mid-stop panic");
+        }));
+        assert!(panic_res.is_err());
+        {
+            let map = stop_coordinator().lock().unwrap();
+            let coord = map.get(&jpath).unwrap();
+            assert!(!coord.active_sessions.contains("sess-panic"));
+            assert!(!coord
+                .in_flight
+                .contains_key(&("owner".into(), "req-panic".into())));
+        }
+        let after_panic = stop_existing_pane(
+            &jpath,
+            &missing_lsock,
+            "sess-panic",
+            "owner",
+            "req-after-panic",
+            None,
+            207,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(after_panic.reason.as_deref(), Some("daemon_unavailable"));
+
+        // 7. Stale crashed 'signalling' and 'not_recorded' rows older than 7 days are pruned.
         {
             let tx =
                 j.db.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3954,11 +4130,11 @@ mod tests {
                  VALUES('owner','stale-sig','d','s1',1,'1','signalling','',10)",
                 [],
             ).unwrap();
-            prune_stop_records(&tx, 10 + STOP_RETENTION_SECS + 1).unwrap();
+            prune_stop_records(&tx, 205 + STOP_RETENTION_SECS + 1).unwrap();
             tx.commit().unwrap();
             let left: i64 =
                 j.db.query_row(
-                    "SELECT COUNT(*) FROM existing_pane_stop_requests WHERE request_id='stale-sig'",
+                    "SELECT COUNT(*) FROM existing_pane_stop_requests WHERE request_id IN ('stale-sig','never-sent')",
                     [],
                     |r| r.get(0),
                 )

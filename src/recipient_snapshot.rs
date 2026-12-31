@@ -88,7 +88,7 @@ fn resolve_activity_state(
             match crate::activity::runtime_snapshot_state_with_stop_failure(db_arc, id) {
                 Some((_, true)) => "unknown",
                 Some((desc, false))
-                    if harness == Some("codex")
+                    if matches!(harness, Some("codex" | "opencode" | "pi"))
                         && desc.state == crate::activity::ActivityState::Idle =>
                 {
                     "unknown"
@@ -949,13 +949,14 @@ mod tests {
                 tx,
             },
         );
-        let feed = |addr: &str,
-                    harness: crate::activity::ActivityHarness,
-                    event: &str,
-                    pid: u32,
-                    started_at: u64,
-                    bg: crate::activity::BackgroundPresence,
-                    seq: u64| {
+        let feed_wake = |addr: &str,
+                         harness: crate::activity::ActivityHarness,
+                         event: &str,
+                         pid: u32,
+                         started_at: u64,
+                         bg: crate::activity::BackgroundPresence,
+                         wake: crate::activity::WakePresence,
+                         seq: u64| {
             let rt = crate::activity::runtime_for_db(&state.db).unwrap();
             let mut g = rt.engine.lock().unwrap();
             let mut db = state.db.lock().unwrap();
@@ -973,7 +974,7 @@ mod tests {
                 block: (event == "permission_request")
                     .then_some(crate::activity::BlockKind::Permission),
                 background: bg,
-                wake: crate::activity::WakePresence::Absent,
+                wake,
                 failed: None,
             };
             let _ = g
@@ -985,6 +986,24 @@ mod tests {
                     tokio::time::Instant::now(),
                 )
                 .unwrap();
+        };
+        let feed = |addr: &str,
+                    harness: crate::activity::ActivityHarness,
+                    event: &str,
+                    pid: u32,
+                    started_at: u64,
+                    bg: crate::activity::BackgroundPresence,
+                    seq: u64| {
+            feed_wake(
+                addr,
+                harness,
+                event,
+                pid,
+                started_at,
+                bg,
+                crate::activity::WakePresence::Absent,
+                seq,
+            );
         };
         let get_act = |id: &str| {
             collect_for_id(&state, &by_id, true, true, Some(id))
@@ -1060,6 +1079,75 @@ mod tests {
         );
         assert_eq!(get_act("z-codex-b"), Some("unknown"));
 
+        // Daemon unknown state (Claude stop without background info) -> unknown
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "stop",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::Absent,
+            7,
+        );
+        assert_eq!(get_act("z-claude"), Some("unknown"));
+
+        // Scheduled wake -> working
+        feed_wake(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "stop",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::None,
+            crate::activity::WakePresence::Pending,
+            8,
+        );
+        assert_eq!(get_act("z-claude"), Some("working"));
+
+        // OpenCode and Pi idle -> unknown (no background info)
+        {
+            let db = state.db.lock().unwrap();
+            for (idx, (id, harness, pid, started_at)) in [
+                ("z-opencode", "opencode", 4444_i64, "300"),
+                ("z-pi", "pi", 4545_i64, "400"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let conn_id = (idx + 10) as i64;
+                db.execute(
+                    "INSERT INTO plugin_sessions(conn,address,harness,session,registered_at,pid) VALUES(?1,?2,?3,?2,30,?4)",
+                    rusqlite::params![conn_id, id, harness, pid],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO plugin_procs(conn,pid,starttime) VALUES(?1,?2,?3)",
+                    rusqlite::params![conn_id, pid, started_at],
+                )
+                .unwrap();
+            }
+        }
+        feed(
+            "z-opencode",
+            crate::activity::ActivityHarness::Opencode,
+            "session.status.idle",
+            4444,
+            300,
+            crate::activity::BackgroundPresence::None,
+            9,
+        );
+        assert_eq!(get_act("z-opencode"), Some("unknown"));
+        feed(
+            "z-pi",
+            crate::activity::ActivityHarness::Pi,
+            "agent_end",
+            4545,
+            400,
+            crate::activity::BackgroundPresence::None,
+            10,
+        );
+        assert_eq!(get_act("z-pi"), Some("unknown"));
+
         // Subagent query failure -> unknown (even when Claude is idle)
         feed(
             "z-claude",
@@ -1068,7 +1156,7 @@ mod tests {
             4343,
             200,
             crate::activity::BackgroundPresence::None,
-            7,
+            11,
         );
         assert_eq!(get_act("z-claude"), Some("idle"));
         let empty_conn = rusqlite::Connection::open_in_memory().unwrap();

@@ -12,6 +12,8 @@ import { isTransientClientError, isTransientLiveGap } from "../web/mc-roster/src
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
 import { ConversationsView, endpointHasFallbackShortId, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
 import { applyExistingStopError, applyExistingStopResult } from "../web/mc-roster/src/session-panel.ts";
+import "../web/mc-roster/src/main.ts";
+const MissionControlClient = globalThis.__mcClientClass;
 
 import { listConversations, pickerGroups, rowText } from "../web/mc-next/src/model.ts";
 
@@ -2412,7 +2414,263 @@ test("existing_pane_stop_result decodes confirm_required and stopped cleanly", (
   assert.equal(applyExistingStopError(base, "stop", "unavailable").stage, "pending");
   assert.equal(applyExistingStopError(base, "lookup", "unavailable").stage, "pending");
   const missingLookup = applyExistingStopError(base, "lookup", "not_found_or_denied");
-  assert.equal(missingLookup.stage, "refused");
-  assert.equal(missingLookup.message, "No stop was recorded; nothing was signalled.");
-  assert.equal(applyExistingStopError(base, "stop", "rate_limited").stage, "refused");
+  assert.equal(missingLookup.stage, "pending");
+  assert.equal(missingLookup.message, "Could not read stop result; access denied or unavailable.");
+  assert.equal(applyExistingStopError(base, "lookup", "rate_limited").stage, "pending");
+  assert.equal(applyExistingStopError(base, "stop", "not_found_or_denied").stage, "pending");
+  const rateLimitedStop = applyExistingStopError(base, "stop", "rate_limited");
+  assert.equal(rateLimitedStop.stage, "refused");
+  assert.equal(rateLimitedStop.message, "Rate limited: nothing was signalled.");
+});
+
+test("existing_pane_stop client flow: confirm token, check result, auto-lookup backoff, reconnect, and error handling", () => {
+  const prevWindow = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevLocation = globalThis.location;
+  const prevHistory = globalThis.history;
+  const prevWs = globalThis.WebSocket;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const sent = [];
+  const stopFrames = () =>
+    sent.filter((m) => m.type === "existing_pane_stop" || m.type === "existing_pane_stop_lookup");
+
+  class FakeSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = new Map();
+      FakeSocket.last = this;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    send(raw) {
+      sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = 3;
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    }
+  }
+  FakeSocket.OPEN = 1;
+  FakeSocket.CLOSED = 3;
+
+  const stubEl = () => ({
+    dataset: { viewer: "false" },
+    hidden: false,
+    className: "",
+    textContent: "",
+    style: {},
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    replaceChildren() {},
+    append() {},
+    appendChild() {},
+  });
+
+  try {
+    globalThis.window = {
+      setTimeout(fn, delay) {
+        const id = nextTimerId++;
+        timers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout(id) {
+        timers.delete(id);
+      },
+      setInterval() { return 9999; },
+      clearInterval() {},
+      addEventListener() {},
+    };
+    globalThis.document = {
+      hidden: false,
+      visibilityState: "visible",
+      createElement() { return stubEl(); },
+      createTextNode() { return stubEl(); },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      getElementById() { return null; },
+      addEventListener() {},
+    };
+    globalThis.location = { protocol: "https:", host: "mc.example", hash: "", pathname: "/" };
+    globalThis.history = { replaceState() {} };
+    globalThis.window.location = globalThis.location;
+    globalThis.window.history = globalThis.history;
+    globalThis.WebSocket = FakeSocket;
+
+    const client = new MissionControlClient(stubEl(), null);
+    let lastRenderProps = null;
+    client.renderer = {
+      render(_store, _now, callbacks) {
+        lastRenderProps = callbacks;
+      },
+    };
+    client.paneTarget = () => ({
+      kind: "existing",
+      key: "existing:n1:s1",
+      node: "n1",
+      session_id: "s1",
+    });
+    client.connect();
+    const sock = FakeSocket.last;
+    sock.emit("open");
+    const deliver = (msg) => {
+      sock.emit("message", { data: JSON.stringify({ ...msg, v: 1 }) });
+    };
+    const helloMsg = {
+      type: "hello",
+      re: 1,
+      protocol: 1,
+      capabilities: ["observe", "commands", "pane_view"],
+      connection: "c1",
+      actor: { principal: "owner", display: "owner", class: "browser" },
+      lease_expires_at: 1795000010000,
+      server_at: 1795000000000,
+      limits: {
+        max_client_message_bytes: 16384,
+        max_server_message_bytes: 262144,
+        max_json_depth: 16,
+        subscriptions_per_connection: 16,
+        tick_interval_ms: 15000,
+      },
+    };
+    deliver(helloMsg);
+    client.renderNow();
+
+    // 1. Stop -> confirm_required -> Confirm (must send token) -> pending (must auto-poll lookup)
+    lastRenderProps.onExistingStop.request();
+    const stop1 = stopFrames().at(-1);
+    assert.equal(stop1.type, "existing_pane_stop");
+    assert.equal(stop1.confirmation, undefined);
+
+    deliver({
+      type: "existing_pane_stop_result",
+      re: stop1.id,
+      node: "n1",
+      request_id: stop1.request_id,
+      session_id: "s1",
+      status: "confirm_required",
+      reason: "work_in_progress",
+      pane_closed: null,
+      confirm: {
+        session_id: "s1",
+        pid: 42,
+        start_time: "100",
+        expires_at: 999999,
+        token: "tok-confirm-1",
+        reason: "work_in_progress",
+        pane_will_close: false,
+      },
+    });
+    assert.equal(lastRenderProps.existingStop.stage, "confirm");
+
+    lastRenderProps.onExistingStop.confirm();
+    const stop2 = stopFrames().at(-1);
+    assert.equal(stop2.type, "existing_pane_stop");
+    assert.equal(stop2.confirmation?.token, "tok-confirm-1");
+    assert.equal(stop2.confirmation?.pid, 42);
+
+    // 2. Pending ("still_stopping") schedules capped backoff lookup even while connected
+    deliver({
+      type: "existing_pane_stop_result",
+      re: stop2.id,
+      node: "n1",
+      request_id: stop2.request_id,
+      session_id: "s1",
+      status: "pending",
+      reason: "still_stopping",
+      pane_closed: null,
+      confirm: null,
+    });
+    assert.equal(lastRenderProps.existingStop.stage, "pending");
+    const pollTimerId = client.existingStopTimers.get("existing:n1:s1");
+    assert.ok(pollTimerId !== undefined);
+    const pollTimer = timers.get(pollTimerId);
+    assert.ok(pollTimer.delay >= 500);
+    timers.delete(pollTimerId);
+    pollTimer.fn();
+    const autoLookup = stopFrames().at(-1);
+    assert.equal(autoLookup.type, "existing_pane_stop_lookup");
+    assert.equal(autoLookup.request_id, stop2.request_id);
+
+    // 3. Check result button sends lookup (not stop)
+    lastRenderProps.onExistingStop.check();
+    const checkLookup = stopFrames().at(-1);
+    assert.equal(checkLookup.type, "existing_pane_stop_lookup");
+    assert.equal(checkLookup.request_id, stop2.request_id);
+
+    // 4. Reconnect while pending sends lookup on hello
+    deliver(helloMsg);
+    const reconnLookup = stopFrames().at(-1);
+    assert.equal(reconnLookup.type, "existing_pane_stop_lookup");
+    assert.equal(reconnLookup.request_id, stop2.request_id);
+
+    // 5. Final result stops repeating and settles UI
+    deliver({
+      type: "existing_pane_stop_result",
+      re: reconnLookup.id,
+      node: "n1",
+      request_id: stop2.request_id,
+      session_id: "s1",
+      status: "stopped",
+      reason: null,
+      pane_closed: false,
+      confirm: null,
+    });
+    assert.equal(lastRenderProps.existingStop.stage, "stopped");
+    assert.equal(lastRenderProps.existingStop.message, "Stopped. The pane remains open.");
+    assert.equal(client.existingStopTimers.size, 0);
+
+    // 6. Stop errors: rate_limited -> refused (no lookup); unavailable/not_found_or_denied -> pending + auto-lookup;
+    //    lookup error not_found_or_denied -> stays pending and stops repeating; lookup rate_limited -> stays pending and retries.
+    lastRenderProps.onExistingStop.request();
+    const stopRate = stopFrames().at(-1);
+    deliver({ type: "error", re: stopRate.id, code: "rate_limited", fatal: false });
+    assert.equal(lastRenderProps.existingStop.stage, "refused");
+    assert.equal(lastRenderProps.existingStop.message, "Rate limited: nothing was signalled.");
+    assert.equal(client.existingStopTimers.size, 0);
+
+    lastRenderProps.onExistingStop.request();
+    const stopUnavail = stopFrames().at(-1);
+    deliver({ type: "error", re: stopUnavail.id, code: "unavailable", fatal: false });
+    assert.equal(lastRenderProps.existingStop.stage, "pending");
+    const tId2 = client.existingStopTimers.get("existing:n1:s1");
+    assert.ok(tId2 !== undefined);
+    const t2 = timers.get(tId2);
+    timers.delete(tId2);
+    t2.fn();
+    const retryLookup = stopFrames().at(-1);
+    assert.equal(retryLookup.type, "existing_pane_stop_lookup");
+    assert.equal(retryLookup.request_id, stopUnavail.request_id);
+
+    deliver({ type: "error", re: retryLookup.id, code: "rate_limited", fatal: false });
+    assert.equal(lastRenderProps.existingStop.stage, "pending");
+    const tId3 = client.existingStopTimers.get("existing:n1:s1");
+    assert.ok(tId3 !== undefined);
+    const t3 = timers.get(tId3);
+    timers.delete(tId3);
+    t3.fn();
+    const retryLookup2 = stopFrames().at(-1);
+    assert.equal(retryLookup2.type, "existing_pane_stop_lookup");
+
+    deliver({ type: "error", re: retryLookup2.id, code: "not_found_or_denied", fatal: false });
+    assert.equal(lastRenderProps.existingStop.stage, "pending");
+    assert.equal(lastRenderProps.existingStop.message, "Could not read stop result; access denied or unavailable.");
+    assert.equal(client.existingStopTimers.size, 0);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDoc;
+    globalThis.location = prevLocation;
+    globalThis.history = prevHistory;
+    globalThis.WebSocket = prevWs;
+  }
 });
