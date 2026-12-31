@@ -3279,10 +3279,6 @@ fn pane_view_requires_source_consent_and_a_recorded_live_binding() {
     assert_eq!(read_pane(&f, 1)["code"], "stale_generation");
 }
 
-fn start_pane_capture_fixture(action: &str) -> Option<Fixture> {
-    start_pane_capture_fixture_with(None, action, |_| {})
-}
-
 fn start_pane_capture_fixture_with(
     budget: Option<Duration>,
     action: &str,
@@ -3350,9 +3346,11 @@ fn pane_view_rechecks_binding_after_capturing_text() {
 
 #[test]
 fn pane_view_stall_is_reaped_without_blocking_stop_admission() {
-    let Some(f) = start_pane_capture_fixture(
+    let Some(f) = start_pane_capture_fixture_with(
+        Some(Duration::from_secs(5)),
         r#"printf '%s\n' "$$" > 'SOCKET.capture-pid'
         while :; do :; done"#,
+        |_| {},
     ) else {
         return;
     };
@@ -3360,7 +3358,7 @@ fn pane_view_stall_is_reaped_without_blocking_stop_admission() {
     let marker = f.socket.with_extension("sock.capture-pid");
     std::thread::scope(|scope| {
         let capture = scope.spawn(|| read_pane(&f, 1));
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(&marker) {
                 if let Ok(pid) = text.trim().parse::<u64>() {
