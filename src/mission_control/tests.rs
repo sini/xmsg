@@ -6164,10 +6164,11 @@ fn herdr_existing_pane_end_to_end() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let home = dir.path().join("home");
-    let cfg_home = dir.path().join("xdg");
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir_path = dir.path().canonicalize().unwrap();
+    std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = dir_path.join("home");
+    let cfg_home = dir_path.join("xdg");
     let herdr_dir = cfg_home.join("herdr");
     let sess_dir = herdr_dir.join("sessions").join("e2e");
     std::fs::create_dir_all(&home).unwrap();
@@ -6210,7 +6211,7 @@ fn herdr_existing_pane_end_to_end() {
     };
     herdr_rpc(
         "workspace.create",
-        json!({"cwd": dir.path(), "label": "e2e"}),
+        json!({"cwd": &dir_path, "label": "e2e"}),
     );
     let wait_shell = std::time::Instant::now() + Duration::from_secs(5);
     let mut shell_ready = false;
@@ -6244,7 +6245,13 @@ fn herdr_existing_pane_end_to_end() {
         let shell_pid = pi["shell_pid"].as_u64().unwrap_or(0);
         if let Some(p) = pi["foreground_processes"].as_array().and_then(|arr| {
             arr.iter().find(|p| {
-                p["pid"].as_u64().unwrap_or(0) != shell_pid && p["name"].as_str() == Some("sleep")
+                p["pid"].as_u64().unwrap_or(0) != shell_pid
+                    && (p["name"].as_str() == Some("sleep")
+                        || p["argv"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                            == Some("sleep"))
             })
         }) {
             child_pid = p["pid"].as_u64().and_then(|v| u32::try_from(v).ok());
@@ -6268,18 +6275,10 @@ fn herdr_existing_pane_end_to_end() {
     }
     let _pid_guard = PidGuard(child_pid);
 
-    let child_start = std::fs::read_to_string(format!("/proc/{child_pid}/stat"))
-        .unwrap()
-        .rsplit_once(')')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .to_owned();
+    let child_start = crate::process::starttime(Path::new("/proc"), child_pid).unwrap();
 
     // 2. Start a local daemon HTTP Unix listener serving /v1/recipients?read_only=true&liveness=true.
-    let list_sock = dir.path().join("http.sock");
+    let list_sock = dir_path.join("http.sock");
     let list_listener = std::os::unix::net::UnixListener::bind(&list_sock).unwrap();
     std::fs::set_permissions(&list_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
     let payload_body = serde_json::json!({
@@ -6762,10 +6761,11 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
 
     // 2. Non-blocking policy JoinSet + node-masked mid-read withholding and audit accuracy.
     let dir = tempfile::tempdir().unwrap();
-    let sock_dir = dir.path().join("exec");
+    let dir_path = dir.path().canonicalize().unwrap();
+    let sock_dir = dir_path.join("exec");
     std::fs::create_dir_all(&sock_dir).unwrap();
     std::fs::set_permissions(
-        dir.path(),
+        &dir_path,
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )
     .unwrap();

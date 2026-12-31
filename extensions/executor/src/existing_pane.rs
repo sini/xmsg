@@ -357,19 +357,14 @@ pub(crate) fn exchange_lifecycle_with_timeout<T: serde::de::DeserializeOwned>(
 ) -> Result<T, ErrorCode> {
     use std::io::{BufRead, BufReader};
     let mut stream = UnixStream::connect(socket).map_err(|_| ErrorCode::SocketUnavailable)?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| ErrorCode::SocketUnavailable)?;
-    stream
-        .set_write_timeout(Some(timeout))
+    let mut io = crate::supervisor::DeadlineIo::new(&mut stream, Instant::now() + timeout)
         .map_err(|_| ErrorCode::SocketUnavailable)?;
     let mut line = serde_json::to_vec(req).map_err(|_| ErrorCode::MalformedFrame)?;
     line.push(b'\n');
-    stream
-        .write_all(&line)
+    io.write_all(&line)
         .map_err(|_| ErrorCode::SocketUnavailable)?;
     let mut resp = String::new();
-    let n = BufReader::new(stream)
+    let n = BufReader::new(io)
         .read_line(&mut resp)
         .map_err(|_| ErrorCode::SocketUnavailable)?;
     if n == 0 {
@@ -407,18 +402,13 @@ pub(crate) fn query_daemon_session(
             ErrorCode::DeadlineExpired => ErrorCode::DeadlineExpired,
             _ => ErrorCode::SocketUnavailable,
         })?;
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or(ErrorCode::DeadlineExpired)?;
-    stream
-        .set_write_timeout(Some(remaining))
+    let mut io = crate::supervisor::DeadlineIo::new(&mut stream, deadline)
         .map_err(|_| ErrorCode::SocketUnavailable)?;
     let encoded_id = percent_encode_query(session_id);
     let req = format!(
         "GET /v1/recipients?read_only=true&liveness=true&kind=instance&id={encoded_id} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).map_err(|e| {
+    io.write_all(req.as_bytes()).map_err(|e| {
         if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
             ErrorCode::DeadlineExpired
         } else {
@@ -428,16 +418,7 @@ pub(crate) fn query_daemon_session(
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let Some(remaining) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-        else {
-            return Err(ErrorCode::DeadlineExpired);
-        };
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| ErrorCode::SocketUnavailable)?;
-        match stream.read(&mut buf) {
+        match io.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if raw.len() + n > MAX_DAEMON_HTTP_BYTES {
@@ -934,7 +915,33 @@ fn is_zombie(pid: u32) -> bool {
         .is_some_and(|state| matches!(state, "Z" | "X"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn is_zombie(pid: u32) -> bool {
+    // `struct kinfo_proc` on 64-bit Darwin is 648 bytes with `kp_proc.p_stat` at byte offset 36
+    // (`SZOMB == 5`). `proc_pidinfo(PROC_PIDTBSDINFO)` fails on zombies, so `sysctl` is needed.
+    const KINFO_PROC_SIZE: usize = 648;
+    const P_STAT_OFFSET: usize = 36;
+    const SZOMB: u8 = 5;
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut buf = [0u8; KINFO_PROC_SIZE];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && len == KINFO_PROC_SIZE && buf[P_STAT_OFFSET] == SZOMB
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn is_zombie(_pid: u32) -> bool {
     false
 }
@@ -2309,14 +2316,15 @@ mod tests {
             }
             return;
         }
-        let root = tempfile::tempdir().unwrap();
-        let Some(srv_a) = start_scratch_herdr(root.path(), "srv-a") else {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let Some(srv_a) = start_scratch_herdr(&root_path, "srv-a") else {
             if require_herdr {
                 panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but scratch herdr srv-a failed to start");
             }
             return;
         };
-        let Some(srv_b) = start_scratch_herdr(root.path(), "srv-b") else {
+        let Some(srv_b) = start_scratch_herdr(&root_path, "srv-b") else {
             if require_herdr {
                 panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but scratch herdr srv-b failed to start");
             }
@@ -2326,14 +2334,14 @@ mod tests {
         herdr_rpc(
             &srv_a.sock,
             "workspace.create",
-            serde_json::json!({"cwd": root.path(), "label": "a"}),
+            serde_json::json!({"cwd": &root_path, "label": "a"}),
             d,
         )
         .unwrap();
         herdr_rpc(
             &srv_b.sock,
             "workspace.create",
-            serde_json::json!({"cwd": root.path(), "label": "b"}),
+            serde_json::json!({"cwd": &root_path, "label": "b"}),
             d,
         )
         .unwrap();
@@ -2366,7 +2374,10 @@ mod tests {
                     .as_array()
                     .and_then(|arr| {
                         arr.iter().find(|p| {
-                            p["pid"].as_u64().unwrap_or(0) != shell_pid && p["name"] == "python3"
+                            p["pid"].as_u64().unwrap_or(0) != shell_pid
+                                && p["name"].as_str().is_some_and(|n| {
+                                    n.eq_ignore_ascii_case("python") || n.starts_with("python")
+                                })
                         })
                     })
                 {
@@ -2376,7 +2387,21 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let child_pid = child_pid.expect("python3 child in srv_b");
+        let child_pid = child_pid.unwrap_or_else(|| {
+            let info = herdr_rpc(
+                &srv_b.sock,
+                "pane.process_info",
+                serde_json::json!({ "pane_id": "w1:p1" }),
+                Instant::now() + RPC_BUDGET,
+            );
+            let screen = herdr_rpc(
+                &srv_b.sock,
+                "pane.read",
+                serde_json::json!({ "pane_id": "w1:p1", "source": "visible" }),
+                Instant::now() + RPC_BUDGET,
+            );
+            panic!("python3 child in srv_b; info={info:?}, screen={screen:?}");
+        });
         let start = process_start(child_pid).unwrap().to_string();
 
         let jpath = test_journal(root.path());
@@ -3341,9 +3366,10 @@ mod tests {
             }
             return;
         }
-        let root = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let Some(srv) = start_scratch_herdr(root.path(), "stop-test") else {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(srv) = start_scratch_herdr(&root_path, "stop-test") else {
             if require_herdr {
                 panic!("XMSG_EXECUTOR_REQUIRE_HERDR=1 but scratch herdr failed to start");
             }
@@ -3353,16 +3379,16 @@ mod tests {
         herdr_rpc(
             &srv.sock,
             "workspace.create",
-            serde_json::json!({"cwd": root.path(), "label": "stop"}),
+            serde_json::json!({"cwd": &root_path, "label": "stop"}),
             d,
         )
         .unwrap();
 
-        let ready_agent = root.path().join("agent.ready");
-        let ready_child = root.path().join("child.ready");
-        let child_pid_file = root.path().join("child.pid");
+        let ready_agent = root_path.join("agent.ready");
+        let ready_child = root_path.join("child.ready");
+        let child_pid_file = root_path.join("child.pid");
         let agent_cmd = format!(
-            "sh -c 'sh -c \"echo \\$\\$ > {}; touch {}; sleep 30\" & touch {}; trap \"exit 0\" INT; while :; do sleep 1; done'",
+            "sh -c 'sh -c \"echo \\$\\$ > {}; touch {}; sleep 30\" & trap \"exit 0\" INT; touch {}; while :; do sleep 1; done'",
             child_pid_file.display(),
             ready_child.display(),
             ready_agent.display(),
@@ -3401,8 +3427,13 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
+            .filter(|p| {
+                p["cmdline"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("while :; do sleep 1; done"))
+            })
             .filter_map(|p| p["pid"].as_u64().map(|v| v as u32))
-            .find(|&p| p != child_pid)
+            .find(|&p| p != child_pid && p != shell_pid)
             .expect("agent pid in foreground_processes");
         let agent_start = process_start(agent_pid).unwrap().to_string();
 
@@ -3425,7 +3456,7 @@ mod tests {
             std::slice::from_ref(&srv.sock),
         )
         .unwrap();
-        assert_eq!(res.status, "stopped");
+        assert_eq!(res.status, "stopped", "res={res:?} agent_pid={agent_pid} shell_pid={shell_pid} child_pid={child_pid} pinfo={pinfo:?}");
         assert_eq!(res.pane_closed, Some(false));
 
         // Repeated request_id returns same stopped result without signalling again.
@@ -4157,5 +4188,76 @@ mod tests {
         stop_fake_herdr(&hs2);
         hh1.join().unwrap();
         hh2.join().unwrap();
+    }
+
+    #[test]
+    fn query_daemon_session_reads_reply_after_peer_closes() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("close.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let body = r#"{"recipients":[{"address":"s1@host","process_liveness":{"pid":123,"start_time":"456","shared_pid_count":1}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            drop(s);
+        });
+        let info = query_daemon_session(&sock, "s1").expect("reply after peer close must succeed");
+        assert_eq!(info.pid, 123);
+        assert_eq!(info.start_time, "456");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn herdr_rpc_respects_deadline_when_peer_stays_open() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("hang.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (_s, _) = listener.accept().unwrap();
+            let _ = done_rx.recv();
+        });
+        let start = Instant::now();
+        let err = herdr_rpc(
+            &sock,
+            "pane.list",
+            serde_json::json!({}),
+            start + Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err, ErrorCode::DeadlineExpired);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = done_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn zombie_child_is_reported_gone_before_wait() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !is_zombie(pid) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(is_zombie(pid), "exited un-reaped child must be zombie");
+        assert_eq!(process_liveness(None, pid, "1"), ProcessExitState::Gone);
+        let _ = child.wait();
+        assert!(!is_zombie(pid));
     }
 }
