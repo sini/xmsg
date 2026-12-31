@@ -569,6 +569,42 @@ fn existing_pane_view_refuses_wrong_peer_uid() {
     );
 }
 
+#[test]
+fn existing_pane_stop_refuses_wrong_peer_uid() {
+    let f = base();
+    let service = service(&configuration(&f, true));
+    let stop_frame = crate::unix::ExistingPaneStopFrame {
+        existing_pane_stop: crate::unix::ExistingPaneStopRequest {
+            session_id: "s1".into(),
+            request_id: "req-1".into(),
+            actor: None,
+            confirmation: None,
+        },
+    };
+    let lookup_frame = crate::unix::ExistingPaneStopLookupFrame {
+        existing_pane_stop_lookup: crate::unix::ExistingPaneStopLookupRequest {
+            request_id: "req-1".into(),
+            actor: None,
+        },
+    };
+    let wrong_peer = crate::auth::PeerWitness {
+        uid: xmsg::client::current_uid() + 1,
+        pid: Some(1234),
+    };
+    assert_eq!(
+        service
+            .handle_existing_pane_stop_frame(stop_frame, wrong_peer, NOW)
+            .unwrap_err(),
+        ErrorCode::PeerUid
+    );
+    assert_eq!(
+        service
+            .handle_existing_pane_stop_lookup_frame(lookup_frame, wrong_peer, NOW)
+            .unwrap_err(),
+        ErrorCode::PeerUid
+    );
+}
+
 // G2: adapter eligibility.
 #[test]
 fn owner_trust_qualifies_configured_adapters_from_their_pins() {

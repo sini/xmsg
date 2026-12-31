@@ -46,6 +46,8 @@ struct ProcessLiveness {
     start_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_pid_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity_state: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -69,6 +71,7 @@ fn observe_process(
     identity: &Identity,
     expose_process: bool,
     pid_counts: &std::collections::HashMap<u32, usize>,
+    activity_state: Option<&'static str>,
 ) -> ProcessLiveness {
     use crate::process::StartTimeProbe;
     let (state, reason) = match identity {
@@ -115,6 +118,7 @@ fn observe_process(
         pid,
         start_time,
         shared_pid_count,
+        activity_state: expose_process.then_some(activity_state).flatten(),
     }
 }
 
@@ -543,6 +547,7 @@ pub(crate) fn collect_for_id(
             }
         }
     }
+    let mut live_subagent_parents = std::collections::HashSet::new();
     if include_context {
         use crate::session_context::{project, Surface};
         let db = state
@@ -559,6 +564,50 @@ pub(crate) fn collect_for_id(
                     row.harness.as_deref().unwrap_or_default(),
                     Surface::Local,
                 );
+                let has_subagent: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM subagents WHERE parent = ?1 AND stopped_at IS NULL)",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if has_subagent {
+                    live_subagent_parents.insert(row.address.clone());
+                }
+            }
+        }
+    }
+    let mut activity_by_addr = std::collections::HashMap::new();
+    if include_context && liveness {
+        for candidate in catalog.rows.values() {
+            let row = &candidate.recipient;
+            if row.status == "registered" && row.kind != "service" {
+                let id = row.address.rsplit_once('@').map_or("", |(id, _)| id);
+                let act_state = if live_subagent_parents.contains(&row.address) {
+                    "working"
+                } else {
+                    match crate::activity::runtime_snapshot_state(&state.db, id) {
+                        Some(desc) => match desc.state {
+                            crate::activity::ActivityState::Idle
+                                if !matches!(
+                                    desc.reason,
+                                    Some(
+                                        crate::activity::ActivityReason::Background
+                                            | crate::activity::ActivityReason::ScheduledWake
+                                    )
+                                ) =>
+                            {
+                                "idle"
+                            }
+                            crate::activity::ActivityState::Idle
+                            | crate::activity::ActivityState::Working
+                            | crate::activity::ActivityState::Blocked => "working",
+                            crate::activity::ActivityState::Unknown => "unknown",
+                        },
+                        None => "unknown",
+                    }
+                };
+                activity_by_addr.insert((row.address.clone(), row.kind.clone()), act_state);
             }
         }
     }
@@ -573,16 +622,25 @@ pub(crate) fn collect_for_id(
         recipients: catalog
             .rows
             .into_values()
-            .map(|candidate| SnapshotRecipient {
-                process_liveness: liveness.then(|| {
-                    observe_process(
-                        &state.agy_config.proc_root,
-                        &candidate.identity,
-                        include_context,
-                        &pid_counts,
-                    )
-                }),
-                recipient: candidate.recipient,
+            .map(|candidate| {
+                let act_state = activity_by_addr
+                    .get(&(
+                        candidate.recipient.address.clone(),
+                        candidate.recipient.kind.clone(),
+                    ))
+                    .copied();
+                SnapshotRecipient {
+                    process_liveness: liveness.then(|| {
+                        observe_process(
+                            &state.agy_config.proc_root,
+                            &candidate.identity,
+                            include_context,
+                            &pid_counts,
+                            act_state,
+                        )
+                    }),
+                    recipient: candidate.recipient,
+                }
             })
             .collect(),
         nodes: vec![NodeStatus::ok(&state.node_name)],
@@ -656,6 +714,7 @@ mod tests {
             &candidate.identity,
             true,
             &pid_counts,
+            None,
         );
         assert_eq!(same_uid.pid, Some(4242));
         assert_eq!(same_uid.start_time.as_deref(), Some("100"));
@@ -666,10 +725,12 @@ mod tests {
             &candidate.identity,
             false,
             &pid_counts,
+            Some("idle"),
         );
         assert_eq!(non_same_uid.pid, None);
         assert_eq!(non_same_uid.start_time, None);
         assert_eq!(non_same_uid.shared_pid_count, None);
+        assert_eq!(non_same_uid.activity_state, None);
     }
 
     #[test]
@@ -787,5 +848,35 @@ mod tests {
         assert_eq!(hidden_live.pid, None);
         assert_eq!(hidden_live.start_time, None);
         assert_eq!(hidden_live.shared_pid_count, None);
+        assert_eq!(hidden_live.activity_state, None);
+
+        // Live subagent (stopped_at IS NULL) marks session working even when main turn is unknown/idle.
+        {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO subagents(parent,agent_id,bound_at,last_active,stopped_at) VALUES('z-claude','sub-1',10,10,NULL)",
+                [],
+            )
+            .unwrap();
+        }
+        let sub_snap = collect_for_id(&state, &by_id, true, true, Some("z-claude")).unwrap();
+        assert_eq!(
+            sub_snap.recipients[0]
+                .process_liveness
+                .as_ref()
+                .unwrap()
+                .activity_state,
+            Some("working")
+        );
+        // Without subagent and without activity record -> unknown
+        let unk_snap = collect_for_id(&state, &by_id, true, true, Some("z-codex-b")).unwrap();
+        assert_eq!(
+            unk_snap.recipients[0]
+                .process_liveness
+                .as_ref()
+                .unwrap()
+                .activity_state,
+            Some("unknown")
+        );
     }
 }

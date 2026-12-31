@@ -514,6 +514,11 @@ async fn session(
         Option<String>,
         Result<super::pane_view::ExistingPolicy, Code>,
     )>::new();
+    let mut existing_stop_ops = tokio::task::JoinSet::<(
+        u32,
+        String,
+        Result<super::pane_view::ExistingStopReply, Code>,
+    )>::new();
     type HarnessRead = (
         u32,
         String,
@@ -609,6 +614,28 @@ async fn session(
                             "unlocked_by": policy.unlocked_by
                         }).to_string();
                         if send(&mut socket, &writer, &[&node], None, payload).await.is_err() { break; }
+                    }
+                    Err(code) => {
+                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                    }
+                }
+            }
+            Some(Ok((id, node, result))) = existing_stop_ops.join_next(), if !existing_stop_ops.is_empty() => {
+                match result {
+                    Ok(reply) => {
+                        let payload = json!({
+                            "v": 1,
+                            "type": "existing_pane_stop_result",
+                            "re": id,
+                            "node": node,
+                            "status": reply.status,
+                            "request_id": reply.request_id,
+                            "session_id": reply.session_id,
+                            "reason": reply.reason,
+                            "pane_closed": reply.pane_closed,
+                            "confirm": reply.confirm,
+                        }).to_string();
+                        if socket.send(Message::Text(payload.into())).await.is_err() { break; }
                     }
                     Err(code) => {
                         if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
@@ -818,6 +845,38 @@ async fn session(
                                 existing_policy_ops.spawn(async move {
                                     let result = super::pane_view::existing_policy_set(&issuer, &record, &node, all, session_id.as_deref(), mode.as_deref()).await;
                                     (id, node, session_id, result)
+                                });
+                            }
+                            Ok(ClientMessage::ExistingPaneStop { id, node, session_id, request_id, confirmation, .. }) => {
+                                if !pane_view {
+                                    if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                if existing_stop_ops.len() >= 4 {
+                                    if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                let issuer = issuer.clone();
+                                let record = record.clone();
+                                existing_stop_ops.spawn(async move {
+                                    let result = super::pane_view::existing_pane_stop(&issuer, &record, &node, &session_id, &request_id, confirmation.as_ref()).await;
+                                    (id, node, result)
+                                });
+                            }
+                            Ok(ClientMessage::ExistingPaneStopLookup { id, node, request_id, .. }) => {
+                                if !pane_view {
+                                    if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                if existing_stop_ops.len() >= 8 {
+                                    if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                let issuer = issuer.clone();
+                                let record = record.clone();
+                                existing_stop_ops.spawn(async move {
+                                    let result = super::pane_view::existing_pane_stop_lookup(&issuer, &record, &node, &request_id).await;
+                                    (id, node, result)
                                 });
                             }
                             Ok(query @ ClientMessage::History { .. }) => {

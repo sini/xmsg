@@ -602,6 +602,160 @@ pub(super) async fn existing_policy_set(
     .map_err(|_| Code::Unavailable)?
 }
 
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub(super) struct ExistingStopChallenge {
+    pub(super) session_id: String,
+    pub(super) pid: u32,
+    pub(super) start_time: String,
+    pub(super) expires_at: i64,
+    pub(super) token: String,
+    pub(super) reason: String,
+    pub(super) pane_will_close: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub(super) struct ExistingStopReply {
+    pub(super) status: String,
+    pub(super) request_id: String,
+    pub(super) session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pane_closed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) confirm: Option<ExistingStopChallenge>,
+}
+
+pub(super) async fn existing_pane_stop(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    node: &str,
+    session_id: &str,
+    request_id: &str,
+    confirmation: Option<&super::request::ExistingPaneStopConfirmation>,
+) -> Result<ExistingStopReply, Code> {
+    let (socket, principal) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let current = state
+            .command_record(&record.record_id)
+            .map_err(|_| Code::NotFoundOrDenied)?;
+        let socket = owner_configured(issuer, &state, &current, node)?;
+        let target = Scope::LiveView {
+            node: node.to_owned(),
+            session_id: session_id.to_owned(),
+            generation: 1,
+        };
+        audit(
+            &state,
+            &current,
+            "existing_pane_stop_intent",
+            &target,
+            "started",
+            Some(request_id),
+        )?;
+        (socket, current.principal.clone())
+    };
+    let sid = session_id.to_owned();
+    let req_id = request_id.to_owned();
+    let conf_json = confirmation.map(|c| {
+        json!({
+            "pid": c.pid,
+            "start_time": c.start_time,
+            "expires_at": c.expires_at,
+            "token": c.token,
+        })
+    });
+    let result = tokio::task::spawn_blocking(move || {
+        let call = json!({
+            "existing_pane_stop": {
+                "session_id": sid,
+                "request_id": req_id,
+                "actor": principal,
+                "confirmation": conf_json,
+            }
+        });
+        match super::executor_wire::exchange_bounded_timeout::<ExistingStopReply>(
+            &socket,
+            &call,
+            MAX_FRAME,
+            Duration::from_secs(15),
+        ) {
+            Ok(WireReply::Ok { result }) => Ok(result),
+            Ok(WireReply::Error { code }) if code == "request_conflict" => Err(Code::BadMessage),
+            Ok(WireReply::Error { code })
+                if matches!(
+                    code.as_str(),
+                    "peer_uid" | "grant_denied" | "malformed_frame"
+                ) =>
+            {
+                Err(Code::NotFoundOrDenied)
+            }
+            _ => Err(Code::Unavailable),
+        }
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?;
+    if let Ok(state) = issuer.authority.locked() {
+        if let Ok(current) = state.command_record(&record.record_id) {
+            let outcome = match &result {
+                Ok(r) => format!("{}:{}", r.status, r.reason.as_deref().unwrap_or("ok")),
+                Err(c) => format!("error:{c:?}"),
+            };
+            let target = Scope::LiveView {
+                node: node.to_owned(),
+                session_id: session_id.to_owned(),
+                generation: 1,
+            };
+            let _ = audit(
+                &state,
+                &current,
+                "existing_pane_stop_complete",
+                &target,
+                &outcome,
+                Some(request_id),
+            );
+        }
+    }
+    result
+}
+
+pub(super) async fn existing_pane_stop_lookup(
+    issuer: &Arc<Issuer>,
+    record: &Record,
+    node: &str,
+    request_id: &str,
+) -> Result<ExistingStopReply, Code> {
+    let (socket, principal) = {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let current = state
+            .command_record(&record.record_id)
+            .map_err(|_| Code::NotFoundOrDenied)?;
+        let socket = owner_configured(issuer, &state, &current, node)?;
+        (socket, current.principal.clone())
+    };
+    let req_id = request_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let call = json!({
+            "existing_pane_stop_lookup": {
+                "request_id": req_id,
+                "actor": principal,
+            }
+        });
+        match super::executor_wire::exchange_bounded::<ExistingStopReply>(&socket, &call, MAX_FRAME)
+        {
+            Ok(WireReply::Ok { result }) => Ok(result),
+            Ok(WireReply::Error { code })
+                if matches!(code.as_str(), "peer_uid" | "grant_denied" | "not_found") =>
+            {
+                Err(Code::NotFoundOrDenied)
+            }
+            _ => Err(Code::Unavailable),
+        }
+    })
+    .await
+    .map_err(|_| Code::Unavailable)?
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RemoteReply {

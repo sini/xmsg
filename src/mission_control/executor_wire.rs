@@ -2274,6 +2274,15 @@ pub(super) fn exchange_bounded<T: serde::de::DeserializeOwned>(
     exchange_with_limit(socket, &encode(call)?, max_reply)
 }
 
+pub(super) fn exchange_bounded_timeout<T: serde::de::DeserializeOwned>(
+    socket: &Path,
+    call: &impl Serialize,
+    max_reply: usize,
+    timeout: Duration,
+) -> Result<WireReply<T>, ExchangeError> {
+    exchange_with_limit_hook(socket, &encode(call)?, max_reply, timeout, || {})
+}
+
 fn exchange(socket: &Path, payload: &[u8]) -> Result<WireReply<ControlReply>, ExchangeError> {
     exchange_with_limit(socket, payload, MAX_REPLY_BYTES)
 }

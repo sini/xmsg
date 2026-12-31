@@ -2359,3 +2359,44 @@ test("existing pane refusal and unavailable messages use plain words for each fa
   assert.equal(failedSet.retryAt, null);
   assert.equal(failedSet.error, "Could not update pane setting (rate limited or override limit reached).");
 });
+
+test("existing_pane_stop_result decodes confirm_required and stopped cleanly", () => {
+  const challenge = decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "existing_pane_stop_result",
+    re: 12,
+    node: "cortex",
+    status: "confirm_required",
+    request_id: "req-1",
+    session_id: "s1",
+    reason: "pane_will_close",
+    pane_closed: null,
+    confirm: {
+      session_id: "s1",
+      pid: 4242,
+      start_time: "100",
+      expires_at: 999999,
+      token: "tok-1",
+      reason: "pane_will_close",
+      pane_will_close: true,
+    },
+  }));
+  assert.equal(challenge.type, "existing_pane_stop_result");
+  assert.equal(challenge.status, "confirm_required");
+  assert.equal(challenge.confirm?.pane_will_close, true);
+
+  const stopped = decodeServerMessage(JSON.stringify({
+    v: 1,
+    type: "existing_pane_stop_result",
+    re: 13,
+    node: "cortex",
+    status: "stopped",
+    request_id: "req-2",
+    session_id: "s1",
+    reason: null,
+    pane_closed: false,
+    confirm: null,
+  }));
+  assert.equal(stopped.status, "stopped");
+  assert.equal(stopped.pane_closed, false);
+});

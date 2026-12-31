@@ -9,6 +9,8 @@ import {
   endpointSelection as agentSelection,
   executorSelection,
   mergeExistingPanePolicy,
+  existingStopConfirmReason,
+  existingStopRefusalReason,
   paneErrorReason,
   recordExistingPolicyError,
   sessionPanel,
@@ -21,7 +23,7 @@ import type { LegacyTextTarget } from "./projection.ts";
 import { TextReadRetry } from "./text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, readScopeAllows, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, utf8ByteLength } from "./protocol.ts";
-import type { ExecutorSessionRow, HarnessPage, ReadContinuity, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
+import type { ExecutorSessionRow, ExistingStopChallenge, HarnessPage, ReadContinuity, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
@@ -127,6 +129,16 @@ class MissionControlClient {
   private existingPolicyInFlight: { id: number; key: string; kind: "get" | "set" } | null = null;
   private existingPolicyRetryAt = 0;
   private existingPanePolicyError: string | null = null;
+  private existingStop: {
+    key: string;
+    node: string;
+    sessionId: string;
+    requestId: string;
+    stage: "pending" | "confirm" | "stopped" | "refused" | "uncertain";
+    message: string;
+    confirm?: ExistingStopChallenge;
+    msgId?: number;
+  } | null = null;
   // A retired panel still occupies the request slot until its response arrives.
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
@@ -362,6 +374,70 @@ class MissionControlClient {
       pane: this.pane,
       existingPanePolicy: this.existingPanePolicy,
       existingPanePolicyError: this.existingPanePolicyError,
+      existingStop: this.existingStop && paneTarget?.kind === "existing" && this.existingStop.key === paneTarget.key
+        ? {
+            stage: this.existingStop.stage,
+            message: this.existingStop.message,
+            confirm: this.existingStop.confirm,
+          }
+        : null,
+      onExistingStop: paneTarget?.kind === "existing" ? {
+        request: () => {
+          const msgId = this.nextId++;
+          const requestId = newCommandRequestId();
+          this.existingStop = {
+            key: paneTarget.key,
+            node: paneTarget.node,
+            sessionId: paneTarget.session_id,
+            requestId,
+            stage: "pending",
+            message: "Stopping agent…",
+            msgId,
+          };
+          this.sendJson({
+            v: 1, type: "existing_pane_stop", id: msgId,
+            node: paneTarget.node, session_id: paneTarget.session_id, request_id: requestId,
+          });
+          this.renderNow();
+        },
+        confirm: () => {
+          if (!this.existingStop?.confirm) return;
+          const c = this.existingStop.confirm;
+          const msgId = this.nextId++;
+          const requestId = newCommandRequestId();
+          this.existingStop = {
+            key: paneTarget.key,
+            node: paneTarget.node,
+            sessionId: paneTarget.session_id,
+            requestId,
+            stage: "pending",
+            message: "Stopping agent…",
+            msgId,
+          };
+          this.sendJson({
+            v: 1, type: "existing_pane_stop", id: msgId,
+            node: paneTarget.node, session_id: paneTarget.session_id, request_id: requestId,
+            confirmation: { pid: c.pid, start_time: c.start_time, expires_at: c.expires_at, token: c.token },
+          });
+          this.renderNow();
+        },
+        cancel: () => {
+          this.existingStop = null;
+          this.renderNow();
+        },
+        check: () => {
+          if (!this.existingStop) return;
+          const msgId = this.nextId++;
+          this.existingStop.msgId = msgId;
+          this.existingStop.stage = "pending";
+          this.existingStop.message = "Checking stop result…";
+          this.sendJson({
+            v: 1, type: "existing_pane_stop_lookup", id: msgId,
+            node: this.existingStop.node, request_id: this.existingStop.requestId,
+          });
+          this.renderNow();
+        },
+      } : undefined,
       onExistingPaneSet: paneTarget?.kind === "existing" ? {
         setAll: (enabled: boolean) => {
           const reqId = this.nextId++;
@@ -702,6 +778,53 @@ class MissionControlClient {
   }
 
   private receivePane(msg: ServerMessage): boolean {
+    if (msg.type === "existing_pane_stop_result") {
+      if (this.existingStop && this.existingStop.requestId === msg.request_id) {
+        if (msg.status === "confirm_required" && msg.confirm) {
+          this.existingStop = {
+            ...this.existingStop,
+            stage: "confirm",
+            message: existingStopConfirmReason(msg.reason, msg.confirm.pane_will_close),
+            confirm: msg.confirm,
+          };
+        } else if (msg.status === "stopped") {
+          this.existingStop = {
+            ...this.existingStop,
+            stage: "stopped",
+            message: msg.pane_closed ? "Stopped. The pane closed." : "Stopped. The pane remains open.",
+            confirm: undefined,
+          };
+          if (msg.pane_closed && this.pane?.key === this.existingStop.key) {
+            this.pane = null;
+          }
+        } else if (msg.status === "refused") {
+          this.existingStop = {
+            ...this.existingStop,
+            stage: "refused",
+            message: existingStopRefusalReason(msg.reason),
+            confirm: undefined,
+          };
+        } else {
+          this.existingStop = {
+            ...this.existingStop,
+            stage: "uncertain",
+            message: "Uncertain: the process may still be running.",
+            confirm: undefined,
+          };
+        }
+        this.renderNow();
+      }
+      return true;
+    }
+    if (msg.type === "error" && this.existingStop?.msgId === msg.re) {
+      this.existingStop = {
+        ...this.existingStop,
+        stage: "uncertain",
+        message: "Uncertain: connection or executor error while stopping.",
+      };
+      this.renderNow();
+      return true;
+    }
     if (msg.type === "existing_pane_policy") {
       const target = this.paneTarget();
       if (this.existingPolicyInFlight?.id === msg.re) {
@@ -1840,6 +1963,18 @@ class MissionControlClient {
               const correlation = this.nextId++;
               this.command = {stage:"committing", request:op.request,requestId:op.requestId,correlation};
               this.sendJson({v:1,type:"lookup",id:correlation,request_id:op.requestId});
+            }
+          }
+          if (this.existingStop && (this.existingStop.stage === "pending" || this.existingStop.stage === "uncertain")) {
+            if (this.sendPrincipal !== msg.actor.principal) {
+              this.existingStop = null;
+            } else {
+              const msgId = this.nextId++;
+              this.existingStop.msgId = msgId;
+              this.sendJson({
+                v: 1, type: "existing_pane_stop_lookup", id: msgId,
+                node: this.existingStop.node, request_id: this.existingStop.requestId,
+              });
             }
           }
           this.sendPrincipal = msg.actor.principal;
