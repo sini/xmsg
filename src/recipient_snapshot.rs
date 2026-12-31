@@ -66,6 +66,56 @@ struct Candidate {
     identity: Identity,
 }
 
+fn query_has_live_subagent(db: &rusqlite::Connection, id: &str) -> Option<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subagents WHERE parent = ?1 AND stopped_at IS NULL)",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )
+    .ok()
+}
+
+fn resolve_activity_state(
+    db_arc: &std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    id: &str,
+    harness: Option<&str>,
+    has_live_subagent: Option<bool>,
+) -> &'static str {
+    match has_live_subagent {
+        None => "unknown",
+        Some(true) => "working",
+        Some(false) => {
+            match crate::activity::runtime_snapshot_state_with_stop_failure(db_arc, id) {
+                Some((_, true)) => "unknown",
+                Some((desc, false))
+                    if harness == Some("codex")
+                        && desc.state == crate::activity::ActivityState::Idle =>
+                {
+                    "unknown"
+                }
+                Some((desc, false)) => match desc.state {
+                    crate::activity::ActivityState::Idle
+                        if !matches!(
+                            desc.reason,
+                            Some(
+                                crate::activity::ActivityReason::Background
+                                    | crate::activity::ActivityReason::ScheduledWake
+                            )
+                        ) =>
+                    {
+                        "idle"
+                    }
+                    crate::activity::ActivityState::Idle
+                    | crate::activity::ActivityState::Working
+                    | crate::activity::ActivityState::Blocked => "working",
+                    crate::activity::ActivityState::Unknown => "unknown",
+                },
+                None => "unknown",
+            }
+        }
+    }
+}
+
 fn observe_process(
     proc_root: &std::path::Path,
     identity: &Identity,
@@ -547,7 +597,8 @@ pub(crate) fn collect_for_id(
             }
         }
     }
-    let mut live_subagent_parents = std::collections::HashSet::new();
+    let mut subagent_state_by_addr: std::collections::HashMap<String, Option<bool>> =
+        std::collections::HashMap::new();
     if include_context {
         use crate::session_context::{project, Surface};
         let db = state
@@ -564,16 +615,8 @@ pub(crate) fn collect_for_id(
                     row.harness.as_deref().unwrap_or_default(),
                     Surface::Local,
                 );
-                let has_subagent: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM subagents WHERE parent = ?1 AND stopped_at IS NULL)",
-                        [id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if has_subagent {
-                    live_subagent_parents.insert(row.address.clone());
-                }
+                let has_subagent = query_has_live_subagent(&db, id);
+                subagent_state_by_addr.insert(row.address.clone(), has_subagent);
             }
         }
     }
@@ -583,30 +626,12 @@ pub(crate) fn collect_for_id(
             let row = &candidate.recipient;
             if row.status == "registered" && row.kind != "service" {
                 let id = row.address.rsplit_once('@').map_or("", |(id, _)| id);
-                let act_state = if live_subagent_parents.contains(&row.address) {
-                    "working"
-                } else {
-                    match crate::activity::runtime_snapshot_state(&state.db, id) {
-                        Some(desc) => match desc.state {
-                            crate::activity::ActivityState::Idle
-                                if !matches!(
-                                    desc.reason,
-                                    Some(
-                                        crate::activity::ActivityReason::Background
-                                            | crate::activity::ActivityReason::ScheduledWake
-                                    )
-                                ) =>
-                            {
-                                "idle"
-                            }
-                            crate::activity::ActivityState::Idle
-                            | crate::activity::ActivityState::Working
-                            | crate::activity::ActivityState::Blocked => "working",
-                            crate::activity::ActivityState::Unknown => "unknown",
-                        },
-                        None => "unknown",
-                    }
-                };
+                let act_state = resolve_activity_state(
+                    &state.db,
+                    id,
+                    row.harness.as_deref(),
+                    subagent_state_by_addr.get(&row.address).copied().flatten(),
+                );
                 activity_by_addr.insert((row.address.clone(), row.kind.clone()), act_state);
             }
         }
@@ -878,5 +903,181 @@ mod tests {
                 .activity_state,
             Some("unknown")
         );
+
+        // Exercise real ActivityEngine states: idle, working, blocked, background, StopFailure, Codex idle, and subagent query failure.
+        {
+            let db = state.db.lock().unwrap();
+            db.execute("DELETE FROM subagents WHERE parent='z-claude'", [])
+                .unwrap();
+        }
+        struct TestOwnerResolver;
+        impl crate::activity::OwnerResolver for TestOwnerResolver {
+            fn resolve(
+                &self,
+                _conn: &rusqlite::Connection,
+                frame: &crate::activity::ActivityFrame,
+            ) -> crate::activity::BindingOutcome {
+                crate::activity::BindingOutcome::Verified {
+                    address: frame.session.clone(),
+                    incarnation: 1,
+                    owner: frame.owner.unwrap(),
+                    has_pending_wake: false,
+                }
+            }
+            fn is_owner_live(&self, _owner: crate::activity::OwnerProof) -> bool {
+                true
+            }
+        }
+        let resolver = TestOwnerResolver;
+        let (engine, _, _) = {
+            let mut db = state.db.lock().unwrap();
+            crate::activity::ActivityEngine::load_or_init(
+                &mut db,
+                true,
+                Default::default(),
+                &resolver,
+                crate::storage::now_epoch_secs(),
+                tokio::time::Instant::now(),
+            )
+            .unwrap()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        crate::activity::register_runtime(
+            &state.db,
+            crate::activity::ActivityRuntime {
+                engine: std::sync::Arc::new(std::sync::Mutex::new(engine)),
+                tx,
+            },
+        );
+        let feed = |addr: &str,
+                    harness: crate::activity::ActivityHarness,
+                    event: &str,
+                    pid: u32,
+                    started_at: u64,
+                    bg: crate::activity::BackgroundPresence,
+                    seq: u64| {
+            let rt = crate::activity::runtime_for_db(&state.db).unwrap();
+            let mut g = rt.engine.lock().unwrap();
+            let mut db = state.db.lock().unwrap();
+            let frame = crate::activity::ActivityFrame {
+                action: "activity_hook".into(),
+                schema_version: 1,
+                harness,
+                event: event.into(),
+                session: addr.into(),
+                owner: Some(crate::activity::OwnerProof { pid, started_at }),
+                native_seq: None,
+                event_id: Some(format!("ev-{seq}")),
+                correlation: None,
+                prompt_id: None,
+                block: (event == "permission_request")
+                    .then_some(crate::activity::BlockKind::Permission),
+                background: bg,
+                wake: crate::activity::WakePresence::Absent,
+                failed: None,
+            };
+            let _ = g
+                .ingest(
+                    &mut db,
+                    &frame,
+                    &resolver,
+                    crate::storage::now_epoch_secs(),
+                    tokio::time::Instant::now(),
+                )
+                .unwrap();
+        };
+        let get_act = |id: &str| {
+            collect_for_id(&state, &by_id, true, true, Some(id))
+                .unwrap()
+                .recipients[0]
+                .process_liveness
+                .as_ref()
+                .unwrap()
+                .activity_state
+        };
+
+        // Claude turn started -> working; permission -> working; stop -> idle; stop with bg -> working; StopFailure -> unknown
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "user_prompt_submit",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::None,
+            1,
+        );
+        assert_eq!(get_act("z-claude"), Some("working"));
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "permission_request",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::None,
+            2,
+        );
+        assert_eq!(get_act("z-claude"), Some("working"));
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "stop",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::None,
+            3,
+        );
+        assert_eq!(get_act("z-claude"), Some("idle"));
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "stop",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::Active,
+            4,
+        );
+        assert_eq!(get_act("z-claude"), Some("working"));
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "stop_failure",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::None,
+            5,
+        );
+        assert_eq!(get_act("z-claude"), Some("unknown"));
+
+        // Codex idle -> unknown (no background info)
+        feed(
+            "z-codex-b",
+            crate::activity::ActivityHarness::Codex,
+            "stop",
+            4242,
+            100,
+            crate::activity::BackgroundPresence::None,
+            6,
+        );
+        assert_eq!(get_act("z-codex-b"), Some("unknown"));
+
+        // Subagent query failure -> unknown (even when Claude is idle)
+        feed(
+            "z-claude",
+            crate::activity::ActivityHarness::Claude,
+            "stop",
+            4343,
+            200,
+            crate::activity::BackgroundPresence::None,
+            7,
+        );
+        assert_eq!(get_act("z-claude"), Some("idle"));
+        let empty_conn = rusqlite::Connection::open_in_memory().unwrap();
+        let failed_sub = query_has_live_subagent(&empty_conn, "z-claude");
+        assert_eq!(failed_sub, None);
+        assert_eq!(
+            resolve_activity_state(&state.db, "z-claude", Some("claude"), failed_sub),
+            "unknown"
+        );
+        crate::activity::unregister_runtime(&state.db);
     }
 }

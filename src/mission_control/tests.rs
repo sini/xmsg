@@ -6744,11 +6744,13 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
     use std::os::unix::net::UnixListener;
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
-    // 1. Viewer refusal on all three existing-pane request types.
+    // 1. Viewer refusal on all existing-pane request types (including stop & lookup).
     for raw in [
         r#"{"v":1,"type":"existing_pane_view","id":1,"node":"n1","session_id":"s1"}"#,
         r#"{"v":1,"type":"existing_pane_policy_get","id":2,"node":"n1"}"#,
         r#"{"v":1,"type":"existing_pane_policy_set","id":3,"node":"n1","all":true}"#,
+        r#"{"v":1,"type":"existing_pane_stop","id":4,"node":"n1","session_id":"s1","request_id":"r1"}"#,
+        r#"{"v":1,"type":"existing_pane_stop_lookup","id":5,"node":"n1","request_id":"r1"}"#,
     ] {
         assert_eq!(
             decode_for_role_with_public(raw.as_bytes(), 16, 4096, true, false, false)
@@ -6913,6 +6915,7 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
 
         let issuer_mask_clone = issuer_m.clone();
         let mask_thread = std::thread::spawn(move || {
+            // First connection: existing_pane_view masked mid-read.
             let (mut s, _) = mask_listener.accept().unwrap();
             let mut line = String::new();
             let _ = BufReader::new(&s).read_line(&mut line);
@@ -6922,6 +6925,26 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
                 .unwrap();
             let reply = json!({"status":"ok","result":{"text":"secret pane text","truncated":false,"unlocked_by":"this_session"}});
             let _ = writeln!(s, "{reply}");
+
+            // Unmasked flow: confirm_required -> confirmed stop -> not_recorded lookup -> masked stop.
+            for expected in 0..4 {
+                let (mut s2, _) = mask_listener.accept().unwrap();
+                let mut l2 = String::new();
+                let _ = BufReader::new(&s2).read_line(&mut l2);
+                let out = match expected {
+                    0 => json!({"status":"ok","result":{"status":"confirm_required","request_id":"r-stop-1","session_id":"s1","reason":"work_in_progress","confirm":{"session_id":"s1","pid":42,"start_time":"100","expires_at":999999,"token":"secret-tok","reason":"work_in_progress","pane_will_close":false}}}),
+                    1 => json!({"status":"ok","result":{"status":"stopped","request_id":"r-stop-2","session_id":"s1","pane_closed":false}}),
+                    2 => json!({"status":"ok","result":{"status":"not_recorded","request_id":"r-missing","session_id":"","reason":"not_recorded"}}),
+                    _ => {
+                        issuer_mask_clone
+                            .authority
+                            .set_node_masked("fixture.node", true)
+                            .unwrap();
+                        json!({"status":"ok","result":{"status":"stopped","request_id":"r-stop-mask","session_id":"s1","pane_closed":false}})
+                    }
+                };
+                let _ = writeln!(s2, "{out}");
+            }
         });
 
         ws_m.send(Message::Text(
@@ -6936,6 +6959,43 @@ fn herdr_existing_pane_ws_security_and_nonblocking() {
         assert_eq!(reply_val["type"], "error");
         assert_eq!(reply_val["re"], 2);
         assert_eq!(reply_val["code"], "not_found_or_denied");
+
+        // Unmask node and verify WS stop confirm -> stopped -> lookup not_recorded -> mid-stop node mask!
+        issuer_m.authority.set_node_masked("fixture.node", false).unwrap();
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_stop","id":20,"node":"fixture.node","session_id":"s1","request_id":"r-stop-1"})
+                .to_string()
+                .into(),
+        )).await.unwrap();
+        let c_val: Value = serde_json::from_str(ws_m.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(c_val["type"], "existing_pane_stop_result");
+        assert_eq!(c_val["status"], "confirm_required");
+
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_stop","id":21,"node":"fixture.node","session_id":"s1","request_id":"r-stop-2","confirmation":{"pid":42,"start_time":"100","expires_at":999999,"token":"secret-tok"}})
+                .to_string()
+                .into(),
+        )).await.unwrap();
+        let s_val: Value = serde_json::from_str(ws_m.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(s_val["status"], "stopped");
+
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_stop_lookup","id":22,"node":"fixture.node","request_id":"r-missing"})
+                .to_string()
+                .into(),
+        )).await.unwrap();
+        let l_val: Value = serde_json::from_str(ws_m.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(l_val["status"], "not_recorded");
+
+        ws_m.send(Message::Text(
+            json!({"v":1,"type":"existing_pane_stop","id":23,"node":"fixture.node","session_id":"s1","request_id":"r-stop-mask"})
+                .to_string()
+                .into(),
+        )).await.unwrap();
+        let m_val: Value = serde_json::from_str(ws_m.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(m_val["type"], "error");
+        assert_eq!(m_val["re"], 23);
+        assert_eq!(m_val["code"], "not_found_or_denied");
 
         // Verify WS is still open by sending subscribe.
         ws_m.send(Message::Text(

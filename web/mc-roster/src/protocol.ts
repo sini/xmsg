@@ -1145,7 +1145,7 @@ export type ServerMessage =
       type: "existing_pane_stop_result";
       re: number;
       node: string;
-      status: "stopped" | "confirm_required" | "refused" | "uncertain";
+      status: "stopped" | "confirm_required" | "refused" | "uncertain" | "pending" | "not_recorded";
       request_id: string;
       session_id: string;
       reason: string | null;
@@ -2206,9 +2206,9 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         "existing_pane_stop_result",
         new Set(["v", "type", "re", "node", "status", "request_id", "session_id", "reason", "pane_closed", "confirm"]),
       );
-      const status = asEnum<"stopped" | "confirm_required" | "refused" | "uncertain">(
+      const status = asEnum<"stopped" | "confirm_required" | "refused" | "uncertain" | "pending" | "not_recorded">(
         o.status,
-        new Set(["stopped", "confirm_required", "refused", "uncertain"] as const),
+        new Set(["stopped", "confirm_required", "refused", "uncertain", "pending", "not_recorded"] as const),
         "existing_pane_stop_result.status",
       );
       let confirm: ExistingStopChallenge | null = null;

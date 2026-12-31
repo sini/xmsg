@@ -11,6 +11,7 @@ import { endpointStatus, formatPendingAction, STALE_WORKING_SECS } from "../web/
 import { isTransientClientError, isTransientLiveGap } from "../web/mc-roster/src/socket-retry.ts";
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
 import { ConversationsView, endpointHasFallbackShortId, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
+import { applyExistingStopError, applyExistingStopResult } from "../web/mc-roster/src/session-panel.ts";
 
 import { listConversations, pickerGroups, rowText } from "../web/mc-next/src/model.ts";
 
@@ -2399,4 +2400,19 @@ test("existing_pane_stop_result decodes confirm_required and stopped cleanly", (
   }));
   assert.equal(stopped.status, "stopped");
   assert.equal(stopped.pane_closed, false);
+
+  const base = { key: "existing:n1:s1", node: "n1", sessionId: "s1", requestId: "req-1", stage: "pending", message: "Stopping agent…" };
+  assert.equal(applyExistingStopResult(base, { status: "stopped", reason: null, pane_closed: null, confirm: null }).message, "Stopped.");
+  assert.equal(applyExistingStopResult(base, { status: "stopped", reason: null, pane_closed: false, confirm: null }).message, "Stopped. The pane remains open.");
+  assert.equal(applyExistingStopResult(base, { status: "stopped", reason: null, pane_closed: true, confirm: null }).message, "Stopped. The pane closed.");
+  assert.equal(applyExistingStopResult(base, { status: "pending", reason: "still_stopping", pane_closed: null, confirm: null }).stage, "pending");
+  const notRec = applyExistingStopResult(base, { status: "not_recorded", reason: "not_recorded", pane_closed: null, confirm: null });
+  assert.equal(notRec.stage, "refused");
+  assert.equal(notRec.message, "No stop was recorded; nothing was signalled.");
+  assert.equal(applyExistingStopError(base, "stop", "unavailable").stage, "pending");
+  assert.equal(applyExistingStopError(base, "lookup", "unavailable").stage, "pending");
+  const missingLookup = applyExistingStopError(base, "lookup", "not_found_or_denied");
+  assert.equal(missingLookup.stage, "refused");
+  assert.equal(missingLookup.message, "No stop was recorded; nothing was signalled.");
+  assert.equal(applyExistingStopError(base, "stop", "rate_limited").stage, "refused");
 });
