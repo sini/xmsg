@@ -1560,7 +1560,12 @@ fn owned_descendants_in_root_with(
             let Ok(entry) = entry else {
                 return Err(());
             };
-            let raw = match std::fs::read_to_string(entry.path().join("children")) {
+            let children_path = entry.path().join("children");
+            let raw = match xmsg::process_identity::read_through_exec(
+                std::time::Duration::from_millis(500),
+                || std::fs::read_to_string(&children_path),
+                || ours(pid),
+            ) {
                 Ok(raw) => raw,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(()),
