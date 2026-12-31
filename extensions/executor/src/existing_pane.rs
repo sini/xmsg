@@ -3839,11 +3839,11 @@ mod tests {
 
         // Two slow agents that ignore SIGINT (take >=2s) and exit on SIGTERM.
         let mut c1 = spawn_signal_test_child(
-            "trap '' INT; trap 'exit 0' TERM; while :; do sleep 1; done",
+            "trap '' INT; trap 'exit 0' TERM; touch '__READY__'; while :; do sleep 1; done",
             &root.path().join("r1"),
         );
         let mut c2 = spawn_signal_test_child(
-            "trap '' INT; trap 'exit 0' TERM; while :; do sleep 1; done",
+            "trap '' INT; trap 'exit 0' TERM; touch '__READY__'; while :; do sleep 1; done",
             &root.path().join("r2"),
         );
         let (p1, p2) = (c1.id(), c2.id());

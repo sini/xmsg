@@ -927,7 +927,13 @@ mod tests {
         use std::io::Read;
         let mut bytes = Vec::new();
         stream.set_nonblocking(true).unwrap();
-        stream.read_to_end(&mut bytes).unwrap();
+        // A child another test is starting can hold a copy of the peer until it execs.
+        let until = Instant::now() + Duration::from_secs(10);
+        while let Err(error) = stream.read_to_end(&mut bytes) {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(Instant::now() < until, "the peer never closed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         bytes
     }
 
