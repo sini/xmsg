@@ -106,13 +106,19 @@ pub fn is_pi_session_alive(proc_root: &Path, info: &PiSessionInfo) -> bool {
 }
 
 pub fn list_pi_sessions(proc_root: &Path, store: &PiStore, query: &SessionsQuery) -> Vec<Session> {
-    let mut store_lock = store.write().unwrap();
+    let entries: Vec<(String, PiSessionInfo)> = {
+        let store_lock = store.read().unwrap();
+        store_lock
+            .iter()
+            .map(|(id, info)| (id.clone(), info.clone()))
+            .collect()
+    };
     let mut dead = Vec::new();
     let mut sessions = Vec::new();
 
-    for (id, info) in store_lock.iter() {
-        if !is_pi_session_alive(proc_root, info) {
-            dead.push(id.clone());
+    for (id, info) in entries {
+        if !is_pi_session_alive(proc_root, &info) {
+            dead.push(id);
             continue;
         }
         let session = info.session();
@@ -125,8 +131,11 @@ pub fn list_pi_sessions(proc_root: &Path, store: &PiStore, query: &SessionsQuery
         sessions.push(session);
     }
 
-    for d in dead {
-        store_lock.remove(&d);
+    if !dead.is_empty() {
+        let mut store_lock = store.write().unwrap();
+        for d in dead {
+            store_lock.remove(&d);
+        }
     }
 
     sessions

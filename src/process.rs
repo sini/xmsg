@@ -26,9 +26,45 @@ pub(crate) fn is_live(proc_root: &Path) -> bool {
     cfg!(target_os = "macos") && proc_root == Path::new(LIVE_PROC_ROOT)
 }
 
+pub use crate::process_identity::read_through_exec;
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_LIVE_PID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn with_forced_live_pid<T>(pid: u32, f: impl FnOnce() -> T) -> T {
+    FORCED_LIVE_PID.with(|cell| {
+        let prev = cell.replace(Some(pid));
+        struct Reset<'a>(&'a std::cell::Cell<Option<u32>>, Option<u32>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _reset = Reset(cell, prev);
+        f()
+    })
+}
+
+/// Whether `pid` is a live process owned by this user on `proc_root`.
+pub fn is_live_owned_pid(proc_root: &Path, pid: u32) -> bool {
+    #[cfg(test)]
+    if FORCED_LIVE_PID.with(|cell| cell.get() == Some(pid)) {
+        return true;
+    }
+    crate::process_identity::is_live_owned_pid(proc_root, pid)
+}
+
 /// Fields after the `(comm)` of `/proc/<pid>/stat`. Field 3 (state) is index 0.
 fn stat_fields(proc_root: &Path, pid: u32) -> io::Result<Vec<String>> {
-    let content = fs::read_to_string(proc_root.join(pid.to_string()).join("stat"))?;
+    let path = proc_root.join(pid.to_string()).join("stat");
+    let content = read_through_exec(
+        std::time::Duration::from_millis(20),
+        || fs::read_to_string(&path),
+        || is_live_owned_pid(proc_root, pid),
+    )?;
     // comm can contain spaces or closing parens, so split at the LAST ')'
     let Some(rparen) = content.rfind(')') else {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid stat"));
@@ -2806,5 +2842,37 @@ mod strict_vnode_tests {
             .err(),
             Some(crate::client::caller_attribution::FailureReason::AuthorityUnavailable)
         );
+    }
+
+    #[test]
+    fn starttime_retries_briefly_during_exec_and_reports_exited_gone_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = 4242u32;
+        let pid_dir = dir.path().join(pid.to_string());
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let stat_path = pid_dir.join("stat");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::write(
+                &stat_path,
+                format!("{pid} (cmd) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0\n"),
+            )
+            .unwrap();
+        });
+        let got = super::with_forced_live_pid(pid, || super::starttime(dir.path(), pid)).unwrap();
+        assert_eq!(got, "98765");
+        writer.join().unwrap();
+
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait();
+        let t0 = std::time::Instant::now();
+        let err =
+            super::starttime(std::path::Path::new(super::LIVE_PROC_ROOT), dead_pid).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
     }
 }

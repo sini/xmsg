@@ -788,16 +788,14 @@ pub(crate) async fn resolve_executor_launch(
                             && format!("codex:{}", root.generation) == registration
                     })
             }
-            "agy" => state
-                .agy_store
-                .read()
-                .unwrap()
-                .get(&address)
-                .is_some_and(|info| {
+            "agy" => {
+                let info = state.agy_store.read().unwrap().get(&address).cloned();
+                info.is_some_and(|info| {
                     info.pid == pane_pid
                         && info.reg == registration
-                        && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
-                }),
+                        && crate::agy::is_agy_session_alive(&state.agy_config.proc_root, &info)
+                })
+            }
             _ => false,
         };
         if registered {
@@ -4957,21 +4955,28 @@ fn agy_activity_owner(
     session: &str,
     ancestry: &[(u32, String)],
 ) -> Option<crate::activity::OwnerProof> {
-    let store = state.agy_store.read().ok()?;
-    // A nested session cannot name a registered ancestor in place of its own owner.
-    for (pid, start) in ancestry {
-        let mut matches = store
-            .values()
-            .filter(|info| info.pid == *pid && info.starttime == *start);
-        let Some(info) = matches.next() else { continue };
-        if matches.next().is_some()
-            || info.conversation_id != session
-            || !crate::agy::is_agy_session_alive(&state.agy_config.proc_root, info)
-        {
+    let matched: Option<(u32, String, crate::agy::AgySessionInfo)> = {
+        let store = state.agy_store.read().ok()?;
+        let mut found = None;
+        for (pid, start) in ancestry {
+            let mut matches = store
+                .values()
+                .filter(|info| info.pid == *pid && info.starttime == *start);
+            let Some(info) = matches.next() else { continue };
+            if matches.next().is_some() || info.conversation_id != session {
+                return None;
+            }
+            found = Some((*pid, start.clone(), info.clone()));
+            break;
+        }
+        found
+    };
+    if let Some((pid, start, info)) = matched {
+        if !crate::agy::is_agy_session_alive(&state.agy_config.proc_root, &info) {
             return None;
         }
         return Some(crate::activity::OwnerProof {
-            pid: *pid,
+            pid,
             started_at: start.parse().ok()?,
         });
     }
