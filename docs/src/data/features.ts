@@ -451,7 +451,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'proto/xmsg/sessions/v1/control.proto', anchor: 'CompactArgs compact = 7' },
 			{ path: 'proto/xmsg/sessions/v1/session.proto', anchor: 'message CompactCapability' },
 		],
-		note: 'CLI, History and Mission Control conformance use a fake adapter only. All current providers report unsupported.',
+		note: 'Off by default. Tmux-managed Codex is proven against a live session; headless Codex and Claude ACP are not yet. History and Mission Control conformance use a fake adapter.',
 	},
 
 	'teams.executor-contracts': {

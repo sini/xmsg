@@ -93,7 +93,7 @@ With owner trust on, the executor:
   the [approval channel](/reference/executor-contracts/#the-approval-channel).
   Nothing approves it automatically. A request nobody decides before it expires
   is answered with Cancel, so the teammate is not left waiting on it.
-- optionally delegates approval (unreleased) to a named `role` approver held by one
+- optionally delegates approval (off by default) to a named `role` approver held by one
   daemon-verified main harness session (`<id>@<node>`) on the executor's own node. The
   owner assigns the first holder with `xmsg-executor set-role-holder`, and the
   holder can pass the role with `xmsg approval handover`, `withdraw` and

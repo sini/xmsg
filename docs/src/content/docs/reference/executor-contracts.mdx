@@ -1118,7 +1118,7 @@ Omitting the policy gives these settings:
 
 - `approvers` is a closed list of exact-match selectors; there is no wildcard.
   `operator` uses the approval channel below: the approval socket, the approval credential and
-  a fresh per-request confirmation; `{ "kind": "role", "name": "<role>" }` (unreleased; requires `owner_trust`)
+  a fresh per-request confirmation; `{ "kind": "role", "name": "<role>" }` (off by default; requires `owner_trust`)
   delegates approval-channel decisions to a daemon-verified main session holding that role.
 - `{ "kind": "agent", "principal": "<verified xmsg principal>" }`:
   a named agent answering on the lifecycle door, admitted only with a verified
@@ -1186,7 +1186,7 @@ Each recorded decision stores its `decider`:
 `{"kind":"approval_channel","door":"approval_channel"}` for the approval channel,
 `{"kind":"agent","door":"lifecycle","principal":…,"attestor_epoch":…}` for
 the agent door, or `{"kind":"role","door":"approval_channel","role":…,"session":…,"epoch":…}`
-for a delegated approver role (unreleased). Each kind has its own record shape. Decisions recorded before the
+for a delegated approver role. Each kind has its own record shape. Decisions recorded before the
 field existed read as approval-channel decisions. Status
 shows the newest as [`last_decision`](#status-attention).
 
@@ -2107,9 +2107,9 @@ slots, making attribution unavailable; ordinary messaging remains independent.
 Expiry is checked again after the executor acquires its admission lock and at
 the effect boundary.
 
-### Delegated approver role (unreleased)
+### Delegated approver role
 
-This capability is planned and unreleased. With `owner_trust` enabled, an approval
+This role is off by default and covers every parked approval on its executor. With `owner_trust` enabled, an approval
 policy (`control.approval.approvers`) may include `{"kind": "role", "name": "<role>"}`
 (without `owner_trust`, `role` selectors are refused). The owner assigns the initial
 holder (`<session_id>@<node>` on the executor's own node, never a label, service, or

@@ -57,7 +57,7 @@ resubmit; a live completion after the baseline turn still completes it).
 and forwards parsed `ContextOccupancy` to `agent.sock` fail-open.
 
 In the [opt-in compaction review flow](/reference/executor-contracts/#context-compaction)
-(off by default via `compact_codex_enabled` and `compact_claude_enabled`, not yet qualified against a live session),
+(off by default via `compact_codex_enabled` and `compact_claude_enabled`; tmux-managed Codex is proven against a live session, headless Codex and Claude are not yet),
 a gated request needs a decision through the human approval channel.
 Confirming the CLI prompt cannot supply that decision. The client commits
 the exact review once and uses Lookup on the same operation ID after a lost
@@ -1186,7 +1186,7 @@ options; a real team pilot remains separate work. See the
 | `owner-disable --config <absolute-file> --expected-revision <N>` | Persist an emergency fence through the separately authenticated owner channel; stopping remains unconfirmed until observed. |
 | `content-mcp --socket <absolute-path>` | Content-only stdio sidecar, with text `list`, `send` and `reply` for its owned execution. |
 
-For a main harness session holding a delegated `role` approver (unreleased), `xmsg approval` exposes
+For a main harness session holding a delegated `role` approver (off by default), `xmsg approval` exposes
 `review`, `decide` (no `--yes`), `handover`, `withdraw` and `accept` over
 `http.sock`. Within one UID this is a cooperative rule, not a security
 boundary; if a subagent shares its parent's PID on `http.sock`, the daemon
