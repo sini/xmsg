@@ -132,6 +132,8 @@ class MissionControlClient {
   private existingPanePolicyError: string | null = null;
   private readonly existingStops = new Map<string, ExistingStopViewState>();
   private readonly existingStopInFlight = new Map<number, { key: string; kind: "stop" | "lookup" }>();
+  private readonly existingStopTimers = new Map<string, number>();
+  private readonly existingStopAttempts = new Map<string, number>();
   // A retired panel still occupies the request slot until its response arrives.
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
@@ -166,7 +168,10 @@ class MissionControlClient {
   private liveRetryTimer?: number;
   private liveAttempt = 0;
 
-  constructor(private readonly liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
+  private readonly liveRoot: HTMLElement;
+
+  constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
+    this.liveRoot = liveRoot;
     this.viewer = liveRoot.dataset.viewer === "true";
     this.view = this.viewer ? "roster" : "conversations";
     this.renderer = new RosterRenderer(liveRoot, ssrRoot);
@@ -374,6 +379,7 @@ class MissionControlClient {
       })(),
       onExistingStop: paneTarget?.kind === "existing" ? {
         request: () => {
+          this.clearExistingStopRetry(paneTarget.key);
           const msgId = this.nextId++;
           const requestId = newCommandRequestId();
           this.existingStops.set(paneTarget.key, {
@@ -394,6 +400,7 @@ class MissionControlClient {
         confirm: () => {
           const cur = this.existingStops.get(paneTarget.key);
           if (!cur?.confirm) return;
+          this.clearExistingStopRetry(paneTarget.key);
           const c = cur.confirm;
           const msgId = this.nextId++;
           const requestId = newCommandRequestId();
@@ -414,19 +421,15 @@ class MissionControlClient {
           this.renderNow();
         },
         cancel: () => {
+          this.clearExistingStopRetry(paneTarget.key);
           this.existingStops.delete(paneTarget.key);
           this.renderNow();
         },
         check: () => {
           const cur = this.existingStops.get(paneTarget.key);
           if (!cur) return;
-          const msgId = this.nextId++;
-          this.existingStops.set(paneTarget.key, { ...cur, stage: "pending", message: "Checking stop result…" });
-          this.existingStopInFlight.set(msgId, { key: paneTarget.key, kind: "lookup" });
-          this.sendJson({
-            v: 1, type: "existing_pane_stop_lookup", id: msgId,
-            node: cur.node, request_id: cur.requestId,
-          });
+          this.clearExistingStopRetry(paneTarget.key);
+          this.sendExistingStopLookup(paneTarget.key, cur);
           this.renderNow();
         },
       } : undefined,
@@ -769,6 +772,67 @@ class MissionControlClient {
     }
   }
 
+  private clearExistingStopRetry(key: string): void {
+    const timer = this.existingStopTimers.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.existingStopTimers.delete(key);
+    }
+    this.existingStopAttempts.delete(key);
+  }
+
+  private clearAllExistingStopRetries(): void {
+    for (const timer of this.existingStopTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.existingStopTimers.clear();
+    this.existingStopAttempts.clear();
+  }
+
+  private hasExistingStopInFlight(key: string): boolean {
+    for (const flight of this.existingStopInFlight.values()) {
+      if (flight.key === key) return true;
+    }
+    return false;
+  }
+
+  private sendExistingStopLookup(key: string, cur: ExistingStopViewState): void {
+    const msgId = this.nextId++;
+    this.existingStops.set(key, { ...cur, stage: "pending", message: "Checking stop result…" });
+    this.existingStopInFlight.set(msgId, { key, kind: "lookup" });
+    this.sendJson({
+      v: 1, type: "existing_pane_stop_lookup", id: msgId,
+      node: cur.node, request_id: cur.requestId,
+    });
+  }
+
+  private scheduleExistingStopLookup(key: string): void {
+    const st = this.existingStops.get(key);
+    if (!st || st.stage !== "pending") {
+      this.clearExistingStopRetry(key);
+      return;
+    }
+    if (!this.store.wsOpen || this.existingStopTimers.has(key) || this.hasExistingStopInFlight(key)) {
+      return;
+    }
+    const attempt = this.existingStopAttempts.get(key) ?? 0;
+    this.existingStopAttempts.set(key, attempt + 1);
+    const delay = reconnectDelay(attempt);
+    const timer = window.setTimeout(() => {
+      this.existingStopTimers.delete(key);
+      const cur = this.existingStops.get(key);
+      if (!cur || cur.stage !== "pending" || !this.store.wsOpen || this.hasExistingStopInFlight(key)) {
+        return;
+      }
+      if (this.paneTarget()?.key !== key) {
+        return;
+      }
+      this.sendExistingStopLookup(key, cur);
+      this.renderNow();
+    }, delay);
+    this.existingStopTimers.set(key, timer);
+  }
+
   private receivePane(msg: ServerMessage): boolean {
     if (msg.type === "existing_pane_stop_result") {
       this.existingStopInFlight.delete(msg.re);
@@ -776,6 +840,11 @@ class MissionControlClient {
         if (cur.requestId === msg.request_id) {
           const next = applyExistingStopResult(cur, msg);
           this.existingStops.set(key, next);
+          if (next.stage === "pending") {
+            this.scheduleExistingStopLookup(key);
+          } else {
+            this.clearExistingStopRetry(key);
+          }
           if (msg.status === "stopped" && msg.pane_closed === true && this.pane?.key === key) {
             this.pane = null;
           }
@@ -789,7 +858,13 @@ class MissionControlClient {
       this.existingStopInFlight.delete(msg.re);
       const cur = this.existingStops.get(flight.key);
       if (cur) {
-        this.existingStops.set(flight.key, applyExistingStopError(cur, flight.kind, msg.code));
+        const next = applyExistingStopError(cur, flight.kind, msg.code);
+        this.existingStops.set(flight.key, next);
+        if (next.stage === "pending" && !(flight.kind === "lookup" && msg.code === "not_found_or_denied")) {
+          this.scheduleExistingStopLookup(flight.key);
+        } else {
+          this.clearExistingStopRetry(flight.key);
+        }
         this.renderNow();
       }
       return true;
@@ -814,8 +889,11 @@ class MissionControlClient {
       if (target?.kind === "existing" && target.node === msg.node && msg.session_id === target.session_id) {
         this.existingPanePolicyError = null;
         this.existingPolicyRetryAt = 0;
-        if (!msg.enabled && this.pane?.key === target.key) {
-          this.pane = null;
+        if (!msg.enabled) {
+          this.clearExistingStopRetry(target.key);
+          if (this.pane?.key === target.key) {
+            this.pane = null;
+          }
         }
         this.renderNow();
       }
@@ -1935,7 +2013,8 @@ class MissionControlClient {
             }
           }
           this.existingStopInFlight.clear();
-          if (this.sendPrincipal !== msg.actor.principal) {
+          this.clearAllExistingStopRetries();
+          if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("pane_view")) {
             this.existingStops.clear();
           } else {
             for (const [key, st] of this.existingStops) {
@@ -2222,6 +2301,7 @@ class MissionControlClient {
       onClose: (code, reason) => {
         this.store.wsOpen = false;
         this.stopLiveTimers();
+        this.clearAllExistingStopRetries();
         this.liveAttempt = 0;
         this.store.cancelHistory();
         this.stopSendPolls();
@@ -2364,16 +2444,20 @@ class MissionControlClient {
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  const liveRoot = document.getElementById("mc-live");
-  if (!liveRoot) return;
-  if (nextReturn()) {
-    liveRoot.hidden = true;
-    document.getElementById("mc-ssr")?.setAttribute("hidden", "");
-    location.replace("/next/");
-    return;
-  }
-  const ssrRoot = document.getElementById("mc-ssr");
-  const client = new MissionControlClient(liveRoot, ssrRoot);
-  client.start();
-});
+if (typeof window !== "undefined") {
+  window.addEventListener("DOMContentLoaded", () => {
+    const liveRoot = document.getElementById("mc-live");
+    if (!liveRoot) return;
+    if (nextReturn()) {
+      liveRoot.hidden = true;
+      document.getElementById("mc-ssr")?.setAttribute("hidden", "");
+      location.replace("/next/");
+      return;
+    }
+    const ssrRoot = document.getElementById("mc-ssr");
+    const client = new MissionControlClient(liveRoot, ssrRoot);
+    client.start();
+  });
+} else {
+  (globalThis as { __mcClientClass?: typeof MissionControlClient }).__mcClientClass = MissionControlClient;
+}

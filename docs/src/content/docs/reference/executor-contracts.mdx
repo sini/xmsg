@@ -764,10 +764,13 @@ For `existing_pane_stop`, the executor enforces the same owner check and setting
 refuses shared processes (`shared_pid_count > 1`) and processes not in the matched
 pane, allows at most two concurrent stops and one running stop per session (refusing
 `busy` or `stop_in_progress` with nothing signalled; a concurrent duplicate of the
-same `(actor, request_id)` waits for and receives the first caller's result), and
+same `(actor, request_id)` returns `pending` (`still_stopping`) at once without
+waiting, and a replay of a finished id returns its recorded result even while
+another stop of that session runs), and
 checks `(pid, start_time)` and `pane.process_info` before each signal (holding a
 Linux `pidfd` when available). If work is in progress, the activity state is
-unknown (including Claude `StopFailure` and Codex idle without background state),
+unknown (including Claude `StopFailure`, and Codex, OpenCode, and Pi idle without
+background state),
 or the agent PID equals the pane's `shell_pid` (which closes the pane), the
 executor returns `confirm_required` with a single-use, 60s-TTL confirmation
 bound to `(actor, session_id, pid, start_time)`; the token is never written to logs
@@ -777,8 +780,10 @@ the pane (up to 10s wait), and never sends `SIGKILL`. It returns `stopped` when 
 process is gone (`pidfd` exit, `ESRCH`, or changed start time), or `uncertain` if
 still alive or unreadable. Replays and `existing_pane_stop_lookup` never signal
 again: a lookup while running returns `pending` (`still_stopping`) without writing
-`uncertain`, an unrecorded id returns `not_recorded`, and finished or crashed
-requests and expired confirmations are pruned after 7 days.
+`uncertain`, an unrecorded id returns `not_recorded` and records that id as not run
+so a later stop with that id is refused without signalling, and records (including
+request ids, `not_recorded` lookups, and expired confirmations) older than 7 days
+are pruned and forgotten.
 
 ### Runtime startup
 
