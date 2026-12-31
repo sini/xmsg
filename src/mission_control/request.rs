@@ -115,6 +115,20 @@ pub(super) enum Request {
         session_id: Option<String>,
         mode: Option<String>,
     },
+    ExistingPaneStop {
+        v: u8,
+        id: u32,
+        node: String,
+        session_id: String,
+        request_id: String,
+        confirmation: Option<ExistingPaneStopConfirmation>,
+    },
+    ExistingPaneStopLookup {
+        v: u8,
+        id: u32,
+        node: String,
+        request_id: String,
+    },
     History {
         v: u8,
         id: u32,
@@ -175,6 +189,15 @@ pub(super) enum Request {
         #[serde(default)]
         until_unix_ms: Option<i64>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExistingPaneStopConfirmation {
+    pub pid: u32,
+    pub start_time: String,
+    pub expires_at: i64,
+    pub token: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -254,6 +277,8 @@ pub(super) fn decode_for_role_with_public(
         | "existing_pane_view"
         | "existing_pane_policy_get"
         | "existing_pane_policy_set"
+        | "existing_pane_stop"
+        | "existing_pane_stop_lookup"
         | "harness_live"
             if viewer =>
         {
@@ -289,6 +314,8 @@ pub(super) fn decode_for_role_with_public(
         | "existing_pane_view"
         | "existing_pane_policy_get"
         | "existing_pane_policy_set"
+        | "existing_pane_stop"
+        | "existing_pane_stop_lookup"
         | "transcript"
         | "harness_transcript"
         | "harness_live"
@@ -393,6 +420,40 @@ pub(super) fn decode_for_role_with_public(
                 }
                 _ => true,
             } =>
+        {
+            return Err(bad(reply))
+        }
+        Request::ExistingPaneStop {
+            node,
+            session_id,
+            request_id,
+            confirmation,
+            ..
+        } if !super::authority::valid_node(node)
+            || session_id.is_empty()
+            || session_id.len() > 256
+            || session_id.chars().any(char::is_control)
+            || request_id.is_empty()
+            || request_id.len() > 128
+            || request_id.chars().any(char::is_control)
+            || confirmation.as_ref().is_some_and(|c| {
+                c.pid == 0
+                    || c.start_time.is_empty()
+                    || c.start_time.len() > 128
+                    || c.start_time.chars().any(char::is_control)
+                    || c.token.is_empty()
+                    || c.token.len() > 128
+                    || c.token.chars().any(char::is_control)
+            }) =>
+        {
+            return Err(bad(reply))
+        }
+        Request::ExistingPaneStopLookup {
+            node, request_id, ..
+        } if !super::authority::valid_node(node)
+            || request_id.is_empty()
+            || request_id.len() > 128
+            || request_id.chars().any(char::is_control) =>
         {
             return Err(bad(reply))
         }
@@ -797,6 +858,14 @@ fn every_request_variant_is_in_decoder_allowlist() {
             r#"{"v":1,"type":"existing_pane_policy_set","id":7,"node":"n1","all":true}"#,
         ),
         (
+            "existing_pane_stop",
+            r#"{"v":1,"type":"existing_pane_stop","id":15,"node":"n1","session_id":"s1","request_id":"req-1"}"#,
+        ),
+        (
+            "existing_pane_stop_lookup",
+            r#"{"v":1,"type":"existing_pane_stop_lookup","id":16,"node":"n1","request_id":"req-1"}"#,
+        ),
+        (
             "history",
             r#"{"v":1,"type":"history","id":8,"scope":{"kind":"fleet"}}"#,
         ),
@@ -837,6 +906,8 @@ fn every_request_variant_is_in_decoder_allowlist() {
             Request::ExistingPaneView { .. } => "existing_pane_view",
             Request::ExistingPanePolicyGet { .. } => "existing_pane_policy_get",
             Request::ExistingPanePolicySet { .. } => "existing_pane_policy_set",
+            Request::ExistingPaneStop { .. } => "existing_pane_stop",
+            Request::ExistingPaneStopLookup { .. } => "existing_pane_stop_lookup",
             Request::History { .. } => "history",
             Request::HarnessTranscript { .. } => "harness_transcript",
             Request::HarnessLive { .. } => "harness_live",

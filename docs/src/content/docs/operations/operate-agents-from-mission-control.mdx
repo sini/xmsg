@@ -323,5 +323,16 @@ is on.
 Unmanaged panes show **Not managed: no restart, exit status, compaction, or approvals**, name which
 setting unlocked them, and never store or log pane text. Shared-server Codex sessions (where
 multiple threads share one `codex app-server` PID) and hosts without an executor report why pane
-view is not available.
+view and Stop are not available.
+
+- **Stopping an unmanaged session:** Click **Stop** next to **Watch pane** (or run
+  `xmsg-executor existing-pane --config <runtime.json> stop --session <session_id>`). The executor
+  signals only the agent process (`SIGINT`, 2s wait, then `SIGTERM`, up to 10s wait; never `SIGKILL`),
+  leaving your shell, pane, tab, and `herdr` server running.
+- **Confirmation:** If work is in progress (including running subagents or background work), if the
+  activity state is unknown, or if the agent is the pane's own `shell_pid` (which will close the pane
+  when stopped), Mission Control asks you to confirm first.
+- **Uncertain result:** If the agent does not exit within the wait window or its exit state cannot be
+  read, Stop reports **Uncertain**; clicking **Check result** (or reconnecting) checks the same
+  `request_id` without sending another signal.
 

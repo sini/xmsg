@@ -265,6 +265,37 @@ struct ExistingPaneSetRequest {
     actor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExistingPaneStopFrame {
+    pub(crate) existing_pane_stop: ExistingPaneStopRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExistingPaneStopRequest {
+    pub(crate) session_id: String,
+    pub(crate) request_id: String,
+    #[serde(default)]
+    pub(crate) actor: Option<String>,
+    #[serde(default)]
+    pub(crate) confirmation: Option<crate::existing_pane::StopConfirmationInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExistingPaneStopLookupFrame {
+    pub(crate) existing_pane_stop_lookup: ExistingPaneStopLookupRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExistingPaneStopLookupRequest {
+    pub(crate) request_id: String,
+    #[serde(default)]
+    pub(crate) actor: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ExistingPaneSnapshot {
     text: String,
@@ -329,6 +360,64 @@ impl ControlService {
             truncated: result.truncated,
             unlocked_by,
         })
+    }
+
+    pub(crate) fn handle_existing_pane_stop_frame(
+        &self,
+        frame: ExistingPaneStopFrame,
+        peer: PeerWitness,
+        now: i64,
+    ) -> Result<crate::existing_pane::ExistingPaneStopReply, ErrorCode> {
+        if peer.uid != self.uid || !self.owner_trust_enabled() {
+            return Err(ErrorCode::PeerUid);
+        }
+        let ctx = self
+            .existing_pane_ctx
+            .as_ref()
+            .ok_or(ErrorCode::NotSupported)?;
+        let list_socket = ctx
+            .list_socket
+            .as_deref()
+            .ok_or(ErrorCode::InvalidConfiguration)?;
+        let ask = frame.existing_pane_stop;
+        let actor = match ask.actor {
+            Some(a) if !a.is_empty() && a.len() <= 256 && !a.chars().any(char::is_control) => a,
+            Some(_) => return Err(ErrorCode::MalformedFrame),
+            None => format!("local-owner:uid={}", peer.uid),
+        };
+        let sockets = crate::existing_pane::discover_herdr_sockets();
+        crate::existing_pane::stop_existing_pane(
+            &ctx.journal,
+            list_socket,
+            &ask.session_id,
+            &actor,
+            &ask.request_id,
+            ask.confirmation.as_ref(),
+            now,
+            &sockets,
+        )
+    }
+
+    pub(crate) fn handle_existing_pane_stop_lookup_frame(
+        &self,
+        frame: ExistingPaneStopLookupFrame,
+        peer: PeerWitness,
+        now: i64,
+    ) -> Result<crate::existing_pane::ExistingPaneStopReply, ErrorCode> {
+        if peer.uid != self.uid || !self.owner_trust_enabled() {
+            return Err(ErrorCode::PeerUid);
+        }
+        let ctx = self
+            .existing_pane_ctx
+            .as_ref()
+            .ok_or(ErrorCode::NotSupported)?;
+        let ask = frame.existing_pane_stop_lookup;
+        let actor = match ask.actor {
+            Some(a) if !a.is_empty() && a.len() <= 256 && !a.chars().any(char::is_control) => a,
+            Some(_) => return Err(ErrorCode::MalformedFrame),
+            None => format!("local-owner:uid={}", peer.uid),
+        };
+        crate::existing_pane::lookup_existing_pane_stop(&ctx.journal, &actor, &ask.request_id, now)
     }
 
     fn set_existing_pane_policy(
@@ -426,6 +515,14 @@ impl ControlService {
             } else {
                 self.set_existing_pane_policy(frame.existing_pane_set, peer, now())
             };
+            return reply(&mut stream, result);
+        }
+        if let Ok(frame) = serde_json::from_slice::<ExistingPaneStopFrame>(&body) {
+            let result = self.handle_existing_pane_stop_frame(frame, peer, now());
+            return reply(&mut stream, result);
+        }
+        if let Ok(frame) = serde_json::from_slice::<ExistingPaneStopLookupFrame>(&body) {
+            let result = self.handle_existing_pane_stop_lookup_frame(frame, peer, now());
             return reply(&mut stream, result);
         }
         if let Ok(frame) =
