@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +27,12 @@ const OLD_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const NEW_ID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const UNREG_ID: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const SENDER_ID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+fn canonical_tempdir() -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    (dir, path)
+}
 
 fn write_fake_proc(proc_root: &Path, pid: u32, starttime: &str, exe: &Path) {
     let pdir = proc_root.join(pid.to_string());
@@ -186,9 +192,9 @@ async fn agent_send(agent_sock: &Path, body: serde_json::Value) -> serde_json::V
 
 #[tokio::test]
 async fn continued_send_reply_awaited_listing_and_restart() {
-    let tmp = TempDir::new().unwrap();
-    let db_path = tmp.path().join("xmsg.db");
-    let proc_root = tmp.path().join("proc");
+    let (_tmp_guard, tmp) = canonical_tempdir();
+    let db_path = tmp.as_path().join("xmsg.db");
+    let proc_root = tmp.as_path().join("proc");
     let claude_exe = std::env::current_exe().unwrap();
     let sender_pid = std::process::id();
     let sender_start =
@@ -202,16 +208,16 @@ async fn continued_send_reply_awaited_listing_and_restart() {
         &std::env::current_exe().unwrap(),
     );
 
-    let cwd = tmp.path().join("work");
+    let cwd = tmp.as_path().join("work");
     fs::create_dir_all(&cwd).unwrap();
-    let sender_cwd = tmp.path().join("sender-dir");
+    let sender_cwd = tmp.as_path().join("sender-dir");
     fs::create_dir_all(&sender_cwd).unwrap();
-    let sessions_dir = tmp.path().join("sessions");
+    let sessions_dir = tmp.as_path().join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
 
-    let old_sock = tmp.path().join("old.sock");
-    let new_sock = tmp.path().join("new.sock");
-    let sender_sock = tmp.path().join("sender.sock");
+    let old_sock = tmp.as_path().join("old.sock");
+    let new_sock = tmp.as_path().join("new.sock");
+    let sender_sock = tmp.as_path().join("sender.sock");
     let old_rx = spawn_inbox_collector(&old_sock);
     let new_rx = spawn_inbox_collector(&new_sock);
     let sender_rx = spawn_inbox_collector(&sender_sock);
@@ -234,8 +240,8 @@ async fn continued_send_reply_awaited_listing_and_restart() {
         fs::write(&sf, serde_json::to_vec(&v).unwrap()).unwrap();
     }
 
-    let state = open_app_state(tmp.path(), &db_path, "local.node");
-    let agent_sock = tmp.path().join("agent.sock");
+    let state = open_app_state(tmp.as_path(), &db_path, "local.node");
+    let agent_sock = tmp.as_path().join("agent.sock");
     let agent_listener = UnixListener::bind(&agent_sock).unwrap();
     let agent_server = tokio::spawn(xmsg::agent::run_agent_server_with_listener(
         agent_listener,
@@ -293,7 +299,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
 
     // Write continued-in + cost-state tail into OLD_ID's transcript.
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[
@@ -468,7 +474,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
     // 5. Daemon restart between move and send still routes OLD_ID -> NEW_ID.
     agent_server.abort();
     drop(state);
-    let restarted = open_app_state(tmp.path(), &db_path, "local.node");
+    let restarted = open_app_state(tmp.as_path(), &db_path, "local.node");
     let after_restart = surface::send(
         &restarted,
         &Sender::Session(session_sender.clone()),
@@ -483,7 +489,7 @@ async fn continued_send_reply_awaited_listing_and_restart() {
 
     // 6. Owner uses OLD_ID again (appends user turn after continued-in) -> OLD_ID gets its mail.
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[
@@ -510,25 +516,25 @@ async fn continued_send_reply_awaited_listing_and_restart() {
 
 #[tokio::test]
 async fn continued_unregistered_parked_and_subaddress() {
-    let tmp = TempDir::new().unwrap();
-    let db_path = tmp.path().join("xmsg.db");
-    let proc_root = tmp.path().join("proc");
+    let (_tmp_guard, tmp) = canonical_tempdir();
+    let db_path = tmp.as_path().join("xmsg.db");
+    let proc_root = tmp.as_path().join("proc");
     let claude_exe = std::env::current_exe().unwrap();
     write_fake_proc(&proc_root, 7101, "7101", &claude_exe);
 
-    let cwd = tmp.path().join("work");
+    let cwd = tmp.as_path().join("work");
     fs::create_dir_all(&cwd).unwrap();
-    let sessions_dir = tmp.path().join("sessions");
+    let sessions_dir = tmp.as_path().join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
-    let old_sock = tmp.path().join("old.sock");
+    let old_sock = tmp.as_path().join("old.sock");
     let old_rx = spawn_inbox_collector(&old_sock);
     write_session_file(&sessions_dir, 7101, OLD_ID, &cwd, &old_sock, Some("work"));
 
-    let state = open_app_state(tmp.path(), &db_path, "local.node");
+    let state = open_app_state(tmp.as_path(), &db_path, "local.node");
 
     // 1. Unregistered successor changes nothing.
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[format!(
@@ -556,7 +562,7 @@ async fn continued_unregistered_parked_and_subaddress() {
         storage::subagent_bind_spawn(&db, OLD_ID, "child-1", Some("worker"), None, now).unwrap();
     }
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[format!(
@@ -597,25 +603,25 @@ async fn continued_unregistered_parked_and_subaddress() {
 
 #[tokio::test]
 async fn continued_federation_authority_enforces_successor_targets() {
-    let tmp = TempDir::new().unwrap();
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let proc_root = tmp.path().join("proc");
+    let (_tmp_guard, tmp) = canonical_tempdir();
+    fs::set_permissions(tmp.as_path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let proc_root = tmp.as_path().join("proc");
     let claude_exe = std::env::current_exe().unwrap();
     write_fake_proc(&proc_root, 7201, "7201", &claude_exe);
     write_fake_proc(&proc_root, 7202, "7202", &claude_exe);
 
-    let cwd = tmp.path().join("work");
+    let cwd = tmp.as_path().join("work");
     fs::create_dir_all(&cwd).unwrap();
-    let sessions_dir = tmp.path().join("sessions");
+    let sessions_dir = tmp.as_path().join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
-    let old_sock = tmp.path().join("old.sock");
-    let new_sock = tmp.path().join("new.sock");
+    let old_sock = tmp.as_path().join("old.sock");
+    let new_sock = tmp.as_path().join("new.sock");
     let _old_rx = spawn_inbox_collector(&old_sock);
     let new_rx = spawn_inbox_collector(&new_sock);
     write_session_file(&sessions_dir, 7201, OLD_ID, &cwd, &old_sock, Some("work"));
     write_session_file(&sessions_dir, 7202, NEW_ID, &cwd, &new_sock, Some("work"));
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[format!(
@@ -666,12 +672,12 @@ async fn continued_federation_authority_enforces_successor_targets() {
         db: Arc::new(Mutex::new(srv_db)),
         sessions_dirs: vec![sessions_dir],
         agy_config: AgyConfig {
-            presence_dir: tmp.path().join("presence"),
-            proc_locks_path: tmp.path().join("locks"),
+            presence_dir: tmp.as_path().join("presence"),
+            proc_locks_path: tmp.as_path().join("locks"),
             proc_root,
             agy_bin: "agy".into(),
             trusted_agy_exes: vec![],
-            brain_dir: tmp.path().join("brain"),
+            brain_dir: tmp.as_path().join("brain"),
             ..Default::default()
         },
         agy_store: new_agy_store(),
@@ -719,12 +725,12 @@ async fn continued_federation_authority_enforces_successor_targets() {
             db: Arc::new(Mutex::new(db)),
             sessions_dirs: vec![],
             agy_config: AgyConfig {
-                presence_dir: tmp.path().join("hub-presence"),
-                proc_locks_path: tmp.path().join("hub-locks"),
-                proc_root: tmp.path().join("hub-proc"),
+                presence_dir: tmp.as_path().join("hub-presence"),
+                proc_locks_path: tmp.as_path().join("hub-locks"),
+                proc_root: tmp.as_path().join("hub-proc"),
                 agy_bin: "agy".into(),
                 trusted_agy_exes: vec![],
-                brain_dir: tmp.path().join("hub-brain"),
+                brain_dir: tmp.as_path().join("hub-brain"),
                 ..Default::default()
             },
             agy_store: new_agy_store(),
@@ -805,24 +811,24 @@ async fn continued_federation_authority_enforces_successor_targets() {
 
 #[tokio::test]
 async fn continued_bare_id_federated_send_and_handoff_counts_continued() {
-    let tmp = TempDir::new().unwrap();
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let proc_root = tmp.path().join("proc");
+    let (_tmp_guard, tmp) = canonical_tempdir();
+    fs::set_permissions(tmp.as_path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let proc_root = tmp.as_path().join("proc");
     let claude_exe = std::env::current_exe().unwrap();
     write_fake_proc(&proc_root, 7301, "7301", &claude_exe);
     write_fake_proc(&proc_root, 7302, "7302", &claude_exe);
 
-    let cwd = tmp.path().join("work");
+    let cwd = tmp.as_path().join("work");
     fs::create_dir_all(&cwd).unwrap();
-    let srv_sessions = tmp.path().join("srv-sessions");
+    let srv_sessions = tmp.as_path().join("srv-sessions");
     fs::create_dir_all(&srv_sessions).unwrap();
-    let bob_sessions = tmp.path().join("bob-sessions");
+    let bob_sessions = tmp.as_path().join("bob-sessions");
     fs::create_dir_all(&bob_sessions).unwrap();
 
-    // Create parent `projects` dir under tmp.path() for srv_sessions (same UID).
-    let old_sock = tmp.path().join("old.sock");
-    let new_sock = tmp.path().join("new.sock");
-    let bob_old_sock = tmp.path().join("bob-old.sock");
+    // Create parent `projects` dir under tmp.as_path() for srv_sessions (same UID).
+    let old_sock = tmp.as_path().join("old.sock");
+    let new_sock = tmp.as_path().join("new.sock");
+    let bob_old_sock = tmp.as_path().join("bob-old.sock");
     let _old_rx = spawn_inbox_collector(&old_sock);
     let new_rx = spawn_inbox_collector(&new_sock);
     let _bob_old_rx = spawn_inbox_collector(&bob_old_sock);
@@ -830,7 +836,7 @@ async fn continued_bare_id_federated_send_and_handoff_counts_continued() {
     write_session_file(&srv_sessions, 7301, OLD_ID, &cwd, &old_sock, Some("work"));
     write_session_file(&srv_sessions, 7302, NEW_ID, &cwd, &new_sock, Some("work"));
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[format!(
@@ -866,12 +872,12 @@ async fn continued_bare_id_federated_send_and_handoff_counts_continued() {
             db: Arc::new(Mutex::new(db)),
             sessions_dirs,
             agy_config: AgyConfig {
-                presence_dir: tmp.path().join("presence"),
-                proc_locks_path: tmp.path().join("locks"),
+                presence_dir: tmp.as_path().join("presence"),
+                proc_locks_path: tmp.as_path().join("locks"),
                 proc_root: proc_root.clone(),
                 agy_bin: "agy".into(),
                 trusted_agy_exes: vec![],
-                brain_dir: tmp.path().join("brain"),
+                brain_dir: tmp.as_path().join("brain"),
                 ..Default::default()
             },
             agy_store: new_agy_store(),
@@ -1054,9 +1060,9 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
     const OTHER_ID: &str = "ffffffff-ffff-4fff-8fff-ffffffffffff";
     const OTHER_UID_ID: &str = "11111111-1111-4111-8111-111111111111";
 
-    let tmp = TempDir::new().unwrap();
-    let db_path = tmp.path().join("xmsg.db");
-    let proc_root = tmp.path().join("proc");
+    let (_tmp_guard, tmp) = canonical_tempdir();
+    let db_path = tmp.as_path().join("xmsg.db");
+    let proc_root = tmp.as_path().join("proc");
     let claude_exe = std::env::current_exe().unwrap();
     for (pid, label) in [
         (7201, "7201"),
@@ -1068,16 +1074,16 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
         write_fake_proc(&proc_root, pid, label, &claude_exe);
     }
 
-    let cwd = tmp.path().join("work");
+    let cwd = tmp.as_path().join("work");
     fs::create_dir_all(&cwd).unwrap();
-    let sessions_dir = tmp.path().join("sessions");
+    let sessions_dir = tmp.as_path().join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
 
-    let old_sock = tmp.path().join("old.sock");
-    let mid_sock = tmp.path().join("mid.sock");
-    let new_sock = tmp.path().join("new.sock");
-    let other_sock = tmp.path().join("other.sock");
-    let sender_sock = tmp.path().join("sender.sock");
+    let old_sock = tmp.as_path().join("old.sock");
+    let mid_sock = tmp.as_path().join("mid.sock");
+    let new_sock = tmp.as_path().join("new.sock");
+    let other_sock = tmp.as_path().join("other.sock");
+    let sender_sock = tmp.as_path().join("sender.sock");
     let _old_rx = spawn_inbox_collector(&old_sock);
     let _mid_rx = spawn_inbox_collector(&mid_sock);
     let _new_rx = spawn_inbox_collector(&new_sock);
@@ -1104,7 +1110,7 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
         Some("sender"),
     );
 
-    let state = open_app_state(tmp.path(), &db_path, "local.node");
+    let state = open_app_state(tmp.as_path(), &db_path, "local.node");
     let session_old = make_claude_session(OLD_ID, 7201, &cwd, Some("work"));
     let session_mid = make_claude_session(MID_ID, 7202, &cwd, Some("work"));
     let session_new = make_claude_session(NEW_ID, 7203, &cwd, Some("work"));
@@ -1181,7 +1187,7 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
 
     // Chain: OLD_ID -> MID_ID -> NEW_ID.
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[format!(
@@ -1189,7 +1195,7 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
         )],
     );
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         MID_ID,
         &[format!(
@@ -1373,7 +1379,7 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
 
     // 6. Owner uses OLD_ID again -> NEW_ID loses reply rights, OLD_ID keeps its rights.
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[
@@ -1410,7 +1416,7 @@ async fn continued_reply_rights_chain_resumption_idempotency_and_federation() {
     // 7. Transcript record naming a session of another UID (not registered on this UID/daemon) gives nothing.
     let session_other_uid = make_claude_session(OTHER_UID_ID, 7299, &cwd, Some("other-uid"));
     write_claude_transcript(
-        tmp.path(),
+        tmp.as_path(),
         &cwd,
         OLD_ID,
         &[format!(
