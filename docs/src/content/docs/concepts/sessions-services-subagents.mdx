@@ -31,9 +31,9 @@ receipt before taking further action.
 
 First-pass support covers **managed (executor-spawned) sessions only**,
 behind default-off switches (`compact_codex_enabled` for Codex managed
-sessions; `compact_claude_enabled` for executor-managed `claude-acp`
+sessions in tmux or herdr; `compact_claude_enabled` for executor-managed `claude-acp`
 sessions advertising `"compact"` via `available_commands_update`). Hand-started
-TUIs, tmux TUIs, and all other harnesses remain unsupported. On Codex,
+TUIs, headless Codex, Claude in tmux or herdr, Antigravity and all other harnesses remain unsupported. On Codex,
 `thread/compact/start` acknowledgement (`{}`) records `Submitted` (completion
 unknown, epoch unchanged) and only an observed `contextCompaction` turn with
 `turn/completed` (`status=completed`) advances to `Completed`. On Claude

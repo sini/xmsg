@@ -32,9 +32,9 @@ first, secondary `(native <pct>% <basis>)` second when present, `stale` when old
 15 minutes, `context unknown` when `unavailable_yet`, or `context unsupported (<reason>)`),
 and the compaction capability. **Managed (executor-spawned)
 sessions** are supported in first pass **behind default-off switches**
-(`compact_codex_enabled` for Codex; `compact_claude_enabled` for executor-managed
-`claude-acp` sessions advertising `"compact"`); hand-started TUIs, tmux TUIs,
-and all other harnesses remain
+(`compact_codex_enabled` for Codex in tmux or herdr; `compact_claude_enabled` for executor-managed
+`claude-acp` sessions advertising `"compact"`); hand-started TUIs,
+headless Codex, Claude in tmux or herdr, Antigravity and all other harnesses remain
 unsupported. When unsupported, `xmsg session status` prints a typed reason
 (`disabled_by_config: compact_codex_enabled is false` or
 `compact_claude_enabled is false`, `not_managed`, `method_not_advertised`,
@@ -57,7 +57,7 @@ resubmit; a live completion after the baseline turn still completes it).
 and forwards parsed `ContextOccupancy` to `agent.sock` fail-open.
 
 In the [opt-in compaction review flow](/reference/executor-contracts/#context-compaction)
-(off by default via `compact_codex_enabled` and `compact_claude_enabled`; tmux-managed Codex is proven against a live session, headless Codex and Claude are not yet),
+(off by default via `compact_codex_enabled` and `compact_claude_enabled`; tmux-managed Codex is proven against a live session; Codex in herdr and headless Claude are not yet),
 a gated request needs a decision through the human approval channel.
 Confirming the CLI prompt cannot supply that decision. The client commits
 the exact review once and uses Lookup on the same operation ID after a lost
