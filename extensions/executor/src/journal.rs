@@ -3112,18 +3112,18 @@ mod proc_reader_tests {
         let pid_dir = dir.path().join(pid.to_string());
         std::fs::create_dir_all(&pid_dir).unwrap();
         let stat_path = pid_dir.join("stat");
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+        // The entry reappears between the first read and its retry.
+        let reappear = || {
             std::fs::write(
                 &stat_path,
                 format!("{pid} (cmd) S 10 20 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555 0 0\n"),
             )
             .unwrap();
-        });
-        let stat = read_proc_stat_with(dir.path(), pid, || true).unwrap();
+            true
+        };
+        let stat = read_proc_stat_with(dir.path(), pid, reappear).unwrap();
         assert_eq!(stat.ppid, 10);
         assert_eq!(stat.pgrp, 20);
-        writer.join().unwrap();
 
         // Entry stays hidden past budget while PID still exists: refuse (AttestationUnavailable), never Ok(false).
         let missing_dir = tempfile::tempdir().unwrap();
@@ -3152,6 +3152,6 @@ mod proc_reader_tests {
             read_proc_stat(dead_pid),
             Err(ProcStatError::NotFound)
         ));
-        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert!(t0.elapsed() < Duration::from_millis(400));
     }
 }

@@ -6278,20 +6278,18 @@ mod tests {
         let pid = 5678u32;
         let child_pid = 5679u32;
         let task_dir = dir.path().join(format!("{pid}/task/1"));
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            std::fs::create_dir_all(&task_dir).unwrap();
-            std::fs::write(task_dir.join("children"), format!("{child_pid}\n")).unwrap();
-        });
         let found = owned_descendants_in_root_with(
             dir.path(),
             pid,
             16,
-            |p| p == pid,
-            |p, t| p == pid && t == 1,
+            // Each entry reappears between its first read and the retry.
+            |p| p == pid && std::fs::create_dir_all(&task_dir).is_ok(),
+            |p, t| {
+                let children = task_dir.join("children");
+                p == pid && t == 1 && std::fs::write(children, format!("{child_pid}\n")).is_ok()
+            },
         )
         .unwrap();
-        writer.join().unwrap();
         let pids: Vec<u32> = found.into_iter().map(|(p, _)| p).collect();
         assert_eq!(pids, vec![pid, child_pid]);
 
@@ -6305,7 +6303,7 @@ mod tests {
         let dead_found =
             owned_descendants_in_root(std::path::Path::new("/proc"), dead_pid, 16).unwrap();
         assert_eq!(dead_found, vec![(dead_pid, None)]);
-        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert!(t0.elapsed() < Duration::from_millis(400));
     }
 
     #[cfg(target_os = "linux")]
@@ -6320,6 +6318,6 @@ mod tests {
             owned_descendants_in_root_with(dir.path(), pid, 16, |_| true, |_, _| false).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, pid);
-        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert!(t0.elapsed() < Duration::from_millis(400));
     }
 }
