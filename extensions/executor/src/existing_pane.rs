@@ -2347,12 +2347,18 @@ mod tests {
         .unwrap();
 
         let sentinel = "PANE_SECRET_SENTINEL_XYZ";
+        // The pane's shell may reset PATH, so name the interpreter by its full path.
+        let python = std::process::Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable, end='')"])
+            .output()
+            .unwrap();
+        let python = String::from_utf8(python.stdout).unwrap();
         herdr_rpc(
             &srv_b.sock,
             "pane.send_input",
             serde_json::json!({
                 "pane_id": "w1:p1",
-                "text": format!("python3 -c \"import time; print('{sentinel}', flush=True); time.sleep(15)\""),
+                "text": format!("{python} -c \"import time; print('{sentinel}', flush=True); time.sleep(15)\""),
                 "keys": ["Enter"],
             }),
             d,
