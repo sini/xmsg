@@ -1920,7 +1920,7 @@ pub(crate) fn read_proc_stat(pid: u32) -> Result<ProcStat, ProcStatError> {
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) fn read_proc_stat_with(
     proc_root: &Path,
     pid: u32,
